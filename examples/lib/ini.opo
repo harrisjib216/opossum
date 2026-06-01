@@ -1,0 +1,57 @@
+// A tiny INI-style config parser — the kind of untrusted-input code you must fuzz.
+// Shows: string handling, optionals, errors, generic Map, and a built-in `fuzz` target.
+profile app
+
+import { Map } from std.collections
+
+error IniError { MissingEquals, EmptyKey }
+
+pub struct Config {
+  values: Map<string, string>
+
+  pub func get(self, key: string) -> string? {
+    return self.values.get(key)
+  }
+
+  pub func getInt(self, key: string) -> i64? {
+    if let raw = self.values.get(key) {
+      return raw.toInt() catch null     // a non-numeric value is just "absent as an int"
+    }
+    return null
+  }
+}
+
+// Parser is pure defense: it trusts nothing, and every malformed line is a recoverable error.
+pub func parse(text: string) throws -> Config {
+  var values = Map<string, string>{}
+  for (i, rawLine) in text.split("\n").enumerate() {
+    let line = rawLine.trim()
+
+    // skip blanks and comments
+    if line.len == 0 || line.startsWith("#") || line.startsWith(";") {
+      continue
+    }
+
+    let eq = line.indexOf("=") orelse throw error.MissingEquals
+    let key = line[0..<eq].trim()
+    let val = line[eq + 1..<line.len].trim()
+    if key.len == 0 { throw error.EmptyKey }
+
+    values.put(key, val)
+  }
+  return Config{ values: values }
+}
+
+test "parse reads key/value pairs and ignores comments" {
+  let cfg = try parse("# settings\nname = opossum\nport = 8080\n")
+  assert(cfg.get("name") == "opossum")
+  assert(cfg.getInt("port") == 8080)
+  assert(cfg.get("missing") == null)
+}
+
+// The point of fuzzing: NO input may crash the parser. It must return a Config or throw —
+// never trap, never read out of bounds. `opo fuzz` will hunt for inputs that break that.
+fuzz "ini parser survives arbitrary bytes" (input: []byte) {
+  let text = string.fromBytesLossy(input)
+  _ = parse(text) catch {}     // erroring is fine; crashing is a bug
+}

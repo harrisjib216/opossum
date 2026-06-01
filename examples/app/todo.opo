@@ -1,0 +1,68 @@
+// A small CLI app: count and list TODO lines in a file.
+// Shows: capabilities, throws/try/catch, optionals, format, value types, and a test.
+profile app
+
+import { List } from std.collections
+
+struct Todo {
+  line:    usize
+  text:    string
+  done:    bool = false
+}
+
+// Pure parsing — no capabilities, so you can see at a glance it touches nothing external.
+func parseTodos(contents: string) -> List<Todo> {
+  var todos = List<Todo>{}
+  for (i, line) in contents.split("\n").enumerate() {
+    let trimmed = line.trim()
+    if trimmed.startsWith("TODO:") {
+      todos.append(Todo{ line: i + 1, text: trimmed.dropPrefix("TODO:").trim() })
+    } else if trimmed.startsWith("DONE:") {
+      todos.append(Todo{ line: i + 1, text: trimmed.dropPrefix("DONE:").trim(), done: true })
+    }
+  }
+  return todos
+}
+
+// Effectful — the signature says it reads the filesystem and prints. That's all it can do.
+func run(fs: FileSystem, io: Console, path: string) throws {
+  let contents = fs.readAll(path) catch (e) {
+    io.eprintln(format("could not read {}: {}", path, e))
+    return
+  }
+
+  let todos = parseTodos(contents)
+  if todos.len == 0 {
+    io.println("no todos found 🎉")
+    return
+  }
+
+  var open = 0
+  for todo in todos {
+    let mark = if todo.done { "[x]" } else { "[ ]" }
+    if !todo.done { open += 1 }
+    io.println(format("{} L{}: {}", mark, todo.line, todo.text))
+  }
+  io.println(format("\n{} open / {} total", open, todos.len))
+}
+
+func main(ctx: Context) throws {
+  let path = ctx.args.get(1) orelse "notes.txt"
+  try run(ctx.fs, ctx.io, path)
+}
+
+// Tests live next to the code. Capabilities are injected, so this needs no real disk.
+test "parseTodos splits open and done" {
+  let todos = parseTodos("TODO: ship it\nnoise\nDONE: write spec\n")
+  assert(todos.len == 2)
+  assert(todos[0].text == "ship it" && !todos[0].done)
+  assert(todos[1].done)
+}
+
+test "run prints a friendly message when empty" {
+  var fs = FakeFileSystem{}
+  fs.put("empty.txt", "nothing here\n")
+  var io = FakeConsole{}
+  try run(fs, io, "empty.txt")
+  assert(io.out.contains("no todos found"))
+}

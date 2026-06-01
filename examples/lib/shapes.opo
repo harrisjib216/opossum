@@ -1,0 +1,84 @@
+// Geometry with tagged unions, protocols, and pattern matching.
+// Shows: enum payloads, switch binding, protocol conformance (declared + extended),
+// static vs dynamic dispatch, and lambdas.
+profile app
+
+const PI: f32 = 3.14159265
+
+// A protocol = an interface. No inheritance anywhere in opossum.
+protocol Shape {
+  func area(self) -> f32
+  func name(self) -> string
+}
+
+// Tagged union — Swift-style associated values.
+enum Geometry {
+  circle(radius: f32)
+  rect(width: f32, height: f32)
+  triangle(base: f32, height: f32)
+}
+
+// Conformance declared inline with `: Shape`.
+struct Drawing: Shape {
+  shapes: []Geometry
+
+  func area(self) -> f32 {
+    var total: f32 = 0
+    for g in self.shapes {
+      total += areaOf(g)
+    }
+    return total
+  }
+
+  func name(self) -> string {
+    return "drawing"
+  }
+}
+
+func areaOf(g: Geometry) -> f32 {
+  // switch is an expression; arms bind the payload and `=>` produces a value.
+  return switch g {
+    circle(r)        => PI * r * r
+    rect(w, h)       => w * h
+    triangle(b, h)   => 0.5 * b * h
+  }
+}
+
+// Add conformance to a type you don't own, after the fact.
+extend Geometry: Shape {
+  func area(self) -> f32 { return areaOf(self) }
+  func name(self) -> string {
+    return switch self {
+      circle    => "circle"
+      rect      => "rectangle"
+      triangle  => "triangle"
+    }
+  }
+}
+
+// Static dispatch: monomorphized per T, no boxing — fast path.
+func describe<T: Shape>(io: Console, shape: T) {
+  io.println(format("{} has area {}", shape.name(), shape.area()))
+}
+
+// Dynamic dispatch: a heterogeneous, boxed list — flexible path. The syntax shows the cost.
+func totalArea(shapes: []Shape) -> f32 {
+  var sum: f32 = 0
+  for s in shapes { sum += s.area() }
+  return sum
+}
+
+func main(ctx: Context) throws {
+  let parts = [
+    Geometry.circle(radius: 2),
+    Geometry.rect(width: 3, height: 4),
+    Geometry.triangle(base: 6, height: 1),
+  ]
+
+  for g in parts { describe(ctx.io, g) }
+
+  // a lambda passed to map, then summed
+  let areas = parts.map((g) => areaOf(g))
+  ctx.io.println(format("largest: {}", areas.max() orelse 0))
+  ctx.io.println(format("total:   {}", totalArea(parts)))
+}

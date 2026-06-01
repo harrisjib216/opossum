@@ -1,0 +1,20 @@
+# Build output
+compiler/build/
+
+# Compiled artifacts
+*.o
+*.a
+*.out
+opo
+
+# macOS
+.DS_Store
+
+# Editor / IDE
+*.swp
+*~
+.vscode/
+.idea/
+.zed/
+
+old/

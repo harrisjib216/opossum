@@ -1,0 +1,7 @@
+// The smallest opossum program.
+// `main` receives a Context — its only powers are whatever capabilities it's handed.
+profile app
+
+func main(ctx: Context) throws {
+  ctx.io.println("hello from opossum 🐀")
+}

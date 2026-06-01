@@ -1,0 +1,73 @@
+// A fixed-capacity ring buffer.
+// Shows: generics, methods (read vs mutating receiver), explicit allocator,
+// optionals, errors, assert, and pub/private encapsulation.
+profile core
+
+import { Allocator } from std.mem
+
+error RingError { Full }
+
+pub struct RingBuffer<T> {
+  buf:  []T          // private — outsiders can't touch the storage
+  head: usize = 0
+  tail: usize = 0
+  len:  usize = 0
+
+  // associated function (no self) — the constructor
+  pub func init(alloc: Allocator, capacity: usize) throws -> RingBuffer<T> {
+    return RingBuffer<T>{ buf: try alloc.alloc(T, capacity) }
+  }
+
+  pub func deinit(self: *RingBuffer<T>, alloc: Allocator) {
+    alloc.free(self.buf)
+  }
+
+  pub func isFull(self) -> bool {
+    return self.len == self.buf.len
+  }
+
+  // mutating method — pointer receiver; callable only on a `var` binding
+  pub func push(self: *RingBuffer<T>, value: T) throws {
+    if self.isFull() { throw error.Full }
+    self.buf[self.tail] = value
+    self.tail = self.advance(self.tail)
+    self.len += 1
+  }
+
+  // returns null when empty rather than failing — absence, not an error
+  pub func pop(self: *RingBuffer<T>) -> T? {
+    if self.len == 0 { return null }
+    let value = self.buf[self.head]
+    self.head = self.advance(self.head)
+    self.len -= 1
+    return value
+  }
+
+  // private helper
+  func advance(self, index: usize) -> usize {
+    assert(index < self.buf.len)        // interior invariant — a bug if it ever fails
+    return (index + 1) % self.buf.len
+  }
+}
+
+test "ring buffer wraps and preserves order" {
+  let alloc = std.testing.allocator
+  var rb = try RingBuffer<i32>.init(alloc, 3)
+  defer rb.deinit(alloc)
+
+  try rb.push(1)
+  try rb.push(2)
+  assert(rb.pop() == 1)
+  try rb.push(3)
+  try rb.push(4)               // reuses the slot freed by popping 1
+  assert(rb.isFull())
+
+  rb.push(5) catch (e) {
+    assert(e == error.Full)
+  }
+
+  assert(rb.pop() == 2)
+  assert(rb.pop() == 3)
+  assert(rb.pop() == 4)
+  assert(rb.pop() == null)     // empty → absence
+}

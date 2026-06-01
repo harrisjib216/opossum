@@ -1,0 +1,57 @@
+// Minimal aarch64 kernel entry for QEMU `virt`.
+// Shows: @naked boot stub, inline asm, @export linker symbols, @interrupt handlers,
+// `never` return type, and driving the UART driver from the other file.
+profile core
+
+import { Uart } from kernel.uart
+
+const UART_BASE: usize = 0x0900_0000   // QEMU virt PL011
+
+// The very first instruction the CPU runs. No prologue: we don't have a stack yet.
+@naked
+@export("_start")
+func _start() {
+  asm volatile (
+    \\ ldr x30, =__stack_top
+    \\ mov sp, x30
+    \\ bl  kmain
+    \\ 1: wfe
+    \\    b 1b
+  )
+}
+
+@export("kmain")
+func kmain() -> never {
+  let uart = Uart.at(UART_BASE)
+  uart.puts("opossum kernel up\n")
+
+  enableInterrupts()
+  uart.puts("interrupts on, entering idle loop\n")
+
+  loop {
+    // echo any input back to the console
+    if let c = uart.getc() {
+      uart.putc(c)
+    }
+    wfi()
+  }
+}
+
+// IRQ vector — the compiler emits the correct save/restore entry sequence.
+@interrupt
+func irqHandler(frame: *TrapFrame) {
+  let uart = Uart.at(UART_BASE)
+  uart.puts("[irq]\n")
+  ackInterrupt(frame.irq)
+}
+
+@inline
+func wfi() {
+  asm volatile ("wfi")
+}
+
+func enableInterrupts() {
+  asm volatile ("msr daifclr, #2")
+}
+
+@extern func ackInterrupt(irq: u32)

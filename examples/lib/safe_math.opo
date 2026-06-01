@@ -1,0 +1,70 @@
+// The reliability model in practice.
+// Shows: refinement types (validate once at the boundary), contracts
+// (requires/ensures), explicit conversions (no implicit coercion), and the
+// bug-vs-environment split (assert/throw).
+profile app
+
+// --- Refinement type: zero is unrepresentable once you hold a NonZero. ---
+pub struct NonZero {
+  value: i32
+  // the ONLY constructor — validation happens here, at the boundary
+  pub func from(v: i32) -> NonZero? {
+    if v == 0 { return null }
+    return NonZero{ value: v }
+  }
+}
+
+// `b` literally cannot be zero — the compiler proved it. No runtime check, no defensive `if`.
+pub func divide(a: i32, b: NonZero) -> i32 {
+  return a / b.value
+}
+
+// --- Contract: proven at compile time when possible, else a contained trap. ---
+pub func clamp(x: i32, lo: i32, hi: i32) -> i32
+  requires lo <= hi
+  ensures  result >= lo && result <= hi
+{
+  if x < lo { return lo }
+  if x > hi { return hi }
+  return x
+}
+
+// --- No implicit numeric coercion: conversions are always explicit. ---
+pub func averageBytes(data: []byte) -> u8 {
+  var sum: u64 = 0
+  for b in data {
+    sum += u64(b)              // explicit widening (lossless)
+  }
+  if data.len == 0 { return 0 }
+  let avg = sum / u64(data.len)
+  return u8(avg)              // explicit narrowing — checked, traps in debug if out of range
+}
+
+// --- Environmental failure (defense) vs. a bug (offense). ---
+error ParseError { Empty, NotANumber }
+
+pub func parsePort(text: string) throws -> u16 {
+  if text.len == 0 { throw error.Empty }            // expected failure → recoverable
+  let n = text.toInt() catch { throw error.NotANumber }
+  assert(n >= 0)                                     // a bug if a parsed port were negative
+  if n > 65535 { throw error.NotANumber }
+  return u16(n)
+}
+
+test "divide cannot be handed a zero" {
+  let two = NonZero.from(2) orelse unreachable
+  assert(divide(10, two) == 5)
+  assert(NonZero.from(0) == null)        // the boundary rejects it
+}
+
+test "clamp honors its contract" {
+  assert(clamp(5, 0, 10) == 5)
+  assert(clamp(-3, 0, 10) == 0)
+  assert(clamp(99, 0, 10) == 10)
+}
+
+test "parsePort separates bad input from bugs" {
+  assert((try parsePort("8080")) == 8080)
+  parsePort("") catch (e) { assert(e == error.Empty) }
+  parsePort("nope") catch (e) { assert(e == error.NotANumber) }
+}

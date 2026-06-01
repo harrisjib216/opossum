@@ -1,0 +1,64 @@
+// A concurrent worker pool (Go-style goroutines + channels).
+// Shows: `go`, typed channels, send/receive `<-`, `for` over a channel, and `select`.
+profile app
+
+struct Job {
+  id:  u32
+  url: string
+}
+
+struct Result {
+  id:     u32
+  status: u32
+  bytes:  usize
+}
+
+// A worker pulls jobs until the channel closes, pushing results back.
+// No `async` keyword, no function coloring — any func can be spawned with `go`.
+func worker(net: Net, jobs: Channel<Job>, results: Channel<Result>) {
+  for job in jobs {                       // drains until `jobs` is closed
+    let resp = net.fetch(job.url) catch {
+      results <- Result{ id: job.id, status: 0, bytes: 0 }
+      continue
+    }
+    results <- Result{ id: job.id, status: resp.status, bytes: resp.body.len }
+  }
+}
+
+func main(ctx: Context) throws {
+  let urls = [
+    "https://opossum.dev",
+    "https://opossum.dev/docs",
+    "https://opossum.dev/blog",
+  ]
+
+  let jobs    = Channel<Job>(buffer: urls.len)
+  let results = Channel<Result>(buffer: urls.len)
+
+  // spawn a small fleet of workers
+  for _ in 0..<4 {
+    go worker(ctx.net, jobs, results)
+  }
+
+  // enqueue work, then close so workers know to stop
+  for (i, url) in urls.enumerate() {
+    jobs <- Job{ id: u32(i), url: url }
+  }
+  jobs.close()
+
+  // collect, but bail out early if someone cancels
+  var done = 0
+  while done < urls.len {
+    select {
+      r = <- results => {
+        ctx.io.println(format("job {} → {} ({} bytes)", r.id, r.status, r.bytes))
+        done += 1
+      }
+      <- ctx.cancel => {
+        ctx.io.eprintln("cancelled")
+        return
+      }
+    }
+  }
+  ctx.io.println("all jobs complete")
+}

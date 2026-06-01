@@ -1,0 +1,47 @@
+// A PL011 UART driver for QEMU's `virt` aarch64 board.
+// Shows the `core` toolbox: packed register structs, volatile MMIO, explicit
+// addresses, and a driver with no hidden allocations or hidden control flow.
+profile core
+
+// Bit-exact layout of the flag register, laid down by the hardware.
+packed struct Flags {
+  clear_to_send:  bool   // bit 0
+  _reserved1:     u2
+  busy:           bool   // bit 3
+  recv_empty:     bool   // bit 4
+  xmit_full:      bool   // bit 5
+  _reserved2:     u26
+}
+
+// PL011 register block at a fixed physical address.
+pub struct Uart {
+  base: usize
+
+  pub func at(base: usize) -> Uart {
+    return Uart{ base: base }
+  }
+
+  // typed, volatile views of the two registers we use
+  func data(self)  -> *volatile u32 { return ptrFromInt(self.base + 0x00) }
+  func flags(self) -> *volatile Flags { return ptrFromInt(self.base + 0x18) }
+
+  pub func putc(self, c: byte) {
+    // spin while the transmit FIFO is full — volatile load is never optimized away
+    while volatileLoad(self.flags()).xmit_full {
+      // busy-wait
+    }
+    *self.data() = u32(c)
+  }
+
+  pub func puts(self, s: string) {
+    for c in s {
+      if c == '\n' { self.putc('\r') }   // CR before LF for serial terminals
+      self.putc(c)
+    }
+  }
+
+  pub func getc(self) -> byte? {
+    if volatileLoad(self.flags()).recv_empty { return null }
+    return byte(*self.data() & 0xFF)
+  }
+}

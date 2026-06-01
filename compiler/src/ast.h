@@ -1,0 +1,78 @@
+/* opossum compiler — abstract syntax tree
+ *
+ * A uniform node: a kind, a representative token, a flag bitset, and a list of
+ * child nodes. This "everything is a node with kids" shape keeps the parser and
+ * the pretty-printer small; semantic analysis interprets children by position.
+ */
+#ifndef OPO_AST_H
+#define OPO_AST_H
+
+#include "token.h"
+
+#define OPO_NODES(X)                                                           \
+  /* top level / declarations */                                              \
+  X(SOURCE) X(PROFILE) X(IMPORT) X(IMPORT_NAME) X(PATH) X(ALIAS)              \
+  X(FUNC) X(PARAMS) X(PARAM) X(GENERICS) X(GENERIC_PARAM)                     \
+  X(RET) X(REQUIRES) X(ENSURES)                                              \
+  X(STRUCT) X(FIELD) X(CONFORMS) X(ENUM) X(VARIANT) X(UNION)                  \
+  X(PROTOCOL) X(EXTEND) X(ERRORSET) X(ERRVARIANT)                            \
+  X(VARDECL) X(TEST) X(FUZZ) X(ATTR)                                         \
+  /* types */                                                                 \
+  X(TYPE_NAME) X(TYPE_OPTIONAL) X(TYPE_PTR) X(TYPE_MANYPTR)                   \
+  X(TYPE_SLICE) X(TYPE_ARRAY) X(TYPE_FUNC) X(TYPE_MEMBER) X(TYPE_ARGS)        \
+  /* statements */                                                            \
+  X(BLOCK) X(RETURN) X(IF) X(IFLET) X(WHILE) X(FOR) X(FORPAT) X(LOOP)         \
+  X(SWITCH) X(ARM) X(BREAK) X(CONTINUE) X(DEFER) X(ERRDEFER) X(THROW) X(GO)   \
+  X(ASSIGN) X(EXPRSTMT) X(ASM) X(SELECT) X(SELECTARM) X(RAW)                  \
+  /* expressions */                                                           \
+  X(INT) X(FLOAT) X(STRING) X(RAWSTRING) X(CHAR) X(BOOL) X(NULLLIT)           \
+  X(UNREACHABLE) X(SELF) X(IDENT) X(GENERIC)                                  \
+  X(BINARY) X(UNARY) X(TRY) X(RANGE) X(ORELSE) X(CATCH)                       \
+  X(CALL) X(ARG) X(INDEX) X(MEMBER) X(OPTMEMBER)                              \
+  X(LAMBDA) X(STRUCTLIT) X(FIELDINIT) X(ARRAYLIT) X(TUPLE)
+
+typedef enum {
+#define X(name) ND_##name,
+  OPO_NODES(X)
+#undef X
+  ND__COUNT
+} NodeKind;
+
+/* flag bits */
+enum {
+  F_PUB = 1 << 0,
+  F_PACKED = 1 << 1,
+  F_THROWS = 1 << 2,
+  F_VAR = 1 << 3,
+  F_CONST = 1 << 4,
+  F_LET = 1 << 5,
+  F_COMP = 1 << 6,
+  F_WEAK = 1 << 7,
+  F_VOLATILE = 1 << 8,
+  F_PTRCONST = 1 << 9,
+  F_SLICECONST = 1 << 10,
+  F_FORALL = 1 << 11,
+  F_ELSE = 1 << 12,
+  F_NAMED = 1 << 13,
+};
+
+typedef struct Node Node;
+struct Node {
+  NodeKind kind;
+  Token tok; /* name/operator/literal — also the source location */
+  int flags;
+  Node **kids;
+  int nkids;
+  int kid_cap;
+};
+
+const char *node_kind_name(NodeKind kind);
+
+Node *node_new(NodeKind kind, Token tok);
+void node_add(Node *parent, Node *kid); /* ignores NULL kids */
+void node_free(Node *node);             /* recursive */
+
+/* Pretty-print an indented tree to stdout. */
+void ast_print(const Node *node);
+
+#endif /* OPO_AST_H */
