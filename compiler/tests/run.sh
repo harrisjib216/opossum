@@ -38,9 +38,16 @@ echo
 echo "== codegen end-to-end (opo run) =="
 out=$(./build/opo run ../examples/hello.opo 2>/dev/null)
 if [ "$out" = "hello from opossum 🐀" ]; then
-  printf "  ok    hello.opo compiles to a native binary and prints correctly\n"
+  printf "  ok    hello.opo compiles and prints correctly\n"
 else
   printf "  FAIL  hello.opo output was: %s\n" "$out"
+  status=1
+fi
+fibout=$(./build/opo run ../examples/fib.opo 2>/dev/null | tail -1)
+if [ "$fibout" = "fib(9) = 34" ]; then
+  printf "  ok    fib.opo runs (recursion, for-range, if, integer printing)\n"
+else
+  printf "  FAIL  fib.opo last line was: %s\n" "$fibout"
   status=1
 fi
 

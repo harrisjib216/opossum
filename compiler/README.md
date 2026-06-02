@@ -61,10 +61,12 @@ The pipeline, milestone by milestone. Each is independently runnable/testable.
         optionals, and capability/effect typing. (Needs a prelude/stdlib for the
         full examples; until then sema runs on self-contained programs.)
 - [~] **4. Code generation** — backend "phase A": emit C, compile with clang.
-  - [x] slice 1: `opo build` / `opo run`; `hello.opo` → native arm64 binary. Subset:
-        funcs, params, print/println, literals, arithmetic, return, if/while skeleton.
-  - [ ] slice 2: grow coverage (structs, enums, control flow, `format`, strings, errors)
-        so the bigger examples compile and run.
+  - [x] slice 1: `opo build` / `opo run`; `hello.opo` → native arm64 binary
+        (funcs, params, print/println, literals, arithmetic, return).
+  - [x] slice 2a: control flow (`if`/`else`, `while`, `for`-range, `loop`, `break`/
+        `continue`), recursion, and integer/float/bool printing via backend type
+        inference. `fib.opo` runs natively.
+  - [ ] slice 2b: structs/methods, enums, `format`, string ops, errors → the bigger examples.
   - later: backend phase B (emit aarch64 assembly), phase C (our own native backend).
 - [ ] **5. Tooling** — `opo fmt`, `opo test`, `opo fuzz`, structured diagnostics.
 

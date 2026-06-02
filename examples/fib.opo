@@ -1,0 +1,17 @@
+// Recursive Fibonacci — exercises functions, recursion, for-range loops,
+// if/else, integer arithmetic, and integer printing. Runs natively today.
+profile app
+
+func fib(n: i32) -> i32 {
+  if n < 2 { return n }
+  return fib(n - 1) + fib(n - 2)
+}
+
+func main(ctx: Context) {
+  for i in 0..<10 {
+    ctx.io.print("fib(")
+    ctx.io.print(i)
+    ctx.io.print(") = ")
+    ctx.io.println(fib(i))
+  }
+}
