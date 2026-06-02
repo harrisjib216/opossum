@@ -9,10 +9,12 @@
 #include <string.h>
 
 #include "ast.h"
+#include "diag.h"
 #include "lexer.h"
 #include "parser.h"
+#include "sema.h"
 
-#define OPO_VERSION "0.0.2-parser"
+#define OPO_VERSION "0.0.3-sema"
 
 static char *read_file(const char *path) {
   FILE *f = fopen(path, "rb");
@@ -82,12 +84,40 @@ static int cmd_ast(const char *path) {
   return rc;
 }
 
+static int cmd_check(const char *path) {
+  char *src = read_file(path);
+  if (!src) return 1;
+
+  ParseResult r = parse(path, src);
+  int rc = 0;
+  if (r.error_count > 0) {
+    fprintf(stderr, "%s: %d parse error(s)\n", path, r.error_count);
+    rc = 1;
+  } else {
+    Diagnostics d;
+    diag_init(&d, path);
+    sema_analyze(path, r.root, &d);
+    diag_print(&d);
+    if (d.error_count > 0) {
+      fprintf(stderr, "%s: %d error(s)\n", path, d.error_count);
+      rc = 1;
+    } else {
+      printf("%s: ok (no problems found)\n", path);
+    }
+    diag_free(&d);
+  }
+  node_free(r.root);
+  free(src);
+  return rc;
+}
+
 static void usage(void) {
   fprintf(stderr,
           "opossum compiler %s\n\n"
           "usage:\n"
           "  opo tokens <file>   dump the token stream\n"
           "  opo ast <file>      parse and print the syntax tree\n"
+          "  opo check <file>    parse + analyze; report problems\n"
           "  opo version\n",
           OPO_VERSION);
 }
@@ -114,6 +144,13 @@ int main(int argc, char **argv) {
       return 2;
     }
     return cmd_ast(argv[2]);
+  }
+  if (strcmp(argv[1], "check") == 0) {
+    if (argc < 3) {
+      usage();
+      return 2;
+    }
+    return cmd_check(argv[2]);
   }
   usage();
   return 2;

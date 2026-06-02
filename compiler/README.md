@@ -10,7 +10,8 @@ language can compile itself.
 sh build.sh                       # → compiler/build/opo
 ./build/opo version
 ./build/opo tokens ../examples/hello.opo
-./build/opo ast ../examples/shapes.opo
+./build/opo ast ../examples/lib/shapes.opo
+./build/opo check ../examples/lib/safe_math.opo
 ```
 
 ## Test
@@ -31,10 +32,15 @@ src/
   ast.c      node alloc/free + pretty printer
   parser.h   ParseResult
   parser.c   tokens → AST (recursive descent + precedence climbing)
+  diag.h     Diagnostic / Diagnostics
+  diag.c     structured diagnostics (codes, locations) + printer
+  sema.h     sema_analyze + diagnostic codes
+  sema.c     name resolution + structural/effect checks
   main.c     `opo` CLI driver
 tests/
   test_lexer.c    lexer unit tests
   test_parser.c   parser unit tests
+  test_sema.c     sema unit tests
   run.sh          test runner
 ```
 
@@ -45,8 +51,12 @@ The pipeline, milestone by milestone. Each is independently runnable/testable.
 - [x] **1. Lexer** — `opo tokens` dumps the token stream; full operator/keyword set.
 - [x] **2. Parser + AST** — `opo ast` prints the syntax tree; recursive descent +
       precedence climbing; parses all example files; error recovery (never hangs).
-- [ ] **3. Semantic analysis** — name resolution + type checking; the strict rules
-      (no implicit coercion, strict bool, capabilities/effects, optionals).
+- [~] **3. Semantic analysis** — `opo check` + a structured-diagnostics engine.
+  - [x] slice 1: name resolution; duplicate defs; assign-to-immutable; break/continue
+        placement; throw/try effect checking; return-value correctness.
+  - [ ] slice 2: an expression typer → strict `bool`, no implicit numeric coercion,
+        optionals, and capability/effect typing. (Needs a prelude/stdlib for the
+        full examples; until then sema runs on self-contained programs.)
 - [ ] **4. Code generation** — emit C, compile with clang → native aarch64 binary
       (`opo build`, `opo run`). Reusing Zig's backend comes later.
 - [ ] **5. Tooling** — `opo fmt`, `opo test`, `opo fuzz`, structured diagnostics.

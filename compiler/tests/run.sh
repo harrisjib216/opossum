@@ -15,12 +15,18 @@ $CC $CFLAGS -o build/test_parser src/token.c src/lexer.c src/ast.c src/parser.c 
     tests/test_parser.c
 ./build/test_parser
 
+echo "== sema unit tests =="
+$CC $CFLAGS -o build/test_sema src/token.c src/lexer.c src/ast.c src/parser.c \
+    src/diag.c src/sema.c tests/test_sema.c
+./build/test_sema
+
 echo
-echo "== smoke-lex + smoke-parse examples =="
+echo "== smoke check examples (lex + parse + analyze) =="
 sh build.sh >/dev/null
 status=0
 for f in $(find ../examples -name '*.opo' | sort); do
-  if ./build/opo tokens "$f" >/dev/null 2>&1 && ./build/opo ast "$f" >/dev/null 2>&1; then
+  if ./build/opo tokens "$f" >/dev/null 2>&1 && ./build/opo ast "$f" >/dev/null 2>&1 \
+     && ./build/opo check "$f" >/dev/null 2>&1; then
     printf "  ok    %s\n" "$f"
   else
     printf "  FAIL  %s\n" "$f"
