@@ -1,0 +1,23 @@
+/* opossum compiler — code generation (slice 1: emit C)
+ *
+ * Lowers a checked AST to C source, which clang then compiles to a native
+ * binary. This is backend "phase A" (see compiler/README.md): the fastest path
+ * to running programs; later phases emit assembly / machine code directly.
+ *
+ * Slice 1 supports a deliberately small subset (enough to run hello + simple
+ * arithmetic/printing programs). Unsupported constructs are reported as
+ * diagnostics rather than emitting broken C.
+ */
+#ifndef OPO_CODEGEN_H
+#define OPO_CODEGEN_H
+
+#include "ast.h"
+#include "diag.h"
+
+/* Returns malloc'd C source, or NULL if codegen failed (see `out` for why).
+ * Caller frees the returned string. */
+char *codegen_c(Node *root, Diagnostics *out);
+
+enum { CODEGEN_E_UNSUPPORTED = 9001 };
+
+#endif /* OPO_CODEGEN_H */

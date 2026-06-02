@@ -35,6 +35,16 @@ for f in $(find ../examples -name '*.opo' | sort); do
 done
 
 echo
+echo "== codegen end-to-end (opo run) =="
+out=$(./build/opo run ../examples/hello.opo 2>/dev/null)
+if [ "$out" = "hello from opossum 🐀" ]; then
+  printf "  ok    hello.opo compiles to a native binary and prints correctly\n"
+else
+  printf "  FAIL  hello.opo output was: %s\n" "$out"
+  status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

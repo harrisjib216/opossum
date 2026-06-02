@@ -7,14 +7,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 
 #include "ast.h"
+#include "codegen.h"
 #include "diag.h"
 #include "lexer.h"
 #include "parser.h"
 #include "sema.h"
 
-#define OPO_VERSION "0.0.3-sema"
+#define OPO_VERSION "0.0.4-codegen"
 
 static char *read_file(const char *path) {
   FILE *f = fopen(path, "rb");
@@ -111,13 +113,86 @@ static int cmd_check(const char *path) {
   return rc;
 }
 
+/* parse + analyze + codegen to C, then clang to `out_bin`. Returns 0 on success. */
+static int compile_file(const char *path, const char *out_bin) {
+  char *src = read_file(path);
+  if (!src) return -1;
+
+  ParseResult r = parse(path, src);
+  if (r.error_count > 0) {
+    fprintf(stderr, "%s: %d parse error(s)\n", path, r.error_count);
+    node_free(r.root);
+    free(src);
+    return -1;
+  }
+
+  Diagnostics d;
+  diag_init(&d, path);
+  sema_analyze(path, r.root, &d);
+  char *c = (d.error_count == 0) ? codegen_c(r.root, &d) : NULL;
+  if (!c) {
+    diag_print(&d);
+    fprintf(stderr, "%s: %d error(s)\n", path, d.error_count);
+    diag_free(&d);
+    node_free(r.root);
+    free(src);
+    return -1;
+  }
+  diag_free(&d);
+  node_free(r.root);
+  free(src);
+
+  const char *cfile = "/tmp/opo_gen.c";
+  FILE *f = fopen(cfile, "wb");
+  if (!f) { perror("opo"); free(c); return -1; }
+  fwrite(c, 1, strlen(c), f);
+  fclose(f);
+  free(c);
+
+  char cmd[1024];
+  snprintf(cmd, sizeof(cmd), "clang -std=c11 -O2 -o '%s' '%s'", out_bin, cfile);
+  if (system(cmd) != 0) {
+    fprintf(stderr, "opo: C backend compilation failed (see %s)\n", cfile);
+    return -1;
+  }
+  return 0;
+}
+
+static void default_out_name(const char *path, char *buf, size_t n) {
+  const char *base = strrchr(path, '/');
+  base = base ? base + 1 : path;
+  snprintf(buf, n, "%s", base);
+  char *dot = strstr(buf, ".opo");
+  if (dot && dot[4] == '\0') *dot = '\0';
+}
+
+static int cmd_build(const char *path, const char *out) {
+  char def[512];
+  if (!out) { default_out_name(path, def, sizeof(def)); out = def; }
+  if (compile_file(path, out) != 0) return 1;
+  printf("built %s\n", out);
+  return 0;
+}
+
+static int cmd_run(const char *path) {
+  const char *bin = "/tmp/opo_run";
+  if (compile_file(path, bin) != 0) return 1;
+  char cmd[600];
+  snprintf(cmd, sizeof(cmd), "'%s'", bin);
+  int status = system(cmd);
+  if (status == -1) return 1;
+  return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+
 static void usage(void) {
   fprintf(stderr,
           "opossum compiler %s\n\n"
           "usage:\n"
-          "  opo tokens <file>   dump the token stream\n"
-          "  opo ast <file>      parse and print the syntax tree\n"
-          "  opo check <file>    parse + analyze; report problems\n"
+          "  opo tokens <file>     dump the token stream\n"
+          "  opo ast <file>        parse and print the syntax tree\n"
+          "  opo check <file>      parse + analyze; report problems\n"
+          "  opo build <file> [-o out]   compile to a native binary\n"
+          "  opo run <file>        compile and run\n"
           "  opo version\n",
           OPO_VERSION);
 }
@@ -151,6 +226,22 @@ int main(int argc, char **argv) {
       return 2;
     }
     return cmd_check(argv[2]);
+  }
+  if (strcmp(argv[1], "build") == 0) {
+    const char *file = NULL, *out = NULL;
+    for (int i = 2; i < argc; i++) {
+      if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) out = argv[++i];
+      else file = argv[i];
+    }
+    if (!file) { usage(); return 2; }
+    return cmd_build(file, out);
+  }
+  if (strcmp(argv[1], "run") == 0) {
+    if (argc < 3) {
+      usage();
+      return 2;
+    }
+    return cmd_run(argv[2]);
   }
   usage();
   return 2;

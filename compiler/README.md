@@ -12,6 +12,7 @@ sh build.sh                       # → compiler/build/opo
 ./build/opo tokens ../examples/hello.opo
 ./build/opo ast ../examples/lib/shapes.opo
 ./build/opo check ../examples/lib/safe_math.opo
+./build/opo run ../examples/hello.opo      # → compiles to a native binary and runs
 ```
 
 ## Test
@@ -36,6 +37,8 @@ src/
   diag.c     structured diagnostics (codes, locations) + printer
   sema.h     sema_analyze + diagnostic codes
   sema.c     name resolution + structural/effect checks
+  codegen.h  codegen_c
+  codegen.c  AST → C source (backend phase A)
   main.c     `opo` CLI driver
 tests/
   test_lexer.c    lexer unit tests
@@ -57,8 +60,12 @@ The pipeline, milestone by milestone. Each is independently runnable/testable.
   - [ ] slice 2: an expression typer → strict `bool`, no implicit numeric coercion,
         optionals, and capability/effect typing. (Needs a prelude/stdlib for the
         full examples; until then sema runs on self-contained programs.)
-- [ ] **4. Code generation** — emit C, compile with clang → native aarch64 binary
-      (`opo build`, `opo run`). Reusing Zig's backend comes later.
+- [~] **4. Code generation** — backend "phase A": emit C, compile with clang.
+  - [x] slice 1: `opo build` / `opo run`; `hello.opo` → native arm64 binary. Subset:
+        funcs, params, print/println, literals, arithmetic, return, if/while skeleton.
+  - [ ] slice 2: grow coverage (structs, enums, control flow, `format`, strings, errors)
+        so the bigger examples compile and run.
+  - later: backend phase B (emit aarch64 assembly), phase C (our own native backend).
 - [ ] **5. Tooling** — `opo fmt`, `opo test`, `opo fuzz`, structured diagnostics.
 
 Design source of truth: [`../docs/SYNTAX.md`](../docs/SYNTAX.md).
