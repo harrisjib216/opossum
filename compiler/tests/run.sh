@@ -85,6 +85,13 @@ else
   printf "  FAIL  defer.opo emitted %s cleanup lines (expected 4)\n" "$deferout"
   status=1
 fi
+geoout=$(./build/opo run ../examples/geometry.opo 2>/dev/null | tr '\n' ' ')
+if [ "$geoout" = "circle area = 12.5664 rectangle area = 12 triangle area = 3 " ]; then
+  printf "  ok    geometry.opo runs (tagged unions, payload-binding switch)\n"
+else
+  printf "  FAIL  geometry.opo output was: %s\n" "$geoout"
+  status=1
+fi
 
 echo
 if [ "$status" -eq 0 ]; then

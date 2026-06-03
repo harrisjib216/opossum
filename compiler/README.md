@@ -79,8 +79,12 @@ The pipeline, milestone by milestone. Each is independently runnable/testable.
   - [x] slice 2f: `defer` / `errdefer` — registered LIFO, emitted at every scope exit
         (after the return value is captured); `errdefer` only on the error path. `defer.opo`
         runs natively. (Function-level scoping for now.)
-  - [ ] slice 2g: optional chaining (`?.`), string ops, tagged-union switch → the
-        remaining bigger examples (todo, safe_math, shapes).
+  - [x] slice 2g: tagged unions — `enum` variants with payloads lower to a
+        `{ Tag tag; union {...} u; }` struct; constructors to compound literals; payload-
+        binding `switch` arms to a statement-expression that binds each field. `geometry.opo`
+        runs natively.
+  - [ ] slice 2h: optional chaining (`?.`), string ops, slices/arrays, generics/protocols
+        → the remaining bigger examples (todo, safe_math, shapes).
   - later: backend phase B (emit aarch64 assembly), phase C (our own native backend).
 - [ ] **5. Tooling** — `opo fmt`, `opo test`, `opo fuzz`, structured diagnostics.
 

@@ -75,6 +75,14 @@ typedef struct {
 
 typedef struct {
   Token name;
+  Token variants[64];
+  int arity[64];      /* payload field count per variant */
+  Node *ftype[64][8]; /* payload field type nodes */
+  int nvariants;
+} TaggedInfo;
+
+typedef struct {
+  Token name;
   Ty ret;
   int throws;
   Node *res_type; /* success return type node (NULL if no return type) */
@@ -96,6 +104,8 @@ typedef struct {
   int nstructs;
   EnumInfo enums[64];
   int nenums;
+  TaggedInfo tagged[32]; /* tagged unions (enums with payloads) */
+  int ntagged;
   Token opt_elems[64]; /* distinct optional element type names in the program */
   int nopt;
   Token errs[128];     /* error variant names; code = index + 1 */
@@ -190,6 +200,30 @@ static int enum_has_variant(EnumInfo *e, Token name) {
     if (tok_eq(e->variants[i], name)) return 1;
   return 0;
 }
+static TaggedInfo *tagged_find(Gen *g, Token name) {
+  for (int i = 0; i < g->ntagged; i++)
+    if (tok_eq(g->tagged[i].name, name)) return &g->tagged[i];
+  return NULL;
+}
+static int tagged_variant(TaggedInfo *t, Token name) {
+  for (int i = 0; i < t->nvariants; i++)
+    if (tok_eq(t->variants[i], name)) return i;
+  return -1;
+}
+/* if `init` is a tagged-union constructor (Enum.variant[(...)]), return the
+ * enum name token, else a zero-length token. */
+static Token tagged_ctor_enum(Gen *g, Node *init) {
+  Node *m = NULL;
+  if (init && init->kind == ND_CALL && init->kids[0]->kind == ND_MEMBER)
+    m = init->kids[0];
+  else if (init && init->kind == ND_MEMBER)
+    m = init;
+  if (m && m->kids[0]->kind == ND_IDENT) {
+    TaggedInfo *ti = tagged_find(g, m->kids[0]->tok);
+    if (ti && tagged_variant(ti, m->tok) >= 0) return ti->name;
+  }
+  return (Token){0};
+}
 
 static Ty ty_from_name(Token t) {
   const char *ints[] = {"i8",   "i16", "i32",  "i64",   "u8",  "u16",
@@ -245,7 +279,8 @@ static void emit_ctype(Gen *g, Node *type) {
   if (type->kind == ND_TYPE_NAME) {
     const char *c = c_prim(type->tok);
     if (c) { bemit(&g->out, c); return; }
-    if (struct_find(g, type->tok) || enum_find(g, type->tok)) {
+    if (struct_find(g, type->tok) || enum_find(g, type->tok) ||
+        tagged_find(g, type->tok)) {
       bemit_tok(&g->out, type->tok);
       return;
     }
@@ -454,6 +489,35 @@ static void gen_call(Gen *g, Node *n) {
     return;
   }
 
+  /* tagged-union constructor: Enum.variant(args...) */
+  if (callee->kind == ND_MEMBER && callee->kids[0]->kind == ND_IDENT) {
+    TaggedInfo *ti = tagged_find(g, callee->kids[0]->tok);
+    if (ti && tagged_variant(ti, callee->tok) >= 0) {
+      bemit(&g->out, "(");
+      bemit_tok(&g->out, ti->name);
+      bemit(&g->out, "){ .tag = ");
+      bemit_tok(&g->out, ti->name);
+      bemit(&g->out, "_");
+      bemit_tok(&g->out, callee->tok);
+      int first = 1;
+      for (int i = 1; i < n->nkids; i++) {
+        if (n->kids[i]->kind != ND_ARG) continue;
+        if (first) {
+          bemit(&g->out, ", .u.");
+          bemit_tok(&g->out, callee->tok);
+          bemit(&g->out, " = { ");
+          first = 0;
+        } else {
+          bemit(&g->out, ", ");
+        }
+        gen_expr(g, arg_value(n->kids[i]));
+      }
+      if (!first) bemit(&g->out, " }");
+      bemit(&g->out, " }");
+      return;
+    }
+  }
+
   /* print/println family */
   if (callee->kind == ND_MEMBER || callee->kind == ND_IDENT) {
     const char *base = print_base(callee->tok);
@@ -536,6 +600,18 @@ static void gen_member(Gen *g, Node *n) {
       bemit_tok(&g->out, e->name);
       bemit(&g->out, "_");
       bemit_tok(&g->out, n->tok);
+      return;
+    }
+    /* zero-payload tagged variant used as a value: Enum.variant */
+    TaggedInfo *ti = tagged_find(g, base->tok);
+    if (ti && tagged_variant(ti, n->tok) >= 0) {
+      bemit(&g->out, "(");
+      bemit_tok(&g->out, ti->name);
+      bemit(&g->out, "){ .tag = ");
+      bemit_tok(&g->out, ti->name);
+      bemit(&g->out, "_");
+      bemit_tok(&g->out, n->tok);
+      bemit(&g->out, " }");
       return;
     }
   }
@@ -775,12 +851,15 @@ static void gen_stmt(Gen *g, Node *n) {
         var_set_opt(g, n->tok, ty_from_name(elem), elem);
         return;
       }
-      /* struct-valued variable (declared struct type, or struct-literal init) */
+      /* struct/tagged-union variable (declared type, struct-literal, or ctor) */
       Token sname = (Token){0};
-      if (type && type->kind == ND_TYPE_NAME && struct_find(g, type->tok))
+      if (type && type->kind == ND_TYPE_NAME &&
+          (struct_find(g, type->tok) || tagged_find(g, type->tok)))
         sname = type->tok;
       else if (init && init->kind == ND_STRUCTLIT)
         sname = init->kids[0]->tok;
+      else if (tagged_ctor_enum(g, init).len)
+        sname = tagged_ctor_enum(g, init);
       if (sname.len) {
         bemit_tok(&g->out, sname);
         bemit(&g->out, " ");
@@ -1037,9 +1116,121 @@ static int collect_arms(Node *sw, Node **arms, Node **else_arm) {
   return n;
 }
 
-/* switch as an expression → a chain of ?: */
+/* the tagged union a switch subject has, or NULL */
+static TaggedInfo *subject_tagged(Gen *g, Node *subj) {
+  if (subj->kind == ND_IDENT) {
+    Binding *b = var_find(g, subj->tok);
+    if (b && b->sname.len) return tagged_find(g, b->sname);
+  }
+  return NULL;
+}
+
+/* the variant name token of a tagged pattern (`circle` or `circle(r)`) */
+static Token pattern_variant(Node *pat) {
+  if (pat->kind == ND_CALL) return pat->kids[0]->tok;
+  return pat->tok;
+}
+
+/* declare the payload bindings of a `variant(a, b)` pattern */
+static void emit_tagged_bindings(Gen *g, Node *subj, TaggedInfo *ti, Node *pat) {
+  if (pat->kind != ND_CALL) return;
+  Token vname = pat->kids[0]->tok;
+  int vi = tagged_variant(ti, vname);
+  if (vi < 0) return;
+  int f = 0;
+  for (int i = 1; i < pat->nkids; i++) {
+    if (pat->kids[i]->kind != ND_ARG) continue;
+    Node *name = arg_value(pat->kids[i]);
+    if (f < ti->arity[vi]) emit_ctype(g, ti->ftype[vi][f]);
+    else bemit(&g->out, "long long");
+    bemit(&g->out, " ");
+    bemit_tok(&g->out, name->tok);
+    bemit(&g->out, " = ");
+    gen_expr(g, subj);
+    bemit(&g->out, ".u.");
+    bemit_tok(&g->out, vname);
+    char fb[8];
+    snprintf(fb, sizeof(fb), ".f%d", f);
+    bemit(&g->out, fb);
+    bemit(&g->out, ";\n");
+    var_set(g, name->tok, f < ti->arity[vi] ? ty_from_typename(ti->ftype[vi][f]) : TY_UNK,
+            (Token){0}, 0);
+    f++;
+  }
+}
+
+/* condition matching any of an arm's variant patterns: (s.tag==A || s.tag==B) */
+static void emit_tagged_cond(Gen *g, Node *subj, TaggedInfo *ti, Node *arm) {
+  int npat = arm->nkids - 1;
+  bemit(&g->out, "(");
+  for (int j = 0; j < npat; j++) {
+    if (j) bemit(&g->out, " || ");
+    bemit(&g->out, "(");
+    gen_expr(g, subj);
+    bemit(&g->out, ".tag == ");
+    bemit_tok(&g->out, ti->name);
+    bemit(&g->out, "_");
+    bemit_tok(&g->out, pattern_variant(arm->kids[j]));
+    bemit(&g->out, ")");
+  }
+  bemit(&g->out, ")");
+}
+
+/* pick a C result type for a tagged switch-expression by scanning all arms */
+static const char *tagged_result_ctype(Gen *g, Node *sw) {
+  int any_str = 0, any_int = 0, any_bool = 0;
+  for (int i = 1; i < sw->nkids; i++) {
+    Node *a = sw->kids[i];
+    if (a->kind != ND_ARM) continue;
+    Ty t = infer(g, a->kids[a->nkids - 1]);
+    if (t == TY_FLOAT) return "double";
+    if (t == TY_STR) any_str = 1;
+    if (t == TY_BOOL) any_bool = 1;
+    if (t == TY_INT) any_int = 1;
+  }
+  return any_str ? "const char*" : any_bool ? "bool" : any_int ? "long long" : "long long";
+}
+
+/* tagged switch as a statement-expression `({ ... })` (so arms can bind payloads) */
+static void emit_tagged_switch(Gen *g, Node *sw, TaggedInfo *ti) {
+  Node *subj = sw->kids[0];
+  Node *arms[64], *else_arm;
+  int na = collect_arms(sw, arms, &else_arm);
+  char res[32];
+  snprintf(res, sizeof(res), "__sw%d", g->tmp++);
+  bemit(&g->out, "({ ");
+  bemit(&g->out, tagged_result_ctype(g, sw));
+  bemit(&g->out, " ");
+  bemit(&g->out, res);
+  bemit(&g->out, ";\n");
+  for (int k = 0; k < na; k++) {
+    int last_uncond = (k == na - 1 && !else_arm && k > 0);
+    bemit(&g->out, k == 0 ? "if " : last_uncond ? "else " : "else if ");
+    if (!last_uncond) { emit_tagged_cond(g, subj, ti, arms[k]); bemit(&g->out, " "); }
+    bemit(&g->out, "{\n");
+    if (arms[k]->nkids - 1 == 1) emit_tagged_bindings(g, subj, ti, arms[k]->kids[0]);
+    bemit(&g->out, res);
+    bemit(&g->out, " = (");
+    gen_expr(g, arms[k]->kids[arms[k]->nkids - 1]);
+    bemit(&g->out, ");\n}\n");
+  }
+  if (else_arm) {
+    bemit(&g->out, "else {\n");
+    bemit(&g->out, res);
+    bemit(&g->out, " = (");
+    gen_expr(g, else_arm->kids[else_arm->nkids - 1]);
+    bemit(&g->out, ");\n}\n");
+  }
+  bemit(&g->out, res);
+  bemit(&g->out, "; })");
+}
+
+/* switch as an expression → a chain of ?: (or a tagged statement-expression) */
 static void emit_switch_ternary(Gen *g, Node *sw) {
   Node *subj = sw->kids[0];
+  TaggedInfo *ti = subject_tagged(g, subj);
+  if (ti) { emit_tagged_switch(g, sw, ti); return; }
+
   Node *arms[64], *else_arm;
   int na = collect_arms(sw, arms, &else_arm);
 
@@ -1069,13 +1260,20 @@ static void gen_arm_body(Gen *g, Node *body) {
 /* switch as a statement → if / else if / else */
 static void gen_switch_stmt(Gen *g, Node *sw) {
   Node *subj = sw->kids[0];
+  TaggedInfo *ti = subject_tagged(g, subj);
   Node *arms[64], *else_arm;
   int na = collect_arms(sw, arms, &else_arm);
   for (int k = 0; k < na; k++) {
     bemit(&g->out, k == 0 ? "if " : "else if ");
-    emit_arm_cond(g, subj, arms[k]);
-    bemit(&g->out, " ");
-    gen_arm_body(g, arms[k]->kids[arms[k]->nkids - 1]);
+    if (ti) emit_tagged_cond(g, subj, ti, arms[k]);
+    else emit_arm_cond(g, subj, arms[k]);
+    bemit(&g->out, " {\n");
+    if (ti && arms[k]->nkids - 1 == 1) emit_tagged_bindings(g, subj, ti, arms[k]->kids[0]);
+    Node *body = arms[k]->kids[arms[k]->nkids - 1];
+    if (body->kind == ND_BLOCK)
+      for (int i = 0; i < body->nkids; i++) gen_stmt(g, body->kids[i]);
+    else { gen_expr(g, body); bemit(&g->out, ";\n"); }
+    bemit(&g->out, "}\n");
   }
   if (else_arm) {
     bemit(&g->out, "else ");
@@ -1188,7 +1386,8 @@ static void seed_body(Gen *g, Node *fn, Token sname, int self_is_ptr) {
     }
     int ptr = (pt && pt->kind == ND_TYPE_PTR);
     Node *named = (pt && pt->kind == ND_TYPE_PTR) ? pt->kids[0] : pt;
-    if (named && named->kind == ND_TYPE_NAME && struct_find(g, named->tok))
+    if (named && named->kind == ND_TYPE_NAME &&
+        (struct_find(g, named->tok) || tagged_find(g, named->tok)))
       ps = named->tok;
     if (name_is(p->tok, "self") && sname.len) { ps = sname; }
     var_set(g, p->tok, ty_from_typename(pt), ps, ptr);
@@ -1292,6 +1491,40 @@ static void gen_enum_def(Gen *g, Node *en) {
   bemit(&g->out, ";\n\n");
 }
 
+/* tagged union → tag enum + struct { tag; union { per-variant payload } u; } */
+static void gen_tagged_def(Gen *g, TaggedInfo *ti) {
+  bemit(&g->out, "typedef enum {");
+  for (int i = 0; i < ti->nvariants; i++) {
+    bemit(&g->out, i ? ", " : " ");
+    bemit_tok(&g->out, ti->name);
+    bemit(&g->out, "_");
+    bemit_tok(&g->out, ti->variants[i]);
+  }
+  bemit(&g->out, " } ");
+  bemit_tok(&g->out, ti->name);
+  bemit(&g->out, "Tag;\n");
+
+  bemit(&g->out, "typedef struct {\n  ");
+  bemit_tok(&g->out, ti->name);
+  bemit(&g->out, "Tag tag;\n  union {\n");
+  for (int i = 0; i < ti->nvariants; i++) {
+    if (ti->arity[i] == 0) continue;
+    bemit(&g->out, "    struct { ");
+    for (int f = 0; f < ti->arity[i]; f++) {
+      emit_ctype(g, ti->ftype[i][f]);
+      char fb[12];
+      snprintf(fb, sizeof(fb), " f%d; ", f);
+      bemit(&g->out, fb);
+    }
+    bemit(&g->out, "} ");
+    bemit_tok(&g->out, ti->variants[i]);
+    bemit(&g->out, ";\n");
+  }
+  bemit(&g->out, "  } u;\n} ");
+  bemit_tok(&g->out, ti->name);
+  bemit(&g->out, ";\n\n");
+}
+
 /* ------------------------------------------------------------------ */
 /* Table building                                                      */
 /* ------------------------------------------------------------------ */
@@ -1304,6 +1537,28 @@ static void record_enum(Gen *g, Node *en) {
   for (int i = 0; i < en->nkids; i++)
     if (en->kids[i]->kind == ND_VARIANT && ei->nvariants < 128)
       ei->variants[ei->nvariants++] = en->kids[i]->tok;
+}
+
+static int type_node(NodeKind k) {
+  return k == ND_TYPE_NAME || k == ND_TYPE_PTR || k == ND_TYPE_OPTIONAL ||
+         k == ND_TYPE_SLICE || k == ND_TYPE_ARRAY || k == ND_TYPE_MANYPTR;
+}
+
+static void record_tagged(Gen *g, Node *en) {
+  if (g->ntagged >= 32) return;
+  TaggedInfo *ti = &g->tagged[g->ntagged++];
+  ti->name = en->tok;
+  ti->nvariants = 0;
+  for (int i = 0; i < en->nkids; i++) {
+    Node *v = en->kids[i];
+    if (v->kind != ND_VARIANT || ti->nvariants >= 64) continue;
+    int idx = ti->nvariants++;
+    ti->variants[idx] = v->tok;
+    int a = 0;
+    for (int j = 0; j < v->nkids && a < 8; j++)
+      if (type_node(v->kids[j]->kind)) ti->ftype[idx][a++] = v->kids[j];
+    ti->arity[idx] = a;
+  }
 }
 
 static void record_struct(Gen *g, Node *st) {
@@ -1446,8 +1701,9 @@ char *codegen_c(Node *root, Diagnostics *out) {
         res_add(g, ret->kids[0]->tok, ret->kids[0]);
     } else if (it->kind == ND_STRUCT) {
       record_struct(g, it);
-    } else if (it->kind == ND_ENUM && is_plain_enum(it)) {
-      record_enum(g, it);
+    } else if (it->kind == ND_ENUM) {
+      if (is_plain_enum(it)) record_enum(g, it);
+      else record_tagged(g, it);
     }
   }
   collect_optionals(g, root);
@@ -1455,12 +1711,13 @@ char *codegen_c(Node *root, Diagnostics *out) {
 
   bemit(&g->out, RUNTIME);
 
-  /* optional, error, enum, struct, then result typedefs */
+  /* optional, error, enum, tagged-union, struct, then result typedefs */
   gen_opt_defs(g);
   gen_err_defs(g);
   for (int i = 0; i < root->nkids; i++)
     if (root->kids[i]->kind == ND_ENUM && is_plain_enum(root->kids[i]))
       gen_enum_def(g, root->kids[i]);
+  for (int i = 0; i < g->ntagged; i++) gen_tagged_def(g, &g->tagged[i]);
   for (int i = 0; i < root->nkids; i++)
     if (root->kids[i]->kind == ND_STRUCT) gen_struct_def(g, root->kids[i]);
   gen_res_defs(g);

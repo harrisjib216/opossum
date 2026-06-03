@@ -1,0 +1,36 @@
+// Tagged unions (Swift-style associated values) with payload-binding `switch`.
+profile app
+
+enum Geometry {
+  circle(radius: f32)
+  rect(width: f32, height: f32)
+  triangle(base: f32, height: f32)
+}
+
+func areaOf(g: Geometry) -> f32 {
+  // switch is an expression; arms bind the payload and `=>` produces a value.
+  return switch g {
+    circle(r)      => 3.14159 * r * r
+    rect(w, h)     => w * h
+    triangle(b, h) => 0.5 * b * h
+  }
+}
+
+func nameOf(g: Geometry) -> string {
+  // bare variant patterns — match the tag, no binding.
+  return switch g {
+    circle   => "circle"
+    rect     => "rectangle"
+    triangle => "triangle"
+  }
+}
+
+func main(ctx: Context) {
+  let c = Geometry.circle(radius: 2)
+  let r = Geometry.rect(width: 3, height: 4)
+  let t = Geometry.triangle(base: 6, height: 1)
+
+  ctx.io.println(format("{} area = {}", nameOf(c), areaOf(c)))
+  ctx.io.println(format("{} area = {}", nameOf(r), areaOf(r)))
+  ctx.io.println(format("{} area = {}", nameOf(t), areaOf(t)))
+}
