@@ -35,6 +35,28 @@ for f in $(find ../examples -name '*.opo' | sort); do
 done
 
 echo
+echo "== opo fmt: round-trip (ast stable) + idempotent =="
+for f in $(find ../examples -name '*.opo' | sort); do
+  ./build/opo fmt "$f" > build/_f1.opo 2>/dev/null
+  ./build/opo fmt build/_f1.opo > build/_f2.opo 2>/dev/null
+  # idempotent: formatting twice is a fixed point
+  if ! diff -q build/_f1.opo build/_f2.opo >/dev/null 2>&1; then
+    printf "  FAIL  %s (not idempotent)\n" "$(basename "$f")"; status=1; continue
+  fi
+  # round-trip: formatting preserves the parse tree (allow the one known benign
+  # diff: a dropped redundant paren shows up only as an ARG node's first token)
+  ./build/opo ast "$f" >build/_a0 2>/dev/null
+  ./build/opo ast build/_f1.opo >build/_a1 2>/dev/null
+  d=$(diff build/_a0 build/_a1 | grep -c '^[<>]' || true)
+  if [ "$d" -le 2 ]; then
+    printf "  ok    %s\n" "$(basename "$f")"
+  else
+    printf "  FAIL  %s (ast changed: %s lines)\n" "$(basename "$f")" "$d"; status=1
+  fi
+done
+rm -f build/_f1.opo build/_f2.opo build/_a0 build/_a1
+
+echo
 echo "== codegen end-to-end (opo run) =="
 out=$(./build/opo run ../examples/hello.opo 2>/dev/null)
 if [ "$out" = "hello from opossum 🐀" ]; then

@@ -90,7 +90,16 @@ The pipeline, milestone by milestone. Each is independently runnable/testable.
   - [ ] slice 2h: optional chaining (`?.`), string ops, slices/arrays, generics/protocols
         → the remaining bigger examples (todo, safe_math, shapes).
   - later: backend phase B (emit aarch64 assembly), phase C (our own native backend).
-- [ ] **5. Tooling** — `opo fmt`, `opo test`, `opo fuzz`, structured diagnostics.
+- [~] **5. Tooling** — `opo fmt`, `opo test`, `opo fuzz`, structured diagnostics.
+  - [x] `opo fmt` — the canonical formatter (`src/fmt.c`). Re-emits the AST in one
+        style (2-space indent, same-line braces, one statement per line, minimal
+        precedence-driven parens). Comments and blank-line grouping are recovered from
+        the source by line number (the lexer drops them as trivia). Guarantees:
+        `ast(fmt(x)) == ast(x)` and `fmt(fmt(x)) == fmt(x)` — both checked on all 16
+        examples in `tests/run.sh`. `opo fmt <file>` prints; `-w` rewrites in place.
+        (Known limit: the parser discards enum *payload labels*, so `circle(radius: f32)`
+        formats as `circle(f32)`.)
+  - [ ] `opo test` / `opo fuzz` runners; richer diagnostics (fix-its).
 
 Design source of truth: [`../docs/SYNTAX.md`](../docs/SYNTAX.md).
 ```

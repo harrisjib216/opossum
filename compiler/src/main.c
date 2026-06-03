@@ -12,11 +12,12 @@
 #include "ast.h"
 #include "codegen.h"
 #include "diag.h"
+#include "fmt.h"
 #include "lexer.h"
 #include "parser.h"
 #include "sema.h"
 
-#define OPO_VERSION "0.0.4-codegen"
+#define OPO_VERSION "0.0.5-fmt"
 
 static char *read_file(const char *path) {
   FILE *f = fopen(path, "rb");
@@ -113,6 +114,34 @@ static int cmd_check(const char *path) {
   return rc;
 }
 
+static int cmd_fmt(const char *path, int write_back) {
+  char *src = read_file(path);
+  if (!src) return 1;
+
+  ParseResult r = parse(path, src);
+  if (r.error_count > 0) {
+    fprintf(stderr, "%s: %d parse error(s); not formatting\n", path, r.error_count);
+    node_free(r.root);
+    free(src);
+    return 1;
+  }
+  char *out = fmt_source(src, r.root);
+  node_free(r.root);
+  free(src);
+
+  if (write_back) {
+    FILE *fp = fopen(path, "wb");
+    if (!fp) { perror("opo"); free(out); return 1; }
+    fwrite(out, 1, strlen(out), fp);
+    fclose(fp);
+    printf("formatted %s\n", path);
+  } else {
+    fputs(out, stdout);
+  }
+  free(out);
+  return 0;
+}
+
 /* parse + analyze + codegen to C, then clang to `out_bin`. Returns 0 on success. */
 static int compile_file(const char *path, const char *out_bin) {
   char *src = read_file(path);
@@ -195,6 +224,7 @@ static void usage(void) {
           "  opo check <file>      parse + analyze; report problems\n"
           "  opo build <file> [-o out]   compile to a native binary\n"
           "  opo run <file>        compile and run\n"
+          "  opo fmt <file> [-w]   canonically format (stdout, or -w in place)\n"
           "  opo version\n",
           OPO_VERSION);
 }
@@ -244,6 +274,16 @@ int main(int argc, char **argv) {
       return 2;
     }
     return cmd_run(argv[2]);
+  }
+  if (strcmp(argv[1], "fmt") == 0) {
+    const char *file = NULL;
+    int write_back = 0;
+    for (int i = 2; i < argc; i++) {
+      if (strcmp(argv[i], "-w") == 0) write_back = 1;
+      else file = argv[i];
+    }
+    if (!file) { usage(); return 2; }
+    return cmd_fmt(file, write_back);
   }
   usage();
   return 2;
