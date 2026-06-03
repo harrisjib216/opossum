@@ -66,6 +66,31 @@ int main(void) {
   expect("dup param", "func f(x: i32, x: i32) {}", SEMA_E_DUP_PARAM);
   expect("shadowing ok", "func f() { let x = 1\n { let x = 2 } }", 0);
 
+  /* slice 2: strict bool conditions (no truthiness) */
+  expect("if non-bool", "func f(n: i32) { if n { } }", SEMA_E_NONBOOL_COND);
+  expect("if bool ok", "func f(n: i32) { if n > 0 { } }", 0);
+  expect("while non-bool", "func f(n: i32) { while n { } }", SEMA_E_NONBOOL_COND);
+  expect("if bool param ok", "func f(ok: bool) { if ok { } }", 0);
+  expect("logical operand non-bool",
+         "func f(a: i32, b: bool) { if a && b { } }", SEMA_E_NONBOOL_OP);
+  expect("bang non-bool", "func f(n: i32) { if !n { } }", SEMA_E_NONBOOL_OP);
+
+  /* slice 2: no implicit numeric coercion */
+  expect("mix i32 i64",
+         "func f(a: i32, b: i64) { let c = a + b }", SEMA_E_NUM_MIX);
+  expect("same type ok", "func f(a: i32, b: i32) { let c = a + b }", 0);
+  expect("literal adapts", "func f(a: i32) { let c = a + 1 }", 0);
+  expect("explicit conversion ok",
+         "func f(a: i32, b: i64) { let c = i64(a) + b }", 0);
+
+  /* slice 2: typed initializer / assignment mismatch */
+  expect("init type mismatch", "func f() { let x: i32 = \"hi\" }", SEMA_E_ASSIGN_TYPE);
+  expect("bool from int", "func f() { let x: bool = 1 }", SEMA_E_ASSIGN_TYPE);
+  expect("init type ok", "func f() { let x: i32 = 5 }", 0);
+  expect("float from int literal ok", "func f() { let x: f32 = 0 }", 0);
+  expect("assign mismatch",
+         "func f(s: string) { var x: i32 = 0\n x = s }", SEMA_E_ASSIGN_TYPE);
+
   /* a fuller valid program stays clean */
   expect("valid program",
          "pub struct Counter {\n"

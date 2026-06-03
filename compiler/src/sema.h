@@ -1,14 +1,19 @@
-/* opossum compiler — semantic analysis (slice 1)
+/* opossum compiler — semantic analysis (slices 1 & 2)
  *
- * Name/scope resolution and the structural + effect rules that don't yet need a
- * full type system:
+ * Slice 1 — name/scope resolution and structural + effect rules:
  *   - duplicate definitions (top-level, params, locals in a scope)
  *   - assignment to immutable bindings (let / const / params)
  *   - break / continue outside a loop
  *   - throw / try outside a `throws` function
  *   - return-value presence vs. the declared return type
  *
- * Type-based rules (strict bool, no implicit coercion) arrive in slice 2.
+ * Slice 2 — the flagship "no-magic" type rules:
+ *   - conditions must be `bool` (no truthiness)
+ *   - operands of `&&` / `||` / `!` must be `bool`
+ *   - no implicit numeric coercion (mixing distinct numeric types is an error;
+ *     untyped literals adapt; `T(x)` converts explicitly)
+ *   - typed `let`/`var` initializers and assignments must be type-compatible
+ * Inference is conservative: anything it can't resolve is `unknown` and never errors.
  */
 #ifndef OPO_SEMA_H
 #define OPO_SEMA_H
@@ -30,6 +35,10 @@ enum {
   SEMA_E_RET_VALUE = 6,  /* returning a value from a void function */
   SEMA_E_RET_MISSING = 7,/* missing return value in a typed function */
   SEMA_E_DUP_PARAM = 8,  /* duplicate parameter name */
+  SEMA_E_NONBOOL_COND = 9,/* condition is not bool (no truthiness) */
+  SEMA_E_NONBOOL_OP = 10, /* operand of &&/||/! is not bool */
+  SEMA_E_NUM_MIX = 11,    /* mixing distinct numeric types without conversion */
+  SEMA_E_ASSIGN_TYPE = 12,/* initializer/assignment type mismatch */
 };
 
 #endif /* OPO_SEMA_H */

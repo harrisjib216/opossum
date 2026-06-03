@@ -57,9 +57,13 @@ The pipeline, milestone by milestone. Each is independently runnable/testable.
 - [~] **3. Semantic analysis** — `opo check` + a structured-diagnostics engine.
   - [x] slice 1: name resolution; duplicate defs; assign-to-immutable; break/continue
         placement; throw/try effect checking; return-value correctness.
-  - [ ] slice 2: an expression typer → strict `bool`, no implicit numeric coercion,
-        optionals, and capability/effect typing. (Needs a prelude/stdlib for the
-        full examples; until then sema runs on self-contained programs.)
+  - [x] slice 2: an expression typer enforcing the flagship "no-magic" rules — conditions
+        must be `bool` (no truthiness), `&&`/`||`/`!` operands must be `bool`, no implicit
+        numeric coercion (untyped literals adapt; `T(x)` converts explicitly), and typed
+        `let`/`var` init + assignment compatibility. Inference is conservative: anything it
+        can't resolve is `unknown` and never errors (so all 16 examples stay clean).
+  - [ ] slice 3: fully resolve struct/enum/fn types (field, method, return, and call-arg
+        typing) — needs a prelude/stdlib for the larger library examples.
 - [~] **4. Code generation** — backend "phase A": emit C, compile with clang.
   - [x] slice 1: `opo build` / `opo run`; `hello.opo` → native arm64 binary
         (funcs, params, print/println, literals, arithmetic, return).

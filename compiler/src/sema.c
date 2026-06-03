@@ -4,12 +4,50 @@
 #include <string.h>
 
 /* ------------------------------------------------------------------ */
+/* Types                                                               */
+/* ------------------------------------------------------------------ */
+
+typedef enum {
+  T_UNKNOWN, /* could not be determined — never the source of an error */
+  T_VOID,
+  T_BOOL,
+  T_INT,    /* concrete integer; `name` distinguishes i32 from i64, etc. */
+  T_FLOAT,  /* concrete float; `name` distinguishes f32 from f64 */
+  T_STRING,
+  T_OPT,    /* an optional (T?) or `null` */
+  T_NAMED,  /* struct / enum / other nominal type */
+} TKind;
+
+typedef struct {
+  TKind kind;
+  int untyped;  /* literal constant (int/float) that adapts to context */
+  Token name;   /* for T_INT / T_FLOAT / T_NAMED */
+} Type;
+
+static Type t_of(TKind k) { return (Type){k, 0, {0}}; }
+static int t_numeric(Type t) { return t.kind == T_INT || t.kind == T_FLOAT; }
+
+static int name_is(Token t, const char *w) {
+  size_t l = strlen(w);
+  return (size_t)t.len == l && memcmp(t.start, w, l) == 0;
+}
+static int is_int_name(Token t) {
+  const char *n[] = {"i8",  "i16", "i32",   "i64",  "u8",   "u16",
+                     "u32", "u64", "usize", "isize","byte", "char"};
+  for (size_t i = 0; i < sizeof(n) / sizeof(n[0]); i++)
+    if (name_is(t, n[i])) return 1;
+  return 0;
+}
+static int is_float_name(Token t) { return name_is(t, "f32") || name_is(t, "f64"); }
+
+/* ------------------------------------------------------------------ */
 /* Scopes                                                              */
 /* ------------------------------------------------------------------ */
 
 typedef struct {
   Token name;
   int flags; /* binding flags: F_VAR means mutable; otherwise immutable */
+  Type type;
 } Sym;
 
 typedef struct Scope {
@@ -41,13 +79,14 @@ static Sym *scope_lookup(Scope *s, Token t) {
   }
   return NULL;
 }
-static void scope_add(Scope *s, Token t, int flags) {
+static void scope_add(Scope *s, Token t, int flags, Type type) {
   if (s->n == s->cap) {
     s->cap = s->cap ? s->cap * 2 : 8;
     s->syms = realloc(s->syms, (size_t)s->cap * sizeof(Sym));
   }
   s->syms[s->n].name = t;
   s->syms[s->n].flags = flags;
+  s->syms[s->n].type = type;
   s->n++;
 }
 
@@ -67,12 +106,193 @@ typedef struct {
 #define ERR(c, code, tok, ...)                                                  \
   diag_add((c)->d, DIAG_ERROR, (code), (tok), __VA_ARGS__)
 
-static void define(Ctx *c, Token t, int flags, int dup_code) {
+static void define_typed(Ctx *c, Token t, int flags, int dup_code, Type type) {
   if (scope_find_local(c->scope, t)) {
     ERR(c, dup_code, t, "redefinition of `%.*s`", t.len, t.start);
     return;
   }
-  scope_add(c->scope, t, flags);
+  scope_add(c->scope, t, flags, type);
+}
+static void define(Ctx *c, Token t, int flags, int dup_code) {
+  define_typed(c, t, flags, dup_code, t_of(T_UNKNOWN));
+}
+
+/* ------------------------------------------------------------------ */
+/* Type inference & the flagship type rules                            */
+/* ------------------------------------------------------------------ */
+
+/* map a type-annotation node to a Type */
+static Type type_of_typenode(Node *t) {
+  if (!t) return t_of(T_UNKNOWN);
+  switch (t->kind) {
+    case ND_TYPE_NAME:
+      if (is_int_name(t->tok)) return (Type){T_INT, 0, t->tok};
+      if (is_float_name(t->tok)) return (Type){T_FLOAT, 0, t->tok};
+      if (name_is(t->tok, "bool")) return t_of(T_BOOL);
+      if (name_is(t->tok, "string")) return t_of(T_STRING);
+      if (name_is(t->tok, "void") || name_is(t->tok, "never")) return t_of(T_VOID);
+      return (Type){T_NAMED, 0, t->tok};
+    case ND_TYPE_OPTIONAL:
+      return t_of(T_OPT);
+    default:
+      return t_of(T_UNKNOWN); /* pointers, slices, arrays, fn types, … */
+  }
+}
+
+/* the declared type node of a param/field (skips name + default expr) */
+static Node *decl_type_node(Node *n) {
+  for (int i = 0; i < n->nkids; i++) {
+    NodeKind k = n->kids[i]->kind;
+    if (k == ND_TYPE_NAME || k == ND_TYPE_OPTIONAL || k == ND_TYPE_PTR ||
+        k == ND_TYPE_MANYPTR || k == ND_TYPE_SLICE || k == ND_TYPE_ARRAY ||
+        k == ND_TYPE_FUNC || k == ND_TYPE_MEMBER)
+      return n->kids[i];
+  }
+  return NULL;
+}
+
+static Type infer(Ctx *c, Node *n);
+
+/* require an expression to be bool (unknown is tolerated) */
+static void need_bool(Ctx *c, Node *n, int code, const char *what) {
+  Type t = infer(c, n);
+  if (t.kind != T_UNKNOWN && t.kind != T_BOOL)
+    ERR(c, code, n->tok, "%s must be `bool`", what);
+}
+
+/* combine two operands of an arithmetic/comparison op, enforcing the
+ * no-implicit-coercion rule. Returns the resulting numeric type. */
+static Type unify_numeric(Ctx *c, Node *at, Type a, Type b) {
+  if (a.kind == T_UNKNOWN || b.kind == T_UNKNOWN) return t_of(T_UNKNOWN);
+  if (!t_numeric(a) || !t_numeric(b)) {
+    ERR(c, SEMA_E_NUM_MIX, at->tok,
+        "operator needs numeric operands");
+    return t_of(T_UNKNOWN);
+  }
+  if (a.untyped && b.untyped)
+    return (a.kind == T_FLOAT || b.kind == T_FLOAT) ? (Type){T_FLOAT, 1, {0}}
+                                                    : (Type){T_INT, 1, {0}};
+  if (a.untyped) { /* an int literal may also serve as a float */
+    if (a.kind == T_INT || b.kind == T_FLOAT) return b;
+  }
+  if (b.untyped) {
+    if (b.kind == T_INT || a.kind == T_FLOAT) return a;
+  }
+  /* both concrete: must be the exact same type */
+  if (a.kind == b.kind && a.name.len == b.name.len &&
+      memcmp(a.name.start, b.name.start, (size_t)a.name.len) == 0)
+    return a;
+  ERR(c, SEMA_E_NUM_MIX, at->tok,
+      "mixing `%.*s` and `%.*s` needs an explicit conversion (e.g. `%.*s(x)`)",
+      a.name.len, a.name.start, b.name.len, b.name.start, b.name.len, b.name.start);
+  return t_of(T_UNKNOWN);
+}
+
+static int same_name(Type a, Type b) {
+  return a.name.len == b.name.len &&
+         memcmp(a.name.start, b.name.start, (size_t)a.name.len) == 0;
+}
+
+/* is a value of type `v` assignable to a target of type `target`? */
+static int assignable(Type target, Type v) {
+  if (target.kind == T_UNKNOWN || v.kind == T_UNKNOWN) return 1;
+  switch (target.kind) {
+    case T_INT:   return v.kind == T_INT && (v.untyped || same_name(target, v));
+    case T_FLOAT: return (v.kind == T_FLOAT && (v.untyped || same_name(target, v))) ||
+                         (v.kind == T_INT && v.untyped); /* int literal → float */
+    case T_BOOL:   return v.kind == T_BOOL;
+    case T_STRING: return v.kind == T_STRING;
+    case T_OPT:    return 1; /* optionals accept null / wrapped values */
+    case T_NAMED:  return 1; /* nominal compat is checked elsewhere */
+    default:       return 1;
+  }
+}
+
+static int is_compare(TokenKind k) {
+  return k == TOK_EQEQ || k == TOK_BANGEQ || k == TOK_LT || k == TOK_LE ||
+         k == TOK_GT || k == TOK_GE;
+}
+static int is_logical(TokenKind k) { return k == TOK_AMPAMP || k == TOK_PIPEPIPE; }
+static int is_arith(TokenKind k) {
+  switch (k) {
+    case TOK_PLUS: case TOK_MINUS: case TOK_STAR: case TOK_SLASH:
+    case TOK_PERCENT: case TOK_PLUSPCT: case TOK_MINUSPCT: case TOK_STARPCT:
+    case TOK_AMP: case TOK_PIPE: case TOK_CARET: case TOK_SHL: case TOK_SHR:
+      return 1;
+    default: return 0;
+  }
+}
+
+/* infer a type for an expression, checking it (and its children) as we go */
+static Type infer(Ctx *c, Node *n) {
+  if (!n) return t_of(T_UNKNOWN);
+  switch (n->kind) {
+    case ND_INT: return (Type){T_INT, 1, {0}};
+    case ND_FLOAT: return (Type){T_FLOAT, 1, {0}};
+    case ND_STRING:
+    case ND_RAWSTRING: return t_of(T_STRING);
+    case ND_BOOL: return t_of(T_BOOL);
+    case ND_NULLLIT: return t_of(T_OPT);
+    case ND_IDENT: {
+      Sym *s = scope_lookup(c->scope, n->tok);
+      return s ? s->type : t_of(T_UNKNOWN);
+    }
+    case ND_BINARY: {
+      Type a = infer(c, n->kids[0]);
+      Type b = infer(c, n->kids[1]);
+      TokenKind op = n->tok.kind;
+      if (is_logical(op)) {
+        if (a.kind != T_UNKNOWN && a.kind != T_BOOL)
+          ERR(c, SEMA_E_NONBOOL_OP, n->kids[0]->tok, "operand of `&&`/`||` must be `bool`");
+        if (b.kind != T_UNKNOWN && b.kind != T_BOOL)
+          ERR(c, SEMA_E_NONBOOL_OP, n->kids[1]->tok, "operand of `&&`/`||` must be `bool`");
+        return t_of(T_BOOL);
+      }
+      if (is_compare(op)) {
+        if (t_numeric(a) || t_numeric(b)) unify_numeric(c, n, a, b);
+        return t_of(T_BOOL);
+      }
+      if (is_arith(op)) return unify_numeric(c, n, a, b);
+      return t_of(T_UNKNOWN);
+    }
+    case ND_UNARY: {
+      Type x = infer(c, n->kids[0]);
+      if (n->tok.kind == TOK_BANG) {
+        if (x.kind != T_UNKNOWN && x.kind != T_BOOL)
+          ERR(c, SEMA_E_NONBOOL_OP, n->kids[0]->tok, "operand of `!` must be `bool`");
+        return t_of(T_BOOL);
+      }
+      if (n->tok.kind == TOK_MINUS || n->tok.kind == TOK_TILDE) return x;
+      return t_of(T_UNKNOWN); /* &x, *p */
+    }
+    case ND_ORELSE:
+      infer(c, n->kids[0]);
+      return infer(c, n->kids[1]); /* the default's type */
+    case ND_CALL: {
+      Node *callee = n->kids[0];
+      for (int i = 1; i < n->nkids; i++) infer(c, n->kids[i]); /* check args */
+      if (callee->kind == ND_IDENT) {
+        if (name_is(callee->tok, "format")) return t_of(T_STRING);
+        if (is_int_name(callee->tok)) return (Type){T_INT, 0, callee->tok};
+        if (is_float_name(callee->tok)) return (Type){T_FLOAT, 0, callee->tok};
+        if (name_is(callee->tok, "bool")) return t_of(T_BOOL);
+      }
+      return t_of(T_UNKNOWN); /* function/method return types: not yet tracked */
+    }
+    case ND_STRUCTLIT:
+      for (int i = 1; i < n->nkids; i++) infer(c, n->kids[i]);
+      return (Type){T_NAMED, 0, n->kids[0]->tok};
+    case ND_MEMBER:
+      infer(c, n->kids[0]);
+      return t_of(T_UNKNOWN);
+    case ND_INDEX:
+    case ND_TRY:
+    case ND_CATCH:
+      for (int i = 0; i < n->nkids; i++) infer(c, n->kids[i]);
+      return t_of(T_UNKNOWN);
+    default:
+      return t_of(T_UNKNOWN);
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -90,7 +310,8 @@ static void check_kids(Ctx *c, Node *n) {
 static void define_params(Ctx *c, Node *params) {
   for (int j = 0; j < params->nkids; j++) {
     Node *p = params->kids[j];
-    define(c, p->tok, F_LET, SEMA_E_DUP_PARAM);
+    define_typed(c, p->tok, F_LET, SEMA_E_DUP_PARAM,
+                 type_of_typenode(decl_type_node(p)));
     for (int q = 0; q < p->nkids; q++) check(c, p->kids[q]); /* default expr */
   }
 }
@@ -109,12 +330,31 @@ static void check(Ctx *c, Node *n) {
       return;
     }
     case ND_VARDECL: {
-      check_kids(c, n); /* type node is a no-op; init expr is checked */
-      define(c, n->tok, n->flags, SEMA_E_DUP);
+      check_kids(c, n); /* effect checks (try/throw context, array lengths) */
+      Node *typenode = NULL, *init = NULL;
+      for (int i = 0; i < n->nkids; i++) {
+        NodeKind k = n->kids[i]->kind;
+        if (k == ND_TYPE_NAME || k == ND_TYPE_OPTIONAL || k == ND_TYPE_PTR ||
+            k == ND_TYPE_MANYPTR || k == ND_TYPE_SLICE || k == ND_TYPE_ARRAY ||
+            k == ND_TYPE_FUNC || k == ND_TYPE_MEMBER)
+          typenode = n->kids[i];
+        else
+          init = n->kids[i];
+      }
+      Type declared = type_of_typenode(typenode);
+      Type ity = init ? infer(c, init) : t_of(T_UNKNOWN);
+      if (typenode && init && !assignable(declared, ity))
+        ERR(c, SEMA_E_ASSIGN_TYPE, n->tok,
+            "cannot initialize `%.*s` with a value of a different type",
+            n->tok.len, n->tok.start);
+      /* the binding's type: the annotation, else inferred from the init.
+       * literal-inferred bindings stay `untyped` so they adapt (conservative). */
+      define_typed(c, n->tok, n->flags, SEMA_E_DUP, typenode ? declared : ity);
       return;
     }
     case ND_ASSIGN: {
-      check_kids(c, n);
+      check_kids(c, n); /* effect checks on lvalue + rhs */
+      Type rhs = n->nkids > 1 ? infer(c, n->kids[1]) : t_of(T_UNKNOWN);
       if (n->nkids >= 1 && n->kids[0]->kind == ND_IDENT) {
         Sym *s = scope_lookup(c->scope, n->kids[0]->tok);
         if (s && !(s->flags & F_VAR)) {
@@ -123,6 +363,11 @@ static void check(Ctx *c, Node *n) {
               "cannot assign to immutable binding `%.*s` (declare it with `var`)",
               t.len, t.start);
         }
+        /* plain `=` to a typed binding must be type-compatible */
+        if (s && n->tok.kind == TOK_EQ && !assignable(s->type, rhs))
+          ERR(c, SEMA_E_ASSIGN_TYPE, n->kids[0]->tok,
+              "cannot assign a value of a different type to `%.*s`",
+              n->kids[0]->tok.len, n->kids[0]->tok.start);
       }
       return;
     }
@@ -134,8 +379,16 @@ static void check(Ctx *c, Node *n) {
       check_kids(c, n);
       return;
     }
+    case ND_IF: {
+      check(c, n->kids[0]); /* effects */
+      need_bool(c, n->kids[0], SEMA_E_NONBOOL_COND, "`if` condition");
+      check(c, n->kids[1]);
+      if (n->nkids > 2) check(c, n->kids[2]);
+      return;
+    }
     case ND_WHILE: {
-      check(c, n->kids[0]);
+      check(c, n->kids[0]); /* effects */
+      need_bool(c, n->kids[0], SEMA_E_NONBOOL_COND, "`while` condition");
       c->loop_depth++;
       check(c, n->kids[1]);
       c->loop_depth--;
@@ -153,11 +406,14 @@ static void check(Ctx *c, Node *n) {
       Scope *saved = c->scope;
       c->scope = &s;
       Node *pat = n->kids[0];
+      /* a range iterable (a..<b) yields an integer loop variable */
+      int range = n->kids[1]->kind == ND_RANGE;
       if (pat->kind == ND_FORPAT) {
         for (int i = 0; i < pat->nkids; i++)
           define(c, pat->kids[i]->tok, F_LET, SEMA_E_DUP);
       } else {
-        define(c, pat->tok, F_LET, SEMA_E_DUP);
+        define_typed(c, pat->tok, F_LET, SEMA_E_DUP,
+                     range ? (Type){T_INT, 1, {0}} : t_of(T_UNKNOWN));
       }
       check(c, n->kids[1]); /* iterable */
       c->loop_depth++;
@@ -168,7 +424,8 @@ static void check(Ctx *c, Node *n) {
       return;
     }
     case ND_IFLET: {
-      check(c, n->kids[0]); /* the optional expression */
+      check(c, n->kids[0]);
+      infer(c, n->kids[0]); /* the optional expression */
       Scope s;
       scope_init(&s, c->scope);
       Scope *saved = c->scope;
@@ -201,11 +458,16 @@ static void check(Ctx *c, Node *n) {
             "returning a value from a function with no return type");
       if (n->nkids == 0 && c->fn_has_ret)
         ERR(c, SEMA_E_RET_MISSING, n->tok, "missing return value");
-      check_kids(c, n);
+      if (n->nkids > 0) { check(c, n->kids[0]); infer(c, n->kids[0]); }
       return;
     }
+    case ND_EXPRSTMT:
+      check(c, n->kids[0]);  /* effect checks (try/throw context) */
+      infer(c, n->kids[0]);  /* type checks (operators, args) */
+      return;
     case ND_CATCH: {
       check(c, n->kids[0]);
+      infer(c, n->kids[0]);
       Scope s;
       scope_init(&s, c->scope);
       Scope *saved = c->scope;
