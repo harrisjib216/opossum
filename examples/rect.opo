@@ -1,0 +1,27 @@
+// Structs with methods — value receiver (area) and pointer receiver (scale).
+// Exercises struct defs, struct literals, field access, and method dispatch.
+profile app
+
+struct Rect {
+  width: f32
+  height: f32
+
+  func area(self) -> f32 {
+    return self.width * self.height
+  }
+
+  func scale(self: *Rect, k: f32) {
+    self.width = self.width * k
+    self.height = self.height * k
+  }
+}
+
+func main(ctx: Context) {
+  var r = Rect{ width: 3, height: 4 }
+  ctx.io.print("area = ")
+  ctx.io.println(r.area())
+
+  r.scale(2)
+  ctx.io.print("scaled area = ")
+  ctx.io.println(r.area())
+}

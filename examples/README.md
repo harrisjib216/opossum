@@ -8,6 +8,8 @@ target look-and-feel.
 |---|---|---|
 | [`hello.opo`](hello.opo) | app | the minimal program; `main(ctx: Context)` — **runs natively** |
 | [`fib.opo`](fib.opo) | app | recursion, `for`-range, `if/else`, integer printing — **runs natively** |
+| [`rect.opo`](rect.opo) | app | structs, methods (value & pointer receivers), field access — **runs natively** |
+| [`colors.opo`](colors.opo) | app | plain enums, `switch` expressions, multi-value & range arms — **runs natively** |
 | [`app/todo.opo`](app/todo.opo) | app | capabilities, `throws`/`catch`, optionals, `format`, inline `test`s |
 | [`app/worker_pool.opo`](app/worker_pool.opo) | app | Go-style `go` + channels, `<-`, `for`-over-channel, `select` |
 | [`lib/ring_buffer.opo`](lib/ring_buffer.opo) | core | generics, mutating vs read methods, explicit allocator, `assert`, `pub` |

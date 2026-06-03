@@ -50,6 +50,20 @@ else
   printf "  FAIL  fib.opo last line was: %s\n" "$fibout"
   status=1
 fi
+rectout=$(./build/opo run ../examples/rect.opo 2>/dev/null | tail -1)
+if [ "$rectout" = "scaled area = 48" ]; then
+  printf "  ok    rect.opo runs (structs, methods, value & pointer receivers)\n"
+else
+  printf "  FAIL  rect.opo last line was: %s\n" "$rectout"
+  status=1
+fi
+colorout=$(./build/opo run ../examples/colors.opo 2>/dev/null | tr '\n' ' ')
+if [ "$colorout" = "green zero small medium big " ]; then
+  printf "  ok    colors.opo runs (enums, switch expressions, ranges)\n"
+else
+  printf "  FAIL  colors.opo output was: %s\n" "$colorout"
+  status=1
+fi
 
 echo
 if [ "$status" -eq 0 ]; then

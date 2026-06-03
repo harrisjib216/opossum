@@ -1,0 +1,30 @@
+// Plain enums and switch — switch as an expression (returns a value) and
+// over both enum values and integers with multi-value and `else` arms.
+profile app
+
+enum Color { red, green, blue }
+
+func nameOf(c: Color) -> string {
+  return switch c {
+    Color.red => "red"
+    Color.green => "green"
+    Color.blue => "blue"
+  }
+}
+
+func classify(n: i32) -> string {
+  return switch n {
+    0 => "zero"
+    1, 2, 3 => "small"
+    4..<10 => "medium"
+    else => "big"
+  }
+}
+
+func main(ctx: Context) {
+  ctx.io.println(nameOf(Color.green))
+  ctx.io.println(classify(0))
+  ctx.io.println(classify(2))
+  ctx.io.println(classify(7))
+  ctx.io.println(classify(99))
+}

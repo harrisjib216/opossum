@@ -66,7 +66,12 @@ The pipeline, milestone by milestone. Each is independently runnable/testable.
   - [x] slice 2a: control flow (`if`/`else`, `while`, `for`-range, `loop`, `break`/
         `continue`), recursion, and integer/float/bool printing via backend type
         inference. `fib.opo` runs natively.
-  - [ ] slice 2b: structs/methods, enums, `format`, string ops, errors → the bigger examples.
+  - [x] slice 2b: structs, struct literals, field access, and methods (value &
+        pointer receivers, with auto-ref/deref). `rect.opo` runs natively.
+  - [x] slice 2c: plain enums + `switch` (lowered to `?:` / if-else chains; multi-value
+        and range arms, `else`). `colors.opo` runs natively.
+  - [ ] slice 2d: `format`, string ops, optionals, errors, tagged-union switch → the
+        remaining bigger examples (todo, safe_math, shapes).
   - later: backend phase B (emit aarch64 assembly), phase C (our own native backend).
 - [ ] **5. Tooling** — `opo fmt`, `opo test`, `opo fuzz`, structured diagnostics.
 
