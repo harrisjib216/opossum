@@ -70,8 +70,11 @@ The pipeline, milestone by milestone. Each is independently runnable/testable.
         pointer receivers, with auto-ref/deref). `rect.opo` runs natively.
   - [x] slice 2c: plain enums + `switch` (lowered to `?:` / if-else chains; multi-value
         and range arms, `else`). `colors.opo` runs natively.
-  - [ ] slice 2d: `format`, string ops, optionals, errors, tagged-union switch → the
-        remaining bigger examples (todo, safe_math, shapes).
+  - [x] slice 2d: optionals (`T?`, `null`, `orelse`, `if let`) lowered to a tagged
+        `Opt_<T>` struct, plus the `format(...)` builtin (`{}` → typed printf specs).
+        `optionals.opo` runs natively.
+  - [ ] slice 2e: string ops, errors (`throws`/`try`/`catch`), optional chaining (`?.`),
+        tagged-union switch → the remaining bigger examples (todo, safe_math, shapes).
   - later: backend phase B (emit aarch64 assembly), phase C (our own native backend).
 - [ ] **5. Tooling** — `opo fmt`, `opo test`, `opo fuzz`, structured diagnostics.
 

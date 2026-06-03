@@ -1,0 +1,29 @@
+// Optionals (T?, null, orelse, if-let) and the format() string builtin.
+profile app
+
+// returns an optional: null on the odd path
+func half(n: i32) -> i32? {
+  if n % 2 == 0 {
+    return n / 2
+  }
+  return null
+}
+
+func main(ctx: Context) {
+  var maybe: i32? = null
+  maybe = 7
+  let n = maybe orelse 0
+  ctx.io.println(format("maybe = {}", n))
+
+  var none: i32? = null
+  ctx.io.println(format("none = {}", none orelse -1))
+
+  if let v = maybe {
+    ctx.io.println(format("if-let bound {}", v))
+  }
+
+  ctx.io.println(format("half(4) = {}", half(4) orelse -1))
+  ctx.io.println(format("half(3) = {}", half(3) orelse -1))
+
+  ctx.io.println(format("mixed: {} {} {}", 42, true, "hi"))
+}

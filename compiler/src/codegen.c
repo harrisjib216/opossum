@@ -43,8 +43,9 @@ typedef enum { TY_UNK, TY_INT, TY_FLOAT, TY_STR, TY_BOOL } Ty;
 typedef struct {
   Token name;
   Ty ty;
-  Token sname; /* struct type name (len 0 if not a struct) */
+  Token sname;    /* struct type name (len 0 if not a struct) */
   int is_ptr;
+  Token opt_elem; /* element type name (len 0 if not an optional) */
 } Binding;
 
 typedef struct {
@@ -81,9 +82,13 @@ typedef struct {
   int nstructs;
   EnumInfo enums[64];
   int nenums;
+  Token opt_elems[64]; /* distinct optional element type names in the program */
+  int nopt;
   Binding vars[256];
   int nvars;
-  int self_ptr; /* is `self` a pointer in the method being emitted? */
+  int self_ptr;   /* is `self` a pointer in the method being emitted? */
+  Token ret_opt;  /* element type if the current function returns an optional */
+  int tmp;        /* counter for generated temporaries */
 } Gen;
 
 static int name_is(Token t, const char *w) {
@@ -111,7 +116,11 @@ static Ty var_ty(Gen *g, Token name) {
 }
 static void var_set(Gen *g, Token name, Ty ty, Token sname, int is_ptr) {
   if (g->nvars >= 256) return;
-  g->vars[g->nvars++] = (Binding){name, ty, sname, is_ptr};
+  g->vars[g->nvars++] = (Binding){name, ty, sname, is_ptr, (Token){0}};
+}
+static void var_set_opt(Gen *g, Token name, Ty elem_ty, Token elem) {
+  if (g->nvars >= 256) return;
+  g->vars[g->nvars++] = (Binding){name, elem_ty, (Token){0}, 0, elem};
 }
 static Ty func_ret(Gen *g, Token name) {
   for (int i = 0; i < g->nfuncs; i++)
@@ -139,9 +148,7 @@ static int enum_has_variant(EnumInfo *e, Token name) {
   return 0;
 }
 
-static Ty ty_from_typename(Node *type) {
-  if (!type || type->kind != ND_TYPE_NAME) return TY_UNK;
-  Token t = type->tok;
+static Ty ty_from_name(Token t) {
   const char *ints[] = {"i8",   "i16", "i32",  "i64",   "u8",  "u16",
                         "u32",  "u64", "usize","isize", "byte","char"};
   for (size_t i = 0; i < sizeof(ints) / sizeof(ints[0]); i++)
@@ -150,6 +157,10 @@ static Ty ty_from_typename(Node *type) {
   if (name_is(t, "bool")) return TY_BOOL;
   if (name_is(t, "string")) return TY_STR;
   return TY_UNK;
+}
+static Ty ty_from_typename(Node *type) {
+  if (!type || type->kind != ND_TYPE_NAME) return TY_UNK;
+  return ty_from_name(type->tok);
 }
 
 static const char *c_prim(Token t) {
@@ -178,6 +189,11 @@ static const char *c_from_ty(Ty t) {
 /* emit a C type for a type node (primitive, struct, or pointer) */
 static void emit_ctype(Gen *g, Node *type) {
   if (!type) { bemit(&g->out, "void"); return; }
+  if (type->kind == ND_TYPE_OPTIONAL) {
+    bemit(&g->out, "Opt_");
+    bemit_tok(&g->out, type->kids[0]->tok);
+    return;
+  }
   if (type->kind == ND_TYPE_PTR) {
     emit_ctype(g, type->kids[0]);
     bemit(&g->out, "*");
@@ -261,9 +277,13 @@ static Ty infer(Gen *g, Node *n) {
     case ND_STRING: return TY_STR;
     case ND_BOOL: return TY_BOOL;
     case ND_IDENT: return var_ty(g, n->tok);
+    case ND_ORELSE: return infer(g, n->kids[1]); /* yields the default's type */
     case ND_CALL: {
       Node *callee = n->kids[0];
-      if (callee->kind == ND_IDENT) return func_ret(g, callee->tok);
+      if (callee->kind == ND_IDENT) {
+        if (name_is(callee->tok, "format")) return TY_STR;
+        return func_ret(g, callee->tok);
+      }
       if (callee->kind == ND_MEMBER) {
         StructInfo *s = recv_struct(g, callee->kids[0]);
         if (s) { MethodInfo *m = method_find(s, callee->tok); if (m) return m->ret; }
@@ -301,6 +321,65 @@ static const char *print_base(Token name) {
 }
 static Node *arg_value(Node *arg) { return arg->kids[arg->nkids - 1]; }
 
+/* wrap a value/null into an Opt_<elem> literal (or copy an optional through) */
+static void gen_opt_rhs(Gen *g, Token elem, Node *rhs) {
+  if (rhs && rhs->kind == ND_IDENT) {
+    Binding *b = var_find(g, rhs->tok);
+    if (b && b->opt_elem.len) { gen_expr(g, rhs); return; } /* optional -> optional */
+  }
+  bemit(&g->out, "(Opt_");
+  bemit_tok(&g->out, elem);
+  if (!rhs || rhs->kind == ND_NULLLIT) {
+    bemit(&g->out, "){ .has = false, .val = 0 }");
+  } else {
+    bemit(&g->out, "){ .has = true, .val = ");
+    gen_expr(g, rhs);
+    bemit(&g->out, " }");
+  }
+}
+
+/* format("..{}..", a, b) -> opo_format("..%lld..", (long long)a, ...) */
+static void gen_format(Gen *g, Node *n) {
+  Node *args[64];
+  int na = 0;
+  for (int i = 1; i < n->nkids && na < 64; i++)
+    if (n->kids[i]->kind == ND_ARG) args[na++] = arg_value(n->kids[i]);
+  if (na == 0 || args[0]->kind != ND_STRING) {
+    unsupported(g, n->tok, "format() with a non-literal format string");
+    return;
+  }
+  Token f = args[0]->tok; /* includes surrounding quotes */
+  bemit(&g->out, "opo_format(\"");
+  int ai = 1; /* next value arg */
+  Ty used[64];
+  int nused = 0;
+  for (int i = 1; i + 1 < f.len; i++) { /* skip the quotes */
+    char c = f.start[i];
+    if (c == '{' && i + 1 < f.len && f.start[i + 1] == '}') {
+      Ty t = (ai < na) ? infer(g, args[ai]) : TY_STR;
+      if (nused < 64) used[nused++] = t;
+      ai++;
+      i++; /* consume '}' */
+      bemit(&g->out, t == TY_INT ? "%lld" : t == TY_FLOAT ? "%g" : "%s");
+    } else if (c == '%') {
+      bemit(&g->out, "%%");
+    } else {
+      char s[2] = {c, 0};
+      bemit(&g->out, s);
+    }
+  }
+  bemit(&g->out, "\"");
+  for (int k = 0; k < nused; k++) {
+    Node *a = args[k + 1];
+    bemit(&g->out, ", ");
+    if (used[k] == TY_INT) { bemit(&g->out, "(long long)("); gen_expr(g, a); bemit(&g->out, ")"); }
+    else if (used[k] == TY_FLOAT) { bemit(&g->out, "(double)("); gen_expr(g, a); bemit(&g->out, ")"); }
+    else if (used[k] == TY_BOOL) { bemit(&g->out, "(("); gen_expr(g, a); bemit(&g->out, ") ? \"true\" : \"false\")"); }
+    else gen_expr(g, a);
+  }
+  bemit(&g->out, ")");
+}
+
 static void gen_structlit(Gen *g, Node *n) {
   bemit(&g->out, "(");
   bemit_tok(&g->out, n->kids[0]->tok); /* the type name */
@@ -323,6 +402,12 @@ static void gen_structlit(Gen *g, Node *n) {
 
 static void gen_call(Gen *g, Node *n) {
   Node *callee = n->kids[0];
+
+  /* format(...) builtin */
+  if (callee->kind == ND_IDENT && name_is(callee->tok, "format")) {
+    gen_format(g, n);
+    return;
+  }
 
   /* print/println family */
   if (callee->kind == ND_MEMBER || callee->kind == ND_IDENT) {
@@ -455,6 +540,18 @@ static void gen_expr(Gen *g, Node *n) {
     case ND_CALL: gen_call(g, n); return;
     case ND_STRUCTLIT: gen_structlit(g, n); return;
     case ND_SWITCH: emit_switch_ternary(g, n); return;
+    case ND_ORELSE: /* a orelse b -> ((a).has ? (a).val : (b)) */
+      bemit(&g->out, "((");
+      gen_expr(g, n->kids[0]);
+      bemit(&g->out, ").has ? (");
+      gen_expr(g, n->kids[0]);
+      bemit(&g->out, ").val : (");
+      gen_expr(g, n->kids[1]);
+      bemit(&g->out, "))");
+      return;
+    case ND_NULLLIT:
+      unsupported(g, n->tok, "a bare null here (use it in an optional binding or `orelse`)");
+      return;
     default: unsupported(g, n->tok, "this expression"); return;
   }
 }
@@ -474,8 +571,22 @@ static void gen_stmt(Gen *g, Node *n) {
       Node *type = NULL, *init = NULL;
       for (int i = 0; i < n->nkids; i++) {
         NodeKind k = n->kids[i]->kind;
-        if (k == ND_TYPE_NAME || k == ND_TYPE_PTR) type = n->kids[i];
+        if (k == ND_TYPE_NAME || k == ND_TYPE_PTR || k == ND_TYPE_OPTIONAL)
+          type = n->kids[i];
         else init = n->kids[i];
+      }
+      /* optional-typed variable: `var x: T? = null | value` */
+      if (type && type->kind == ND_TYPE_OPTIONAL) {
+        Token elem = type->kids[0]->tok;
+        bemit(&g->out, "Opt_");
+        bemit_tok(&g->out, elem);
+        bemit(&g->out, " ");
+        bemit_tok(&g->out, n->tok);
+        bemit(&g->out, " = ");
+        gen_opt_rhs(g, elem, init);
+        bemit(&g->out, ";\n");
+        var_set_opt(g, n->tok, ty_from_name(elem), elem);
+        return;
       }
       /* struct-valued variable (declared struct type, or struct-literal init) */
       Token sname = (Token){0};
@@ -504,7 +615,18 @@ static void gen_stmt(Gen *g, Node *n) {
       var_set(g, n->tok, ty, (Token){0}, 0);
       return;
     }
-    case ND_ASSIGN:
+    case ND_ASSIGN: {
+      /* plain assignment to an optional var wraps the rhs into Opt_<elem> */
+      if (n->tok.kind == TOK_EQ && n->kids[0]->kind == ND_IDENT) {
+        Binding *b = var_find(g, n->kids[0]->tok);
+        if (b && b->opt_elem.len) {
+          gen_expr(g, n->kids[0]);
+          bemit(&g->out, " = ");
+          gen_opt_rhs(g, b->opt_elem, n->kids[1]);
+          bemit(&g->out, ";\n");
+          return;
+        }
+      }
       gen_expr(g, n->kids[0]);
       bemit(&g->out, " ");
       bemit_tok(&g->out, n->tok);
@@ -512,9 +634,14 @@ static void gen_stmt(Gen *g, Node *n) {
       gen_expr(g, n->kids[1]);
       bemit(&g->out, ";\n");
       return;
+    }
     case ND_RETURN:
       bemit(&g->out, "return");
-      if (n->nkids > 0) { bemit(&g->out, " "); gen_expr(g, n->kids[0]); }
+      if (n->nkids > 0) {
+        bemit(&g->out, " ");
+        if (g->ret_opt.len) gen_opt_rhs(g, g->ret_opt, n->kids[0]);
+        else gen_expr(g, n->kids[0]);
+      }
       bemit(&g->out, ";\n");
       return;
     case ND_EXPRSTMT:
@@ -528,6 +655,39 @@ static void gen_stmt(Gen *g, Node *n) {
       gen_stmt(g, n->kids[1]);
       if (n->nkids > 2) { bemit(&g->out, "else "); gen_stmt(g, n->kids[2]); }
       return;
+    case ND_IFLET: {
+      /* if let name = opt { body } else { ... } */
+      Node *subj = n->kids[0], *body = n->kids[1];
+      if (subj->kind != ND_IDENT) { unsupported(g, n->tok, "if-let over a non-variable"); return; }
+      Binding *b = var_find(g, subj->tok);
+      if (!b || !b->opt_elem.len) { unsupported(g, n->tok, "if-let over a non-optional"); return; }
+      Token elem = b->opt_elem;
+      char tmp[32];
+      snprintf(tmp, sizeof(tmp), "__opt%d", g->tmp++);
+      bemit(&g->out, "{\nOpt_");
+      bemit_tok(&g->out, elem);
+      bemit(&g->out, " ");
+      bemit(&g->out, tmp);
+      bemit(&g->out, " = ");
+      gen_expr(g, subj);
+      bemit(&g->out, ";\nif (");
+      bemit(&g->out, tmp);
+      bemit(&g->out, ".has) {\n");
+      const char *ct = c_from_ty(ty_from_name(elem));
+      const char *cp = c_prim(elem);
+      bemit(&g->out, cp ? cp : (ct ? ct : "long long"));
+      bemit(&g->out, " ");
+      bemit_tok(&g->out, n->tok); /* bound name */
+      bemit(&g->out, " = ");
+      bemit(&g->out, tmp);
+      bemit(&g->out, ".val;\n");
+      var_set(g, n->tok, ty_from_name(elem), (Token){0}, 0);
+      for (int i = 0; i < body->nkids; i++) gen_stmt(g, body->kids[i]);
+      bemit(&g->out, "}\n");
+      if (n->nkids > 2) { bemit(&g->out, "else "); gen_stmt(g, n->kids[2]); }
+      bemit(&g->out, "}\n");
+      return;
+    }
     case ND_WHILE:
       bemit(&g->out, "while (");
       gen_expr(g, n->kids[0]);
@@ -742,12 +902,20 @@ static void gen_method_sig(Gen *g, Token sname, Node *fn) {
 static void seed_body(Gen *g, Node *fn, Token sname, int self_is_ptr) {
   g->nvars = 0;
   g->self_ptr = self_is_ptr;
+  Node *ret = find_kid(fn, ND_RET);
+  g->ret_opt = (ret && ret->kids[0]->kind == ND_TYPE_OPTIONAL)
+                   ? ret->kids[0]->kids[0]->tok
+                   : (Token){0};
   Node *params = find_kid(fn, ND_PARAMS);
   if (!params) return;
   for (int i = 0; i < params->nkids; i++) {
     Node *p = params->kids[i];
     Node *pt = param_type(p);
     Token ps = (Token){0};
+    if (pt && pt->kind == ND_TYPE_OPTIONAL) {
+      var_set_opt(g, p->tok, ty_from_name(pt->kids[0]->tok), pt->kids[0]->tok);
+      continue;
+    }
     int ptr = (pt && pt->kind == ND_TYPE_PTR);
     Node *named = (pt && pt->kind == ND_TYPE_PTR) ? pt->kids[0] : pt;
     if (named && named->kind == ND_TYPE_NAME && struct_find(g, named->tok))
@@ -880,12 +1048,43 @@ static void record_struct(Gen *g, Node *st) {
   }
 }
 
+/* collect every primitive optional element type used anywhere in the tree */
+static void opt_add(Gen *g, Token elem) {
+  if (!c_prim(elem)) return; /* only primitive optionals this slice */
+  for (int i = 0; i < g->nopt; i++)
+    if (tok_eq(g->opt_elems[i], elem)) return;
+  if (g->nopt < 64) g->opt_elems[g->nopt++] = elem;
+}
+static void collect_optionals(Gen *g, Node *n) {
+  if (!n) return;
+  if (n->kind == ND_TYPE_OPTIONAL && n->nkids > 0 &&
+      n->kids[0]->kind == ND_TYPE_NAME)
+    opt_add(g, n->kids[0]->tok);
+  for (int i = 0; i < n->nkids; i++) collect_optionals(g, n->kids[i]);
+}
+static void gen_opt_defs(Gen *g) {
+  for (int i = 0; i < g->nopt; i++) {
+    bemit(&g->out, "typedef struct { bool has; ");
+    bemit(&g->out, c_prim(g->opt_elems[i]));
+    bemit(&g->out, " val; } Opt_");
+    bemit_tok(&g->out, g->opt_elems[i]);
+    bemit(&g->out, ";\n");
+  }
+  if (g->nopt) bemit(&g->out, "\n");
+}
+
 static const char *RUNTIME =
     "/* generated by the opossum compiler */\n"
     "#include <stdio.h>\n"
     "#include <stdint.h>\n"
     "#include <stddef.h>\n"
-    "#include <stdbool.h>\n\n"
+    "#include <stdbool.h>\n"
+    "#include <stdarg.h>\n\n"
+    "static const char *opo_format(const char *fmt, ...){\n"
+    "  static char pool[8][1024]; static int idx = 0;\n"
+    "  char *buf = pool[idx]; idx = (idx + 1) & 7;\n"
+    "  va_list ap; va_start(ap, fmt); vsnprintf(buf, 1024, fmt, ap); va_end(ap);\n"
+    "  return buf;\n}\n"
     "static void opo_println(const char *s){ printf(\"%s\\n\", s); }\n"
     "static void opo_print(const char *s){ fputs(s, stdout); }\n"
     "static void opo_eprintln(const char *s){ fprintf(stderr, \"%s\\n\", s); }\n"
@@ -907,17 +1106,19 @@ char *codegen_c(Node *root, Diagnostics *out) {
     if (it->kind == ND_FUNC && g->nfuncs < 256) {
       Node *ret = find_kid(it, ND_RET);
       g->funcs[g->nfuncs++] =
-          (Binding){it->tok, ret ? ty_from_typename(ret->kids[0]) : TY_UNK, {0}, 0};
+          (Binding){it->tok, ret ? ty_from_typename(ret->kids[0]) : TY_UNK, {0}, 0, {0}};
     } else if (it->kind == ND_STRUCT) {
       record_struct(g, it);
     } else if (it->kind == ND_ENUM && is_plain_enum(it)) {
       record_enum(g, it);
     }
   }
+  collect_optionals(g, root);
 
   bemit(&g->out, RUNTIME);
 
-  /* enum then struct typedefs */
+  /* optional, enum, then struct typedefs */
+  gen_opt_defs(g);
   for (int i = 0; i < root->nkids; i++)
     if (root->kids[i]->kind == ND_ENUM && is_plain_enum(root->kids[i]))
       gen_enum_def(g, root->kids[i]);

@@ -64,6 +64,13 @@ else
   printf "  FAIL  colors.opo output was: %s\n" "$colorout"
   status=1
 fi
+optout=$(./build/opo run ../examples/optionals.opo 2>/dev/null | tr '\n' ' ')
+if [ "$optout" = "maybe = 7 none = -1 if-let bound 7 half(4) = 2 half(3) = -1 mixed: 42 true hi " ]; then
+  printf "  ok    optionals.opo runs (T?, null, orelse, if-let, format)\n"
+else
+  printf "  FAIL  optionals.opo output was: %s\n" "$optout"
+  status=1
+fi
 
 echo
 if [ "$status" -eq 0 ]; then
