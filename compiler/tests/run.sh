@@ -71,6 +71,13 @@ else
   printf "  FAIL  optionals.opo output was: %s\n" "$optout"
   status=1
 fi
+errout=$(./build/opo run ../examples/errors.opo 2>/dev/null | tr '\n' ' ')
+if [ "$errout" = "compute(10) = 25 checkedHalf(-4) = -1 compute(-2) failed: Negative " ]; then
+  printf "  ok    errors.opo runs (throws, throw, try-propagate, catch)\n"
+else
+  printf "  FAIL  errors.opo output was: %s\n" "$errout"
+  status=1
+fi
 
 echo
 if [ "$status" -eq 0 ]; then

@@ -74,9 +74,23 @@ typedef struct {
 } EnumInfo;
 
 typedef struct {
+  Token name;
+  Ty ret;
+  int throws;
+  Node *res_type; /* success return type node (NULL if no return type) */
+  Token res_name; /* success type name for Res_<name> (len 0 if none) */
+  int res_void;   /* function has no return type */
+} FuncInfo;
+
+typedef struct {
+  Token name;
+  Node *type;
+} ResInfo;
+
+typedef struct {
   Buf out;
   Diagnostics *d;
-  Binding funcs[256];
+  FuncInfo funcs[256];
   int nfuncs;
   StructInfo structs[64];
   int nstructs;
@@ -84,11 +98,18 @@ typedef struct {
   int nenums;
   Token opt_elems[64]; /* distinct optional element type names in the program */
   int nopt;
+  Token errs[128];     /* error variant names; code = index + 1 */
+  int nerr;
+  ResInfo res[64];     /* distinct success types of throwing functions */
+  int nres;
   Binding vars[256];
   int nvars;
-  int self_ptr;   /* is `self` a pointer in the method being emitted? */
-  Token ret_opt;  /* element type if the current function returns an optional */
-  int tmp;        /* counter for generated temporaries */
+  int self_ptr;       /* is `self` a pointer in the method being emitted? */
+  Token ret_opt;      /* element type if the current function returns an optional */
+  int cur_throw_kind; /* 0 = non-throwing, 1 = throws void, 2 = throws value */
+  Token cur_res_name; /* success type name of the current throwing function */
+  int in_main;        /* emitting main()'s body */
+  int tmp;            /* counter for generated temporaries */
 } Gen;
 
 static int name_is(Token t, const char *w) {
@@ -122,10 +143,28 @@ static void var_set_opt(Gen *g, Token name, Ty elem_ty, Token elem) {
   if (g->nvars >= 256) return;
   g->vars[g->nvars++] = (Binding){name, elem_ty, (Token){0}, 0, elem};
 }
-static Ty func_ret(Gen *g, Token name) {
+static FuncInfo *func_info(Gen *g, Token name) {
   for (int i = 0; i < g->nfuncs; i++)
-    if (tok_eq(g->funcs[i].name, name)) return g->funcs[i].ty;
-  return TY_UNK;
+    if (tok_eq(g->funcs[i].name, name)) return &g->funcs[i];
+  return NULL;
+}
+static Ty func_ret(Gen *g, Token name) {
+  FuncInfo *fi = func_info(g, name);
+  return fi ? fi->ret : TY_UNK;
+}
+static int err_code(Gen *g, Token name) {
+  for (int i = 0; i < g->nerr; i++)
+    if (tok_eq(g->errs[i], name)) return i + 1;
+  return 0;
+}
+static void err_add(Gen *g, Token name) {
+  if (err_code(g, name)) return;
+  if (g->nerr < 128) g->errs[g->nerr++] = name;
+}
+static void res_add(Gen *g, Token name, Node *type) {
+  for (int i = 0; i < g->nres; i++)
+    if (tok_eq(g->res[i].name, name)) return;
+  if (g->nres < 64) g->res[g->nres++] = (ResInfo){name, type};
 }
 static StructInfo *struct_find(Gen *g, Token name) {
   for (int i = 0; i < g->nstructs; i++)
@@ -557,6 +596,134 @@ static void gen_expr(Gen *g, Node *n) {
 }
 
 /* ------------------------------------------------------------------ */
+/* error handling (throw / try / catch)                                */
+/* ------------------------------------------------------------------ */
+
+/* the throwing free function a call targets, or NULL */
+static FuncInfo *call_target(Gen *g, Node *call) {
+  if (call->kind == ND_CALL && call->kids[0]->kind == ND_IDENT)
+    return func_info(g, call->kids[0]->tok);
+  return NULL;
+}
+
+/* emit the integer error code of a throw operand (`error.X` → OpoErr_X) */
+static void emit_err_code(Gen *g, Node *v) {
+  if (v->kind == ND_MEMBER && v->kids[0]->kind == ND_IDENT &&
+      name_is(v->kids[0]->tok, "error")) {
+    bemit(&g->out, "OpoErr_");
+    bemit_tok(&g->out, v->tok);
+  } else {
+    gen_expr(g, v); /* already an error code / variable */
+  }
+}
+
+/* declare a guard temp holding a throwing call's result; name → `tmp` */
+static FuncInfo *emit_guard(Gen *g, Node *call, char *tmp) {
+  FuncInfo *fi = call_target(g, call);
+  if (!fi || !fi->throws) {
+    unsupported(g, call->tok, "try/catch on a non-throwing call");
+    return NULL;
+  }
+  snprintf(tmp, 32, "__r%d", g->tmp++);
+  if (fi->res_void) bemit(&g->out, "int ");
+  else { bemit(&g->out, "Res_"); bemit_tok(&g->out, fi->res_name); bemit(&g->out, " "); }
+  bemit(&g->out, tmp);
+  bemit(&g->out, " = ");
+  gen_expr(g, call);
+  bemit(&g->out, ";\n");
+  return fi;
+}
+
+/* emit the err test for a guard temp (`tmp` or `tmp.err`) */
+static void emit_err_test(Gen *g, const char *tmp, int res_void) {
+  bemit(&g->out, tmp);
+  if (!res_void) bemit(&g->out, ".err");
+}
+
+/* `try call` — bind!=NULL declares bind->tok = the unwrapped value */
+static void gen_try(Gen *g, Node *tryNode, Node *bind) {
+  if (g->cur_throw_kind == 0) {
+    unsupported(g, tryNode->tok, "`try` outside a throwing function");
+    return;
+  }
+  char tmp[32];
+  FuncInfo *fi = emit_guard(g, tryNode->kids[0], tmp);
+  if (!fi) return;
+  bemit(&g->out, "if (");
+  emit_err_test(g, tmp, fi->res_void);
+  bemit(&g->out, ") { return ");
+  if (g->cur_throw_kind == 2) {
+    bemit(&g->out, "(Res_");
+    bemit_tok(&g->out, g->cur_res_name);
+    bemit(&g->out, "){ .err = ");
+    emit_err_test(g, tmp, fi->res_void);
+    bemit(&g->out, " }");
+  } else {
+    emit_err_test(g, tmp, fi->res_void);
+  }
+  bemit(&g->out, "; }\n");
+  if (bind) {
+    if (fi->res_void) { unsupported(g, bind->tok, "binding the result of a void `try`"); return; }
+    emit_ctype(g, fi->res_type);
+    bemit(&g->out, " ");
+    bemit_tok(&g->out, bind->tok);
+    bemit(&g->out, " = ");
+    bemit(&g->out, tmp);
+    bemit(&g->out, ".value;\n");
+    var_set(g, bind->tok, fi->ret, (Token){0}, 0);
+  }
+}
+
+/* `call catch [(e)] handler` — bind!=NULL declares bind->tok */
+static void gen_catch(Gen *g, Node *catchNode, Node *bind) {
+  char tmp[32];
+  FuncInfo *fi = emit_guard(g, catchNode->kids[0], tmp);
+  if (!fi) return;
+  Node *cap = (catchNode->nkids == 3) ? catchNode->kids[1] : NULL;
+  Node *handler = catchNode->kids[catchNode->nkids - 1];
+
+  if (bind) {
+    if (fi->res_void) { unsupported(g, bind->tok, "binding a void-throwing catch"); return; }
+    emit_ctype(g, fi->res_type);
+    bemit(&g->out, " ");
+    bemit_tok(&g->out, bind->tok);
+    bemit(&g->out, ";\n");
+  }
+  bemit(&g->out, "if (");
+  emit_err_test(g, tmp, fi->res_void);
+  bemit(&g->out, ") {\n");
+  if (cap) {
+    bemit(&g->out, "const char* ");
+    bemit_tok(&g->out, cap->tok);
+    bemit(&g->out, " = opo_err_name(");
+    emit_err_test(g, tmp, fi->res_void);
+    bemit(&g->out, ");\n");
+    var_set(g, cap->tok, TY_STR, (Token){0}, 0);
+  }
+  if (handler->kind == ND_BLOCK) {
+    for (int i = 0; i < handler->nkids; i++) gen_stmt(g, handler->kids[i]);
+  } else if (bind) {
+    bemit_tok(&g->out, bind->tok);
+    bemit(&g->out, " = ");
+    gen_expr(g, handler);
+    bemit(&g->out, ";\n");
+  } else {
+    gen_expr(g, handler);
+    bemit(&g->out, ";\n");
+  }
+  bemit(&g->out, "}");
+  if (bind) {
+    bemit(&g->out, " else { ");
+    bemit_tok(&g->out, bind->tok);
+    bemit(&g->out, " = ");
+    bemit(&g->out, tmp);
+    bemit(&g->out, ".value; }");
+    var_set(g, bind->tok, fi->ret, (Token){0}, 0);
+  }
+  bemit(&g->out, "\n");
+}
+
+/* ------------------------------------------------------------------ */
 /* Statements                                                          */
 /* ------------------------------------------------------------------ */
 
@@ -575,6 +742,9 @@ static void gen_stmt(Gen *g, Node *n) {
           type = n->kids[i];
         else init = n->kids[i];
       }
+      /* error-handling initializers: `let x = try f()` / `let x = f() catch ...` */
+      if (init && init->kind == ND_TRY) { gen_try(g, init, n); return; }
+      if (init && init->kind == ND_CATCH) { gen_catch(g, init, n); return; }
       /* optional-typed variable: `var x: T? = null | value` */
       if (type && type->kind == ND_TYPE_OPTIONAL) {
         Token elem = type->kids[0]->tok;
@@ -635,18 +805,48 @@ static void gen_stmt(Gen *g, Node *n) {
       bemit(&g->out, ";\n");
       return;
     }
+    case ND_THROW:
+      if (g->cur_throw_kind == 2) {
+        bemit(&g->out, "return (Res_");
+        bemit_tok(&g->out, g->cur_res_name);
+        bemit(&g->out, "){ .err = ");
+        emit_err_code(g, n->kids[0]);
+        bemit(&g->out, " };\n");
+      } else {
+        bemit(&g->out, "return ");
+        emit_err_code(g, n->kids[0]);
+        bemit(&g->out, ";\n");
+      }
+      return;
     case ND_RETURN:
+      if (g->cur_throw_kind == 1) { bemit(&g->out, "return 0;\n"); return; }
+      if (g->cur_throw_kind == 2) {
+        bemit(&g->out, "return (Res_");
+        bemit_tok(&g->out, g->cur_res_name);
+        bemit(&g->out, "){ .err = 0, .value = ");
+        if (n->nkids > 0) gen_expr(g, n->kids[0]); else bemit(&g->out, "0");
+        bemit(&g->out, " };\n");
+        return;
+      }
       bemit(&g->out, "return");
       if (n->nkids > 0) {
         bemit(&g->out, " ");
         if (g->ret_opt.len) gen_opt_rhs(g, g->ret_opt, n->kids[0]);
         else gen_expr(g, n->kids[0]);
+      } else if (g->in_main) {
+        bemit(&g->out, " 0");
       }
       bemit(&g->out, ";\n");
       return;
     case ND_EXPRSTMT:
+      if (n->kids[0]->kind == ND_TRY) { gen_try(g, n->kids[0], NULL); return; }
+      if (n->kids[0]->kind == ND_CATCH) { gen_catch(g, n->kids[0], NULL); return; }
       gen_expr(g, n->kids[0]);
       bemit(&g->out, ";\n");
+      return;
+    case ND_DEFER:
+    case ND_ERRDEFER:
+      unsupported(g, n->tok, "defer / errdefer");
       return;
     case ND_IF:
       bemit(&g->out, "if (");
@@ -851,7 +1051,16 @@ static Node *param_type(Node *param) {
 /* free function signature (used for prototypes and definitions) */
 static void gen_func_sig(Gen *g, Node *fn) {
   Node *ret = find_kid(fn, ND_RET);
-  emit_ctype(g, ret ? ret->kids[0] : NULL);
+  if (fn->flags & F_THROWS) {
+    if (ret && ret->kids[0]->kind == ND_TYPE_NAME) {
+      bemit(&g->out, "Res_");
+      bemit_tok(&g->out, ret->kids[0]->tok);
+    } else {
+      bemit(&g->out, "int"); /* throws void → 0 = ok, else error code */
+    }
+  } else {
+    emit_ctype(g, ret ? ret->kids[0] : NULL);
+  }
   bemit(&g->out, " ");
   bemit_tok(&g->out, fn->tok);
   bemit(&g->out, "(");
@@ -906,6 +1115,11 @@ static void seed_body(Gen *g, Node *fn, Token sname, int self_is_ptr) {
   g->ret_opt = (ret && ret->kids[0]->kind == ND_TYPE_OPTIONAL)
                    ? ret->kids[0]->kids[0]->tok
                    : (Token){0};
+  g->cur_throw_kind = (fn->flags & F_THROWS) ? (ret ? 2 : 1) : 0;
+  g->cur_res_name = (ret && ret->kids[0]->kind == ND_TYPE_NAME)
+                        ? ret->kids[0]->tok
+                        : (Token){0};
+  g->in_main = 0;
   Node *params = find_kid(fn, ND_PARAMS);
   if (!params) return;
   for (int i = 0; i < params->nkids; i++) {
@@ -936,6 +1150,7 @@ static void gen_body(Gen *g, Node *fn) {
 static void gen_free_func(Gen *g, Node *fn) {
   if (name_is(fn->tok, "main")) {
     seed_body(g, fn, (Token){0}, 0);
+    g->in_main = 1;
     bemit(&g->out, "int main(void) {\n");
     Node *body = find_kid(fn, ND_BLOCK);
     if (body)
@@ -1073,6 +1288,50 @@ static void gen_opt_defs(Gen *g) {
   if (g->nopt) bemit(&g->out, "\n");
 }
 
+/* gather error variant names from error sets and `error.X` references */
+static void collect_errors(Gen *g, Node *n) {
+  if (!n) return;
+  if (n->kind == ND_ERRORSET) {
+    for (int i = 0; i < n->nkids; i++)
+      if (n->kids[i]->kind == ND_ERRVARIANT) err_add(g, n->kids[i]->tok);
+  } else if (n->kind == ND_MEMBER && n->kids[0]->kind == ND_IDENT &&
+             name_is(n->kids[0]->tok, "error")) {
+    err_add(g, n->tok);
+  }
+  for (int i = 0; i < n->nkids; i++) collect_errors(g, n->kids[i]);
+}
+
+static void gen_err_defs(Gen *g) {
+  if (!g->nerr) return;
+  bemit(&g->out, "typedef enum { OpoErr_ok = 0");
+  for (int i = 0; i < g->nerr; i++) {
+    bemit(&g->out, ", OpoErr_");
+    bemit_tok(&g->out, g->errs[i]);
+  }
+  bemit(&g->out, " } OpoErr;\n");
+  bemit(&g->out, "static const char *opo_err_name(int c){ switch (c) {\n");
+  for (int i = 0; i < g->nerr; i++) {
+    bemit(&g->out, "  case OpoErr_");
+    bemit_tok(&g->out, g->errs[i]);
+    bemit(&g->out, ": return \"");
+    bemit_tok(&g->out, g->errs[i]);
+    bemit(&g->out, "\";\n");
+  }
+  bemit(&g->out, "  default: return \"error\";\n} }\n\n");
+}
+
+/* Res_<T> result structs for throwing functions that return a value */
+static void gen_res_defs(Gen *g) {
+  for (int i = 0; i < g->nres; i++) {
+    bemit(&g->out, "typedef struct { int err; ");
+    emit_ctype(g, g->res[i].type);
+    bemit(&g->out, " value; } Res_");
+    bemit_tok(&g->out, g->res[i].name);
+    bemit(&g->out, ";\n");
+  }
+  if (g->nres) bemit(&g->out, "\n");
+}
+
 static const char *RUNTIME =
     "/* generated by the opossum compiler */\n"
     "#include <stdio.h>\n"
@@ -1105,8 +1364,16 @@ char *codegen_c(Node *root, Diagnostics *out) {
     Node *it = root->kids[i];
     if (it->kind == ND_FUNC && g->nfuncs < 256) {
       Node *ret = find_kid(it, ND_RET);
-      g->funcs[g->nfuncs++] =
-          (Binding){it->tok, ret ? ty_from_typename(ret->kids[0]) : TY_UNK, {0}, 0, {0}};
+      FuncInfo *fi = &g->funcs[g->nfuncs++];
+      fi->name = it->tok;
+      fi->throws = (it->flags & F_THROWS) != 0;
+      fi->res_type = ret ? ret->kids[0] : NULL;
+      fi->res_void = (ret == NULL);
+      fi->ret = ret ? ty_from_typename(ret->kids[0]) : TY_UNK;
+      fi->res_name = (ret && ret->kids[0]->kind == ND_TYPE_NAME)
+                         ? ret->kids[0]->tok : (Token){0};
+      if (fi->throws && ret && ret->kids[0]->kind == ND_TYPE_NAME)
+        res_add(g, ret->kids[0]->tok, ret->kids[0]);
     } else if (it->kind == ND_STRUCT) {
       record_struct(g, it);
     } else if (it->kind == ND_ENUM && is_plain_enum(it)) {
@@ -1114,16 +1381,19 @@ char *codegen_c(Node *root, Diagnostics *out) {
     }
   }
   collect_optionals(g, root);
+  collect_errors(g, root);
 
   bemit(&g->out, RUNTIME);
 
-  /* optional, enum, then struct typedefs */
+  /* optional, error, enum, struct, then result typedefs */
   gen_opt_defs(g);
+  gen_err_defs(g);
   for (int i = 0; i < root->nkids; i++)
     if (root->kids[i]->kind == ND_ENUM && is_plain_enum(root->kids[i]))
       gen_enum_def(g, root->kids[i]);
   for (int i = 0; i < root->nkids; i++)
     if (root->kids[i]->kind == ND_STRUCT) gen_struct_def(g, root->kids[i]);
+  gen_res_defs(g);
 
   /* forward declarations: free funcs (non-main) + methods */
   for (int i = 0; i < root->nkids; i++) {

@@ -1,0 +1,45 @@
+// Error handling: `error` sets, `throws`, `throw`, `try` (propagate), `catch`.
+profile app
+
+error MathError { Negative, DivByZero }
+
+func checkedHalf(n: i32) throws -> i32 {
+  if n < 0 {
+    throw error.Negative
+  }
+  return n / 2
+}
+
+func safeDiv(a: i32, b: i32) throws -> i32 {
+  if b == 0 {
+    throw error.DivByZero
+  }
+  return a / b
+}
+
+// composes two throwing calls with `try` (errors propagate up)
+func compute(x: i32) throws -> i32 {
+  let h = try checkedHalf(x)
+  let d = try safeDiv(100, h)
+  return h + d
+}
+
+func main(ctx: Context) {
+  // success path
+  let r = compute(10) catch (e) {
+    ctx.io.println(format("compute(10) failed: {}", e))
+    return
+  }
+  ctx.io.println(format("compute(10) = {}", r))
+
+  // catch with a default value
+  let b = checkedHalf(-4) catch -1
+  ctx.io.println(format("checkedHalf(-4) = {}", b))
+
+  // error propagates through `try` in compute, caught here by name
+  let c = compute(-2) catch (e) {
+    ctx.io.println(format("compute(-2) failed: {}", e))
+    return
+  }
+  ctx.io.println(format("compute(-2) = {}", c))
+}
