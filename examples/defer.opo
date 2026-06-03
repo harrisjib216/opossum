@@ -1,0 +1,32 @@
+// defer (runs on every exit, LIFO) and errdefer (runs only on the error path),
+// composed with the error handling from errors.opo.
+profile app
+
+error StepError { Failed }
+
+func step(ctx: Context, n: i32, fail: bool) throws -> i32 {
+  ctx.io.println(format("  step {} begin", n))
+  defer ctx.io.println(format("  step {} defer (always)", n))
+  errdefer ctx.io.println(format("  step {} errdefer (error only)", n))
+  if fail {
+    throw error.Failed
+  }
+  return n * 10
+}
+
+func main(ctx: Context) {
+  ctx.io.println("success path:")
+  let a = step(ctx, 1, false) catch (e) {
+    ctx.io.println(format("  caught: {}", e))
+    return
+  }
+  ctx.io.println(format("  got {}", a))
+
+  ctx.io.println("error path:")
+  let b = step(ctx, 2, true) catch (e) {
+    ctx.io.println(format("  caught: {}", e))
+  }
+
+  defer ctx.io.println("main defer runs at exit")
+  ctx.io.println("end of main body")
+}

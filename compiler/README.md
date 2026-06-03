@@ -76,8 +76,11 @@ The pipeline, milestone by milestone. Each is independently runnable/testable.
   - [x] slice 2e: error handling — `error` sets, `throws`, `throw`, `try` (propagate),
         `catch` (by-value & by-binding). Throwing fns lower to a `Res_<T>{int err; T value;}`
         result (or `int` for void). `errors.opo` runs natively.
-  - [ ] slice 2f: `defer`/`errdefer`, optional chaining (`?.`), string ops, tagged-union
-        switch → the remaining bigger examples (todo, safe_math, shapes).
+  - [x] slice 2f: `defer` / `errdefer` — registered LIFO, emitted at every scope exit
+        (after the return value is captured); `errdefer` only on the error path. `defer.opo`
+        runs natively. (Function-level scoping for now.)
+  - [ ] slice 2g: optional chaining (`?.`), string ops, tagged-union switch → the
+        remaining bigger examples (todo, safe_math, shapes).
   - later: backend phase B (emit aarch64 assembly), phase C (our own native backend).
 - [ ] **5. Tooling** — `opo fmt`, `opo test`, `opo fuzz`, structured diagnostics.
 

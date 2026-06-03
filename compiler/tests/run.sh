@@ -78,6 +78,13 @@ else
   printf "  FAIL  errors.opo output was: %s\n" "$errout"
   status=1
 fi
+deferout=$(./build/opo run ../examples/defer.opo 2>/dev/null | grep -cE "defer \(always\)|errdefer \(error only\)|main defer")
+if [ "$deferout" = "4" ]; then
+  printf "  ok    defer.opo runs (defer LIFO + errdefer on error path)\n"
+else
+  printf "  FAIL  defer.opo emitted %s cleanup lines (expected 4)\n" "$deferout"
+  status=1
+fi
 
 echo
 if [ "$status" -eq 0 ]; then

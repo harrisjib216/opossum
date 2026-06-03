@@ -108,6 +108,10 @@ typedef struct {
   Token ret_opt;      /* element type if the current function returns an optional */
   int cur_throw_kind; /* 0 = non-throwing, 1 = throws void, 2 = throws value */
   Token cur_res_name; /* success type name of the current throwing function */
+  Node *cur_ret_type; /* return type node of the current function (NULL if void) */
+  Node *defers[64];   /* deferred statements registered in the current function */
+  int defer_err[64];  /* 1 if the corresponding entry is an errdefer */
+  int ndefer;
   int in_main;        /* emitting main()'s body */
   int tmp;            /* counter for generated temporaries */
 } Gen;
@@ -245,6 +249,7 @@ static void emit_ctype(Gen *g, Node *type) {
       bemit_tok(&g->out, type->tok);
       return;
     }
+    if (name_is(type->tok, "Context")) { bemit(&g->out, "void*"); return; }
   }
   bemit(&g->out, "long long"); /* best-effort fallback */
 }
@@ -350,6 +355,7 @@ static void gen_expr(Gen *g, Node *n);
 static void gen_stmt(Gen *g, Node *n);
 static void emit_switch_ternary(Gen *g, Node *sw);
 static void gen_switch_stmt(Gen *g, Node *sw);
+static void emit_defers(Gen *g, int on_error);
 
 static const char *print_base(Token name) {
   if (name_is(name, "println")) return "opo_println";
@@ -651,7 +657,9 @@ static void gen_try(Gen *g, Node *tryNode, Node *bind) {
   if (!fi) return;
   bemit(&g->out, "if (");
   emit_err_test(g, tmp, fi->res_void);
-  bemit(&g->out, ") { return ");
+  bemit(&g->out, ") {\n");
+  emit_defers(g, 1); /* error propagation runs defers + errdefers */
+  bemit(&g->out, "return ");
   if (g->cur_throw_kind == 2) {
     bemit(&g->out, "(Res_");
     bemit_tok(&g->out, g->cur_res_name);
@@ -661,7 +669,7 @@ static void gen_try(Gen *g, Node *tryNode, Node *bind) {
   } else {
     emit_err_test(g, tmp, fi->res_void);
   }
-  bemit(&g->out, "; }\n");
+  bemit(&g->out, ";\n}\n");
   if (bind) {
     if (fi->res_void) { unsupported(g, bind->tok, "binding the result of a void `try`"); return; }
     emit_ctype(g, fi->res_type);
@@ -721,6 +729,15 @@ static void gen_catch(Gen *g, Node *catchNode, Node *bind) {
     var_set(g, bind->tok, fi->ret, (Token){0}, 0);
   }
   bemit(&g->out, "\n");
+}
+
+/* emit registered defers in reverse (LIFO) order at a scope exit.
+ * on_error: regular `defer`s always run; `errdefer`s run only on error. */
+static void emit_defers(Gen *g, int on_error) {
+  for (int i = g->ndefer - 1; i >= 0; i--) {
+    if (g->defer_err[i] && !on_error) continue;
+    gen_stmt(g, g->defers[i]->kids[0]);
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -805,7 +822,15 @@ static void gen_stmt(Gen *g, Node *n) {
       bemit(&g->out, ";\n");
       return;
     }
+    case ND_DEFER:
+    case ND_ERRDEFER:
+      if (g->ndefer < 64) {
+        g->defer_err[g->ndefer] = (n->kind == ND_ERRDEFER);
+        g->defers[g->ndefer++] = n;
+      }
+      return;
     case ND_THROW:
+      emit_defers(g, 1); /* error exit: run defers + errdefers */
       if (g->cur_throw_kind == 2) {
         bemit(&g->out, "return (Res_");
         bemit_tok(&g->out, g->cur_res_name);
@@ -818,7 +843,39 @@ static void gen_stmt(Gen *g, Node *n) {
         bemit(&g->out, ";\n");
       }
       return;
-    case ND_RETURN:
+    case ND_RETURN: {
+      /* success exit. with defers, capture the value first so cleanup runs
+       * after the return value is computed. */
+      if (g->ndefer > 0 && g->cur_throw_kind != 1 &&
+          (g->cur_throw_kind == 2 || g->ret_opt.len || g->cur_ret_type)) {
+        char r[32];
+        snprintf(r, sizeof(r), "__ret%d", g->tmp++);
+        if (g->cur_throw_kind == 2) { bemit(&g->out, "Res_"); bemit_tok(&g->out, g->cur_res_name); }
+        else if (g->ret_opt.len) { bemit(&g->out, "Opt_"); bemit_tok(&g->out, g->ret_opt); }
+        else emit_ctype(g, g->cur_ret_type);
+        bemit(&g->out, " ");
+        bemit(&g->out, r);
+        bemit(&g->out, " = ");
+        if (g->cur_throw_kind == 2) {
+          bemit(&g->out, "(Res_"); bemit_tok(&g->out, g->cur_res_name);
+          bemit(&g->out, "){ .err = 0, .value = ");
+          if (n->nkids > 0) gen_expr(g, n->kids[0]); else bemit(&g->out, "0");
+          bemit(&g->out, " }");
+        } else if (g->ret_opt.len) {
+          gen_opt_rhs(g, g->ret_opt, n->nkids > 0 ? n->kids[0] : NULL);
+        } else {
+          bemit(&g->out, "(");
+          if (n->nkids > 0) gen_expr(g, n->kids[0]); else bemit(&g->out, "0");
+          bemit(&g->out, ")");
+        }
+        bemit(&g->out, ";\n");
+        emit_defers(g, 0);
+        bemit(&g->out, "return ");
+        bemit(&g->out, r);
+        bemit(&g->out, ";\n");
+        return;
+      }
+      emit_defers(g, 0); /* no return value depends on the defers */
       if (g->cur_throw_kind == 1) { bemit(&g->out, "return 0;\n"); return; }
       if (g->cur_throw_kind == 2) {
         bemit(&g->out, "return (Res_");
@@ -838,15 +895,12 @@ static void gen_stmt(Gen *g, Node *n) {
       }
       bemit(&g->out, ";\n");
       return;
+    }
     case ND_EXPRSTMT:
       if (n->kids[0]->kind == ND_TRY) { gen_try(g, n->kids[0], NULL); return; }
       if (n->kids[0]->kind == ND_CATCH) { gen_catch(g, n->kids[0], NULL); return; }
       gen_expr(g, n->kids[0]);
       bemit(&g->out, ";\n");
-      return;
-    case ND_DEFER:
-    case ND_ERRDEFER:
-      unsupported(g, n->tok, "defer / errdefer");
       return;
     case ND_IF:
       bemit(&g->out, "if (");
@@ -1119,6 +1173,8 @@ static void seed_body(Gen *g, Node *fn, Token sname, int self_is_ptr) {
   g->cur_res_name = (ret && ret->kids[0]->kind == ND_TYPE_NAME)
                         ? ret->kids[0]->tok
                         : (Token){0};
+  g->cur_ret_type = ret ? ret->kids[0] : NULL;
+  g->ndefer = 0;
   g->in_main = 0;
   Node *params = find_kid(fn, ND_PARAMS);
   if (!params) return;
@@ -1144,6 +1200,7 @@ static void gen_body(Gen *g, Node *fn) {
   bemit(&g->out, " {\n");
   if (body)
     for (int i = 0; i < body->nkids; i++) gen_stmt(g, body->kids[i]);
+  emit_defers(g, 0); /* defers run on fall-through (success) exit */
   bemit(&g->out, "}\n\n");
 }
 
@@ -1152,9 +1209,22 @@ static void gen_free_func(Gen *g, Node *fn) {
     seed_body(g, fn, (Token){0}, 0);
     g->in_main = 1;
     bemit(&g->out, "int main(void) {\n");
+    /* main's capability params become unused zero locals so they can be passed on */
+    Node *params = find_kid(fn, ND_PARAMS);
+    if (params)
+      for (int i = 0; i < params->nkids; i++) {
+        Node *p = params->kids[i];
+        emit_ctype(g, param_type(p));
+        bemit(&g->out, " ");
+        bemit_tok(&g->out, p->tok);
+        bemit(&g->out, " = 0; (void)");
+        bemit_tok(&g->out, p->tok);
+        bemit(&g->out, ";\n");
+      }
     Node *body = find_kid(fn, ND_BLOCK);
     if (body)
       for (int i = 0; i < body->nkids; i++) gen_stmt(g, body->kids[i]);
+    emit_defers(g, 0);
     bemit(&g->out, "return 0;\n}\n\n");
     return;
   }

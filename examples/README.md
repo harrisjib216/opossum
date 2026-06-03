@@ -12,6 +12,7 @@ target look-and-feel.
 | [`colors.opo`](colors.opo) | app | plain enums, `switch` expressions, multi-value & range arms — **runs natively** |
 | [`optionals.opo`](optionals.opo) | app | optionals (`T?`, `null`, `orelse`, `if let`) and `format(...)` — **runs natively** |
 | [`errors.opo`](errors.opo) | app | `error` sets, `throws`/`throw`/`try`/`catch` — **runs natively** |
+| [`defer.opo`](defer.opo) | app | `defer` (LIFO at exit) and `errdefer` (error path only) — **runs natively** |
 | [`app/todo.opo`](app/todo.opo) | app | capabilities, `throws`/`catch`, optionals, `format`, inline `test`s |
 | [`app/worker_pool.opo`](app/worker_pool.opo) | app | Go-style `go` + channels, `<-`, `for`-over-channel, `select` |
 | [`lib/ring_buffer.opo`](lib/ring_buffer.opo) | core | generics, mutating vs read methods, explicit allocator, `assert`, `pub` |
