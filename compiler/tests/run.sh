@@ -128,6 +128,13 @@ else
   printf "  FAIL  ini.opo passed %s/1 tests\n" "$iniout"
   status=1
 fi
+rbout=$(./build/opo run ../examples/lib/ring_buffer.opo 2>/dev/null | grep -c "^ok  ")
+if [ "$rbout" = "1" ]; then
+  printf "  ok    ring_buffer.opo tests pass (generics/monomorphization, throwing methods, allocator)\n"
+else
+  printf "  FAIL  ring_buffer.opo passed %s/1 tests\n" "$rbout"
+  status=1
+fi
 
 echo
 if [ "$status" -eq 0 ]; then

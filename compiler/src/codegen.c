@@ -1,4 +1,5 @@
 #include "codegen.h"
+#include "mono.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -61,6 +62,9 @@ typedef struct {
   int has_self, self_ptr;
   Ty ret;
   Node *ret_type; /* return type node (NULL if void) — for struct/optional info */
+  int throws;     /* the method is declared `throws` */
+  int res_void;   /* throws but returns no value (int result: 0 ok / err code) */
+  Token res_name; /* success type name for Res_<name> (len 0 if none) */
 } MethodInfo;
 
 typedef struct {
@@ -302,6 +306,7 @@ static void emit_ctype(Gen *g, Node *type) {
   if (type->kind == ND_TYPE_NAME) {
     if (name_is(type->tok, "Map")) { bemit(&g->out, "OpoMap"); return; }
     if (name_is(type->tok, "List")) { bemit(&g->out, "OpoList"); return; }
+    if (name_is(type->tok, "Allocator")) { bemit(&g->out, "OpoAllocator"); return; }
     const char *c = c_prim(type->tok);
     if (c) { bemit(&g->out, c); return; }
     if (struct_find(g, type->tok) || enum_find(g, type->tok) ||
@@ -366,6 +371,8 @@ static const char *unop_c(TokenKind k) {
 /* the struct that a receiver expression has (var of struct type, or a type
  * name used for an associated call). NULL if unknown. */
 static StructInfo *recv_struct(Gen *g, Node *recv) {
+  if (recv->kind == ND_SELF)
+    return g->cur_struct.len ? struct_find(g, g->cur_struct) : NULL;
   if (recv->kind == ND_IDENT) {
     Binding *b = var_find(g, recv->tok);
     if (b && b->sname.len) return struct_find(g, b->sname);
@@ -379,6 +386,7 @@ static Token slice_elem_of(Gen *g, Node *n);
 static Token opt_elem_of(Gen *g, Node *n);
 static Token coll_elem_of(Gen *g, Node *n);
 static Token expr_struct_name(Gen *g, Node *n);
+static Node *field_type_node(Gen *g, Node *member);
 static Node *find_kid(Node *n, NodeKind k);
 
 static Ty infer(Gen *g, Node *n) {
@@ -508,6 +516,13 @@ static Token slice_elem_of(Gen *g, Node *n) {
   if (n->kind == ND_CALL && n->kids[0]->kind == ND_MEMBER &&
       name_is(n->kids[0]->tok, "split") && is_string(g, n->kids[0]->kids[0]))
     return mk_tok("string");
+  /* a slice-typed struct field (e.g. self.buf : []T) */
+  if (n->kind == ND_MEMBER) {
+    Node *ft = field_type_node(g, n);
+    if (ft && (ft->kind == ND_TYPE_SLICE || ft->kind == ND_TYPE_ARRAY) &&
+        ft->nkids > 0 && ft->kids[0]->kind == ND_TYPE_NAME)
+      return ft->kids[0]->tok;
+  }
   return (Token){0};
 }
 
@@ -876,6 +891,26 @@ static void gen_call(Gen *g, Node *n) {
     }
   }
 
+  /* allocator builtins: alloc.alloc(T, n) / alloc.free(slice) */
+  if (callee->kind == ND_MEMBER && name_is(callee->tok, "alloc") && call_argc(n) == 2) {
+    Node *ty = NULL, *cnt = NULL;
+    for (int i = 1; i < n->nkids; i++)
+      if (n->kids[i]->kind == ND_ARG) { if (!ty) ty = arg_value(n->kids[i]); else cnt = arg_value(n->kids[i]); }
+    bemit(&g->out, "opo_alloc(");
+    gen_expr(g, cnt);
+    bemit(&g->out, ", sizeof(");
+    emit_elem_ctype(g, ty->tok); /* first arg is the element type name */
+    bemit(&g->out, "))");
+    return;
+  }
+  if (callee->kind == ND_MEMBER && name_is(callee->tok, "free") && call_argc(n) == 1) {
+    bemit(&g->out, "opo_free(");
+    for (int i = 1; i < n->nkids; i++)
+      if (n->kids[i]->kind == ND_ARG) { gen_expr(g, arg_value(n->kids[i])); break; }
+    bemit(&g->out, ")");
+    return;
+  }
+
   /* Map / List builtin methods */
   if (callee->kind == ND_MEMBER) {
     Node *recv = callee->kids[0];
@@ -914,7 +949,7 @@ static void gen_call(Gen *g, Node *n) {
     if (s && m) {
       int associated = (recv->kind == ND_IDENT && !var_find(g, recv->tok));
       Binding *rb = (recv->kind == ND_IDENT) ? var_find(g, recv->tok) : NULL;
-      int recv_ptr = rb ? rb->is_ptr : 0;
+      int recv_ptr = rb ? rb->is_ptr : (recv->kind == ND_SELF ? g->self_ptr : 0);
       bemit_tok(&g->out, s->name);
       bemit(&g->out, "_");
       bemit_tok(&g->out, m->name);
@@ -1040,23 +1075,30 @@ static void gen_expr(Gen *g, Node *n) {
           Token e = opt_elem_of(g, opt);
           int is_str = name_is(e, "string");
           int eq = n->tok.kind == TOK_EQEQ;
-          bemit(&g->out, eq ? "((" : "(!(");
+          /* evaluate the optional once (it may have side effects, e.g. pop()) */
+          char o[32];
+          snprintf(o, sizeof(o), "__oc%d", g->tmp++);
+          bemit(&g->out, "({ __auto_type ");
+          bemit(&g->out, o);
+          bemit(&g->out, " = ");
           gen_expr(g, opt);
-          bemit(&g->out, ").has ");
+          bemit(&g->out, "; ");
+          bemit(&g->out, eq ? "(" : "!(");
+          bemit(&g->out, o);
+          bemit(&g->out, ".has ");
           bemit(&g->out, eq ? "&& " : "|| !(");
           if (is_str) {
-            bemit(&g->out, "opo_streq((");
-            gen_expr(g, opt);
-            bemit(&g->out, ").val, ");
+            bemit(&g->out, "opo_streq(");
+            bemit(&g->out, o);
+            bemit(&g->out, ".val, ");
             gen_expr(g, val);
             bemit(&g->out, ")");
           } else {
-            bemit(&g->out, "(");
-            gen_expr(g, opt);
-            bemit(&g->out, ").val == ");
+            bemit(&g->out, o);
+            bemit(&g->out, ".val == ");
             gen_expr(g, val);
           }
-          bemit(&g->out, eq ? ")" : "))");
+          bemit(&g->out, eq ? "); })" : ")); })");
           return;
         }
       }
@@ -1261,11 +1303,45 @@ static FuncInfo *call_target(Gen *g, Node *call) {
   return NULL;
 }
 
+/* a throwing *method* call → a synthetic FuncInfo, or NULL if not throwing */
+static FuncInfo *method_target(Gen *g, Node *call) {
+  if (call->kind != ND_CALL || call->kids[0]->kind != ND_MEMBER) return NULL;
+  Node *callee = call->kids[0];
+  StructInfo *s = recv_struct(g, callee->kids[0]);
+  MethodInfo *mi = s ? method_find(s, callee->tok) : NULL;
+  if (!mi || !mi->throws) return NULL;
+  static FuncInfo fi;
+  fi.name = callee->tok;
+  fi.ret = mi->ret;
+  fi.throws = 1;
+  fi.res_type = mi->ret_type;
+  fi.res_name = mi->res_name;
+  fi.res_void = mi->res_void;
+  return &fi;
+}
+
 /* is this call `<string>.toInt()` — a throwing string→int builtin? */
 static int is_str_toInt(Gen *g, Node *call) {
   return call->kind == ND_CALL && call->kids[0]->kind == ND_MEMBER &&
          name_is(call->kids[0]->tok, "toInt") &&
          is_string(g, call->kids[0]->kids[0]);
+}
+
+/* `alloc.alloc(T, n)` — a throwing allocator builtin returning []T (Res_slice) */
+static int is_alloc_call(Node *call) {
+  return call->kind == ND_CALL && call->kids[0]->kind == ND_MEMBER &&
+         name_is(call->kids[0]->tok, "alloc") && call_argc(call) == 2;
+}
+static FuncInfo *alloc_funcinfo(void) {
+  static Node slice; /* an ND_TYPE_SLICE so the bind emits OpoSlice */
+  static char nm[] = "slice";
+  static Token restok;
+  static FuncInfo fi;
+  slice.kind = ND_TYPE_SLICE; slice.kids = NULL; slice.nkids = 0;
+  restok.kind = TOK_IDENT; restok.start = nm; restok.len = 5;
+  fi.name = restok; fi.ret = TY_UNK; fi.throws = 1;
+  fi.res_type = &slice; fi.res_name = restok; fi.res_void = 0;
+  return &fi;
 }
 
 /* a synthetic FuncInfo describing the throwing `toInt` builtin (Res_toInt). */
@@ -1297,7 +1373,10 @@ static void emit_err_code(Gen *g, Node *v) {
 
 /* declare a guard temp holding a throwing call's result; name → `tmp` */
 static FuncInfo *emit_guard(Gen *g, Node *call, char *tmp) {
-  FuncInfo *fi = is_str_toInt(g, call) ? toInt_funcinfo() : call_target(g, call);
+  FuncInfo *fi = is_str_toInt(g, call) ? toInt_funcinfo()
+               : is_alloc_call(call)   ? alloc_funcinfo()
+                                       : call_target(g, call);
+  if (!fi) fi = method_target(g, call);
   if (!fi || !fi->throws) {
     unsupported(g, call->tok, "try/catch on a non-throwing call");
     return NULL;
@@ -1435,6 +1514,14 @@ static void gen_stmt(Gen *g, Node *n) {
       /* error-handling initializers: `let x = try f()` / `let x = f() catch ...` */
       if (init && init->kind == ND_TRY) { gen_try(g, init, n); return; }
       if (init && init->kind == ND_CATCH) { gen_catch(g, init, n); return; }
+      /* the built-in allocator value (std.testing.allocator / std.mem …) */
+      if (init && init->kind == ND_MEMBER && name_is(init->tok, "allocator")) {
+        bemit(&g->out, "OpoAllocator ");
+        bemit_tok(&g->out, n->tok);
+        bemit(&g->out, " = 0;\n");
+        var_set(g, n->tok, TY_UNK, (Token){0}, 0);
+        return;
+      }
       /* optional-typed variable: `var x: T? = null | value` */
       if (type && type->kind == ND_TYPE_OPTIONAL) {
         Token elem = type->kids[0]->tok;
@@ -2119,7 +2206,16 @@ static void gen_func_sig(Gen *g, Node *fn) {
 /* method signature: `Ret Struct_method(Struct[*] self, ...)` */
 static void gen_method_sig(Gen *g, Token sname, Node *fn) {
   Node *ret = find_kid(fn, ND_RET);
-  emit_ctype(g, ret ? ret->kids[0] : NULL);
+  if (fn->flags & F_THROWS) {
+    if (ret && ret->kids[0]->kind == ND_TYPE_NAME) {
+      bemit(&g->out, "Res_");
+      bemit_tok(&g->out, ret->kids[0]->tok);
+    } else {
+      bemit(&g->out, "int"); /* throws void → 0 = ok, else error code */
+    }
+  } else {
+    emit_ctype(g, ret ? ret->kids[0] : NULL);
+  }
   bemit(&g->out, " ");
   bemit_tok(&g->out, sname);
   bemit(&g->out, "_");
@@ -2206,6 +2302,7 @@ static void gen_body(Gen *g, Node *fn) {
   if (body)
     for (int i = 0; i < body->nkids; i++) gen_stmt(g, body->kids[i]);
   emit_defers(g, 0); /* defers run on fall-through (success) exit */
+  if (g->cur_throw_kind == 1) bemit(&g->out, "return 0;\n"); /* throws-void: ok */
   bemit(&g->out, "}\n\n");
 }
 
@@ -2244,6 +2341,7 @@ static void gen_free_func(Gen *g, Node *fn) {
 static void gen_test_func(Gen *g, Node *t, int idx) {
   g->nvars = 0;
   g->self_ptr = 0;
+  g->cur_struct = (Token){0};
   g->ret_opt = (Token){0};
   g->cur_throw_kind = 1; /* propagate errors as a nonzero int */
   g->cur_res_name = (Token){0};
@@ -2407,6 +2505,13 @@ static void record_struct(Gen *g, Node *st) {
       Node *ret = find_kid(m, ND_RET);
       mi->ret = ret ? ty_from_typename(ret->kids[0]) : TY_UNK;
       mi->ret_type = ret ? ret->kids[0] : NULL;
+      mi->throws = (m->flags & F_THROWS) != 0;
+      mi->res_void = mi->throws && !ret;
+      mi->res_name = (mi->throws && ret && ret->kids[0]->kind == ND_TYPE_NAME)
+                         ? ret->kids[0]->tok : (Token){0};
+      /* a throwing value-method needs a Res_<T> result struct */
+      if (mi->throws && ret && ret->kids[0]->kind == ND_TYPE_NAME)
+        res_add(g, ret->kids[0]->tok, ret->kids[0]);
       Node *params = find_kid(m, ND_PARAMS);
       mi->has_self = mi->self_ptr = 0;
       if (params && params->nkids > 0 && name_is(params->kids[0]->tok, "self")) {
@@ -2563,6 +2668,13 @@ static const char *RUNTIME =
     /* --- generic growable list (type-erased elements of fixed size) --- */
     "typedef struct { void *p; size_t len, cap, esz; } OpoList;\n"
     "static OpoList opo_list_new(size_t esz){ OpoList l={0,0,0,esz}; return l; }\n"
+    /* --- allocator: a malloc-backed std.mem.Allocator --- */
+    "typedef int OpoAllocator;\n"
+    "typedef struct { int err; OpoSlice value; } Res_slice;\n"
+    "static Res_slice opo_alloc(size_t n, size_t esz){\n"
+    "  Res_slice r; r.value.ptr = calloc(n?n:1, esz); r.value.len = n;\n"
+    "  r.err = r.value.ptr ? 0 : 1; return r; }\n"
+    "static void opo_free(OpoSlice s){ free(s.ptr); }\n"
     "static void *opo_list_slot(OpoList *l){\n"
     "  if (l->len==l->cap){ l->cap=l->cap?l->cap*2:8; l->p=realloc(l->p,l->cap*l->esz); }\n"
     "  return (char*)l->p + (l->len++)*l->esz; }\n"
@@ -2591,6 +2703,9 @@ static const char *RUNTIME =
 char *codegen_c(Node *root, Diagnostics *out) {
   Gen *g = calloc(1, sizeof(Gen));
   g->d = out;
+
+  /* expand generics into concrete specializations before anything else */
+  monomorphize(root);
 
   /* pre-pass: tables */
   for (int i = 0; i < root->nkids; i++) {
