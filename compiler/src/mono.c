@@ -53,6 +53,13 @@ typedef struct {
 } Generic;
 
 typedef struct {
+  Token name;
+  Node *decl;    /* the generic FUNC node */
+  Token tvars[8]; /* type variables: explicit <T> params + protocol names used */
+  int ntv;
+} GFunc;
+
+typedef struct {
   Generic gens[64];
   int ngen;
   Token allparams[128]; /* every type-parameter name in the program */
@@ -61,7 +68,18 @@ typedef struct {
   int ndone;
   Node *monos[256];     /* generated specialized decls */
   int nmono;
+  Token protocols[32];  /* protocol names (act as type variables) */
+  int nproto;
+  Token enums[64];      /* enum names (for array-literal element inference) */
+  int nenum;
+  GFunc gfuncs[64];
+  int ngfunc;
 } Mono;
+
+static int name_in(Token *arr, int n, Token t) {
+  for (int i = 0; i < n; i++) if (tok_eq(arr[i], t)) return 1;
+  return 0;
+}
 
 static Generic *find_generic(Mono *m, Token name) {
   for (int i = 0; i < m->ngen; i++)
@@ -201,6 +219,191 @@ static void rewrite(Mono *m, Node *n) {
   for (int i = 0; i < n->nkids; i++) rewrite(m, n->kids[i]);
 }
 
+/* ================================================================== */
+/* generic FUNCTION specialization (needs a little type inference)     */
+/* ================================================================== */
+
+/* a lightweight per-body type environment: name -> type / slice-of-type */
+typedef struct { Token name, type, elem; int is_slice; } EnvV;
+typedef struct { EnvV v[128]; int n; } Env;
+
+static void env_set(Env *e, Token name, Token type, int is_slice, Token elem) {
+  if (e->n < 128) e->v[e->n++] = (EnvV){name, type, elem, is_slice};
+}
+static EnvV *env_get(Env *e, Token name) {
+  for (int i = e->n - 1; i >= 0; i--)
+    if (tok_eq(e->v[i].name, name)) return &e->v[i];
+  return NULL;
+}
+
+static GFunc *find_gfunc(Mono *m, Token name) {
+  for (int i = 0; i < m->ngfunc; i++)
+    if (tok_eq(m->gfuncs[i].name, name)) return &m->gfuncs[i];
+  return NULL;
+}
+
+static Node *param_type_node(Node *param) {
+  for (int i = 0; i < param->nkids; i++) {
+    NodeKind k = param->kids[i]->kind;
+    if (k == ND_TYPE_NAME || k == ND_TYPE_SLICE || k == ND_TYPE_ARRAY ||
+        k == ND_TYPE_PTR || k == ND_TYPE_OPTIONAL)
+      return param->kids[i];
+  }
+  return NULL;
+}
+
+/* the concrete type an initializer/value has, filled into *type/*is_slice/*elem */
+static void infer_val(Mono *m, Env *env, Node *n, Token *type, int *is_slice,
+                      Token *elem) {
+  *type = (Token){0}; *is_slice = 0; *elem = (Token){0};
+  if (!n) return;
+  if (n->kind == ND_IDENT) {
+    EnvV *v = env_get(env, n->tok);
+    if (v) { *type = v->type; *is_slice = v->is_slice; *elem = v->elem; }
+    return;
+  }
+  if (n->kind == ND_ARRAYLIT) {
+    *is_slice = 1;
+    if (n->nkids > 0) {
+      Node *f = n->kids[0];
+      if (f->kind == ND_STRUCTLIT) *elem = f->kids[0]->tok;
+      else if (f->kind == ND_CALL && f->kids[0]->kind == ND_MEMBER &&
+               f->kids[0]->kids[0]->kind == ND_IDENT &&
+               name_in(m->enums, m->nenum, f->kids[0]->kids[0]->tok))
+        *elem = f->kids[0]->kids[0]->tok; /* Enum.variant(...) */
+    }
+    return;
+  }
+  if (n->kind == ND_STRUCTLIT) { *type = n->kids[0]->tok; return; }
+}
+
+static void materialize_gfunc(Mono *m, GFunc *gf, Bind *binds, int nb, Token mangled);
+
+/* walk statements, tracking types, and specialize any generic-function calls */
+static void walk(Mono *m, Env *env, Node *n) {
+  if (!n) return;
+  /* extend the environment */
+  if (n->kind == ND_VARDECL) {
+    Node *init = NULL;
+    for (int i = 0; i < n->nkids; i++) {
+      NodeKind k = n->kids[i]->kind;
+      if (k != ND_TYPE_NAME && k != ND_TYPE_PTR && k != ND_TYPE_OPTIONAL &&
+          k != ND_TYPE_SLICE && k != ND_TYPE_ARRAY)
+        init = n->kids[i];
+    }
+    Token t, e; int sl;
+    infer_val(m, env, init, &t, &sl, &e);
+    env_set(env, n->tok, t, sl, e);
+  } else if (n->kind == ND_FOR) {
+    Node *pat = n->kids[0], *iter = n->kids[1];
+    if (pat->kind == ND_IDENT) {
+      Token t, e; int sl;
+      infer_val(m, env, iter, &t, &sl, &e);
+      if (sl) env_set(env, pat->tok, e, 0, (Token){0}); /* loop var = element */
+    }
+  }
+  /* specialize a call to a generic function */
+  if (n->kind == ND_CALL && n->kids[0]->kind == ND_IDENT) {
+    GFunc *gf = find_gfunc(m, n->kids[0]->tok);
+    if (gf) {
+      Node *params = find_child(gf->decl, ND_PARAMS);
+      Node *args[16]; int na = 0;
+      for (int i = 1; i < n->nkids && na < 16; i++)
+        if (n->kids[i]->kind == ND_ARG) args[na++] = n->kids[i]->kids[n->kids[i]->nkids - 1];
+      /* bind each type variable by matching a param type to its argument */
+      Bind binds[8]; int nb = 0;
+      for (int ti = 0; ti < gf->ntv; ti++) {
+        Token tv = gf->tvars[ti];
+        Token concrete = (Token){0};
+        int pi = 0;
+        if (params)
+          for (int j = 0; j < params->nkids && pi < na; j++, pi++) {
+            Node *pt = param_type_node(params->kids[j]);
+            if (!pt) continue;
+            Token at, ae; int asl;
+            infer_val(m, env, args[pi], &at, &asl, &ae);
+            if (pt->kind == ND_TYPE_NAME && tok_eq(pt->tok, tv) && at.len)
+              concrete = at;
+            else if ((pt->kind == ND_TYPE_SLICE || pt->kind == ND_TYPE_ARRAY) &&
+                     pt->nkids > 0 && pt->kids[0]->kind == ND_TYPE_NAME &&
+                     tok_eq(pt->kids[0]->tok, tv) && ae.len)
+              concrete = ae;
+          }
+        if (concrete.len) binds[nb++] = (Bind){tv, concrete};
+      }
+      if (nb == gf->ntv && nb > 0) {
+        /* mangle name from the concrete bindings, in tvar order */
+        char buf[256]; int bn = 0;
+        bn += snprintf(buf + bn, sizeof(buf) - bn, "%.*s", gf->name.len, gf->name.start);
+        for (int i = 0; i < nb; i++)
+          bn += snprintf(buf + bn, sizeof(buf) - bn, "_%.*s", binds[i].concrete.len, binds[i].concrete.start);
+        Token mangled = tok_owned(buf, bn);
+        if (!already_done(m, mangled.start))
+          materialize_gfunc(m, gf, binds, nb, mangled);
+        n->kids[0]->tok = mangled; /* rewrite the call target */
+      }
+    }
+  }
+  for (int i = 0; i < n->nkids; i++) walk(m, env, n->kids[i]);
+}
+
+/* clone a generic function, substitute type variables, rename, and record it */
+static void materialize_gfunc(Mono *m, GFunc *gf, Bind *binds, int nb, Token mangled) {
+  if (m->ndone < 256) m->done[m->ndone++] = (char *)mangled.start;
+  Node *clone = node_clone(gf->decl);
+  int w = 0;
+  for (int i = 0; i < clone->nkids; i++)
+    if (clone->kids[i]->kind != ND_GENERICS) clone->kids[w++] = clone->kids[i];
+  clone->nkids = w;
+  subst(clone, binds, nb);
+  clone->tok = mangled;
+  if (m->nmono < 256) m->monos[m->nmono++] = clone;
+  /* the specialization's own body: seed a param env and walk for nested calls */
+  Env env = {0};
+  Node *params = find_child(clone, ND_PARAMS);
+  if (params)
+    for (int i = 0; i < params->nkids; i++) {
+      Node *pt = param_type_node(params->kids[i]);
+      if (pt && pt->kind == ND_TYPE_NAME)
+        env_set(&env, params->kids[i]->tok, pt->tok, 0, (Token){0});
+      else if (pt && (pt->kind == ND_TYPE_SLICE || pt->kind == ND_TYPE_ARRAY) &&
+               pt->nkids > 0 && pt->kids[0]->kind == ND_TYPE_NAME)
+        env_set(&env, params->kids[i]->tok, (Token){0}, 1, pt->kids[0]->tok);
+    }
+  Node *body = find_child(clone, ND_BLOCK);
+  if (body) walk(m, &env, body);
+}
+
+/* is this FUNC generic — explicit <T> params, or a param typed by a protocol? */
+static void collect_gfunc(Mono *m, Node *fn) {
+  Token tvars[8]; int ntv = 0;
+  Node *gens = find_child(fn, ND_GENERICS);
+  if (gens)
+    for (int i = 0; i < gens->nkids; i++)
+      if (gens->kids[i]->kind == ND_GENERIC_PARAM && ntv < 8)
+        tvars[ntv++] = gens->kids[i]->tok;
+  /* protocol-typed params make the function implicitly generic */
+  Node *params = find_child(fn, ND_PARAMS);
+  if (params)
+    for (int i = 0; i < params->nkids; i++) {
+      Node *pt = param_type_node(params->kids[i]);
+      Token nm = (Token){0};
+      if (pt && pt->kind == ND_TYPE_NAME) nm = pt->tok;
+      else if (pt && (pt->kind == ND_TYPE_SLICE || pt->kind == ND_TYPE_ARRAY) &&
+               pt->nkids > 0 && pt->kids[0]->kind == ND_TYPE_NAME)
+        nm = pt->kids[0]->tok;
+      if (nm.len && name_in(m->protocols, m->nproto, nm) &&
+          !name_in(tvars, ntv, nm) && ntv < 8)
+        tvars[ntv++] = nm;
+    }
+  if (ntv == 0 || m->ngfunc >= 64) return;
+  GFunc *g = &m->gfuncs[m->ngfunc++];
+  g->name = fn->tok;
+  g->decl = fn;
+  g->ntv = ntv;
+  for (int i = 0; i < ntv; i++) g->tvars[i] = tvars[i];
+}
+
 /* ------------------------------------------------------------------ */
 /* driver                                                              */
 /* ------------------------------------------------------------------ */
@@ -225,27 +428,58 @@ void monomorphize(Node *root) {
         if (m->nallparams < 128) m->allparams[m->nallparams++] = gens->kids[j]->tok;
       }
   }
-  if (m->ngen == 0) { free(m); return; }
+  /* also collect protocols, enum names, and generic/protocol functions */
+  for (int i = 0; i < root->nkids; i++) {
+    Node *it = root->kids[i];
+    if (it->kind == ND_PROTOCOL && m->nproto < 32) m->protocols[m->nproto++] = it->tok;
+    else if (it->kind == ND_ENUM && m->nenum < 64) m->enums[m->nenum++] = it->tok;
+  }
+  for (int i = 0; i < root->nkids; i++)
+    if (root->kids[i]->kind == ND_FUNC) collect_gfunc(m, root->kids[i]);
 
-  /* 2. materialize every concrete instantiation (worklist to fixpoint) */
+  if (m->ngen == 0 && m->ngfunc == 0) { free(m); return; }
+
+  /* 2. materialize concrete struct instantiations (worklist to fixpoint) */
   for (int i = 0; i < root->nkids; i++) collect(m, root->kids[i]);
 
-  /* 3. rewrite all instantiation sites (original code + specializations) */
+  /* 3. rewrite all struct instantiation sites (original + specializations) */
   for (int i = 0; i < root->nkids; i++) rewrite(m, root->kids[i]);
   for (int i = 0; i < m->nmono; i++) rewrite(m, m->monos[i]);
 
-  /* 4. drop the generic declarations, keep everything else */
+  /* 4. specialize generic-function calls (walk every non-generic body) */
+  for (int i = 0; i < root->nkids; i++) {
+    Node *it = root->kids[i];
+    if (find_gfunc(m, it->tok) && it->kind == ND_FUNC) continue; /* skip templates */
+    if (it->kind == ND_FUNC || it->kind == ND_TEST) {
+      Env env = {0};
+      Node *params = find_child(it, ND_PARAMS);
+      if (params)
+        for (int j = 0; j < params->nkids; j++) {
+          Node *pt = param_type_node(params->kids[j]);
+          if (pt && pt->kind == ND_TYPE_NAME)
+            env_set(&env, params->kids[j]->tok, pt->tok, 0, (Token){0});
+          else if (pt && (pt->kind == ND_TYPE_SLICE || pt->kind == ND_TYPE_ARRAY) &&
+                   pt->nkids > 0 && pt->kids[0]->kind == ND_TYPE_NAME)
+            env_set(&env, params->kids[j]->tok, (Token){0}, 1, pt->kids[0]->tok);
+        }
+      Node *body = find_child(it, ND_BLOCK);
+      if (body) walk(m, &env, body);
+    }
+  }
+
+  /* 5. drop generic struct decls, generic/protocol function templates, and
+   * protocol declarations; keep everything else */
   int w = 0;
   for (int i = 0; i < root->nkids; i++) {
     Node *it = root->kids[i];
-    int is_generic_decl =
-        (it->kind == ND_STRUCT || it->kind == ND_FUNC) &&
-        find_child(it, ND_GENERICS) != NULL;
-    if (!is_generic_decl) root->kids[w++] = it;
+    int drop = (it->kind == ND_STRUCT && find_child(it, ND_GENERICS)) ||
+               (it->kind == ND_FUNC && find_gfunc(m, it->tok)) ||
+               it->kind == ND_PROTOCOL;
+    if (!drop) root->kids[w++] = it;
   }
   root->nkids = w;
 
-  /* 5. append the specializations */
+  /* 6. append the specializations */
   for (int i = 0; i < m->nmono; i++) node_add(root, m->monos[i]);
 
   free(m);

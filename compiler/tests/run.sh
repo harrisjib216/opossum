@@ -135,6 +135,13 @@ else
   printf "  FAIL  ring_buffer.opo passed %s/1 tests\n" "$rbout"
   status=1
 fi
+shout=$(./build/opo run ../examples/lib/shapes.opo 2>/dev/null | tr '\n' ' ')
+if [ "$shout" = "circle has area 12.5664 rectangle has area 12 triangle has area 3 largest: 12 total:   27.5664 " ]; then
+  printf "  ok    shapes.opo runs (protocols, extend, generic fns, closures/map/max)\n"
+else
+  printf "  FAIL  shapes.opo output was: %s\n" "$shout"
+  status=1
+fi
 
 echo
 if [ "$status" -eq 0 ]; then

@@ -208,6 +208,17 @@ static StructInfo *struct_find(Gen *g, Token name) {
     if (tok_eq(g->structs[i].name, name)) return &g->structs[i];
   return NULL;
 }
+/* find a method holder for `name`, creating an empty one if needed (used for
+ * `extend`/tagged-union methods, which have no struct definition of their own) */
+static StructInfo *struct_find_or_add(Gen *g, Token name) {
+  StructInfo *s = struct_find(g, name);
+  if (s) return s;
+  if (g->nstructs >= 64) return NULL;
+  s = &g->structs[g->nstructs++];
+  memset(s, 0, sizeof(*s));
+  s->name = name;
+  return s;
+}
 static MethodInfo *method_find(StructInfo *s, Token name) {
   for (int i = 0; i < s->nmethods; i++)
     if (tok_eq(s->methods[i].name, name)) return &s->methods[i];
@@ -387,7 +398,20 @@ static Token opt_elem_of(Gen *g, Node *n);
 static Token coll_elem_of(Gen *g, Node *n);
 static Token expr_struct_name(Gen *g, Node *n);
 static Node *field_type_node(Gen *g, Node *member);
+static Token map_result_elem(Gen *g, Node *call);
 static Node *find_kid(Node *n, NodeKind k);
+static Token mk_tok(const char *lit);
+
+/* the type-name token best representing a primitive Ty */
+static Token ty_token(Ty t) {
+  switch (t) {
+    case TY_INT: return mk_tok("i64");
+    case TY_FLOAT: return mk_tok("f64");
+    case TY_STR: return mk_tok("string");
+    case TY_BOOL: return mk_tok("bool");
+    default: return mk_tok("i64");
+  }
+}
 
 static Ty infer(Gen *g, Node *n) {
   switch (n->kind) {
@@ -505,6 +529,16 @@ static Token arraylit_elem(Gen *g, Node *lit) {
   }
 }
 
+/* the lambda argument of a `recv.map(lambda)` call, or NULL */
+static Node *call_lambda(Node *call) {
+  for (int i = 1; i < call->nkids; i++)
+    if (call->kids[i]->kind == ND_ARG) {
+      Node *v = call->kids[i]->kids[call->kids[i]->nkids - 1];
+      if (v->kind == ND_LAMBDA) return v;
+    }
+  return NULL;
+}
+
 /* the element type token of a slice/array expression (len 0 if not a slice) */
 static Token slice_elem_of(Gen *g, Node *n) {
   if (n->kind == ND_IDENT) {
@@ -512,6 +546,10 @@ static Token slice_elem_of(Gen *g, Node *n) {
     if (b && b->slice_elem.len) return b->slice_elem;
   }
   if (n->kind == ND_ARRAYLIT) return arraylit_elem(g, n);
+  /* recv.map(lambda) yields a slice of the lambda's result type */
+  if (n->kind == ND_CALL && n->kids[0]->kind == ND_MEMBER &&
+      name_is(n->kids[0]->tok, "map") && call_lambda(n))
+    return map_result_elem(g, n);
   /* string.split(sep) yields []string */
   if (n->kind == ND_CALL && n->kids[0]->kind == ND_MEMBER &&
       name_is(n->kids[0]->tok, "split") && is_string(g, n->kids[0]->kids[0]))
@@ -636,6 +674,26 @@ static Token coll_elem_of(Gen *g, Node *n) {
     if (args && args->nkids > 0) return args->kids[args->nkids - 1]->tok;
   }
   return (Token){0};
+}
+
+/* the element type produced by `recv.map((x) => body)`: infer `body` with the
+ * lambda parameter bound to the source element type */
+static Token map_result_elem(Gen *g, Node *call) {
+  Node *recv = call->kids[0]->kids[0];
+  Node *lam = call_lambda(call);
+  if (!lam) return (Token){0};
+  Node *params = find_kid(lam, ND_PARAMS);
+  Node *body = lam->kids[lam->nkids - 1];
+  Token src = slice_elem_of(g, recv);
+  int save = g->nvars;
+  if (params && params->nkids > 0) {
+    Token esn = (struct_find(g, src) || tagged_find(g, src)) ? src : (Token){0};
+    var_set(g, params->kids[0]->tok, ty_from_name(src), esn, 0);
+  }
+  Token res = expr_struct_name(g, body);
+  if (!res.len) res = ty_token(infer(g, body));
+  g->nvars = save;
+  return res;
 }
 
 /* ------------------------------------------------------------------ */
@@ -891,6 +949,64 @@ static void gen_call(Gen *g, Node *n) {
     }
   }
 
+  /* slice.map((x) => expr) — apply a lambda over a slice into a new slice */
+  if (callee->kind == ND_MEMBER && name_is(callee->tok, "map") && call_lambda(n)) {
+    Node *recv = callee->kids[0];
+    Node *lam = call_lambda(n);
+    Node *params = find_kid(lam, ND_PARAMS);
+    Node *body = lam->kids[lam->nkids - 1];
+    Token src = slice_elem_of(g, recv);
+    Token res = map_result_elem(g, n);
+    char s[32], i[32], b[32];
+    snprintf(s, sizeof(s), "__ms%d", g->tmp++);
+    snprintf(i, sizeof(i), "__mi%d", g->tmp++);
+    snprintf(b, sizeof(b), "__mb%d", g->tmp++);
+    bemit(&g->out, "({ OpoSlice ");
+    bemit(&g->out, s); bemit(&g->out, " = "); gen_expr(g, recv); bemit(&g->out, "; ");
+    emit_elem_ctype(g, res); bemit(&g->out, " *"); bemit(&g->out, b);
+    bemit(&g->out, " = malloc(("); bemit(&g->out, s); bemit(&g->out, ".len?");
+    bemit(&g->out, s); bemit(&g->out, ".len:1)*sizeof("); emit_elem_ctype(g, res);
+    bemit(&g->out, ")); for (size_t "); bemit(&g->out, i); bemit(&g->out, "=0; ");
+    bemit(&g->out, i); bemit(&g->out, "<"); bemit(&g->out, s); bemit(&g->out, ".len; ");
+    bemit(&g->out, i); bemit(&g->out, "++) { ");
+    int save = g->nvars;
+    if (params && params->nkids > 0) {
+      emit_elem_ctype(g, src); bemit(&g->out, " ");
+      bemit_tok(&g->out, params->kids[0]->tok);
+      bemit(&g->out, " = OPO_AT("); emit_elem_ctype(g, src); bemit(&g->out, ", ");
+      bemit(&g->out, s); bemit(&g->out, ", "); bemit(&g->out, i); bemit(&g->out, "); ");
+      Token esn = (struct_find(g, src) || tagged_find(g, src)) ? src : (Token){0};
+      var_set(g, params->kids[0]->tok, ty_from_name(src), esn, 0);
+    }
+    bemit(&g->out, b); bemit(&g->out, "["); bemit(&g->out, i); bemit(&g->out, "] = (");
+    gen_expr(g, body);
+    bemit(&g->out, "); } (OpoSlice){ "); bemit(&g->out, b); bemit(&g->out, ", ");
+    bemit(&g->out, s); bemit(&g->out, ".len }; })");
+    g->nvars = save;
+    return;
+  }
+
+  /* slice.max() — the maximum element, or absent if empty */
+  if (callee->kind == ND_MEMBER && name_is(callee->tok, "max") && call_argc(n) == 0) {
+    Node *recv = callee->kids[0];
+    Token elem = slice_elem_of(g, recv);
+    if (elem.len) {
+      char s[32], i[32];
+      snprintf(s, sizeof(s), "__xs%d", g->tmp++);
+      snprintf(i, sizeof(i), "__xi%d", g->tmp++);
+      bemit(&g->out, "({ OpoSlice "); bemit(&g->out, s); bemit(&g->out, " = ");
+      gen_expr(g, recv); bemit(&g->out, "; bool __xh=false; ");
+      emit_elem_ctype(g, elem); bemit(&g->out, " __xm=0; for (size_t ");
+      bemit(&g->out, i); bemit(&g->out, "=0; "); bemit(&g->out, i); bemit(&g->out, "<");
+      bemit(&g->out, s); bemit(&g->out, ".len; "); bemit(&g->out, i); bemit(&g->out, "++) { ");
+      emit_elem_ctype(g, elem); bemit(&g->out, " __xv=OPO_AT("); emit_elem_ctype(g, elem);
+      bemit(&g->out, ", "); bemit(&g->out, s); bemit(&g->out, ", "); bemit(&g->out, i);
+      bemit(&g->out, "); if (!__xh || __xv>__xm) { __xm=__xv; __xh=true; } } (Opt_");
+      bemit_tok(&g->out, elem); bemit(&g->out, "){ __xh, __xm }; })");
+      return;
+    }
+  }
+
   /* allocator builtins: alloc.alloc(T, n) / alloc.free(slice) */
   if (callee->kind == ND_MEMBER && name_is(callee->tok, "alloc") && call_argc(n) == 2) {
     Node *ty = NULL, *cnt = NULL;
@@ -995,6 +1111,13 @@ static void gen_call(Gen *g, Node *n) {
 
 static void gen_member(Gen *g, Node *n) {
   Node *base = n->kids[0];
+  /* ctx.<capability> — Context is an opaque bundle; a capability value read out
+   * of it is a dummy (only the print family actually uses one, and it ignores
+   * the receiver). */
+  if (base->kind == ND_IDENT) {
+    Binding *cb = var_find(g, base->tok);
+    if (cb && name_is(cb->sname, "Context")) { bemit(&g->out, "0"); return; }
+  }
   /* error.X → the integer error code OpoErr_X */
   if (base->kind == ND_IDENT && name_is(base->tok, "error")) {
     bemit(&g->out, "OpoErr_");
@@ -1991,6 +2114,8 @@ static int collect_arms(Node *sw, Node **arms, Node **else_arm) {
 
 /* the tagged union a switch subject has, or NULL */
 static TaggedInfo *subject_tagged(Gen *g, Node *subj) {
+  if (subj->kind == ND_SELF)
+    return g->cur_struct.len ? tagged_find(g, g->cur_struct) : NULL;
   if (subj->kind == ND_IDENT) {
     Binding *b = var_find(g, subj->tok);
     if (b && b->sname.len) return tagged_find(g, b->sname);
@@ -2278,6 +2403,8 @@ static void seed_body(Gen *g, Node *fn, Token sname, int self_is_ptr) {
     if (named && named->kind == ND_TYPE_NAME &&
         (struct_find(g, named->tok) || tagged_find(g, named->tok)))
       ps = named->tok;
+    else if (named && named->kind == ND_TYPE_NAME && name_is(named->tok, "Context"))
+      ps = mk_tok("Context"); /* opaque capability bundle */
     if (name_is(p->tok, "self") && sname.len) { ps = sname; }
     var_set(g, p->tok, ty_from_typename(pt), ps, ptr);
   }
@@ -2487,6 +2614,29 @@ static void record_tagged(Gen *g, Node *en) {
   }
 }
 
+static void record_method(Gen *g, StructInfo *si, Node *m) {
+  if (si->nmethods >= 64) return;
+  MethodInfo *mi = &si->methods[si->nmethods++];
+  mi->name = m->tok;
+  Node *ret = find_kid(m, ND_RET);
+  mi->ret = ret ? ty_from_typename(ret->kids[0]) : TY_UNK;
+  mi->ret_type = ret ? ret->kids[0] : NULL;
+  mi->throws = (m->flags & F_THROWS) != 0;
+  mi->res_void = mi->throws && !ret;
+  mi->res_name = (mi->throws && ret && ret->kids[0]->kind == ND_TYPE_NAME)
+                     ? ret->kids[0]->tok : (Token){0};
+  /* a throwing value-method needs a Res_<T> result struct */
+  if (mi->throws && ret && ret->kids[0]->kind == ND_TYPE_NAME)
+    res_add(g, ret->kids[0]->tok, ret->kids[0]);
+  Node *params = find_kid(m, ND_PARAMS);
+  mi->has_self = mi->self_ptr = 0;
+  if (params && params->nkids > 0 && name_is(params->kids[0]->tok, "self")) {
+    mi->has_self = 1;
+    Node *pt = param_type(params->kids[0]);
+    mi->self_ptr = (pt && pt->kind == ND_TYPE_PTR);
+  }
+}
+
 static void record_struct(Gen *g, Node *st) {
   if (g->nstructs >= 64) return;
   StructInfo *si = &g->structs[g->nstructs++];
@@ -2499,28 +2649,18 @@ static void record_struct(Gen *g, Node *st) {
       si->fields[si->nfields].ty = ty_from_typename(param_type(m));
       si->fields[si->nfields].type = param_type(m);
       si->nfields++;
-    } else if (m->kind == ND_FUNC && si->nmethods < 64) {
-      MethodInfo *mi = &si->methods[si->nmethods++];
-      mi->name = m->tok;
-      Node *ret = find_kid(m, ND_RET);
-      mi->ret = ret ? ty_from_typename(ret->kids[0]) : TY_UNK;
-      mi->ret_type = ret ? ret->kids[0] : NULL;
-      mi->throws = (m->flags & F_THROWS) != 0;
-      mi->res_void = mi->throws && !ret;
-      mi->res_name = (mi->throws && ret && ret->kids[0]->kind == ND_TYPE_NAME)
-                         ? ret->kids[0]->tok : (Token){0};
-      /* a throwing value-method needs a Res_<T> result struct */
-      if (mi->throws && ret && ret->kids[0]->kind == ND_TYPE_NAME)
-        res_add(g, ret->kids[0]->tok, ret->kids[0]);
-      Node *params = find_kid(m, ND_PARAMS);
-      mi->has_self = mi->self_ptr = 0;
-      if (params && params->nkids > 0 && name_is(params->kids[0]->tok, "self")) {
-        mi->has_self = 1;
-        Node *pt = param_type(params->kids[0]);
-        mi->self_ptr = (pt && pt->kind == ND_TYPE_PTR);
-      }
+    } else if (m->kind == ND_FUNC) {
+      record_method(g, si, m);
     }
   }
+}
+
+/* `extend Type: Proto { methods }` — attach methods to Type's method holder */
+static void record_extend(Gen *g, Node *ext) {
+  StructInfo *si = struct_find_or_add(g, ext->tok);
+  if (!si) return;
+  for (int i = 0; i < ext->nkids; i++)
+    if (ext->kids[i]->kind == ND_FUNC) record_method(g, si, ext->kids[i]);
 }
 
 /* collect every primitive optional element type used anywhere in the tree */
@@ -2531,8 +2671,10 @@ static void opt_add(Gen *g, Token elem) {
     return;
   /* usize/isize optionals are pre-defined in the runtime (string helpers use
    * them) — don't emit a duplicate typedef. */
-  if (name_is(elem, "usize") || name_is(elem, "isize") || name_is(elem, "string"))
-    return;
+  if (name_is(elem, "usize") || name_is(elem, "isize") || name_is(elem, "string") ||
+      name_is(elem, "i32") || name_is(elem, "i64") || name_is(elem, "f32") ||
+      name_is(elem, "f64"))
+    return; /* pre-defined in the runtime */
   for (int i = 0; i < g->nopt; i++)
     if (tok_eq(g->opt_elems[i], elem)) return;
   if (g->nopt < 64) g->opt_elems[g->nopt++] = elem;
@@ -2654,6 +2796,10 @@ static const char *RUNTIME =
     "typedef struct { bool has; long long val; } Opt_isize;\n"
     "typedef struct { bool has; size_t val; } Opt_usize;\n"
     "typedef struct { bool has; const char* val; } Opt_string;\n"
+    "typedef struct { bool has; int32_t val; } Opt_i32;\n"
+    "typedef struct { bool has; int64_t val; } Opt_i64;\n"
+    "typedef struct { bool has; float val; } Opt_f32;\n"
+    "typedef struct { bool has; double val; } Opt_f64;\n"
     /* --- string->string map (linear probe over parallel arrays) --- */
     "typedef struct { const char **k, **v; size_t len, cap; } OpoMap;\n"
     "static OpoMap opo_map_new(void){ OpoMap m={0,0,0,0}; return m; }\n"
@@ -2729,6 +2875,9 @@ char *codegen_c(Node *root, Diagnostics *out) {
       else record_tagged(g, it);
     }
   }
+  /* `extend` blocks (after structs so we attach to existing holders) */
+  for (int i = 0; i < root->nkids; i++)
+    if (root->kids[i]->kind == ND_EXTEND) record_extend(g, root->kids[i]);
   collect_optionals(g, root);
   collect_errors(g, root);
 
@@ -2746,13 +2895,33 @@ char *codegen_c(Node *root, Diagnostics *out) {
   gen_opt_defs(g);
   gen_res_defs(g);
 
+  /* top-level constants: `const NAME: T = literal` → file-scope C const */
+  for (int i = 0; i < root->nkids; i++) {
+    Node *it = root->kids[i];
+    if (it->kind != ND_VARDECL) continue;
+    Node *type = NULL, *init = NULL;
+    for (int j = 0; j < it->nkids; j++) {
+      NodeKind k = it->kids[j]->kind;
+      if (k == ND_TYPE_NAME || k == ND_TYPE_PTR || k == ND_TYPE_OPTIONAL) type = it->kids[j];
+      else init = it->kids[j];
+    }
+    bemit(&g->out, "static const ");
+    const char *ct = (type && type->kind == ND_TYPE_NAME) ? c_prim(type->tok) : NULL;
+    bemit(&g->out, ct ? ct : "long long");
+    bemit(&g->out, " ");
+    bemit_tok(&g->out, it->tok);
+    if (init) { bemit(&g->out, " = "); gen_expr(g, init); }
+    bemit(&g->out, ";\n");
+  }
+  bemit(&g->out, "\n");
+
   /* forward declarations: free funcs (non-main) + methods */
   for (int i = 0; i < root->nkids; i++) {
     Node *it = root->kids[i];
     if (it->kind == ND_FUNC && !name_is(it->tok, "main")) {
       gen_func_sig(g, it);
       bemit(&g->out, ";\n");
-    } else if (it->kind == ND_STRUCT) {
+    } else if (it->kind == ND_STRUCT || it->kind == ND_EXTEND) {
       for (int j = 0; j < it->nkids; j++)
         if (it->kids[j]->kind == ND_FUNC) {
           gen_method_sig(g, it->tok, it->kids[j]);
@@ -2762,10 +2931,10 @@ char *codegen_c(Node *root, Diagnostics *out) {
   }
   bemit(&g->out, "\n");
 
-  /* method definitions */
+  /* method definitions (struct methods + `extend` methods) */
   for (int i = 0; i < root->nkids; i++) {
     Node *it = root->kids[i];
-    if (it->kind != ND_STRUCT) continue;
+    if (it->kind != ND_STRUCT && it->kind != ND_EXTEND) continue;
     for (int j = 0; j < it->nkids; j++) {
       Node *m = it->kids[j];
       if (m->kind != ND_FUNC) continue;
