@@ -1,0 +1,20 @@
+/* opossum compiler — native aarch64 backend (phase B)
+ *
+ * Emits real aarch64 assembly (Apple/macOS arm64 flavour) for a minimal subset
+ * of the language — integer and string expressions, arithmetic, control flow,
+ * functions/recursion, and print/println. The assembly is handed to the system
+ * assembler + linker (`clang foo.s`). This is the first step off the emit-C
+ * backend and toward a self-hosted, dependency-free code generator.
+ *
+ * Constructs outside the supported subset are reported as diagnostics.
+ */
+#ifndef OPO_AARCH64_H
+#define OPO_AARCH64_H
+
+#include "ast.h"
+#include "diag.h"
+
+/* Returns malloc'd assembly source, or NULL on failure (see `out`). */
+char *codegen_asm(Node *root, Diagnostics *out);
+
+#endif /* OPO_AARCH64_H */

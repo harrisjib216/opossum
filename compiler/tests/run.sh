@@ -149,6 +149,15 @@ else
   printf "  FAIL  todo.opo passed %s/2 tests\n" "$todoout"
   status=1
 fi
+# worker_pool: real threads → job order varies, so compare sorted output
+wpout=$(./build/opo run ../examples/app/worker_pool.opo 2>/dev/null | sort | tr '\n' '|')
+wpexp="all jobs complete|job 0 → 200 (19 bytes)|job 1 → 200 (24 bytes)|job 2 → 200 (24 bytes)|"
+if [ "$wpout" = "$wpexp" ]; then
+  printf "  ok    worker_pool.opo runs (channels, go, select, for-over-channel, Net stub)\n"
+else
+  printf "  FAIL  worker_pool.opo output was: %s\n" "$wpout"
+  status=1
+fi
 
 echo
 if [ "$status" -eq 0 ]; then

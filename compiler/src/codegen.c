@@ -140,6 +140,8 @@ typedef struct {
   int tmp;            /* counter for generated temporaries */
 } Gen;
 
+static Token mk_tok(const char *lit); /* an identifier token for a literal name */
+
 static int name_is(Token t, const char *w) {
   size_t l = strlen(w);
   return (size_t)t.len == l && memcmp(t.start, w, l) == 0;
@@ -184,6 +186,12 @@ static void var_set_err(Gen *g, Token name) {
   if (g->nvars >= 256) return;
   g->vars[g->nvars++] =
       (Binding){name, TY_INT, (Token){0}, 0, (Token){0}, (Token){0}, 1};
+}
+/* a Channel<T> binding: sname marks it a channel, slice_elem is T. */
+static void var_set_chan(Gen *g, Token name, Token elem) {
+  if (g->nvars >= 256) return;
+  g->vars[g->nvars++] =
+      (Binding){name, TY_UNK, mk_tok("Channel"), 0, (Token){0}, elem, 0};
 }
 static FuncInfo *func_info(Gen *g, Token name) {
   for (int i = 0; i < g->nfuncs; i++)
@@ -330,6 +338,9 @@ static void emit_ctype(Gen *g, Node *type) {
     if (name_is(type->tok, "FileSystem") || name_is(type->tok, "FakeFileSystem")) {
       bemit(&g->out, "OpoFS"); return;
     }
+    if (name_is(type->tok, "Channel")) { bemit(&g->out, "OpoChan*"); return; }
+    if (name_is(type->tok, "Net")) { bemit(&g->out, "OpoNet"); return; }
+    if (name_is(type->tok, "Response")) { bemit(&g->out, "OpoResp"); return; }
     const char *c = c_prim(type->tok);
     if (c) { bemit(&g->out, c); return; }
     if (struct_find(g, type->tok) || enum_find(g, type->tok) ||
@@ -680,6 +691,20 @@ static Token coll_name(Gen *g, Node *n) {
   return (Token){0};
 }
 
+/* is `n` a Channel binding? and its element type */
+static int is_chan(Gen *g, Node *n) {
+  if (n->kind != ND_IDENT) return 0;
+  Binding *b = var_find(g, n->tok);
+  return b && name_is(b->sname, "Channel");
+}
+static Token chan_elem_of(Gen *g, Node *n) {
+  if (n->kind == ND_IDENT) {
+    Binding *b = var_find(g, n->tok);
+    if (b && name_is(b->sname, "Channel")) return b->slice_elem;
+  }
+  return (Token){0};
+}
+
 /* the element type token of a Map/List expression (for List: the value type) */
 static Token coll_elem_of(Gen *g, Node *n) {
   Node *ft = NULL;
@@ -727,6 +752,7 @@ static void emit_elem_ctype(Gen *g, Token elem);
 static Token slice_elem_of(Gen *g, Node *n);
 static void emit_switch_ternary(Gen *g, Node *sw);
 static void gen_switch_stmt(Gen *g, Node *sw);
+static void gen_select(Gen *g, Node *sel);
 static void emit_defers(Gen *g, int on_error);
 static FuncInfo *emit_guard(Gen *g, Node *call, char *tmp);
 static void emit_err_test(Gen *g, const char *tmp, int res_void);
@@ -1019,6 +1045,26 @@ static void gen_call(Gen *g, Node *n) {
     return;
   }
 
+  /* Channel.close() */
+  if (callee->kind == ND_MEMBER && name_is(callee->tok, "close") &&
+      is_chan(g, callee->kids[0])) {
+    bemit(&g->out, "opo_chan_close(");
+    gen_expr(g, callee->kids[0]);
+    bemit(&g->out, ")");
+    return;
+  }
+
+  /* Net.fetch(url) — throwing; returns a Response (stub: always 200) */
+  if (callee->kind == ND_MEMBER && name_is(callee->tok, "fetch")) {
+    bemit(&g->out, "opo_net_fetch(");
+    gen_expr(g, callee->kids[0]);
+    bemit(&g->out, ", ");
+    for (int i = 1; i < n->nkids; i++)
+      if (n->kids[i]->kind == ND_ARG) { gen_expr(g, arg_value(n->kids[i])); break; }
+    bemit(&g->out, ")");
+    return;
+  }
+
   /* FileSystem.readAll(path) — throwing; returns the file contents as a string */
   if (callee->kind == ND_MEMBER && name_is(callee->tok, "readAll") &&
       is_fs_recv(g, callee->kids[0])) {
@@ -1236,7 +1282,9 @@ static void gen_member(Gen *g, Node *n) {
     if (cb && name_is(cb->sname, "Context")) {
       if (name_is(n->tok, "io")) bemit(&g->out, "opo_console_real()");
       else if (name_is(n->tok, "fs")) bemit(&g->out, "opo_fs_real()");
-      else bemit(&g->out, "0"); /* net/cancel/args handled at call site */
+      else if (name_is(n->tok, "net")) bemit(&g->out, "opo_net_real()");
+      else if (name_is(n->tok, "cancel")) bemit(&g->out, "opo_never_chan()");
+      else bemit(&g->out, "0"); /* args handled at call site */
       return;
     }
   }
@@ -1311,6 +1359,18 @@ static void gen_expr(Gen *g, Node *n) {
       bemit_tok(&g->out, n->tok);
       return;
     case ND_BINARY: {
+      /* channel send: `ch <- value` */
+      if (n->tok.kind == TOK_CHANARROW) {
+        Token elem = chan_elem_of(g, n->kids[0]);
+        bemit(&g->out, "({ ");
+        emit_elem_ctype(g, elem);
+        bemit(&g->out, " __sv = (");
+        gen_expr(g, n->kids[1]);
+        bemit(&g->out, "); opo_chan_send(");
+        gen_expr(g, n->kids[0]);
+        bemit(&g->out, ", &__sv); })");
+        return;
+      }
       /* `opt == null` / `opt != null` — test the optional's presence flag */
       if (n->tok.kind == TOK_EQEQ || n->tok.kind == TOK_BANGEQ) {
         Node *nn = NULL, *other = NULL;
@@ -1379,6 +1439,16 @@ static void gen_expr(Gen *g, Node *n) {
       return;
     }
     case ND_UNARY: {
+      /* channel receive: `<- ch` (blocking) */
+      if (n->tok.kind == TOK_CHANARROW) {
+        Token elem = chan_elem_of(g, n->kids[0]);
+        bemit(&g->out, "({ ");
+        emit_elem_ctype(g, elem);
+        bemit(&g->out, " __rv; opo_chan_recv(");
+        gen_expr(g, n->kids[0]);
+        bemit(&g->out, ", &__rv); __rv; })");
+        return;
+      }
       const char *op = unop_c(n->tok.kind);
       if (!op) { unsupported(g, n->tok, "this operator"); return; }
       bemit(&g->out, op);
@@ -1613,6 +1683,25 @@ static FuncInfo *fs_read_funcinfo(void) {
   return &fi;
 }
 
+/* `net.fetch(url)` — a throwing Net builtin returning a Response (Res_resp) */
+static int is_net_fetch(Node *call) {
+  return call->kind == ND_CALL && call->kids[0]->kind == ND_MEMBER &&
+         name_is(call->kids[0]->tok, "fetch");
+}
+static FuncInfo *net_funcinfo(void) {
+  static char rn[] = "Response";
+  static char sn[] = "resp";
+  static Token rtok, restok;
+  static Node rtype;
+  static FuncInfo fi;
+  rtok.kind = TOK_IDENT; rtok.start = rn; rtok.len = 8;
+  rtype.kind = ND_TYPE_NAME; rtype.tok = rtok; rtype.kids = NULL; rtype.nkids = 0;
+  restok.kind = TOK_IDENT; restok.start = sn; restok.len = 4;
+  fi.name = restok; fi.ret = TY_UNK; fi.throws = 1;
+  fi.res_type = &rtype; fi.res_name = restok; fi.res_void = 0;
+  return &fi;
+}
+
 /* `alloc.alloc(T, n)` — a throwing allocator builtin returning []T (Res_slice) */
 static int is_alloc_call(Node *call) {
   return call->kind == ND_CALL && call->kids[0]->kind == ND_MEMBER &&
@@ -1662,6 +1751,7 @@ static FuncInfo *emit_guard(Gen *g, Node *call, char *tmp) {
   FuncInfo *fi = is_str_toInt(g, call) ? toInt_funcinfo()
                : is_alloc_call(call)   ? alloc_funcinfo()
                : is_fs_read(g, call)   ? fs_read_funcinfo()
+               : is_net_fetch(call)    ? net_funcinfo()
                                        : call_target(g, call);
   if (!fi) fi = method_target(g, call);
   if (!fi || !fi->throws) {
@@ -1843,6 +1933,24 @@ static void gen_stmt(Gen *g, Node *n) {
         gen_opt_rhs(g, elem, init);
         bemit(&g->out, ";\n");
         var_set_opt(g, n->tok, ty_from_name(elem), elem);
+        return;
+      }
+      /* channel variable: let ch = Channel<T>(buffer: n) */
+      if (init && init->kind == ND_CALL && init->kids[0]->kind == ND_GENERIC &&
+          name_is(init->kids[0]->tok, "Channel")) {
+        Node *cargs = find_kid(init->kids[0], ND_TYPE_ARGS);
+        Token elem = (cargs && cargs->nkids > 0) ? cargs->kids[0]->tok : (Token){0};
+        Node *cap = NULL;
+        for (int j = 1; j < init->nkids; j++)
+          if (init->kids[j]->kind == ND_ARG) { cap = arg_value(init->kids[j]); break; }
+        bemit(&g->out, "OpoChan *");
+        bemit_tok(&g->out, n->tok);
+        bemit(&g->out, " = opo_chan_new(sizeof(");
+        emit_elem_ctype(g, elem);
+        bemit(&g->out, "), ");
+        if (cap) gen_expr(g, cap); else bemit(&g->out, "1");
+        bemit(&g->out, ");\n");
+        var_set_chan(g, n->tok, elem);
         return;
       }
       /* collection variable: Map / List */
@@ -2150,6 +2258,24 @@ static void gen_stmt(Gen *g, Node *n) {
         return;
       }
       if (pat->kind != ND_IDENT) { unsupported(g, n->tok, "destructuring for-loops"); return; }
+      /* for x in <Channel> — receive until the channel is closed and drained */
+      if (iter->kind != ND_RANGE && is_chan(g, iter)) {
+        Token elem = chan_elem_of(g, iter);
+        bemit(&g->out, "{\n");
+        emit_elem_ctype(g, elem);
+        bemit(&g->out, " ");
+        bemit_tok(&g->out, pat->tok);
+        bemit(&g->out, ";\nwhile (opo_chan_recv(");
+        gen_expr(g, iter);
+        bemit(&g->out, ", &");
+        bemit_tok(&g->out, pat->tok);
+        bemit(&g->out, ")) ");
+        Token esn = (struct_find(g, elem) || tagged_find(g, elem)) ? elem : (Token){0};
+        var_set(g, pat->tok, ty_from_name(elem), esn, 0);
+        gen_stmt(g, body);
+        bemit(&g->out, "}\n");
+        return;
+      }
       /* for x in <List> — iterate a growable list */
       if (iter->kind != ND_RANGE && name_is(coll_name(g, iter), "List")) {
         Token elem = coll_elem_of(g, iter);
@@ -2234,6 +2360,26 @@ static void gen_stmt(Gen *g, Node *n) {
       gen_stmt(g, body);
       return;
     }
+    case ND_GO: { /* spawn a detached thread running the call */
+      Node *call = n->kids[0];
+      Token fname = call->kids[0]->tok;
+      bemit(&g->out, "{ __goargs_");
+      bemit_tok(&g->out, fname);
+      bemit(&g->out, " *__a = malloc(sizeof(*__a)); ");
+      int ai = 0;
+      for (int i = 1; i < call->nkids; i++) {
+        if (call->kids[i]->kind != ND_ARG) continue;
+        char f[16]; snprintf(f, sizeof(f), "__a->f%d = (", ai++);
+        bemit(&g->out, f);
+        gen_expr(g, arg_value(call->kids[i]));
+        bemit(&g->out, "); ");
+      }
+      bemit(&g->out, "pthread_t __gt; pthread_create(&__gt, 0, __gothunk_");
+      bemit_tok(&g->out, fname);
+      bemit(&g->out, ", __a); pthread_detach(__gt); }\n");
+      return;
+    }
+    case ND_SELECT: gen_select(g, n); return;
     case ND_BREAK:
       if (n->nkids > 0) { unsupported(g, n->tok, "break with a value"); return; }
       bemit(&g->out, "break;\n");
@@ -2466,6 +2612,47 @@ static void gen_switch_stmt(Gen *g, Node *sw) {
   }
 }
 
+/* select { [name =] <- ch => body ... } — poll each arm's channel; run the
+ * first ready arm's body. A simple busy-poll (with a short sleep) is enough for
+ * the bootstrap. */
+static void gen_select(Gen *g, Node *sel) {
+  bemit(&g->out, "for (;;) {\n");
+  for (int i = 0; i < sel->nkids; i++) {
+    Node *arm = sel->kids[i];
+    if (arm->kind != ND_SELECTARM) continue;
+    Node *recv = arm->kids[0];               /* UNARY `<-` */
+    Node *chan = recv->kids[0];
+    Node *body = arm->kids[arm->nkids - 1];   /* BLOCK */
+    Token elem = chan_elem_of(g, chan);
+    char sr[32];
+    snprintf(sr, sizeof(sr), "__sr%d", g->tmp++);
+    bemit(&g->out, "{ ");
+    emit_elem_ctype(g, elem);
+    bemit(&g->out, " ");
+    bemit(&g->out, sr);
+    bemit(&g->out, "; if (opo_chan_tryrecv(");
+    gen_expr(g, chan);
+    bemit(&g->out, ", &");
+    bemit(&g->out, sr);
+    bemit(&g->out, ")) {\n");
+    if (arm->flags & F_NAMED) {
+      emit_elem_ctype(g, elem);
+      bemit(&g->out, " ");
+      bemit_tok(&g->out, arm->tok);
+      bemit(&g->out, " = ");
+      bemit(&g->out, sr);
+      bemit(&g->out, ";\n");
+      Token esn = (struct_find(g, elem) || tagged_find(g, elem)) ? elem : (Token){0};
+      var_set(g, arm->tok, ty_from_name(elem), esn, 0);
+    }
+    if (body->kind == ND_BLOCK)
+      for (int j = 0; j < body->nkids; j++) gen_stmt(g, body->kids[j]);
+    else gen_stmt(g, body);
+    bemit(&g->out, "break;\n} }\n");
+  }
+  bemit(&g->out, "usleep(200);\n}\n");
+}
+
 /* ------------------------------------------------------------------ */
 /* Functions, methods, structs                                         */
 /* ------------------------------------------------------------------ */
@@ -2585,6 +2772,11 @@ static void seed_body(Gen *g, Node *fn, Token sname, int self_is_ptr) {
       var_set_slice(g, p->tok, elem);
       continue;
     }
+    if (pt && pt->kind == ND_TYPE_NAME && name_is(pt->tok, "Channel")) {
+      Node *args = find_kid(pt, ND_TYPE_ARGS);
+      var_set_chan(g, p->tok, args && args->nkids > 0 ? args->kids[0]->tok : (Token){0});
+      continue;
+    }
     int ptr = (pt && pt->kind == ND_TYPE_PTR);
     Node *named = (pt && pt->kind == ND_TYPE_PTR) ? pt->kids[0] : pt;
     if (named && named->kind == ND_TYPE_NAME &&
@@ -2624,6 +2816,57 @@ static void gen_body(Gen *g, Node *fn) {
   emit_defers(g, 0); /* defers run on fall-through (success) exit */
   if (g->cur_throw_kind == 1) bemit(&g->out, "return 0;\n"); /* throws-void: ok */
   bemit(&g->out, "}\n\n");
+}
+
+/* collect the distinct free functions spawned with `go` anywhere in the tree */
+static void collect_go(Node *n, Token *names, int *nn) {
+  if (!n) return;
+  if (n->kind == ND_GO && n->nkids > 0 && n->kids[0]->kind == ND_CALL &&
+      n->kids[0]->kids[0]->kind == ND_IDENT) {
+    Token nm = n->kids[0]->kids[0]->tok;
+    int found = 0;
+    for (int i = 0; i < *nn; i++) if (tok_eq(names[i], nm)) found = 1;
+    if (!found && *nn < 64) names[(*nn)++] = nm;
+  }
+  for (int i = 0; i < n->nkids; i++) collect_go(n->kids[i], names, nn);
+}
+
+/* emit, for each go-spawned function, an argument struct + a pthread thunk */
+static void gen_go_thunks(Gen *g, Node *root) {
+  Token names[64];
+  int nn = 0;
+  collect_go(root, names, &nn);
+  for (int k = 0; k < nn; k++) {
+    Node *fn = NULL;
+    for (int i = 0; i < root->nkids; i++)
+      if (root->kids[i]->kind == ND_FUNC && tok_eq(root->kids[i]->tok, names[k])) fn = root->kids[i];
+    if (!fn) continue;
+    Node *params = find_kid(fn, ND_PARAMS);
+    int np = params ? params->nkids : 0;
+    bemit(&g->out, "typedef struct {");
+    for (int i = 0; i < np; i++) {
+      bemit(&g->out, " ");
+      emit_ctype(g, param_type(params->kids[i]));
+      char f[8]; snprintf(f, sizeof(f), " f%d;", i);
+      bemit(&g->out, f);
+    }
+    bemit(&g->out, " } __goargs_");
+    bemit_tok(&g->out, names[k]);
+    bemit(&g->out, ";\nstatic void *__gothunk_");
+    bemit_tok(&g->out, names[k]);
+    bemit(&g->out, "(void *p){ __goargs_");
+    bemit_tok(&g->out, names[k]);
+    bemit(&g->out, " *a=p; ");
+    bemit_tok(&g->out, names[k]);
+    bemit(&g->out, "(");
+    for (int i = 0; i < np; i++) {
+      if (i) bemit(&g->out, ", ");
+      char f[8]; snprintf(f, sizeof(f), "a->f%d", i);
+      bemit(&g->out, f);
+    }
+    bemit(&g->out, "); free(p); return 0; }\n");
+  }
+  if (nn) bemit(&g->out, "\n");
 }
 
 static void gen_free_func(Gen *g, Node *fn) {
@@ -2948,7 +3191,9 @@ static const char *RUNTIME =
     "#include <stdbool.h>\n"
     "#include <stdarg.h>\n"
     "#include <stdlib.h>\n"
-    "#include <string.h>\n\n"
+    "#include <string.h>\n"
+    "#include <pthread.h>\n"
+    "#include <unistd.h>\n\n"
     "typedef struct { void *ptr; size_t len; } OpoSlice;\n"
     "#define OPO_AT(T, s, i) (((T*)(s).ptr)[(i)])\n\n"
     "static const char *opo_format(const char *fmt, ...){\n"
@@ -3044,6 +3289,36 @@ static const char *RUNTIME =
     "static int opo_argc; static char **opo_argv;\n"
     "static Opt_string opo_args_get(long long i){ Opt_string r={false,0};\n"
     "  if (i>=0 && i<opo_argc){ r.has=true; r.val=opo_argv[i]; } return r; }\n"
+    /* concurrency: a bounded channel backed by a mutex + condition variables */
+    "typedef struct { char *buf; size_t esz, cap, len, head; int closed;\n"
+    "  pthread_mutex_t mu; pthread_cond_t ne, nf; } OpoChan;\n"
+    "static OpoChan *opo_chan_new(size_t esz, size_t cap){\n"
+    "  OpoChan *c=calloc(1,sizeof(OpoChan)); c->esz=esz; c->cap=cap?cap:1;\n"
+    "  c->buf=malloc(c->cap*esz); pthread_mutex_init(&c->mu,0);\n"
+    "  pthread_cond_init(&c->ne,0); pthread_cond_init(&c->nf,0); return c; }\n"
+    "static void opo_chan_send(OpoChan *c, const void *v){ pthread_mutex_lock(&c->mu);\n"
+    "  while(c->len==c->cap && !c->closed) pthread_cond_wait(&c->nf,&c->mu);\n"
+    "  if(!c->closed){ size_t t=(c->head+c->len)%c->cap; memcpy(c->buf+t*c->esz,v,c->esz);\n"
+    "    c->len++; pthread_cond_signal(&c->ne); } pthread_mutex_unlock(&c->mu); }\n"
+    "static int opo_chan_recv(OpoChan *c, void *out){ pthread_mutex_lock(&c->mu);\n"
+    "  while(c->len==0 && !c->closed) pthread_cond_wait(&c->ne,&c->mu);\n"
+    "  int ok=0; if(c->len>0){ memcpy(out,c->buf+c->head*c->esz,c->esz);\n"
+    "    c->head=(c->head+1)%c->cap; c->len--; ok=1; pthread_cond_signal(&c->nf); }\n"
+    "  pthread_mutex_unlock(&c->mu); return ok; }\n"
+    "static int opo_chan_tryrecv(OpoChan *c, void *out){ pthread_mutex_lock(&c->mu);\n"
+    "  int ok=0; if(c->len>0){ memcpy(out,c->buf+c->head*c->esz,c->esz);\n"
+    "    c->head=(c->head+1)%c->cap; c->len--; ok=1; pthread_cond_signal(&c->nf); }\n"
+    "  pthread_mutex_unlock(&c->mu); return ok; }\n"
+    "static void opo_chan_close(OpoChan *c){ pthread_mutex_lock(&c->mu); c->closed=1;\n"
+    "  pthread_cond_broadcast(&c->ne); pthread_cond_broadcast(&c->nf); pthread_mutex_unlock(&c->mu); }\n"
+    "static OpoChan *opo_never_chan(void){ static OpoChan *c=0; if(!c) c=opo_chan_new(1,1); return c; }\n"
+    /* network capability (stub): fetch always succeeds with the url as the body */
+    "typedef struct { int _x; } OpoNet;\n"
+    "typedef struct { uint32_t status; OpoSlice body; } OpoResp;\n"
+    "typedef struct { int err; OpoResp value; } Res_resp;\n"
+    "static OpoNet opo_net_real(void){ OpoNet n={0}; return n; }\n"
+    "static Res_resp opo_net_fetch(OpoNet n, const char *url){ (void)n; Res_resp r; r.err=0;\n"
+    "  r.value.status=200; r.value.body.ptr=(void*)url; r.value.body.len=strlen(url); return r; }\n"
     "static void *opo_list_slot(OpoList *l){\n"
     "  if (l->len==l->cap){ l->cap=l->cap?l->cap*2:8; l->p=realloc(l->p,l->cap*l->esz); }\n"
     "  return (char*)l->p + (l->len++)*l->esz; }\n"
@@ -3153,6 +3428,9 @@ char *codegen_c(Node *root, Diagnostics *out) {
     }
   }
   bemit(&g->out, "\n");
+
+  /* `go` thunks (argument structs + pthread trampolines) */
+  gen_go_thunks(g, root);
 
   /* method definitions (struct methods + `extend` methods) */
   for (int i = 0; i < root->nkids; i++) {
