@@ -114,6 +114,20 @@ else
   printf "  FAIL  geometry.opo output was: %s\n" "$geoout"
   status=1
 fi
+smout=$(./build/opo run ../examples/lib/safe_math.opo 2>/dev/null | grep -c "^ok  ")
+if [ "$smout" = "3" ]; then
+  printf "  ok    safe_math.opo tests pass (slices, string.toInt, optional-of-struct, contracts, test runner)\n"
+else
+  printf "  FAIL  safe_math.opo passed %s/3 tests\n" "$smout"
+  status=1
+fi
+iniout=$(./build/opo run ../examples/lib/ini.opo 2>/dev/null | grep -c "^ok  ")
+if [ "$iniout" = "1" ]; then
+  printf "  ok    ini.opo tests pass (Map, string split/slice/indexOf, if-let, optional compares)\n"
+else
+  printf "  FAIL  ini.opo passed %s/1 tests\n" "$iniout"
+  status=1
+fi
 
 echo
 if [ "$status" -eq 0 ]; then
