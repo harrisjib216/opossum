@@ -2,6 +2,11 @@
 #include "mono.h"
 
 #include <stdarg.h>
+
+/* when set, codegen emits a test-runner main (running `test` blocks) instead of
+ * the user's main — see `opo test`. */
+static int g_test_mode = 0;
+void codegen_set_test_mode(int on) { g_test_mode = on; }
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -199,6 +204,7 @@ static void err_add(Gen *g, Token name) {
   if (g->nerr < 128) g->errs[g->nerr++] = name;
 }
 static void res_add(Gen *g, Token name, Node *type) {
+  if (name_is(name, "string")) return; /* Res_string is predefined in the runtime */
   for (int i = 0; i < g->nres; i++)
     if (tok_eq(g->res[i].name, name)) return;
   if (g->nres < 64) g->res[g->nres++] = (ResInfo){name, type};
@@ -318,6 +324,12 @@ static void emit_ctype(Gen *g, Node *type) {
     if (name_is(type->tok, "Map")) { bemit(&g->out, "OpoMap"); return; }
     if (name_is(type->tok, "List")) { bemit(&g->out, "OpoList"); return; }
     if (name_is(type->tok, "Allocator")) { bemit(&g->out, "OpoAllocator"); return; }
+    if (name_is(type->tok, "Console") || name_is(type->tok, "FakeConsole")) {
+      bemit(&g->out, "OpoConsole"); return;
+    }
+    if (name_is(type->tok, "FileSystem") || name_is(type->tok, "FakeFileSystem")) {
+      bemit(&g->out, "OpoFS"); return;
+    }
     const char *c = c_prim(type->tok);
     if (c) { bemit(&g->out, c); return; }
     if (struct_find(g, type->tok) || enum_find(g, type->tok) ||
@@ -401,6 +413,7 @@ static Node *field_type_node(Gen *g, Node *member);
 static Token map_result_elem(Gen *g, Node *call);
 static Node *find_kid(Node *n, NodeKind k);
 static Token mk_tok(const char *lit);
+static Node *block_value(Node *n);
 
 /* the type-name token best representing a primitive Ty */
 static Token ty_token(Ty t) {
@@ -453,6 +466,11 @@ static Ty infer(Gen *g, Node *n) {
     case ND_MEMBER: {
       /* .len (string or slice) is an integer count */
       if (name_is(n->tok, "len")) return TY_INT;
+      /* console.out is the captured output string */
+      if (name_is(n->tok, "out") && n->kids[0]->kind == ND_IDENT) {
+        Binding *cb = var_find(g, n->kids[0]->tok);
+        if (cb && name_is(cb->sname, "Console")) return TY_STR;
+      }
       /* struct field: resolve the base's struct, then look up the field type */
       Node *base = n->kids[0];
       Token sn = (Token){0};
@@ -473,6 +491,8 @@ static Ty infer(Gen *g, Node *n) {
       Token elem = slice_elem_of(g, n->kids[0]);
       return elem.len ? ty_from_name(elem) : TY_UNK;
     }
+    case ND_IF: /* if-expression: type of the then-branch value */
+      return n->nkids > 1 ? infer(g, block_value(n->kids[1])) : TY_UNK;
     case ND_UNARY:
       return n->tok.kind == TOK_BANG ? TY_BOOL : infer(g, n->kids[0]);
     case ND_BINARY: {
@@ -720,6 +740,42 @@ static const char *print_base(Token name) {
 }
 static Node *arg_value(Node *arg) { return arg->kids[arg->nkids - 1]; }
 
+/* the value expression of a block (its last statement's expression), or the
+ * node itself if it isn't a block — used for if/switch in value position */
+static Node *block_value(Node *n) {
+  if (n->kind != ND_BLOCK || n->nkids == 0) return n;
+  Node *last = n->kids[n->nkids - 1];
+  if (last->kind == ND_EXPRSTMT) return last->kids[0];
+  return last;
+}
+
+/* is `recv` a Console value? (a Console/FakeConsole binding, or ctx.io) */
+static int is_console_recv(Gen *g, Node *recv) {
+  if (recv->kind == ND_IDENT) {
+    Binding *b = var_find(g, recv->tok);
+    return b && name_is(b->sname, "Console");
+  }
+  if (recv->kind == ND_MEMBER && name_is(recv->tok, "io") &&
+      recv->kids[0]->kind == ND_IDENT) {
+    Binding *b = var_find(g, recv->kids[0]->tok);
+    return b && name_is(b->sname, "Context");
+  }
+  return 0;
+}
+/* is `recv` a FileSystem value? (a FileSystem/FakeFileSystem binding, or ctx.fs) */
+static int is_fs_recv(Gen *g, Node *recv) {
+  if (recv->kind == ND_IDENT) {
+    Binding *b = var_find(g, recv->tok);
+    return b && name_is(b->sname, "FileSystem");
+  }
+  if (recv->kind == ND_MEMBER && name_is(recv->tok, "fs") &&
+      recv->kids[0]->kind == ND_IDENT) {
+    Binding *b = var_find(g, recv->kids[0]->tok);
+    return b && name_is(b->sname, "Context");
+  }
+  return 0;
+}
+
 /* wrap a value/null into an Opt_<elem> literal (or copy an optional through) */
 static void gen_opt_rhs(Gen *g, Token elem, Node *rhs) {
   /* an expression that already yields an optional (an optional var, a
@@ -928,6 +984,69 @@ static void gen_call(Gen *g, Node *n) {
     }
   }
 
+  /* Console capability methods: io.println/print/eprintln/eprint(arg) — dispatch
+   * at runtime so a fake console captures instead of writing to the terminal */
+  if (callee->kind == ND_MEMBER && print_base(callee->tok) &&
+      is_console_recv(g, callee->kids[0])) {
+    Node *recv = callee->kids[0];
+    int nl = name_is(callee->tok, "println") || name_is(callee->tok, "eprintln");
+    int err = name_is(callee->tok, "eprintln") || name_is(callee->tok, "eprint");
+    Node *arg = NULL;
+    for (int i = 1; i < n->nkids; i++)
+      if (n->kids[i]->kind == ND_ARG) { arg = arg_value(n->kids[i]); break; }
+    bemit(&g->out, "opo_console_write(");
+    gen_expr(g, recv);
+    bemit(&g->out, ", ");
+    Ty t = arg ? infer(g, arg) : TY_STR;
+    if (!arg) bemit(&g->out, "\"\"");
+    else if (t == TY_INT) { bemit(&g->out, "opo_format(\"%lld\", (long long)("); gen_expr(g, arg); bemit(&g->out, "))"); }
+    else if (t == TY_FLOAT) { bemit(&g->out, "opo_format(\"%g\", (double)("); gen_expr(g, arg); bemit(&g->out, "))"); }
+    else if (t == TY_BOOL) { bemit(&g->out, "(("); gen_expr(g, arg); bemit(&g->out, ") ? \"true\" : \"false\")"); }
+    else gen_expr(g, arg);
+    char tail[24];
+    snprintf(tail, sizeof(tail), ", %d, %d)", nl, err);
+    bemit(&g->out, tail);
+    return;
+  }
+
+  /* ctx.args.get(i) — the program's arguments */
+  if (callee->kind == ND_MEMBER && name_is(callee->tok, "get") &&
+      callee->kids[0]->kind == ND_MEMBER && name_is(callee->kids[0]->tok, "args")) {
+    bemit(&g->out, "opo_args_get(");
+    for (int i = 1; i < n->nkids; i++)
+      if (n->kids[i]->kind == ND_ARG) { gen_expr(g, arg_value(n->kids[i])); break; }
+    bemit(&g->out, ")");
+    return;
+  }
+
+  /* FileSystem.readAll(path) — throwing; returns the file contents as a string */
+  if (callee->kind == ND_MEMBER && name_is(callee->tok, "readAll") &&
+      is_fs_recv(g, callee->kids[0])) {
+    bemit(&g->out, "opo_fs_read(");
+    gen_expr(g, callee->kids[0]);
+    bemit(&g->out, ", ");
+    for (int i = 1; i < n->nkids; i++)
+      if (n->kids[i]->kind == ND_ARG) { gen_expr(g, arg_value(n->kids[i])); break; }
+    bemit(&g->out, ")");
+    return;
+  }
+
+  /* FileSystem.put(name, content) — populate a fake filesystem */
+  if (callee->kind == ND_MEMBER && name_is(callee->tok, "put") &&
+      is_fs_recv(g, callee->kids[0])) {
+    Node *a0 = NULL, *a1 = NULL;
+    for (int i = 1; i < n->nkids; i++)
+      if (n->kids[i]->kind == ND_ARG) { if (!a0) a0 = arg_value(n->kids[i]); else a1 = arg_value(n->kids[i]); }
+    bemit(&g->out, "opo_fs_put(&(");
+    gen_expr(g, callee->kids[0]);
+    bemit(&g->out, "), ");
+    gen_expr(g, a0);
+    bemit(&g->out, ", ");
+    gen_expr(g, a1);
+    bemit(&g->out, ")");
+    return;
+  }
+
   /* print/println family */
   if (callee->kind == ND_MEMBER || callee->kind == ND_IDENT) {
     const char *base = print_base(callee->tok);
@@ -1111,12 +1230,25 @@ static void gen_call(Gen *g, Node *n) {
 
 static void gen_member(Gen *g, Node *n) {
   Node *base = n->kids[0];
-  /* ctx.<capability> — Context is an opaque bundle; a capability value read out
-   * of it is a dummy (only the print family actually uses one, and it ignores
-   * the receiver). */
+  /* ctx.<capability> — pull a real capability out of the Context bundle */
   if (base->kind == ND_IDENT) {
     Binding *cb = var_find(g, base->tok);
-    if (cb && name_is(cb->sname, "Context")) { bemit(&g->out, "0"); return; }
+    if (cb && name_is(cb->sname, "Context")) {
+      if (name_is(n->tok, "io")) bemit(&g->out, "opo_console_real()");
+      else if (name_is(n->tok, "fs")) bemit(&g->out, "opo_fs_real()");
+      else bemit(&g->out, "0"); /* net/cancel/args handled at call site */
+      return;
+    }
+  }
+  /* console.out — the captured output of a fake console */
+  if (name_is(n->tok, "out") && base->kind == ND_IDENT) {
+    Binding *cb = var_find(g, base->tok);
+    if (cb && name_is(cb->sname, "Console")) {
+      bemit(&g->out, "opo_console_out(");
+      gen_expr(g, base);
+      bemit(&g->out, ")");
+      return;
+    }
   }
   /* error.X → the integer error code OpoErr_X */
   if (base->kind == ND_IDENT && name_is(base->tok, "error")) {
@@ -1293,6 +1425,17 @@ static void gen_expr(Gen *g, Node *n) {
       bemit(&g->out, ")");
       return;
     }
+    case ND_IF: { /* if cond { a } else { b } in value position -> (cond?a:b) */
+      Node *then = n->kids[1], *els = n->nkids > 2 ? n->kids[2] : NULL;
+      bemit(&g->out, "(");
+      gen_expr(g, n->kids[0]);
+      bemit(&g->out, " ? (");
+      gen_expr(g, block_value(then));
+      bemit(&g->out, ") : (");
+      if (els) gen_expr(g, block_value(els)); else bemit(&g->out, "0");
+      bemit(&g->out, "))");
+      return;
+    }
     case ND_MEMBER: gen_member(g, n); return;
     case ND_CALL: gen_call(g, n); return;
     case ND_ARRAYLIT: { /* [a,b,c] -> (OpoSlice){ (Elem[]){a,b,c}, N } */
@@ -1450,6 +1593,26 @@ static int is_str_toInt(Gen *g, Node *call) {
          is_string(g, call->kids[0]->kids[0]);
 }
 
+/* `fs.readAll(path)` — a throwing FileSystem builtin returning a string */
+static int is_fs_read(Gen *g, Node *call) {
+  return call->kind == ND_CALL && call->kids[0]->kind == ND_MEMBER &&
+         name_is(call->kids[0]->tok, "readAll") &&
+         is_fs_recv(g, call->kids[0]->kids[0]);
+}
+static FuncInfo *fs_read_funcinfo(void) {
+  static char nm[] = "string";
+  static char sn[] = "string";
+  static Token rtok, restok;
+  static Node rtype;
+  static FuncInfo fi;
+  rtok.kind = TOK_IDENT; rtok.start = nm; rtok.len = 6;
+  rtype.kind = ND_TYPE_NAME; rtype.tok = rtok; rtype.kids = NULL; rtype.nkids = 0;
+  restok.kind = TOK_IDENT; restok.start = sn; restok.len = 6;
+  fi.name = restok; fi.ret = TY_STR; fi.throws = 1;
+  fi.res_type = &rtype; fi.res_name = restok; fi.res_void = 0;
+  return &fi;
+}
+
 /* `alloc.alloc(T, n)` — a throwing allocator builtin returning []T (Res_slice) */
 static int is_alloc_call(Node *call) {
   return call->kind == ND_CALL && call->kids[0]->kind == ND_MEMBER &&
@@ -1498,6 +1661,7 @@ static void emit_err_code(Gen *g, Node *v) {
 static FuncInfo *emit_guard(Gen *g, Node *call, char *tmp) {
   FuncInfo *fi = is_str_toInt(g, call) ? toInt_funcinfo()
                : is_alloc_call(call)   ? alloc_funcinfo()
+               : is_fs_read(g, call)   ? fs_read_funcinfo()
                                        : call_target(g, call);
   if (!fi) fi = method_target(g, call);
   if (!fi || !fi->throws) {
@@ -1637,6 +1801,29 @@ static void gen_stmt(Gen *g, Node *n) {
       /* error-handling initializers: `let x = try f()` / `let x = f() catch ...` */
       if (init && init->kind == ND_TRY) { gen_try(g, init, n); return; }
       if (init && init->kind == ND_CATCH) { gen_catch(g, init, n); return; }
+      /* capability variables: Console / FileSystem (real or fake) */
+      {
+        Node *head = (init && init->kind == ND_STRUCTLIT) ? init->kids[0] : NULL;
+        Token tn = (type && type->kind == ND_TYPE_NAME) ? type->tok
+                 : head ? head->tok : (Token){0};
+        const char *cty = NULL, *ctor = NULL, *mark = NULL;
+        if (name_is(tn, "FakeConsole")) { cty = "OpoConsole"; ctor = "opo_console_fake()"; mark = "Console"; }
+        else if (name_is(tn, "Console")) { cty = "OpoConsole"; ctor = "opo_console_real()"; mark = "Console"; }
+        else if (name_is(tn, "FakeFileSystem")) { cty = "OpoFS"; ctor = "opo_fs_fake()"; mark = "FileSystem"; }
+        else if (name_is(tn, "FileSystem")) { cty = "OpoFS"; ctor = "opo_fs_real()"; mark = "FileSystem"; }
+        if (cty) {
+          bemit(&g->out, cty);
+          bemit(&g->out, " ");
+          bemit_tok(&g->out, n->tok);
+          bemit(&g->out, " = ");
+          if (init && init->kind == ND_STRUCTLIT) bemit(&g->out, ctor);
+          else if (init) gen_expr(g, init);
+          else bemit(&g->out, ctor);
+          bemit(&g->out, ";\n");
+          var_set(g, n->tok, TY_UNK, mk_tok(mark), 0);
+          return;
+        }
+      }
       /* the built-in allocator value (std.testing.allocator / std.mem …) */
       if (init && init->kind == ND_MEMBER && name_is(init->tok, "allocator")) {
         bemit(&g->out, "OpoAllocator ");
@@ -2405,6 +2592,12 @@ static void seed_body(Gen *g, Node *fn, Token sname, int self_is_ptr) {
       ps = named->tok;
     else if (named && named->kind == ND_TYPE_NAME && name_is(named->tok, "Context"))
       ps = mk_tok("Context"); /* opaque capability bundle */
+    else if (named && named->kind == ND_TYPE_NAME &&
+             (name_is(named->tok, "Console") || name_is(named->tok, "FakeConsole")))
+      ps = mk_tok("Console");
+    else if (named && named->kind == ND_TYPE_NAME &&
+             (name_is(named->tok, "FileSystem") || name_is(named->tok, "FakeFileSystem")))
+      ps = mk_tok("FileSystem");
     if (name_is(p->tok, "self") && sname.len) { ps = sname; }
     var_set(g, p->tok, ty_from_typename(pt), ps, ptr);
   }
@@ -2437,7 +2630,8 @@ static void gen_free_func(Gen *g, Node *fn) {
   if (name_is(fn->tok, "main")) {
     seed_body(g, fn, (Token){0}, 0);
     g->in_main = 1;
-    bemit(&g->out, "int main(void) {\n");
+    bemit(&g->out, "int main(int argc, char **argv) {\n");
+    bemit(&g->out, "  opo_argc = argc; opo_argv = argv; (void)argc; (void)argv;\n");
     /* main's capability params become unused zero locals so they can be passed on */
     Node *params = find_kid(fn, ND_PARAMS);
     if (params)
@@ -2713,13 +2907,16 @@ static void collect_errors(Gen *g, Node *n) {
 }
 
 static void gen_err_defs(Gen *g) {
-  if (!g->nerr) return;
-  bemit(&g->out, "typedef enum { OpoErr_ok = 0");
-  for (int i = 0; i < g->nerr; i++) {
-    bemit(&g->out, ", OpoErr_");
-    bemit_tok(&g->out, g->errs[i]);
+  if (g->nerr) {
+    bemit(&g->out, "typedef enum { OpoErr_ok = 0");
+    for (int i = 0; i < g->nerr; i++) {
+      bemit(&g->out, ", OpoErr_");
+      bemit_tok(&g->out, g->errs[i]);
+    }
+    bemit(&g->out, " } OpoErr;\n");
   }
-  bemit(&g->out, " } OpoErr;\n");
+  /* opo_err_name is always defined — a caught error may come from a builtin
+   * (e.g. fs.readAll) even when the program declares no error sets. */
   bemit(&g->out, "static const char *opo_err_name(int c){ switch (c) {\n");
   for (int i = 0; i < g->nerr; i++) {
     bemit(&g->out, "  case OpoErr_");
@@ -2821,6 +3018,32 @@ static const char *RUNTIME =
     "  Res_slice r; r.value.ptr = calloc(n?n:1, esz); r.value.len = n;\n"
     "  r.err = r.value.ptr ? 0 : 1; return r; }\n"
     "static void opo_free(OpoSlice s){ free(s.ptr); }\n"
+    /* capabilities: Console / FileSystem / args — one concrete type each, with a
+     * runtime flag so a Fake is the same C type as the real one */
+    "typedef struct { char *s; size_t len, cap; } OpoStrBuf;\n"
+    "static void opo_sbuf_add(OpoStrBuf *b, const char *s){ size_t n=strlen(s);\n"
+    "  if (b->len+n+1>b->cap){ b->cap=(b->len+n+1)*2; b->s=realloc(b->s,b->cap);} \n"
+    "  memcpy(b->s+b->len,s,n); b->len+=n; b->s[b->len]=0; }\n"
+    "typedef struct { OpoStrBuf *buf; } OpoConsole; /* buf!=NULL => captures (fake) */\n"
+    "static OpoConsole opo_console_real(void){ OpoConsole c; c.buf=NULL; return c; }\n"
+    "static OpoConsole opo_console_fake(void){ OpoConsole c; c.buf=calloc(1,sizeof(OpoStrBuf)); return c; }\n"
+    "static void opo_console_write(OpoConsole c, const char *s, int nl, int err){\n"
+    "  if (c.buf){ opo_sbuf_add(c.buf,s); if(nl) opo_sbuf_add(c.buf,\"\\n\"); }\n"
+    "  else { FILE *f=err?stderr:stdout; fputs(s,f); if(nl) fputc('\\n',f); } }\n"
+    "static const char *opo_console_out(OpoConsole c){ return (c.buf&&c.buf->s)?c.buf->s:\"\"; }\n"
+    "typedef struct { int fake; OpoMap files; } OpoFS;\n"
+    "static OpoFS opo_fs_real(void){ OpoFS f; f.fake=0; f.files=opo_map_new(); return f; }\n"
+    "static OpoFS opo_fs_fake(void){ OpoFS f; f.fake=1; f.files=opo_map_new(); return f; }\n"
+    "static void opo_fs_put(OpoFS *f, const char *name, const char *c){ opo_map_put(&f->files,name,c); }\n"
+    "typedef struct { int err; const char *value; } Res_string;\n"
+    "static Res_string opo_fs_read(OpoFS f, const char *path){ Res_string r={0,0};\n"
+    "  if (f.fake){ Opt_string o=opo_map_get(f.files,path); if(!o.has){r.err=1;return r;} r.value=o.val; return r; }\n"
+    "  FILE *fp=fopen(path,\"rb\"); if(!fp){r.err=1;return r;}\n"
+    "  fseek(fp,0,SEEK_END); long n=ftell(fp); fseek(fp,0,SEEK_SET);\n"
+    "  char *b=malloc(n+1); size_t rd=fread(b,1,n,fp); b[rd]=0; fclose(fp); r.value=b; return r; }\n"
+    "static int opo_argc; static char **opo_argv;\n"
+    "static Opt_string opo_args_get(long long i){ Opt_string r={false,0};\n"
+    "  if (i>=0 && i<opo_argc){ r.has=true; r.val=opo_argv[i]; } return r; }\n"
     "static void *opo_list_slot(OpoList *l){\n"
     "  if (l->len==l->cap){ l->cap=l->cap?l->cap*2:8; l->p=realloc(l->p,l->cap*l->esz); }\n"
     "  return (char*)l->p + (l->len++)*l->esz; }\n"
@@ -2963,13 +3186,14 @@ char *codegen_c(Node *root, Diagnostics *out) {
       has_main = 1;
   }
 
-  /* user main, if any */
-  for (int i = 0; i < root->nkids; i++)
-    if (root->kids[i]->kind == ND_FUNC && name_is(root->kids[i]->tok, "main"))
-      gen_free_func(g, root->kids[i]);
+  /* user main, if any (skipped in test mode so the runner owns `main`) */
+  if (!g_test_mode)
+    for (int i = 0; i < root->nkids; i++)
+      if (root->kids[i]->kind == ND_FUNC && name_is(root->kids[i]->tok, "main"))
+        gen_free_func(g, root->kids[i]);
 
-  /* no user main but there are tests → synthesize a test runner */
-  if (!has_main && ntests > 0) {
+  /* synthesize a test runner when there's no user main, or in test mode */
+  if ((g_test_mode || !has_main) && ntests > 0) {
     bemit(&g->out, "int main(void) {\n  int __fail = 0;\n");
     int k = 0;
     for (int i = 0; i < root->nkids; i++) {

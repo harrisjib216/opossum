@@ -18,6 +18,9 @@
  * Caller frees the returned string. */
 char *codegen_c(Node *root, Diagnostics *out);
 
+/* when enabled, codegen emits a test-runner main instead of the user's main */
+void codegen_set_test_mode(int on);
+
 enum { CODEGEN_E_UNSUPPORTED = 9001 };
 
 #endif /* OPO_CODEGEN_H */

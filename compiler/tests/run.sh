@@ -142,6 +142,13 @@ else
   printf "  FAIL  shapes.opo output was: %s\n" "$shout"
   status=1
 fi
+todoout=$(./build/opo test ../examples/app/todo.opo 2>/dev/null | grep -c "^ok  ")
+if [ "$todoout" = "2" ]; then
+  printf "  ok    todo.opo tests pass (capabilities: Console/FileSystem + fakes, args, opo test)\n"
+else
+  printf "  FAIL  todo.opo passed %s/2 tests\n" "$todoout"
+  status=1
+fi
 
 echo
 if [ "$status" -eq 0 ]; then

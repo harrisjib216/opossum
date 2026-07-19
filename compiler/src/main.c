@@ -215,6 +215,18 @@ static int cmd_run(const char *path) {
   return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 }
 
+/* compile in test mode (a runner main over the file's `test` blocks) and run */
+static int cmd_test(const char *path) {
+  const char *bin = "/tmp/opo_test";
+  codegen_set_test_mode(1);
+  if (compile_file(path, bin) != 0) return 1;
+  char cmd[600];
+  snprintf(cmd, sizeof(cmd), "'%s'", bin);
+  int status = system(cmd);
+  if (status == -1) return 1;
+  return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+
 static void usage(void) {
   fprintf(stderr,
           "opossum compiler %s\n\n"
@@ -224,6 +236,7 @@ static void usage(void) {
           "  opo check <file>      parse + analyze; report problems\n"
           "  opo build <file> [-o out]   compile to a native binary\n"
           "  opo run <file>        compile and run\n"
+          "  opo test <file>       compile and run the file's tests\n"
           "  opo fmt <file> [-w]   canonically format (stdout, or -w in place)\n"
           "  opo version\n",
           OPO_VERSION);
@@ -274,6 +287,13 @@ int main(int argc, char **argv) {
       return 2;
     }
     return cmd_run(argv[2]);
+  }
+  if (strcmp(argv[1], "test") == 0) {
+    if (argc < 3) {
+      usage();
+      return 2;
+    }
+    return cmd_test(argv[2]);
   }
   if (strcmp(argv[1], "fmt") == 0) {
     const char *file = NULL;
