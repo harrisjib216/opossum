@@ -160,6 +160,37 @@ else
 fi
 
 echo
+echo "== native aarch64 backend (opo native) =="
+nhello=$(./build/opo native ../examples/hello.opo 2>/dev/null)
+if [ "$nhello" = "hello from opossum 🐀" ]; then
+  printf "  ok    hello.opo native (string printing via emitted aarch64)\n"
+else
+  printf "  FAIL  hello.opo native output was: %s\n" "$nhello"
+  status=1
+fi
+nfib=$(./build/opo native ../examples/fib.opo 2>/dev/null | tr '\n' ' ')
+if [ "$nfib" = "fib(0) = 0 fib(1) = 1 fib(2) = 1 fib(3) = 2 fib(4) = 3 fib(5) = 5 fib(6) = 8 fib(7) = 13 fib(8) = 21 fib(9) = 34 " ]; then
+  printf "  ok    fib.opo native (recursion, loops, if, arithmetic via emitted aarch64)\n"
+else
+  printf "  FAIL  fib.opo native output was: %s\n" "$nfib"
+  status=1
+fi
+ncolors=$(./build/opo native ../examples/colors.opo 2>/dev/null | tr '\n' ' ')
+if [ "$ncolors" = "green zero small medium big " ]; then
+  printf "  ok    colors.opo native (enums + switch expressions via emitted aarch64)\n"
+else
+  printf "  FAIL  colors.opo native output was: %s\n" "$ncolors"
+  status=1
+fi
+nrect=$(./build/opo native ../examples/rect.opo 2>/dev/null | tr '\n' ' ')
+if [ "$nrect" = "area = 12 scaled area = 48 " ]; then
+  printf "  ok    rect.opo native (structs, methods, value & pointer receivers via emitted aarch64)\n"
+else
+  printf "  FAIL  rect.opo native output was: %s\n" "$nrect"
+  status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/wait.h>
 
+#include "aarch64.h"
 #include "ast.h"
 #include "codegen.h"
 #include "diag.h"
@@ -215,6 +216,54 @@ static int cmd_run(const char *path) {
   return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 }
 
+/* parse + analyze + emit native aarch64 assembly, then clang-assemble to a
+ * binary. Returns 0 on success. */
+static int compile_native(const char *path, const char *out_bin) {
+  char *src = read_file(path);
+  if (!src) return -1;
+  ParseResult r = parse(path, src);
+  if (r.error_count > 0) {
+    fprintf(stderr, "%s: %d parse error(s)\n", path, r.error_count);
+    node_free(r.root); free(src); return -1;
+  }
+  Diagnostics d;
+  diag_init(&d, path);
+  sema_analyze(path, r.root, &d);
+  char *asmtext = (d.error_count == 0) ? codegen_asm(r.root, &d) : NULL;
+  if (!asmtext) {
+    diag_print(&d);
+    fprintf(stderr, "%s: %d error(s)\n", path, d.error_count);
+    diag_free(&d); node_free(r.root); free(src); return -1;
+  }
+  diag_free(&d); node_free(r.root); free(src);
+
+  const char *sfile = "/tmp/opo_gen.s";
+  FILE *f = fopen(sfile, "wb");
+  if (!f) { perror("opo"); free(asmtext); return -1; }
+  fwrite(asmtext, 1, strlen(asmtext), f);
+  fclose(f);
+  free(asmtext);
+
+  char cmd[1024];
+  snprintf(cmd, sizeof(cmd), "clang -o '%s' '%s'", out_bin, sfile);
+  if (system(cmd) != 0) {
+    fprintf(stderr, "opo: assembler/linker failed (see %s)\n", sfile);
+    return -1;
+  }
+  return 0;
+}
+
+/* compile with the native aarch64 backend and run */
+static int cmd_native(const char *path) {
+  const char *bin = "/tmp/opo_native";
+  if (compile_native(path, bin) != 0) return 1;
+  char cmd[600];
+  snprintf(cmd, sizeof(cmd), "'%s'", bin);
+  int status = system(cmd);
+  if (status == -1) return 1;
+  return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+
 /* compile in test mode (a runner main over the file's `test` blocks) and run */
 static int cmd_test(const char *path) {
   const char *bin = "/tmp/opo_test";
@@ -237,6 +286,7 @@ static void usage(void) {
           "  opo build <file> [-o out]   compile to a native binary\n"
           "  opo run <file>        compile and run\n"
           "  opo test <file>       compile and run the file's tests\n"
+          "  opo native <file>     compile via the native aarch64 backend and run\n"
           "  opo fmt <file> [-w]   canonically format (stdout, or -w in place)\n"
           "  opo version\n",
           OPO_VERSION);
@@ -294,6 +344,13 @@ int main(int argc, char **argv) {
       return 2;
     }
     return cmd_test(argv[2]);
+  }
+  if (strcmp(argv[1], "native") == 0) {
+    if (argc < 3) {
+      usage();
+      return 2;
+    }
+    return cmd_native(argv[2]);
   }
   if (strcmp(argv[1], "fmt") == 0) {
     const char *file = NULL;

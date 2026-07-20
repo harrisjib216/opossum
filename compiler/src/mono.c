@@ -252,7 +252,7 @@ static Node *param_type_node(Node *param) {
   return NULL;
 }
 
-/* the concrete type an initializer/value has, filled into *type/*is_slice/*elem */
+/* the concrete type of an initializer/value; fills type, is_slice and elem */
 static void infer_val(Mono *m, Env *env, Node *n, Token *type, int *is_slice,
                       Token *elem) {
   *type = (Token){0}; *is_slice = 0; *elem = (Token){0};
