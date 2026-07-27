@@ -189,6 +189,21 @@ else
   printf "  FAIL  rect.opo native output was: %s\n" "$nrect"
   status=1
 fi
+# real floating point: fractional results must be exact (not integer-truncated)
+cat > /tmp/opo_fp_test.opo <<'FPEOF'
+func half(v: f64) -> f64 { return v / 2.0 }
+func main(ctx: Context) {
+  ctx.io.println(half(7.0))
+  ctx.io.println(1.0 + 0.5)
+}
+FPEOF
+nfp=$(./build/opo native /tmp/opo_fp_test.opo 2>/dev/null | tr '\n' ' ')
+if [ "$nfp" = "3.5 1.5 " ]; then
+  printf "  ok    native floating point (fractional f64: division + add via s/d registers)\n"
+else
+  printf "  FAIL  native fp output was: %s\n" "$nfp"
+  status=1
+fi
 
 echo
 if [ "$status" -eq 0 ]; then
