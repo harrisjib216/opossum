@@ -204,6 +204,34 @@ else
   printf "  FAIL  native fp output was: %s\n" "$nfp"
   status=1
 fi
+nopt=$(./build/opo native ../examples/optionals.opo 2>/dev/null | tr '\n' ' ')
+if [ "$nopt" = "maybe = 7 none = -1 if-let bound 7 half(4) = 2 half(3) = -1 mixed: 42 true hi " ]; then
+  printf "  ok    optionals.opo native (T?/null/orelse/if-let + format)\n"
+else
+  printf "  FAIL  optionals.opo native output was: %s\n" "$nopt"
+  status=1
+fi
+nerr=$(./build/opo native ../examples/errors.opo 2>/dev/null | tr '\n' ' ')
+if [ "$nerr" = "compute(10) = 25 checkedHalf(-4) = -1 compute(-2) failed: Negative " ]; then
+  printf "  ok    errors.opo native (throws/throw/try/catch, error names)\n"
+else
+  printf "  FAIL  errors.opo native output was: %s\n" "$nerr"
+  status=1
+fi
+ndef=$(./build/opo native ../examples/defer.opo 2>/dev/null | grep -cE "defer|errdefer|caught|begin|got")
+if [ "$ndef" = "8" ]; then
+  printf "  ok    defer.opo native (defer/errdefer LIFO on success + error paths)\n"
+else
+  printf "  FAIL  defer.opo native emitted %s tracked lines (expected 8)\n" "$ndef"
+  status=1
+fi
+ngeo=$(./build/opo native ../examples/geometry.opo 2>/dev/null | tr '\n' ' ')
+if [ "$ngeo" = "circle area = 12.5664 rectangle area = 12 triangle area = 3 " ]; then
+  printf "  ok    geometry.opo native (tagged unions + payload-binding switch)\n"
+else
+  printf "  FAIL  geometry.opo native output was: %s\n" "$ngeo"
+  status=1
+fi
 
 echo
 if [ "$status" -eq 0 ]; then

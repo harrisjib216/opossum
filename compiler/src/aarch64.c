@@ -51,6 +51,15 @@ typedef enum { T_INT, T_FLOAT } Ty; /* scalar class: x-registers vs d-registers 
 
 typedef struct {
   Token name;
+  Token variants[16];
+  int vnf[16];              /* payload field count per variant */
+  unsigned char vff[16][4]; /* payload field float flags */
+  int nv;
+  int payload_slots;        /* max payload fields across variants */
+} TaggedI;
+
+typedef struct {
+  Token name;
   Token fields[32];
   int ffloat[32]; /* 1 if the field is f32/f64 */
   int nf;
@@ -70,20 +79,33 @@ typedef struct {
   int nenum;
   StructI structs[32];
   int nstruct;
+  TaggedI tagged[16];
+  int ntagged;
   Token fnames[128]; /* free-function names + whether they return a string/float */
   int fret_str[128];
   int fret_float[128];
+  int fret_opt[128]; /* returns an optional T? */
   int fnp[128];              /* param count */
   unsigned char fpf[128][8]; /* per-param: 1 if float */
   int nfn;
   int cur_ret_float; /* the function currently being emitted returns a float */
+  int cur_ret_opt;   /* ...returns an optional (has in x0, val in x1) */
+  int cur_throws;    /* ...is a throwing fn (returns err in x0, value in x1) */
+  Node *defers[64];  /* deferred statements registered in the current function */
+  int defer_err[64]; /* 1 if the corresponding entry is an errdefer */
+  int ndefer;
   int used_format;   /* format() used → emit the shared snprintf buffer */
+  Token errs[64];    /* error variant names; code = index + 1 */
+  int nerr;
+  int used_errname;  /* an error was rendered → emit the name table */
   /* locals of the function currently being emitted */
   Token names[MAXLOCAL];
   int offs[MAXLOCAL];
   Token lstruct[MAXLOCAL]; /* struct type of the local ({0} if scalar) */
   int lptr[MAXLOCAL];      /* 1 if the slot holds a pointer to the struct */
   int lfloat[MAXLOCAL];    /* 1 if the local is a float scalar */
+  int lopt[MAXLOCAL];      /* 1 if the local is an optional (2 slots: has, val) */
+  int lerr[MAXLOCAL];      /* 1 if the local is a caught error code */
   int nlocals;
   int cursor;     /* next free frame offset (bytes); starts at 16 */
   int frame;      /* frame size in bytes (16-aligned) */
@@ -138,6 +160,8 @@ static int local_add_full(Asm *a, Token name, int slots, Token stype, int isptr)
   a->lstruct[a->nlocals] = stype;
   a->lptr[a->nlocals] = isptr;
   a->lfloat[a->nlocals] = 0;
+  a->lopt[a->nlocals] = 0;
+  a->lerr[a->nlocals] = 0;
   a->nlocals++;
   return off;
 }
@@ -190,6 +214,7 @@ static int type_is_float(Node *t) {
 static int type_is_string(Node *t) {
   return t && t->kind == ND_TYPE_NAME && name_is(t->tok, "string");
 }
+static int type_is_optional(Node *t) { return t && t->kind == ND_TYPE_OPTIONAL; }
 /* is a primitive numeric type name a float? (for T(x) conversions) */
 static int fname_is_float(Token t) {
   return name_is(t, "f32") || name_is(t, "f64");
@@ -206,6 +231,59 @@ static Node *block_value(Node *n) {
   Node *last = n->kids[n->nkids - 1];
   if (last->kind == ND_EXPRSTMT) return last->kids[0];
   return last;
+}
+
+/* a tagged union = an enum whose variants carry payload types */
+static int is_tagged_enum(Node *en) {
+  for (int i = 0; i < en->nkids; i++)
+    if (en->kids[i]->kind == ND_VARIANT)
+      for (int j = 0; j < en->kids[i]->nkids; j++)
+        if (en->kids[i]->kids[j]->kind == ND_TYPE_NAME) return 1;
+  return 0;
+}
+static void record_tagged(Asm *a, Node *en) {
+  if (a->ntagged >= 16) return;
+  TaggedI *t = &a->tagged[a->ntagged++];
+  t->name = en->tok;
+  t->nv = 0;
+  t->payload_slots = 0;
+  for (int i = 0; i < en->nkids; i++) {
+    Node *v = en->kids[i];
+    if (v->kind != ND_VARIANT || t->nv >= 16) continue;
+    int nf = 0;
+    for (int j = 0; j < v->nkids && nf < 4; j++)
+      if (v->kids[j]->kind == ND_TYPE_NAME) { t->vff[t->nv][nf] = type_is_float(v->kids[j]); nf++; }
+    t->vnf[t->nv] = nf;
+    if (nf > t->payload_slots) t->payload_slots = nf;
+    t->variants[t->nv++] = v->tok;
+  }
+}
+static TaggedI *tagged_find(Asm *a, Token name) {
+  for (int i = 0; i < a->ntagged; i++)
+    if (tok_eq(a->tagged[i].name, name)) return &a->tagged[i];
+  return NULL;
+}
+static int tagged_variant_idx(TaggedI *t, Token v) {
+  for (int i = 0; i < t->nv; i++)
+    if (tok_eq(t->variants[i], v)) return i;
+  return -1;
+}
+/* a struct or tagged-union type name — an aggregate passed by pointer */
+static int is_agg_type(Asm *a, Token t) {
+  return t.len && (struct_find(a, t) || tagged_find(a, t));
+}
+/* if `call` is a tagged-union constructor Enum.variant(...), return the tagged
+ * type and set *vidx; else NULL */
+static TaggedI *tagged_ctor(Asm *a, Node *call, int *vidx) {
+  if (call->kind != ND_CALL || call->kids[0]->kind != ND_MEMBER ||
+      call->kids[0]->kids[0]->kind != ND_IDENT)
+    return NULL;
+  TaggedI *t = tagged_find(a, call->kids[0]->kids[0]->tok);
+  if (!t) return NULL;
+  int vi = tagged_variant_idx(t, call->kids[0]->tok);
+  if (vi < 0) return NULL;
+  *vidx = vi;
+  return t;
 }
 
 /* record a plain enum's variant → integer value mapping */
@@ -250,6 +328,23 @@ static void record_struct(Asm *a, Node *st) {
       s->methods[s->nm++] = m->tok;
     }
   }
+}
+
+static void record_errorset(Asm *a, Node *es) {
+  for (int i = 0; i < es->nkids; i++)
+    if (es->kids[i]->kind == ND_ERRVARIANT && a->nerr < 64)
+      a->errs[a->nerr++] = es->kids[i]->tok;
+}
+/* the 1-based code of an error variant, or 0 if unknown */
+static int err_code(Asm *a, Token name) {
+  for (int i = 0; i < a->nerr; i++)
+    if (tok_eq(a->errs[i], name)) return i + 1;
+  return 0;
+}
+/* is this `error.X`? */
+static int is_error_ref(Node *n) {
+  return n->kind == ND_MEMBER && n->kids[0]->kind == ND_IDENT &&
+         name_is(n->kids[0]->tok, "error");
 }
 
 /* if `Type.variant` names a known enum value, return 1 and set *out */
@@ -316,6 +411,8 @@ static int emit_string(Asm *a, Token t) {
 /* ------------------------------------------------------------------ */
 
 static void gen_expr(Asm *a, Node *n);
+static void gen_call_func(Asm *a, Node *call);
+static void gen_block(Asm *a, Node *b);
 
 /* does a free function return a string? */
 static int func_returns_string(Asm *a, Token name) {
@@ -535,6 +632,62 @@ static const char *cmp_cond(TokenKind k) {
   }
 }
 
+/* emit one tagged-switch arm: bind its payload (if a `variant(a,b)` pattern),
+ * then evaluate its body */
+static void emit_tagged_arm(Asm *a, TaggedI *t, Node *subj, Node *arm) {
+  Node *pat = arm->kids[0];
+  if (pat->kind == ND_CALL) {
+    int vidx = tagged_variant_idx(t, pat->kids[0]->tok);
+    int p = 0;
+    for (int j = 1; j < pat->nkids; j++) {
+      if (pat->kids[j]->kind != ND_ARG) continue;
+      Node *bind = pat->kids[j]->kids[pat->kids[j]->nkids - 1];
+      int boff = local_off(a, bind->tok);
+      load_struct_addr(a, subj); /* base -> x0 */
+      if (vidx >= 0 && p < 4 && t->vff[vidx][p]) {
+        bfmt(&a->text, "\tldr\td0, [x0, #%d]\n\tstr\td0, [x29, #%d]\n", 8 + p * 8, boff);
+      } else {
+        bfmt(&a->text, "\tldr\tx2, [x0, #%d]\n\tstr\tx2, [x29, #%d]\n", 8 + p * 8, boff);
+      }
+      p++;
+    }
+  }
+  gen_expr(a, block_value(arm->kids[arm->nkids - 1]));
+}
+
+/* a `switch` on a tagged union in expression position (result in x0/d0) */
+static void gen_tagged_switch(Asm *a, Node *sw, TaggedI *t) {
+  Node *subj = sw->kids[0];
+  Node *arms[64], *elsearm = NULL;
+  int na = 0;
+  for (int i = 1; i < sw->nkids; i++) {
+    Node *arm = sw->kids[i];
+    if (arm->kind != ND_ARM) continue;
+    if (arm->flags & F_ELSE) elsearm = arm;
+    else if (na < 64) arms[na++] = arm;
+  }
+  int nconds;
+  Node *fallback;
+  if (elsearm) { nconds = na; fallback = elsearm; }
+  else { nconds = na - 1; fallback = arms[na - 1]; }
+  int end = a->label++;
+  for (int k = 0; k < nconds; k++) {
+    Node *pat = arms[k]->kids[0];
+    Token vname = pat->kind == ND_CALL ? pat->kids[0]->tok : pat->tok;
+    int vidx = tagged_variant_idx(t, vname);
+    int next = a->label++;
+    load_struct_addr(a, subj);
+    bput(&a->text, "\tldr\tx1, [x0]\n"); /* tag */
+    bfmt(&a->text, "\tcmp\tx1, #%d\n\tb.ne\tLts%d\n", vidx, next);
+    emit_tagged_arm(a, t, subj, arms[k]);
+    bfmt(&a->text, "\tb\tLts%d\n", end);
+    bfmt(&a->text, "Lts%d:\n", next);
+  }
+  if (elsearm) gen_expr(a, block_value(fallback->kids[fallback->nkids - 1]));
+  else emit_tagged_arm(a, t, subj, fallback);
+  bfmt(&a->text, "Lts%d:\n", end);
+}
+
 /* an expression whose natural rendering is "true"/"false" */
 static int is_bool_expr(Node *n) {
   if (n->kind == ND_BOOL) return 1;
@@ -544,8 +697,9 @@ static int is_bool_expr(Node *n) {
 }
 
 /* arg render kinds for format() */
-enum { FK_INT, FK_FLOAT, FK_STR, FK_BOOL };
+enum { FK_INT, FK_FLOAT, FK_STR, FK_BOOL, FK_ERR };
 static int format_kind(Asm *a, Node *n) {
+  if (n->kind == ND_IDENT) { int i = local_idx(a, n->tok); if (i >= 0 && a->lerr[i]) return FK_ERR; }
   if (is_str_expr(a, n)) return FK_STR;
   if (is_bool_expr(n)) return FK_BOOL;
   return expr_type(a, n) == T_FLOAT ? FK_FLOAT : FK_INT;
@@ -562,7 +716,7 @@ static int emit_format_string(Asm *a, Token f, int *kinds, int na) {
     const char *conv = NULL;
     if (c == '{' && f.start[i + 1] == '}') {
       int k = ai < na ? kinds[ai] : FK_INT;
-      conv = k == FK_FLOAT ? "%g" : (k == FK_STR || k == FK_BOOL) ? "%s" : "%lld";
+      conv = k == FK_FLOAT ? "%g" : (k == FK_STR || k == FK_BOOL || k == FK_ERR) ? "%s" : "%lld";
       ai++; i++;
     } else if (c == '\\' && i + 2 < f.len) {
       char e = f.start[i + 1];
@@ -609,6 +763,12 @@ static void gen_format(Asm *a, Node *call) {
       bput(&a->text, "\tadrp\tx10, Lfalse@PAGE\n\tadd\tx10, x10, Lfalse@PAGEOFF\n");
       bput(&a->text, "\tcmp\tx0, #0\n\tcsel\tx0, x9, x10, ne\n");
       bfmt(&a->text, "\tstr\tx0, [sp, #%d]\n", i * 8);
+    } else if (kinds[i] == FK_ERR) {
+      a->used_errname = 1;
+      gen_expr(a, args[i]); /* error code in x0 */
+      bput(&a->text, "\tadrp\tx9, _opo_errnames@PAGE\n\tadd\tx9, x9, _opo_errnames@PAGEOFF\n");
+      bput(&a->text, "\tldr\tx0, [x9, x0, lsl #3]\n"); /* name = table[code] */
+      bfmt(&a->text, "\tstr\tx0, [sp, #%d]\n", i * 8);
     } else { gen_expr(a, args[i]); bfmt(&a->text, "\tstr\tx0, [sp, #%d]\n", i * 8); }
   }
   bput(&a->text, "\tadrp\tx0, _opo_fmtbuf@PAGE\n\tadd\tx0, x0, _opo_fmtbuf@PAGEOFF\n");
@@ -617,6 +777,31 @@ static void gen_format(Asm *a, Node *call) {
   bput(&a->text, "\tbl\t_snprintf\n");
   bfmt(&a->text, "\tadd\tsp, sp, #%d\n", space);
   bput(&a->text, "\tadrp\tx0, _opo_fmtbuf@PAGE\n\tadd\tx0, x0, _opo_fmtbuf@PAGEOFF\n");
+}
+
+static int func_returns_opt(Asm *a, Token name) {
+  for (int i = 0; i < a->nfn; i++)
+    if (tok_eq(a->fnames[i], name)) return a->fret_opt[i];
+  return 0;
+}
+
+/* evaluate an optional-valued expression: presence flag → x0, payload → x1 */
+static void gen_optional(Asm *a, Node *n) {
+  if (n->kind == ND_NULLLIT) { bput(&a->text, "\tmov\tx0, #0\n"); return; }
+  if (n->kind == ND_IDENT) {
+    int i = local_idx(a, n->tok);
+    if (i >= 0 && a->lopt[i]) {
+      bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n", a->offs[i]);      /* has */
+      bfmt(&a->text, "\tldr\tx1, [x29, #%d]\n", a->offs[i] + 8);  /* val */
+      return;
+    }
+  }
+  if (n->kind == ND_CALL && n->kids[0]->kind == ND_IDENT &&
+      func_returns_opt(a, n->kids[0]->tok)) {
+    gen_call_func(a, n); /* convention: returns has in x0, val in x1 */
+    return;
+  }
+  unsupported(a, n->tok, "this optional expression");
 }
 
 /* a print/println call on a capability receiver, e.g. ctx.io.println(x) */
@@ -651,15 +836,17 @@ static void gen_call_func(Asm *a, Node *call) {
   for (int i = 0; i < a->nfn; i++)
     if (tok_eq(a->fnames[i], callee->tok)) { pf = a->fpf[i]; nfp = a->fnp[i]; }
   Node *vals[16];
-  int isf[16], reg[16], n = 0, ii = 0, fi = 0;
+  int isf[16], reg[16], agg[16], n = 0, ii = 0, fi = 0;
   for (int i = 1; i < call->nkids && n < 16; i++) {
     if (call->kids[i]->kind != ND_ARG) continue;
     Node *v = call->kids[i]->kids[call->kids[i]->nkids - 1];
-    int f = (pf && n < 8 && n < nfp) ? pf[n] : (expr_type(a, v) == T_FLOAT);
-    vals[n] = v; isf[n] = f; reg[n] = f ? fi++ : ii++; n++;
+    int ag = is_agg_type(a, expr_struct(a, v)); /* struct/tagged value → by pointer */
+    int f = ag ? 0 : (pf && n < 8 && n < nfp) ? pf[n] : (expr_type(a, v) == T_FLOAT);
+    vals[n] = v; isf[n] = f; agg[n] = ag; reg[n] = f ? fi++ : ii++; n++;
   }
   for (int i = 0; i < n; i++) {
-    gen_as(a, vals[i], isf[i] ? T_FLOAT : T_INT);
+    if (agg[i]) load_struct_addr(a, vals[i]);
+    else gen_as(a, vals[i], isf[i] ? T_FLOAT : T_INT);
     if (isf[i]) push_d0(a); else push_x0(a);
   }
   for (int i = n - 1; i >= 0; i--)
@@ -777,6 +964,7 @@ static void gen_expr(Asm *a, Node *n) {
     }
     case ND_MEMBER: {
       long long ev;
+      if (is_error_ref(n)) { mov_imm(a, "x0", err_code(a, n->tok)); return; }
       if (enum_value(a, n, &ev)) { mov_imm(a, "x0", ev); return; }
       /* struct field read: base address in x0, then load the field */
       Token st = expr_struct(a, n->kids[0]);
@@ -791,9 +979,46 @@ static void gen_expr(Asm *a, Node *n) {
       unsupported(a, n->tok, "this field/member access");
       return;
     }
-    case ND_SWITCH:
-      gen_switch_expr(a, n);
+    case ND_SWITCH: {
+      Token st = expr_struct(a, n->kids[0]);
+      TaggedI *t = st.len ? tagged_find(a, st) : NULL;
+      if (t) gen_tagged_switch(a, n, t);
+      else gen_switch_expr(a, n);
       return;
+    }
+    case ND_TRY: { /* try call → propagate error, else yield the value */
+      int ok = a->label++;
+      gen_call_func(a, n->kids[0]); /* x0=err, x1=val */
+      bfmt(&a->text, "\tcbz\tx0, Ltry%d\n", ok);
+      bfmt(&a->text, "\tb\t%s\n", a->ret_label); /* propagate (x0=err) */
+      bfmt(&a->text, "Ltry%d:\n\tmov\tx0, x1\n", ok);
+      return;
+    }
+    case ND_CATCH: { /* call catch [(e)] handler → value, or handler on error */
+      Node *cap = n->nkids == 3 ? n->kids[1] : NULL;
+      Node *handler = n->kids[n->nkids - 1];
+      int ok = a->label++, end = a->label++;
+      gen_call_func(a, n->kids[0]); /* x0=err, x1=val */
+      bfmt(&a->text, "\tcbz\tx0, Lcat%d\n", ok);
+      if (cap) { int off = local_off(a, cap->tok); if (off >= 0) bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off); }
+      if (handler->kind == ND_BLOCK) gen_block(a, handler); /* may `return` */
+      else gen_expr(a, handler);                            /* default value */
+      bfmt(&a->text, "\tb\tLcat%d\n", end);
+      bfmt(&a->text, "Lcat%d:\n\tmov\tx0, x1\n", ok);
+      bfmt(&a->text, "Lcat%d:\n", end);
+      return;
+    }
+    case ND_ORELSE: { /* opt orelse default → present ? opt.val : default */
+      int def = a->label++, end = a->label++;
+      gen_optional(a, n->kids[0]);       /* x0=has, x1=val */
+      bfmt(&a->text, "\tcbz\tx0, Lor%d\n", def);
+      bput(&a->text, "\tmov\tx0, x1\n"); /* result = payload */
+      bfmt(&a->text, "\tb\tLor%d\n", end);
+      bfmt(&a->text, "Lor%d:\n", def);
+      gen_expr(a, n->kids[1]);
+      bfmt(&a->text, "Lor%d:\n", end);
+      return;
+    }
     case ND_CALL:
       if (n->kids[0]->kind == ND_IDENT && name_is(n->kids[0]->tok, "format")) {
         gen_format(a, n);
@@ -826,6 +1051,14 @@ static void gen_expr(Asm *a, Node *n) {
 
 static void gen_stmt(Asm *a, Node *n);
 
+/* emit registered defers in reverse (LIFO); errdefers only on error exits */
+static void emit_defers(Asm *a, int on_error) {
+  for (int i = a->ndefer - 1; i >= 0; i--) {
+    if (a->defer_err[i] && !on_error) continue;
+    gen_stmt(a, a->defers[i]->kids[0]);
+  }
+}
+
 static void gen_block(Asm *a, Node *b) {
   if (b->kind == ND_BLOCK)
     for (int i = 0; i < b->nkids; i++) gen_stmt(a, b->kids[i]);
@@ -840,6 +1073,38 @@ static void gen_stmt(Asm *a, Node *n) {
       return;
     case ND_VARDECL: {
       Node *init = vardecl_init(n);
+      /* tagged-union constructor: let g = Enum.variant(args) → {tag, payload...} */
+      int vidx;
+      TaggedI *tc = init ? tagged_ctor(a, init, &vidx) : NULL;
+      if (tc) {
+        int off = local_add_full(a, n->tok, 1 + tc->payload_slots, tc->name, 0);
+        mov_imm(a, "x0", vidx);
+        bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off); /* tag */
+        int p = 0;
+        for (int i = 1; i < init->nkids; i++) {
+          if (init->kids[i]->kind != ND_ARG) continue;
+          Node *v = init->kids[i]->kids[init->kids[i]->nkids - 1];
+          if (p < 4 && tc->vff[vidx][p]) { gen_as(a, v, T_FLOAT); bfmt(&a->text, "\tstr\td0, [x29, #%d]\n", off + 8 + p * 8); }
+          else { gen_expr(a, v); bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off + 8 + p * 8); }
+          p++;
+        }
+        return;
+      }
+      /* optional variable: {has, val} */
+      Node *dtype = decl_type(n);
+      if (type_is_optional(dtype) || (init && init->kind == ND_NULLLIT)) {
+        int off = local_add_full(a, n->tok, 2, (Token){0}, 0);
+        a->lopt[local_idx(a, n->tok)] = 1;
+        if (!init || init->kind == ND_NULLLIT) {
+          bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", off);
+        } else {
+          gen_expr(a, init);
+          bput(&a->text, "\tmov\tx1, #1\n");
+          bfmt(&a->text, "\tstr\tx1, [x29, #%d]\n", off);
+          bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off + 8);
+        }
+        return;
+      }
       /* struct literal: store each field into the local's inline region */
       StructI *s = (init && init->kind == ND_STRUCTLIT) ? struct_find(a, init->kids[0]->tok) : NULL;
       if (s) {
@@ -888,6 +1153,19 @@ static void gen_stmt(Asm *a, Node *n) {
       if (n->kids[0]->kind != ND_IDENT) { unsupported(a, n->tok, "this assignment target"); return; }
       int off = local_off(a, n->kids[0]->tok);
       if (off < 0) { unsupported(a, n->kids[0]->tok, "assignment to unknown variable"); return; }
+      /* assignment to an optional variable */
+      int li = local_idx(a, n->kids[0]->tok);
+      if (li >= 0 && a->lopt[li] && n->tok.kind == TOK_EQ) {
+        if (n->kids[1]->kind == ND_NULLLIT) {
+          bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", off);
+        } else {
+          gen_expr(a, n->kids[1]);
+          bput(&a->text, "\tmov\tx1, #1\n");
+          bfmt(&a->text, "\tstr\tx1, [x29, #%d]\n", off);
+          bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off + 8);
+        }
+        return;
+      }
       if (n->tok.kind == TOK_EQ) {
         gen_expr(a, n->kids[1]);
       } else {
@@ -908,8 +1186,43 @@ static void gen_stmt(Asm *a, Node *n) {
     case ND_EXPRSTMT:
       gen_expr(a, n->kids[0]);
       return;
+    case ND_DEFER:
+    case ND_ERRDEFER:
+      if (a->ndefer < 64) {
+        a->defer_err[a->ndefer] = (n->kind == ND_ERRDEFER);
+        a->defers[a->ndefer++] = n;
+      }
+      return;
     case ND_RETURN:
-      if (n->nkids > 0) gen_as(a, n->kids[0], a->cur_ret_float ? T_FLOAT : T_INT);
+      if (a->cur_throws) { /* throwing return: err=0 in x0, value in x1 */
+        if (n->nkids > 0) {
+          gen_expr(a, n->kids[0]);
+          push_x0(a); emit_defers(a, 0); bput(&a->text, "\tldr\tx0, [sp], #16\n");
+          bput(&a->text, "\tmov\tx1, x0\n");
+        } else {
+          emit_defers(a, 0);
+        }
+        bput(&a->text, "\tmov\tx0, #0\n");
+      } else if (a->cur_ret_opt) { /* optional return: has in x0, val in x1 */
+        if (n->nkids == 0 || n->kids[0]->kind == ND_NULLLIT) {
+          emit_defers(a, 0);
+          bput(&a->text, "\tmov\tx0, #0\n");
+        } else {
+          gen_expr(a, n->kids[0]);
+          push_x0(a); emit_defers(a, 0); bput(&a->text, "\tldr\tx0, [sp], #16\n");
+          bput(&a->text, "\tmov\tx1, x0\n\tmov\tx0, #1\n");
+        }
+      } else if (n->nkids > 0) {
+        emit_defers(a, 0); /* defers don't affect the (silent) value computation */
+        gen_as(a, n->kids[0], a->cur_ret_float ? T_FLOAT : T_INT);
+      } else {
+        emit_defers(a, 0);
+      }
+      bfmt(&a->text, "\tb\t%s\n", a->ret_label);
+      return;
+    case ND_THROW: /* throw error.X → run defers+errdefers, return err in x0 */
+      emit_defers(a, 1);
+      gen_expr(a, n->kids[0]);
       bfmt(&a->text, "\tb\t%s\n", a->ret_label);
       return;
     case ND_IF: {
@@ -965,6 +1278,20 @@ static void gen_stmt(Asm *a, Node *n) {
       bfmt(&a->text, "Lfe%d:\n", e);
       return;
     }
+    case ND_IFLET: { /* if let v = opt { body } [else ...] */
+      Node *subj = n->kids[0], *body = n->kids[1];
+      int off = local_add(a, n->tok); /* the bound name */
+      int skip = a->label++, end = a->label++;
+      gen_optional(a, subj);           /* x0=has, x1=val */
+      bfmt(&a->text, "\tcbz\tx0, Lil%d\n", skip);
+      bfmt(&a->text, "\tstr\tx1, [x29, #%d]\n", off);
+      gen_block(a, body);
+      bfmt(&a->text, "\tb\tLil%d\n", end);
+      bfmt(&a->text, "Lil%d:\n", skip);
+      if (n->nkids > 2) gen_block(a, n->kids[2]);
+      bfmt(&a->text, "Lil%d:\n", end);
+      return;
+    }
     case ND_BREAK: unsupported(a, n->tok, "break"); return;
     case ND_CONTINUE: unsupported(a, n->tok, "continue"); return;
     default:
@@ -994,16 +1321,48 @@ static void collect_locals(Asm *a, Node *n) {
   if (!n) return;
   if (n->kind == ND_VARDECL) {
     Node *init = vardecl_init(n);
+    Node *type = decl_type(n);
+    int vidx;
+    TaggedI *tc = init ? tagged_ctor(a, init, &vidx) : NULL;
     StructI *s = (init && init->kind == ND_STRUCTLIT) ? struct_find(a, init->kids[0]->tok) : NULL;
-    if (s) local_add_full(a, n->tok, s->nf, s->name, 0);
-    else {
+    if (tc) {
+      local_add_full(a, n->tok, 1 + tc->payload_slots, tc->name, 0); /* {tag, payload...} */
+    } else if (type_is_optional(type) || (init && init->kind == ND_NULLLIT)) {
+      local_add_full(a, n->tok, 2, (Token){0}, 0); /* {has, val} */
+      a->lopt[local_idx(a, n->tok)] = 1;
+    } else if (s) {
+      local_add_full(a, n->tok, s->nf, s->name, 0);
+    } else {
       local_add(a, n->tok);
-      Node *type = decl_type(n);
       int isf = type_is_float(type) || (!type && init && expr_type(a, init) == T_FLOAT);
       a->lfloat[local_idx(a, n->tok)] = isf;
     }
   }
+  if (n->kind == ND_IFLET) local_add(a, n->tok);
+  if (n->kind == ND_CATCH && n->nkids == 3) { /* catch (e) — bind the error code */
+    local_add(a, n->kids[1]->tok);
+    a->lerr[local_idx(a, n->kids[1]->tok)] = 1;
+  }
   if (n->kind == ND_FOR && n->kids[0]->kind == ND_IDENT) local_add(a, n->kids[0]->tok);
+  /* tagged switch: pre-allocate payload-binding locals (circle(r) → r) */
+  if (n->kind == ND_SWITCH && n->kids[0]->kind == ND_IDENT) {
+    int si = local_idx(a, n->kids[0]->tok);
+    TaggedI *t = si >= 0 && a->lstruct[si].len ? tagged_find(a, a->lstruct[si]) : NULL;
+    if (t)
+      for (int i = 1; i < n->nkids; i++) {
+        Node *arm = n->kids[i];
+        if (arm->kind != ND_ARM || arm->kids[0]->kind != ND_CALL) continue;
+        int vi = tagged_variant_idx(t, arm->kids[0]->kids[0]->tok);
+        int p = 0;
+        for (int j = 1; j < arm->kids[0]->nkids; j++) {
+          if (arm->kids[0]->kids[j]->kind != ND_ARG) continue;
+          Node *bind = arm->kids[0]->kids[j]->kids[arm->kids[0]->kids[j]->nkids - 1];
+          local_add(a, bind->tok);
+          if (vi >= 0 && p < 4) a->lfloat[local_idx(a, bind->tok)] = t->vff[vi][p];
+          p++;
+        }
+      }
+  }
   for (int i = 0; i < n->nkids; i++) collect_locals(a, n->kids[i]);
 }
 
@@ -1013,19 +1372,25 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
   int is_main = !sname.len && name_is(fn->tok, "main");
   a->nlocals = 0;
   a->cursor = 16;
+  a->ndefer = 0;
 
   Node *ret = find_kid(fn, ND_RET);
   a->cur_ret_float = ret && type_is_float(ret->kids[0]);
+  a->cur_ret_opt = ret && type_is_optional(ret->kids[0]);
+  a->cur_throws = (fn->flags & F_THROWS) != 0;
 
   Node *params = find_kid(fn, ND_PARAMS);
   int nparams = params ? params->nkids : 0;
   for (int i = 0; i < nparams; i++) {
     Node *p = params->kids[i];
+    Node *pt = decl_type(p);
     if (sname.len && i == 0 && name_is(p->tok, "self")) {
       local_add_full(a, p->tok, 1, sname, 1); /* self: pointer to the struct */
+    } else if (pt && pt->kind == ND_TYPE_NAME && is_agg_type(a, pt->tok)) {
+      local_add_full(a, p->tok, 1, pt->tok, 1); /* struct/tagged param: by pointer */
     } else {
       local_add(a, p->tok);
-      a->lfloat[local_idx(a, p->tok)] = type_is_float(decl_type(p));
+      a->lfloat[local_idx(a, p->tok)] = type_is_float(pt);
     }
   }
   Node *body = find_kid(fn, ND_BLOCK);
@@ -1067,6 +1432,7 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
   }
 
   if (body) gen_block(a, body);
+  emit_defers(a, 0); /* defers run on fall-through (success) exit */
 
   /* epilogue */
   bfmt(&a->text, "%s:\n", retlbl);
@@ -1085,9 +1451,14 @@ char *codegen_asm(Node *root, Diagnostics *out) {
   a->d = out;
 
   for (int i = 0; i < root->nkids; i++)
-    if (root->kids[i]->kind == ND_ENUM) record_enum(a, root->kids[i]);
+    if (root->kids[i]->kind == ND_ENUM) {
+      if (is_tagged_enum(root->kids[i])) record_tagged(a, root->kids[i]);
+      else record_enum(a, root->kids[i]);
+    }
   for (int i = 0; i < root->nkids; i++)
     if (root->kids[i]->kind == ND_STRUCT) record_struct(a, root->kids[i]);
+  for (int i = 0; i < root->nkids; i++)
+    if (root->kids[i]->kind == ND_ERRORSET) record_errorset(a, root->kids[i]);
 
   for (int i = 0; i < root->nkids; i++) {
     Node *it = root->kids[i];
@@ -1096,6 +1467,7 @@ char *codegen_asm(Node *root, Diagnostics *out) {
     a->fnames[a->nfn] = it->tok;
     a->fret_str[a->nfn] = ret && type_is_string(ret->kids[0]);
     a->fret_float[a->nfn] = ret && type_is_float(ret->kids[0]);
+    a->fret_opt[a->nfn] = ret && type_is_optional(ret->kids[0]);
     Node *ps = find_kid(it, ND_PARAMS);
     int np = ps ? ps->nkids : 0;
     a->fnp[a->nfn] = np;
@@ -1134,9 +1506,19 @@ char *codegen_asm(Node *root, Diagnostics *out) {
     bput(&out_buf, "Ltrue:\n\t.asciz \"true\"\n");
     bput(&out_buf, "Lfalse:\n\t.asciz \"false\"\n");
   }
+  if (a->used_errname) {
+    bput(&out_buf, "Lerrname0:\n\t.asciz \"error\"\n");
+    for (int i = 0; i < a->nerr; i++)
+      bfmt(&out_buf, "Lerrname%d:\n\t.asciz \"%.*s\"\n", i + 1, a->errs[i].len, a->errs[i].start);
+  }
   if (a->cstr.s) bput(&out_buf, a->cstr.s);
   if (a->used_format) {
     bput(&out_buf, "\t.section __DATA,__data\n\t.p2align 3\n_opo_fmtbuf:\n\t.space 1024\n");
+  }
+  if (a->used_errname) {
+    bput(&out_buf, "\t.section __DATA,__data\n\t.p2align 3\n_opo_errnames:\n");
+    bput(&out_buf, "\t.quad Lerrname0\n");
+    for (int i = 0; i < a->nerr; i++) bfmt(&out_buf, "\t.quad Lerrname%d\n", i + 1);
   }
 
   int had = a->had_error || out->error_count > 0;
