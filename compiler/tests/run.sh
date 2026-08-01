@@ -204,6 +204,40 @@ else
   printf "  FAIL  native fp output was: %s\n" "$nfp"
   status=1
 fi
+# slices: array literals, .len, indexing, for-over-slice, slice fn args
+cat > /tmp/opo_slice_test.opo <<'SLEOF'
+func sumSlice(xs: []i32) -> i32 { var s = 0; for v in xs { s += v } return s }
+func main(ctx: Context) {
+  let xs = [10, 20, 30, 40]
+  ctx.io.println(xs.len)
+  ctx.io.println(xs[2])
+  ctx.io.println(sumSlice(xs))
+}
+SLEOF
+nsl=$(./build/opo native /tmp/opo_slice_test.opo 2>/dev/null | tr '\n' ' ')
+if [ "$nsl" = "4 30 100 " ]; then
+  printf "  ok    native slices (array literal, .len, index, for-over-slice, slice args)\n"
+else
+  printf "  FAIL  native slice output was: %s\n" "$nsl"
+  status=1
+fi
+# strings as values: locals, params, struct fields, equality
+cat > /tmp/opo_str_test.opo <<'STEOF'
+struct P { name: string  age: i32 }
+func greet(who: string) -> string { return who }
+func main(ctx: Context) {
+  let p = P{ name: "Ada", age: 36 }
+  ctx.io.println(greet(p.name))
+  if p.name == "Ada" { ctx.io.println("eq") } else { ctx.io.println("ne") }
+}
+STEOF
+nst=$(./build/opo native /tmp/opo_str_test.opo 2>/dev/null | tr '\n' ' ')
+if [ "$nst" = "Ada eq " ]; then
+  printf "  ok    native strings-as-values (locals/params/fields/equality)\n"
+else
+  printf "  FAIL  native string output was: %s\n" "$nst"
+  status=1
+fi
 nopt=$(./build/opo native ../examples/optionals.opo 2>/dev/null | tr '\n' ' ')
 if [ "$nopt" = "maybe = 7 none = -1 if-let bound 7 half(4) = 2 half(3) = -1 mixed: 42 true hi " ]; then
   printf "  ok    optionals.opo native (T?/null/orelse/if-let + format)\n"
@@ -232,6 +266,28 @@ else
   printf "  FAIL  geometry.opo native output was: %s\n" "$ngeo"
   status=1
 fi
+
+echo
+echo "== phase C: our own Mach-O object emitter (opo obj, no external assembler) =="
+# each example is assembled to a .o by us and linked only — covers branches,
+# floats, string/data relocations, and register-offset loads.
+objexp_hello="hello from opossum 🐀 "
+objexp_fib="fib(0) = 0 fib(1) = 1 fib(2) = 1 fib(3) = 2 fib(4) = 3 fib(5) = 5 fib(6) = 8 fib(7) = 13 fib(8) = 21 fib(9) = 34 "
+objexp_colors="green zero small medium big "
+objexp_rect="area = 12 scaled area = 48 "
+objexp_optionals="maybe = 7 none = -1 if-let bound 7 half(4) = 2 half(3) = -1 mixed: 42 true hi "
+objexp_errors="compute(10) = 25 checkedHalf(-4) = -1 compute(-2) failed: Negative "
+objexp_geometry="circle area = 12.5664 rectangle area = 12 triangle area = 3 "
+for ex in hello fib colors rect optionals errors geometry; do
+  got=$(./build/opo obj ../examples/$ex.opo 2>/dev/null | tr '\n' ' ')
+  eval exp="\$objexp_$ex"
+  if [ "$got" = "$exp" ]; then
+    printf "  ok    %s.opo runs from our own Mach-O object\n" "$ex"
+  else
+    printf "  FAIL  obj %s.opo output was: %s\n" "$ex" "$got"
+    status=1
+  fi
+done
 
 echo
 if [ "$status" -eq 0 ]; then

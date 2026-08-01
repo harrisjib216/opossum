@@ -13,6 +13,7 @@
 #include "ast.h"
 #include "codegen.h"
 #include "diag.h"
+#include "macho.h"
 #include "fmt.h"
 #include "lexer.h"
 #include "parser.h"
@@ -264,6 +265,59 @@ static int cmd_native(const char *path) {
   return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 }
 
+/* phase C: assemble our own Mach-O object (no external assembler), then link
+ * with clang-as-linker only. Returns 0 on success. */
+static int compile_obj(const char *path, const char *out_bin) {
+  char *src = read_file(path);
+  if (!src) return -1;
+  ParseResult r = parse(path, src);
+  if (r.error_count > 0) {
+    fprintf(stderr, "%s: %d parse error(s)\n", path, r.error_count);
+    node_free(r.root); free(src); return -1;
+  }
+  Diagnostics d;
+  diag_init(&d, path);
+  sema_analyze(path, r.root, &d);
+  char *asmtext = (d.error_count == 0) ? codegen_asm(r.root, &d) : NULL;
+  if (!asmtext) {
+    diag_print(&d);
+    fprintf(stderr, "%s: %d error(s)\n", path, d.error_count);
+    diag_free(&d); node_free(r.root); free(src); return -1;
+  }
+  diag_free(&d); node_free(r.root); free(src);
+
+  size_t objlen = 0;
+  char *obj = opo_assemble_macho(asmtext, &objlen);
+  free(asmtext);
+  if (!obj) { fprintf(stderr, "opo: object emission failed\n"); return -1; }
+
+  const char *ofile = "/tmp/opo_gen.o";
+  FILE *f = fopen(ofile, "wb");
+  if (!f) { perror("opo"); free(obj); return -1; }
+  fwrite(obj, 1, objlen, f);
+  fclose(f);
+  free(obj);
+
+  char cmd[1024];
+  snprintf(cmd, sizeof(cmd), "clang -o '%s' '%s'", out_bin, ofile);
+  if (system(cmd) != 0) {
+    fprintf(stderr, "opo: link of our object failed (see %s)\n", ofile);
+    return -1;
+  }
+  return 0;
+}
+
+/* compile via our own object emitter (phase C) and run */
+static int cmd_obj(const char *path) {
+  const char *bin = "/tmp/opo_obj";
+  if (compile_obj(path, bin) != 0) return 1;
+  char cmd[600];
+  snprintf(cmd, sizeof(cmd), "'%s'", bin);
+  int status = system(cmd);
+  if (status == -1) return 1;
+  return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+
 /* compile in test mode (a runner main over the file's `test` blocks) and run */
 static int cmd_test(const char *path) {
   const char *bin = "/tmp/opo_test";
@@ -287,6 +341,7 @@ static void usage(void) {
           "  opo run <file>        compile and run\n"
           "  opo test <file>       compile and run the file's tests\n"
           "  opo native <file>     compile via the native aarch64 backend and run\n"
+          "  opo obj <file>        compile via our own Mach-O object emitter and run\n"
           "  opo fmt <file> [-w]   canonically format (stdout, or -w in place)\n"
           "  opo version\n",
           OPO_VERSION);
@@ -351,6 +406,10 @@ int main(int argc, char **argv) {
       return 2;
     }
     return cmd_native(argv[2]);
+  }
+  if (strcmp(argv[1], "obj") == 0) {
+    if (argc < 3) { usage(); return 2; }
+    return cmd_obj(argv[2]);
   }
   if (strcmp(argv[1], "fmt") == 0) {
     const char *file = NULL;
