@@ -1,6 +1,11 @@
 #include "aarch64.h"
 #include "mono.h"
 
+/* freestanding (bare-metal) mode: emit a _start entry + UART output instead of
+ * a libc main + printf. Set by `opo elf`. */
+static int g_freestanding = 0;
+void codegen_set_freestanding(int on) { g_freestanding = on; }
+
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1125,6 +1130,17 @@ static void gen_expr(Asm *a, Node *n) {
       return;
     }
     case ND_CALL:
+      /* freestanding: bare print/println(str) → write over the UART */
+      if (g_freestanding && n->kids[0]->kind == ND_IDENT &&
+          (name_is(n->kids[0]->tok, "print") || name_is(n->kids[0]->tok, "println"))) {
+        Node *arg = NULL;
+        for (int i = 1; i < n->nkids; i++)
+          if (n->kids[i]->kind == ND_ARG) { arg = n->kids[i]->kids[n->kids[i]->nkids - 1]; break; }
+        if (arg) { gen_expr(a, arg); bput(&a->text, "\tbl\t_opo_uart_puts\n"); }
+        if (name_is(n->kids[0]->tok, "println")) /* emit a trailing newline */
+          bput(&a->text, "\tmovz\tx1, #0x0900, lsl #16\n\tmovz\tw2, #10\n\tstrb\tw2, [x1]\n");
+        return;
+      }
       if (n->kids[0]->kind == ND_IDENT && name_is(n->kids[0]->tok, "format")) {
         gen_format(a, n);
         return;
@@ -1687,6 +1703,25 @@ char *codegen_asm(Node *root, Diagnostics *out) {
   }
 
   bput(&a->text, "\t.text\n");
+  /* freestanding runtime: _start (entry, sets SP, calls _main, then halts) and
+   * the UART puts helper (writes a NUL-terminated string to the PL011 at
+   * 0x0900_0000, the QEMU `virt` serial port). */
+  if (g_freestanding) {
+    bput(&a->text,
+      "\t.globl\t_start\n_start:\n"
+      "\tmovz\tx0, #0x4020, lsl #16\n"   /* SP = 0x40200000 (in QEMU virt RAM) */
+      "\tmov\tsp, x0\n"
+      "\tbl\t_main\n"
+      "Lopo_halt:\n\tb\tLopo_halt\n"
+      "\t.globl\t_opo_uart_puts\n_opo_uart_puts:\n"
+      "\tmovz\tx1, #0x0900, lsl #16\n"   /* x1 = 0x09000000 UART data register */
+      "Lopo_puts:\n"
+      "\tldrb\tw2, [x0], #1\n"
+      "\tcbz\tw2, Lopo_puts_done\n"
+      "\tstrb\tw2, [x1]\n"
+      "\tb\tLopo_puts\n"
+      "Lopo_puts_done:\n\tret\n");
+  }
   /* struct methods */
   for (int i = 0; i < root->nkids; i++) {
     Node *it = root->kids[i];
@@ -1706,12 +1741,14 @@ char *codegen_asm(Node *root, Diagnostics *out) {
   Buf out_buf = {0};
   bput(&out_buf, a->text.s ? a->text.s : "");
   bput(&out_buf, "\t.section __TEXT,__cstring,cstring_literals\n");
-  bput(&out_buf, "Lfmt0:\n\t.asciz \"%lld\"\n");
-  bput(&out_buf, "Lfmt1:\n\t.asciz \"%lld\\n\"\n");
-  bput(&out_buf, "Lfmt2:\n\t.asciz \"%s\"\n");
-  bput(&out_buf, "Lfmt3:\n\t.asciz \"%s\\n\"\n");
-  bput(&out_buf, "Lfmt4:\n\t.asciz \"%g\"\n");
-  bput(&out_buf, "Lfmt5:\n\t.asciz \"%g\\n\"\n");
+  if (!g_freestanding) { /* printf format literals — hosted only */
+    bput(&out_buf, "Lfmt0:\n\t.asciz \"%lld\"\n");
+    bput(&out_buf, "Lfmt1:\n\t.asciz \"%lld\\n\"\n");
+    bput(&out_buf, "Lfmt2:\n\t.asciz \"%s\"\n");
+    bput(&out_buf, "Lfmt3:\n\t.asciz \"%s\\n\"\n");
+    bput(&out_buf, "Lfmt4:\n\t.asciz \"%g\"\n");
+    bput(&out_buf, "Lfmt5:\n\t.asciz \"%g\\n\"\n");
+  }
   if (a->used_format) {
     bput(&out_buf, "Ltrue:\n\t.asciz \"true\"\n");
     bput(&out_buf, "Lfalse:\n\t.asciz \"false\"\n");

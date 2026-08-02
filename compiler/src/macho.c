@@ -201,6 +201,20 @@ static void encode(Asm *a, const char *line) {
     b32(&a->text, w); return;
   }
 
+  if (!strcmp(mn, "strb") || !strcmp(mn, "ldrb")) {
+    int isldr = mn[0] == 'l';
+    char rt[16] = {0}; sscanf(ops, "%15[^,]", rt);
+    int t = reg(rt, NULL); /* Wt */
+    int rn, mode; long off; parse_mem(ops, &rn, &off, &mode);
+    uint32_t base;
+    if (mode == 1) base = isldr ? 0x38400C00u : 0x38000C00u;      /* pre-index */
+    else if (mode == 2) base = isldr ? 0x38400400u : 0x38000400u; /* post-index */
+    else base = isldr ? 0x39400000u : 0x39000000u;                /* unsigned off (byte, unscaled) */
+    if (mode == 0) w = base | ((uint32_t)(off & 0xfff) << 10) | ((uint32_t)rn << 5) | (uint32_t)t;
+    else           w = base | ((uint32_t)(off & 0x1ff) << 12) | ((uint32_t)rn << 5) | (uint32_t)t;
+    b32(&a->text, w); return;
+  }
+
   if (!strcmp(mn, "str") || !strcmp(mn, "ldr")) {
     int isldr = mn[0] == 'l';
     char rt[16] = {0}; sscanf(ops, "%15[^,]", rt);
@@ -393,11 +407,9 @@ static void patch32(Bytes *t, uint32_t at, uint32_t w) {
   t->b[at] = w & 0xff; t->b[at+1] = (w>>8)&0xff; t->b[at+2] = (w>>16)&0xff; t->b[at+3] = (w>>24)&0xff;
 }
 
-char *opo_assemble_macho(const char *asm_text, size_t *out_len) {
-  Asm a; memset(&a, 0, sizeof(a));
+/* assemble our asm text into sections + labels + relocs (passes 1-3). Returns 0 on success, -1 on an unsupported instruction. */
+static int assemble(const char *asm_text, Asm *a) {
   Branch branches[MAXREL]; int nbr = 0;
-
-  /* copy text so we can tokenize by line */
   size_t sl = strlen(asm_text);
   char *buf = malloc(sl + 1); memcpy(buf, asm_text, sl + 1);
 
@@ -413,37 +425,37 @@ char *opo_assemble_macho(const char *asm_text, size_t *out_len) {
       /* .globl / .p2align handled elsewhere / ignored for sizing */
       if (!strncmp(s, ".asciz", 6)) {
         const char *q = strchr(s, '"'); if (q) { q++;
-          while (*q && *q != '"') { if (*q == '\\') { q++; } q++; a.cstr.n++; }
-          a.cstr.n++; /* NUL */
+          while (*q && *q != '"') { if (*q == '\\') { q++; } q++; a->cstr.n++; }
+          a->cstr.n++; /* NUL */
         }
       } else if (!strncmp(s, ".byte", 5)) {
         const char *c = s + 5;
-        while (*c) { while (*c==' '||*c==',') c++; if (!*c) break; strtol(c,(char**)&c,0); a.cstr.n++; }
+        while (*c) { while (*c==' '||*c==',') c++; if (!*c) break; strtol(c,(char**)&c,0); a->cstr.n++; }
       } else if (!strncmp(s, ".space", 6)) {
-        a.data.n += (size_t)strtol(s + 6, NULL, 0);
+        a->data.n += (size_t)strtol(s + 6, NULL, 0);
       } else if (!strncmp(s, ".quad", 5)) {
-        a.data.n += 8;
+        a->data.n += 8;
       }
       continue;
     }
     char *colon = strchr(s, ':');
     if (colon && colon[1] == 0) { *colon = 0; /* label def */
-      uint64_t off = sect == 1 ? a.text.n : sect == 2 ? a.cstr.n : a.data.n;
-      add_label(&a, s, sect, off);
+      uint64_t off = sect == 1 ? a->text.n : sect == 2 ? a->cstr.n : a->data.n;
+      add_label(a, s, sect, off);
       continue;
     }
     /* instruction — 4 bytes in text */
-    if (sect == 1) a.text.n += 4;
+    if (sect == 1) a->text.n += 4;
   }
   /* mark globals */
   free(buf); buf = malloc(sl + 1); memcpy(buf, asm_text, sl + 1);
   for (char *ln = strtok(buf, "\n"); ln; ln = strtok(NULL, "\n")) {
     char *s = ln; while (*s==' '||*s=='\t') s++;
-    if (!strncmp(s, ".globl", 6)) { char nm[64]={0}; sscanf(s+6, "%63s", nm); Label *l=find_label(&a,nm); if (l) l->global=1; }
+    if (!strncmp(s, ".globl", 6)) { char nm[64]={0}; sscanf(s+6, "%63s", nm); Label *l=find_label(a,nm); if (l) l->global=1; }
   }
 
   /* reset section buffers (pass 1 only counted); pass 2 emits bytes */
-  a.text.n = 0; a.cstr.n = 0; a.data.n = 0;
+  a->text.n = 0; a->cstr.n = 0; a->data.n = 0;
   free(buf); buf = malloc(sl + 1); memcpy(buf, asm_text, sl + 1);
 
   /* ---- pass 2: encode ---- */
@@ -455,24 +467,24 @@ char *opo_assemble_macho(const char *asm_text, size_t *out_len) {
       if (!strncmp(s, ".section", 8) && strstr(s, "__cstring")) sect = 2;
       else if (!strncmp(s, ".section", 8) && strstr(s, "__data")) sect = 3;
       else if (!strncmp(s, ".text", 5)) sect = 1;
-      else if (!strncmp(s, ".space", 6)) { long nsp = strtol(s+6, NULL, 0); for (long k=0;k<nsp;k++) b8(&a.data, 0); }
+      else if (!strncmp(s, ".space", 6)) { long nsp = strtol(s+6, NULL, 0); for (long k=0;k<nsp;k++) b8(&a->data, 0); }
       else if (!strncmp(s, ".quad", 5)) {
         char lbl[64] = {0}; sscanf(s + 5, "%63s", lbl);
-        if (a.ndrelocs < MAXREL) { Reloc *dr = &a.drelocs[a.ndrelocs++]; dr->addr = (uint32_t)a.data.n; snprintf(dr->sym, sizeof(dr->sym), "%s", lbl); dr->type = 0; dr->pcrel = 0; }
-        b64(&a.data, 0);
+        if (a->ndrelocs < MAXREL) { Reloc *dr = &a->drelocs[a->ndrelocs++]; dr->addr = (uint32_t)a->data.n; snprintf(dr->sym, sizeof(dr->sym), "%s", lbl); dr->type = 0; dr->pcrel = 0; }
+        b64(&a->data, 0);
       }
       else if (!strncmp(s, ".asciz", 6)) {
         const char *q = strchr(s, '"'); if (q) { q++;
           while (*q && *q != '"') {
             unsigned char c = (unsigned char)*q;
             if (c == '\\') { q++; char e=*q; c = e=='n'?'\n':e=='t'?'\t':e=='0'?'\0':e=='\\'?'\\':e=='"'?'"':e; }
-            b8(&a.cstr, c); q++;
+            b8(&a->cstr, c); q++;
           }
-          b8(&a.cstr, 0);
+          b8(&a->cstr, 0);
         }
       } else if (!strncmp(s, ".byte", 5)) {
         const char *c = s + 5;
-        while (*c) { while (*c==' '||*c==',') c++; if (!*c) break; long v=strtol(c,(char**)&c,0); b8(&a.cstr,(unsigned)v); }
+        while (*c) { while (*c==' '||*c==',') c++; if (!*c) break; long v=strtol(c,(char**)&c,0); b8(&a->cstr,(unsigned)v); }
       }
       continue;
     }
@@ -492,8 +504,8 @@ char *opo_assemble_macho(const char *asm_text, size_t *out_len) {
       const char *q = s + strlen(s);
       while (q > s && q[-1] != ' ' && q[-1] != '\t' && q[-1] != ',') q--;
       sscanf(q, "%63s", tgt);
-      if (find_label(&a, tgt)) {
-        branches[nbr].addr = (uint32_t)a.text.n;
+      if (find_label(a, tgt)) {
+        branches[nbr].addr = (uint32_t)a->text.n;
         snprintf(branches[nbr].mn, sizeof(branches[nbr].mn), "%s", mn);
         snprintf(branches[nbr].target, sizeof(branches[nbr].target), "%s", tgt);
         branches[nbr].rt = 0;
@@ -505,17 +517,17 @@ char *opo_assemble_macho(const char *asm_text, size_t *out_len) {
         is_local_branch = 1;
       }
     }
-    encode(&a, s);
+    encode(a, s);
     (void)is_local_branch;
   }
   free(buf);
 
-  if (a.failed) { free(a.text.b); free(a.cstr.b); return NULL; }
+  if (a->failed) { free(buf); return -1; }
 
   /* ---- pass 3: patch text-local branches (PC-relative, same section) ---- */
   for (int bi = 0; bi < nbr; bi++) {
     Branch *br = &branches[bi];
-    Label *l = find_label(&a, br->target);
+    Label *l = find_label(a, br->target);
     if (!l) continue;
     long rel = (long)l->off - (long)br->addr; /* bytes */
     long words = rel / 4;
@@ -532,8 +544,14 @@ char *opo_assemble_macho(const char *asm_text, size_t *out_len) {
       int c = cond_code(cc);
       w = 0x54000000u | (((uint32_t)words & 0x7FFFF) << 5) | (uint32_t)c;
     }
-    patch32(&a.text, br->addr, w);
+    patch32(&a->text, br->addr, w);
   }
+  return 0;
+}
+
+char *opo_assemble_macho(const char *asm_text, size_t *out_len) {
+  Asm a; memset(&a, 0, sizeof(a));
+  if (assemble(asm_text, &a) != 0) { free(a.text.b); free(a.cstr.b); free(a.data.b); return NULL; }
 
   /* ---- build symbol table ---- */
   /* order: locals (cstr/data labels referenced), then extdef (text globals),
@@ -695,6 +713,107 @@ char *opo_assemble_macho(const char *asm_text, size_t *out_len) {
   for (size_t k = 0; k < strtab.n; k++) b8(&o, strtab.b[k]);
 
   free(a.text.b); free(a.cstr.b); free(a.data.b); free(strtab.b);
+  *out_len = o.n;
+  return (char *)o.b;
+}
+
+/* ------------------------------------------------------------------ */
+/* ELF static executable (phase C linker)                              */
+/* ------------------------------------------------------------------ */
+
+/* the final virtual address of a label given the section base addresses */
+static uint64_t label_vaddr(Label *l, uint64_t text_va, uint64_t cstr_va, uint64_t data_va) {
+  if (!l) return 0;
+  if (l->sect == 1) return text_va + l->off;
+  if (l->sect == 2) return cstr_va + l->off;
+  return data_va + l->off;
+}
+
+char *opo_assemble_elf(const char *asm_text, unsigned long long load_vaddr, size_t *out_len) {
+  Asm a; memset(&a, 0, sizeof(a));
+  if (assemble(asm_text, &a) != 0) { free(a.text.b); free(a.cstr.b); free(a.data.b); return NULL; }
+
+  /* section virtual addresses: text | cstr (4-align) | data (8-align) */
+  uint64_t text_va = load_vaddr;
+  uint64_t cstr_va = (text_va + a.text.n + 3) & ~(uint64_t)3;
+  uint64_t data_va = (cstr_va + a.cstr.n + 7) & ~(uint64_t)7;
+  uint64_t img_end = data_va + a.data.n;
+
+  /* resolve every __text relocation against the final addresses (the linker) */
+  for (int r = 0; r < a.nrelocs; r++) {
+    Reloc *R = &a.relocs[r];
+    Label *l = find_label(&a, R->sym);
+    if (!l) { fprintf(stderr, "opo: ELF has an undefined symbol '%s' (freestanding programs can't use libc)\n", R->sym); free(a.text.b); free(a.cstr.b); free(a.data.b); return NULL; }
+    uint64_t tgt = label_vaddr(l, text_va, cstr_va, data_va);
+    uint64_t here = text_va + R->addr;
+    uint32_t w = (uint32_t)a.text.b[R->addr] | ((uint32_t)a.text.b[R->addr+1]<<8) |
+                 ((uint32_t)a.text.b[R->addr+2]<<16) | ((uint32_t)a.text.b[R->addr+3]<<24);
+    if (R->type == 2) {                 /* BRANCH26 */
+      int64_t rel = ((int64_t)tgt - (int64_t)here) >> 2;
+      w = (w & 0xFC000000u) | ((uint32_t)rel & 0x03FFFFFFu);
+    } else if (R->type == 3) {          /* ADRP PAGE21 */
+      int64_t pd = ((int64_t)(tgt & ~(uint64_t)0xFFF)) - ((int64_t)(here & ~(uint64_t)0xFFF));
+      int64_t imm = pd >> 12;
+      uint32_t immlo = (uint32_t)(imm & 3), immhi = (uint32_t)((imm >> 2) & 0x7FFFF);
+      w = (w & 0x9F00001Fu) | (immlo << 29) | (immhi << 5);
+    } else if (R->type == 4) {          /* ADD PAGEOFF12 */
+      w = (w & ~(0xFFFu << 10)) | (((uint32_t)(tgt & 0xFFF)) << 10);
+    }
+    a.text.b[R->addr] = w & 0xff; a.text.b[R->addr+1] = (w>>8)&0xff;
+    a.text.b[R->addr+2] = (w>>16)&0xff; a.text.b[R->addr+3] = (w>>24)&0xff;
+  }
+  /* resolve __data .quad relocations (absolute pointer = label vaddr) */
+  for (int r = 0; r < a.ndrelocs; r++) {
+    Reloc *R = &a.drelocs[r];
+    Label *l = find_label(&a, R->sym);
+    uint64_t tgt = label_vaddr(l, text_va, cstr_va, data_va);
+    for (int k = 0; k < 8; k++) a.data.b[R->addr + k] = (unsigned char)(tgt >> (8*k));
+  }
+
+  Label *start = find_label(&a, "_start");
+  if (!start) { fprintf(stderr, "opo: freestanding ELF needs a _start entry\n"); free(a.text.b); free(a.cstr.b); free(a.data.b); return NULL; }
+  uint64_t entry = label_vaddr(start, text_va, cstr_va, data_va);
+
+  /* layout: ehdr(64) + phdr(56), image padded to a page (file off = vaddr mod page) */
+  uint64_t page = 0x1000;
+  uint64_t img_off = page;                  /* image at file offset 0x1000 */
+  /* require (img_off - text_va) ≡ 0 mod page; load_vaddr is page-aligned */
+
+  Bytes o = {0};
+  /* Elf64_Ehdr */
+  b8(&o,0x7f); b8(&o,'E'); b8(&o,'L'); b8(&o,'F');
+  b8(&o,2); b8(&o,1); b8(&o,1); b8(&o,0);   /* 64-bit, LE, version, sysv */
+  for (int k=0;k<8;k++) b8(&o,0);           /* pad */
+  b16(&o,2);                                /* e_type ET_EXEC */
+  b16(&o,183);                              /* e_machine EM_AARCH64 */
+  b32(&o,1);                                /* e_version */
+  b64(&o,entry);                            /* e_entry */
+  b64(&o,64);                               /* e_phoff */
+  b64(&o,0);                                /* e_shoff */
+  b32(&o,0);                                /* e_flags */
+  b16(&o,64);                               /* e_ehsize */
+  b16(&o,56);                               /* e_phentsize */
+  b16(&o,1);                                /* e_phnum */
+  b16(&o,0); b16(&o,0); b16(&o,0);          /* shentsize, shnum, shstrndx */
+  /* Elf64_Phdr — one PT_LOAD, RWX */
+  b32(&o,1);                                /* p_type PT_LOAD */
+  b32(&o,7);                                /* p_flags R|W|X */
+  b64(&o,img_off);                          /* p_offset */
+  b64(&o,text_va);                          /* p_vaddr */
+  b64(&o,text_va);                          /* p_paddr */
+  b64(&o,img_end - text_va);                /* p_filesz */
+  b64(&o,img_end - text_va);                /* p_memsz */
+  b64(&o,page);                             /* p_align */
+
+  /* image */
+  bpad(&o, img_off);
+  for (size_t k=0;k<a.text.n;k++) b8(&o, a.text.b[k]);
+  bpad(&o, img_off + (cstr_va - text_va));
+  for (size_t k=0;k<a.cstr.n;k++) b8(&o, a.cstr.b[k]);
+  bpad(&o, img_off + (data_va - text_va));
+  for (size_t k=0;k<a.data.n;k++) b8(&o, a.data.b[k]);
+
+  free(a.text.b); free(a.cstr.b); free(a.data.b);
   *out_len = o.n;
   return (char *)o.b;
 }

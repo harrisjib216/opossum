@@ -290,6 +290,31 @@ for ex in hello fib colors rect optionals errors geometry; do
 done
 
 echo
+echo "== phase C: bare-metal ELF (opo elf) — our own emitter + minimal linker =="
+if ./build/opo elf ../examples/kernel/hello_bare.opo -o /tmp/opo_hello_bare.elf >/dev/null 2>&1; then
+  if file /tmp/opo_hello_bare.elf | grep -q "ELF 64-bit LSB executable, ARM aarch64"; then
+    printf "  ok    hello_bare.opo emits a valid static aarch64 ELF\n"
+  else
+    printf "  FAIL  hello_bare.opo did not emit a valid aarch64 ELF\n"; status=1
+  fi
+  if command -v qemu-system-aarch64 >/dev/null 2>&1; then
+    qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel /tmp/opo_hello_bare.elf >/tmp/opo_qemu.txt 2>&1 &
+    qpid=$!
+    sleep 3
+    kill "$qpid" >/dev/null 2>&1; wait "$qpid" 2>/dev/null
+    if grep -q "hello from bare-metal opossum" /tmp/opo_qemu.txt; then
+      printf "  ok    hello_bare.elf boots on QEMU virt and prints over the UART\n"
+    else
+      printf "  FAIL  hello_bare.elf QEMU output was: %s\n" "$(tr '\n' ' ' < /tmp/opo_qemu.txt)"; status=1
+    fi
+  else
+    printf "  skip  QEMU not installed — ELF boot not exercised\n"
+  fi
+else
+  printf "  FAIL  opo elf failed to emit hello_bare.opo\n"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

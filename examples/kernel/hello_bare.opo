@@ -1,0 +1,10 @@
+// A minimal bare-metal opossum program for the QEMU `virt` aarch64 board.
+// Compiled by `opo elf` into a freestanding ELF (our own emitter + linker, no
+// libc, no external assembler) and booted directly with qemu-system-aarch64.
+// `println` writes over the PL011 UART; `main` returns into the halt loop.
+profile core
+
+func main() {
+  println("hello from bare-metal opossum")
+  println("running as our own ELF under QEMU")
+}

@@ -17,4 +17,10 @@
 
 char *opo_assemble_macho(const char *asm_text, size_t *len);
 
+/* Assemble a freestanding program into a fully-linked static aarch64 ELF
+ * executable (phase C linker): sections are laid out at `load_vaddr`, all
+ * relocations are resolved internally, entry = _start. No external symbols
+ * allowed. Returns NULL on failure. */
+char *opo_assemble_elf(const char *asm_text, unsigned long long load_vaddr, size_t *len);
+
 #endif /* OPO_MACHO_H */

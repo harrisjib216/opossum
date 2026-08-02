@@ -17,4 +17,7 @@
 /* Returns malloc'd assembly source, or NULL on failure (see `out`). */
 char *codegen_asm(Node *root, Diagnostics *out);
 
+/* enable freestanding/bare-metal codegen: a _start entry + UART output, no libc */
+void codegen_set_freestanding(int on);
+
 #endif /* OPO_AARCH64_H */

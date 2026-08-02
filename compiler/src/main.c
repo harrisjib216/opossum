@@ -307,6 +307,55 @@ static int compile_obj(const char *path, const char *out_bin) {
   return 0;
 }
 
+/* phase C: compile a freestanding program to a bare-metal aarch64 ELF
+ * executable (our own emitter + minimal linker). Writes out_bin; does not run. */
+static int compile_elf(const char *path, const char *out_bin) {
+  char *src = read_file(path);
+  if (!src) return -1;
+  ParseResult r = parse(path, src);
+  if (r.error_count > 0) {
+    fprintf(stderr, "%s: %d parse error(s)\n", path, r.error_count);
+    node_free(r.root); free(src); return -1;
+  }
+  Diagnostics d;
+  diag_init(&d, path);
+  sema_analyze(path, r.root, &d);
+  codegen_set_freestanding(1);
+  char *asmtext = (d.error_count == 0) ? codegen_asm(r.root, &d) : NULL;
+  codegen_set_freestanding(0);
+  if (!asmtext) {
+    diag_print(&d);
+    fprintf(stderr, "%s: %d error(s)\n", path, d.error_count);
+    diag_free(&d); node_free(r.root); free(src); return -1;
+  }
+  diag_free(&d); node_free(r.root); free(src);
+
+  size_t elflen = 0;
+  char *elf = opo_assemble_elf(asmtext, 0x40080000ULL, &elflen);
+  free(asmtext);
+  if (!elf) { fprintf(stderr, "opo: ELF emission failed\n"); return -1; }
+
+  FILE *f = fopen(out_bin, "wb");
+  if (!f) { perror("opo"); free(elf); return -1; }
+  fwrite(elf, 1, elflen, f);
+  fclose(f);
+  free(elf);
+  printf("wrote bare-metal ELF %s (aarch64, load 0x40080000, entry _start)\n", out_bin);
+  return 0;
+}
+
+static int cmd_elf(const char *path, const char *out) {
+  char def[512];
+  if (!out) {
+    const char *base = strrchr(path, '/'); base = base ? base + 1 : path;
+    snprintf(def, sizeof(def), "%s", base);
+    char *dot = strstr(def, ".opo"); if (dot) *dot = '\0';
+    strncat(def, ".elf", sizeof(def) - strlen(def) - 1);
+    out = def;
+  }
+  return compile_elf(path, out) == 0 ? 0 : 1;
+}
+
 /* compile via our own object emitter (phase C) and run */
 static int cmd_obj(const char *path) {
   const char *bin = "/tmp/opo_obj";
@@ -342,6 +391,7 @@ static void usage(void) {
           "  opo test <file>       compile and run the file's tests\n"
           "  opo native <file>     compile via the native aarch64 backend and run\n"
           "  opo obj <file>        compile via our own Mach-O object emitter and run\n"
+          "  opo elf <file> [-o out]     compile a freestanding program to a bare-metal aarch64 ELF\n"
           "  opo fmt <file> [-w]   canonically format (stdout, or -w in place)\n"
           "  opo version\n",
           OPO_VERSION);
@@ -410,6 +460,15 @@ int main(int argc, char **argv) {
   if (strcmp(argv[1], "obj") == 0) {
     if (argc < 3) { usage(); return 2; }
     return cmd_obj(argv[2]);
+  }
+  if (strcmp(argv[1], "elf") == 0) {
+    const char *file = NULL, *out = NULL;
+    for (int i = 2; i < argc; i++) {
+      if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) out = argv[++i];
+      else file = argv[i];
+    }
+    if (!file) { usage(); return 2; }
+    return cmd_elf(file, out);
   }
   if (strcmp(argv[1], "fmt") == 0) {
     const char *file = NULL;
