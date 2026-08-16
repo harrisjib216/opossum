@@ -401,10 +401,10 @@ else
 fi
 # NATIVE aarch64 self-hosted backend (no C emitted): opossum → aarch64 asm → binary
 shcgarm=$(./build/opo test selfhost/codegen_arm.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shcgarm" = "5" ]; then
-  printf "  ok    selfhost/codegen_arm.opo — native aarch64: frames, control flow, recursion, strings/print\n"
+if [ "$shcgarm" = "6" ]; then
+  printf "  ok    selfhost/codegen_arm.opo — native aarch64: control flow, recursion, strings, structs\n"
 else
-  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/5 passed\n" "$shcgarm"; status=1
+  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/6 passed\n" "$shcgarm"; status=1
 fi
 if command -v clang >/dev/null 2>&1; then
   cat > /tmp/opo_arm_prog.opo <<'PROG'
@@ -437,6 +437,24 @@ PROG
     printf "  ok    self-hosted aarch64 prints strings + ints natively (via printf)\n"
   else
     printf "  FAIL  self-hosted aarch64 string/print end-to-end\n"; status=1
+  fi
+  # native structs + methods
+  cat > /tmp/opo_arm_pt.opo <<'PROG'
+profile app
+struct Point { x: i32  y: i32
+  func sum(self: *Point) -> i32 { return self.x + self.y }
+  func scale(self: *Point, k: i32) -> i32 { return (self.x + self.y) * k }
+}
+func run() -> i32 { let p = Point{ x: 3, y: 4 }
+  return p.sum() + p.scale(2) }
+PROG
+  ./build/opo run selfhost/codegen_arm.opo /tmp/opo_arm_pt.opo > /tmp/opo_arm_pt.s 2>/dev/null
+  clang /tmp/opo_arm_pt.s -o /tmp/opo_arm_ptbin 2>/dev/null
+  set +e; /tmp/opo_arm_ptbin; ptrc=$?; set -e
+  if [ "$ptrc" = "21" ]; then
+    printf "  ok    self-hosted aarch64 structs + methods run natively (Point sum+scale = 21)\n"
+  else
+    printf "  FAIL  self-hosted aarch64 struct/method end-to-end: exit %s (expected 21)\n" "$ptrc"; status=1
   fi
 else
   printf "  --    skipped aarch64 end-to-end (no clang)\n"
