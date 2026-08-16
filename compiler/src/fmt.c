@@ -366,6 +366,7 @@ static void fmt_structlit(F *f, Node *n) {
 
 static void fmt_expr(F *f, Node *n) {
   if (!n) return;
+  if ((n->flags & F_COMP) && n->kind != ND_IF) emit(&f->out, "comp ");
   switch (n->kind) {
     case ND_INT: case ND_FLOAT: case ND_STRING: case ND_RAWSTRING:
     case ND_CHAR: case ND_BOOL: case ND_IDENT:
@@ -983,6 +984,12 @@ static void fmt_vardecl(F *f, Node *n) {
 }
 
 static void fmt_decl(F *f, Node *n) {
+  /* top-level `comp if` conditional compilation */
+  if (n->kind == ND_IF && (n->flags & F_COMP)) {
+    emit(&f->out, "comp ");
+    fmt_if(f, n);
+    return;
+  }
   switch (n->kind) {
     case ND_PROFILE: emit(&f->out, "profile "); emit_tok(&f->out, n->tok); break;
     case ND_IMPORT: fmt_import(f, n); break;

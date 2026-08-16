@@ -1,0 +1,28 @@
+// Arena allocation (§11c) — bump-allocate into a pool, free it all at once.
+// Available in both profiles; great for per-request / per-frame work.
+profile core
+
+import { Allocator } from std.mem
+
+// Sum an arena-allocated scratch buffer of squares — no per-item frees.
+pub func scratchSum(n: i32) -> i32 {
+  var arena = Arena.init(std.testing.allocator)
+  defer arena.deinit()                 // frees the whole pool at once
+
+  var xs: []i32 = arena.alloc(i32, n)
+  for i in 0..<n { xs[i] = i * i }
+
+  var total = 0
+  for v in xs { total += v }
+  return total
+}
+
+test "arena bump-allocates and frees as a pool" {
+  assert(scratchSum(5) == 30)          // 0 + 1 + 4 + 9 + 16
+  assert(scratchSum(1) == 0)
+  assert(scratchSum(4) == 14)          // 0 + 1 + 4 + 9
+}
+
+func main(ctx: Context) {
+  ctx.io.println(format("scratchSum(5) = {}", scratchSum(5)))
+}

@@ -1,0 +1,43 @@
+// Language-completeness spot checks: discard `_ =`, multi-line strings,
+// optional chaining `?.`, compound field assignment.
+profile app
+
+struct Cfg { port: i32  name: string }
+
+pub func firstLine() -> string {
+  return """
+first
+second
+"""
+}
+
+pub func portOr(c: Cfg?, dflt: i32) -> i32 {
+  return c?.port orelse dflt      // optional chaining + orelse
+}
+
+pub func makeCfg() -> Cfg { return Cfg{ port: 443, name: "tls" } }
+
+test "language surface: discard, multi-line, optional chaining, compound assign" {
+  _ = 1 + 2                       // discard evaluates for effect, drops value
+
+  let ml = firstLine()
+  assert(ml == "first\nsecond\n")
+
+  var c: Cfg? = Cfg{ port: 8080, name: "opo" }
+  assert(portOr(c, 0) == 8080)    // present
+  var none: Cfg? = null
+  assert(portOr(none, -1) == -1)  // absent → short-circuits to default
+
+  var v = Cfg{ port: 1, name: "x" }
+  v.port += 41                     // compound field assignment
+  assert(v.port == 42)
+
+  // value → optional coercion at a call argument (pass Cfg where Cfg? expected)
+  assert(portOr(makeCfg(), 0) == 443)
+
+  // lambdas as first-class values (non-capturing closures)
+  let dbl = (x: i32) => x * 2
+  let inc = (n: i32) => n + 1
+  assert(dbl(5) == 10)
+  assert(inc(dbl(20)) == 41)
+}

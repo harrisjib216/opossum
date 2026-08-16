@@ -128,6 +128,34 @@ else
   printf "  FAIL  ini.opo passed %s/1 tests\n" "$iniout"
   status=1
 fi
+arout=$(./build/opo test ../examples/lib/arena.opo 2>/dev/null | grep -c "^ok  ")
+if [ "$arout" = "1" ]; then
+  printf "  ok    arena.opo tests pass (Arena.init/alloc/deinit — §11c memory model)\n"
+else
+  printf "  FAIL  arena.opo passed %s/1 tests\n" "$arout"
+  status=1
+fi
+langout=$(./build/opo test ../examples/lib/language.opo 2>/dev/null | grep -c "^ok  ")
+if [ "$langout" = "1" ]; then
+  printf "  ok    language.opo tests pass (discard, multi-line, optional chaining, compound assign, arg coercion, closures)\n"
+else
+  printf "  FAIL  language.opo passed %s/1 tests\n" "$langout"
+  status=1
+fi
+ctout=$(./build/opo test ../examples/lib/comptime.opo 2>/dev/null | grep -c "^ok  ")
+if [ "$ctout" = "1" ]; then
+  printf "  ok    comptime.opo tests pass (comp expr folding + comp if conditional compilation — §13)\n"
+else
+  printf "  FAIL  comptime.opo passed %s/1 tests\n" "$ctout"
+  status=1
+fi
+arcout=$(./build/opo test ../examples/lib/arc.opo 2>/dev/null | grep -c "^ok  ")
+if [ "$arcout" = "3" ]; then
+  printf "  ok    arc.opo tests pass (ARC boxes + weak fields + collection auto-free — §11a)\n"
+else
+  printf "  FAIL  arc.opo passed %s/3 tests\n" "$arcout"
+  status=1
+fi
 rbout=$(./build/opo run ../examples/lib/ring_buffer.opo 2>/dev/null | grep -c "^ok  ")
 if [ "$rbout" = "1" ]; then
   printf "  ok    ring_buffer.opo tests pass (generics/monomorphization, throwing methods, allocator)\n"
@@ -265,6 +293,44 @@ if [ "$ngeo" = "circle area = 12.5664 rectangle area = 12 triangle area = 3 " ];
 else
   printf "  FAIL  geometry.opo native output was: %s\n" "$ngeo"
   status=1
+fi
+
+echo
+echo "== self-hosting: a compiler component written in opossum =="
+shlex=$(./build/opo test selfhost/lexer.opo 2>/dev/null | grep -c "^ok  ")
+if [ "$shlex" = "2" ]; then
+  printf "  ok    selfhost/lexer.opo — opossum tokenizer runs (Token list, enum kinds)\n"
+else
+  printf "  FAIL  selfhost/lexer.opo tests: %s/2 passed\n" "$shlex"; status=1
+fi
+# reads a real .opo file from disk and tokenizes it (FileSystem capability)
+./build/opo build selfhost/lexer.opo -o /tmp/opo_lexer >/dev/null 2>&1
+filetoks=$(/tmp/opo_lexer ../examples/fib.opo 2>/dev/null | grep -cE "^(kw|ident|op|int|str)	")
+if [ "$filetoks" = "90" ]; then
+  printf "  ok    opossum lexer reads fib.opo from disk and tokenizes it (90 tokens)\n"
+else
+  printf "  FAIL  lexer on fib.opo produced %s tokens (expected 90)\n" "$filetoks"; status=1
+fi
+shpar=$(./build/opo test selfhost/parser.opo 2>/dev/null | grep -c "^ok  ")
+if [ "$shpar" = "1" ]; then
+  printf "  ok    selfhost/parser.opo — recursive-descent parser (precedence + parens)\n"
+else
+  printf "  FAIL  selfhost/parser.opo test did not pass\n"; status=1
+fi
+shfe=$(./build/opo test selfhost/frontend.opo 2>/dev/null | grep -c "^ok  ")
+if [ "$shfe" = "2" ]; then
+  printf "  ok    selfhost/frontend.opo — full compiler in opossum: parse→AST→sema→eval→codegen\n"
+else
+  printf "  FAIL  selfhost/frontend.opo test did not pass\n"; status=1
+fi
+# cross-check: the opossum lexer and the C bootstrap lexer agree on token count
+printf 'func add(a: i32, b: i32) -> i32 { return a + b }\n' > /tmp/opo_snip.opo
+clex=$(./build/opo tokens /tmp/opo_snip.opo 2>/dev/null | grep -vE "EOF|NEWLINE" | grep -c .)
+olex=$(./build/opo run selfhost/lexer.opo 2>/dev/null | grep -cE "^(kw|ident|op|int|str)")
+if [ "$clex" = "20" ] && [ "$olex" = "20" ]; then
+  printf "  ok    opossum lexer agrees with the C bootstrap lexer (20 tokens)\n"
+else
+  printf "  FAIL  token counts: C=%s opossum=%s (expected 20/20)\n" "$clex" "$olex"; status=1
 fi
 
 echo

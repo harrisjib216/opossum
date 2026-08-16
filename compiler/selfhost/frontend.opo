@@ -1,0 +1,193 @@
+// Self-hosting: a parse → AST → sema → eval pipeline written IN opossum and
+// compiled by the bootstrap `opo`. The AST is a List<Node> where child links are
+// integer indices into the list (stable "pointers", no heap chasing) — the shape
+// a real compiler front-end uses. Demonstrates the whole front-end running on
+// its own language.
+profile app
+
+import { List } from std.collections
+
+enum Kind { num, add, sub, mul, div }
+
+struct Node {
+  kind: Kind
+  value: i32     // for `num`
+  left: i32      // child index (or -1)
+  right: i32     // child index (or -1)
+}
+
+func opName(k: Kind) -> string {
+  return switch k {
+    Kind.add => "+"
+    Kind.sub => "-"
+    Kind.mul => "*"
+    Kind.div => "/"
+    else     => "?"
+  }
+}
+
+struct Parser {
+  src: string
+  pos: i32
+  cur: string
+  nodes: List<Node>    // the AST arena
+
+  // --- allocate AST nodes, returning their index ---
+  func mkNum(self: *Parser, v: i32) -> i32 {
+    self.nodes.append(Node{ kind: Kind.num, value: v, left: -1, right: -1 })
+    return self.nodes.len - 1
+  }
+  func mkBin(self: *Parser, k: Kind, l: i32, r: i32) -> i32 {
+    self.nodes.append(Node{ kind: k, value: 0, left: l, right: r })
+    return self.nodes.len - 1
+  }
+
+  // --- lexer: one-token lookahead scanned from the source ---
+  func advance(self: *Parser) {
+    while self.pos < self.src.len && self.src[self.pos] == ' ' { self.pos = self.pos + 1 }
+    if self.pos >= self.src.len { self.cur = "" return }
+    let c = self.src[self.pos]
+    if c >= '0' && c <= '9' {
+      let start = self.pos
+      while self.pos < self.src.len && self.src[self.pos] >= '0' && self.src[self.pos] <= '9' {
+        self.pos = self.pos + 1
+      }
+      self.cur = self.src[start..<self.pos]
+    } else {
+      self.cur = self.src[self.pos..<self.pos + 1]
+      self.pos = self.pos + 1
+    }
+  }
+
+  // --- recursive-descent parse → AST node indices ---
+  func factor(self: *Parser) -> i32 {
+    if self.cur == "(" {
+      self.advance()
+      let e = self.expr()
+      self.advance()            // consume ')'
+      return e
+    }
+    let v = self.cur.toInt() catch 0
+    self.advance()
+    return self.mkNum(v)
+  }
+  func term(self: *Parser) -> i32 {
+    var node = self.factor()
+    while self.cur == "*" || self.cur == "/" {
+      let op = self.cur
+      self.advance()
+      let r = self.factor()
+      if op == "*" { node = self.mkBin(Kind.mul, node, r) } else { node = self.mkBin(Kind.div, node, r) }
+    }
+    return node
+  }
+  func expr(self: *Parser) -> i32 {
+    var node = self.term()
+    while self.cur == "+" || self.cur == "-" {
+      let op = self.cur
+      self.advance()
+      let r = self.term()
+      if op == "+" { node = self.mkBin(Kind.add, node, r) } else { node = self.mkBin(Kind.sub, node, r) }
+    }
+    return node
+  }
+
+  // --- print the AST as an S-expression ---
+  func printNode(self: *Parser, i: i32, io: Console) {
+    let n = self.nodes[i]
+    if n.kind == Kind.num { io.print(format("{}", n.value)) return }
+    io.print(format("({} ", opName(n.kind)))
+    self.printNode(n.left, io)
+    io.print(" ")
+    self.printNode(n.right, io)
+    io.print(")")
+  }
+
+  // --- sema: static division-by-zero detection over the AST ---
+  func semaOk(self: *Parser, i: i32) -> bool {
+    let n = self.nodes[i]
+    if n.kind == Kind.num { return true }
+    if n.kind == Kind.div {
+      let rn = self.nodes[n.right]
+      if rn.kind == Kind.num && rn.value == 0 { return false }
+    }
+    return self.semaOk(n.left) && self.semaOk(n.right)
+  }
+
+  // --- evaluate the AST ---
+  func eval(self: *Parser, i: i32) -> i32 {
+    let n = self.nodes[i]
+    return switch n.kind {
+      Kind.num => n.value
+      Kind.add => self.eval(n.left) + self.eval(n.right)
+      Kind.sub => self.eval(n.left) - self.eval(n.right)
+      Kind.mul => self.eval(n.left) * self.eval(n.right)
+      else     => self.eval(n.left) / self.eval(n.right)
+    }
+  }
+
+  // --- code generation: lower the AST to stack-machine instructions ---
+  // (post-order walk: operands pushed, then the operator consumes them)
+  func codegen(self: *Parser, i: i32, io: Console) {
+    let n = self.nodes[i]
+    if n.kind == Kind.num {
+      io.println(format("  PUSH {}", n.value))
+      return
+    }
+    self.codegen(n.left, io)
+    self.codegen(n.right, io)
+    io.println(format("  {}", switch n.kind {
+      Kind.add => "ADD"
+      Kind.sub => "SUB"
+      Kind.mul => "MUL"
+      else     => "DIV"
+    }))
+  }
+}
+
+func main(ctx: Context) {
+  let srcs = ["1 + 2 * 3", "(1 + 2) * 3", "2 * (3 + 4) * 5", "6 / 0 + 1"]
+  for src in srcs {
+    var p = Parser{ src: src, pos: 0, cur: "", nodes: List<Node>{} }
+    p.advance()
+    let root = p.expr()
+    ctx.io.print(format("{}  =>  AST ", src))
+    p.printNode(root, ctx.io)
+    if p.semaOk(root) {
+      ctx.io.println(format("  =>  {}", p.eval(root)))
+    } else {
+      ctx.io.println("  =>  sema error: division by zero")
+    }
+  }
+  // full pipeline: source → AST → sema → codegen (stack machine)
+  ctx.io.println("--- codegen for 2 * (3 + 4) ---")
+  var q = Parser{ src: "2 * (3 + 4)", pos: 0, cur: "", nodes: List<Node>{} }
+  q.advance()
+  q.codegen(q.expr(), ctx.io)
+}
+
+test "front-end: parse to AST, sema-check, evaluate" {
+  var p = Parser{ src: "1 + 2 * 3", pos: 0, cur: "", nodes: List<Node>{} }
+  p.advance()
+  let root = p.expr()
+  assert(p.nodes.len == 5)         // 1, 2, 3, (2*3), (1+(2*3))
+  assert(p.semaOk(root))
+  assert(p.eval(root) == 7)
+
+  var q = Parser{ src: "6 / 0", pos: 0, cur: "", nodes: List<Node>{} }
+  q.advance()
+  let r2 = q.expr()
+  assert(!q.semaOk(r2))            // static division-by-zero caught by sema
+}
+
+test "codegen lowers the AST to stack-machine instructions" {
+  var p = Parser{ src: "2 * (3 + 4)", pos: 0, cur: "", nodes: List<Node>{} }
+  p.advance()
+  var io = FakeConsole{}
+  p.codegen(p.expr(), io)
+  // post-order: PUSH 2, PUSH 3, PUSH 4, ADD, MUL
+  assert(io.out.contains("PUSH 2"))
+  assert(io.out.contains("PUSH 3"))
+  assert(io.out.contains("ADD"))
+  assert(io.out.contains("MUL"))
+}

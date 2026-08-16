@@ -1,0 +1,75 @@
+// ARC (§11a) — heap boxes are reference-counted; the compiler frees them when
+// the last reference goes away. No `free`, no GC. `arcLive()` reports the number
+// of live heap boxes, so tests can prove there are no leaks.
+profile app
+
+// A box created and shared here is freed automatically at scope exit.
+func shareAndDrop() {
+  let a = Box.new(10)
+  let b = a              // retain: a and b co-own one box (rc = 2)
+  let c = Box.new(20)    // a second box
+  assert(b.get() + c.get() == 30)
+  // scope end: a, b, c released → rc reaches 0 → both boxes freed
+}
+
+// A box may escape via a return; ownership transfers to the caller.
+func make(v: i32) -> Box { return Box.new(v) }
+
+func sumOwned() -> i32 {
+  let x = make(7)        // owns the returned box
+  return x.get()         // x released at return → box freed
+}
+
+// A strong field co-owns its box (bumps the refcount); a `weak` field does not,
+// which is how you break reference cycles (§11a — "the one rule to learn").
+struct StrongHolder { item: Box }
+struct WeakHolder   { weak item: Box }
+
+func strongFieldRc() -> i32 {
+  let box = Box.new(7)
+  let h = StrongHolder{ item: box }   // strong: retained → rc 2
+  return rcOf(box)
+}
+func weakFieldRc() -> i32 {
+  let box = Box.new(7)
+  let h = WeakHolder{ item: box }     // weak: not retained → rc 1
+  return rcOf(box)
+}
+
+test "boxes are freed when the last reference drops (no leaks)" {
+  assert(arcLive() == 0)
+  shareAndDrop()
+  assert(arcLive() == 0)      // both boxes freed despite the shared retain
+  assert(sumOwned() == 7)
+  assert(arcLive() == 0)      // the escaped box was freed by its final owner
+}
+
+test "weak fields don't retain (no cycles), strong fields do" {
+  assert(strongFieldRc() == 2)   // strong field co-owns the box
+  assert(weakFieldRc() == 1)     // weak field does not keep it alive
+  assert(arcLive() == 0)         // no leaks in either case
+}
+
+// A purely-local collection is freed automatically at scope exit (conservative
+// pervasive-ARC: escape analysis proves it isn't returned/stored/aliased).
+func localSum() -> i32 {
+  var xs = List<i32>{}
+  xs.append(10)
+  xs.append(20)
+  var s = 0
+  for v in xs { s += v }
+  return s
+}
+
+test "non-escaping collections are freed at scope exit (no leaks)" {
+  assert(collLive() == 0)
+  var i = 0
+  while i < 50 { assert(localSum() == 30) i += 1 }
+  assert(collLive() == 0)        // all 50 local lists freed
+}
+
+func main(ctx: Context) {
+  shareAndDrop()
+  ctx.io.println(format("after shareAndDrop, live boxes = {}", arcLive()))
+  ctx.io.println(format("sumOwned() = {}, live = {}", sumOwned(), arcLive()))
+}

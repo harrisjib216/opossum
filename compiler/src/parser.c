@@ -290,6 +290,12 @@ static Node *parse_primary(P *p) {
     case TOK_KW_ERROR: advance(p); return node_new(ND_IDENT, t);
     case TOK_KW_IF: return parse_if(p);
     case TOK_KW_SWITCH: return parse_switch(p);
+    case TOK_DOT: { /* leading-dot enum shorthand: `.aarch64` */
+      advance(p);
+      Token name = cur(p);
+      expect(p, TOK_IDENT, "expected a name after '.'");
+      return node_new(ND_IDENT, name);
+    }
     case TOK_IDENT:
       if (peek(p, 1).kind == TOK_LT) {
         Node *g = try_generic(p);
@@ -453,6 +459,13 @@ static Node *parse_binary(P *p, int min_prec) {
 }
 
 static Node *parse_expr(P *p) {
+  /* `comp <expr>` — a compile-time-evaluated expression (folded to a literal) */
+  if (at(p, TOK_KW_COMP)) {
+    advance(p);
+    Node *e = parse_expr(p);
+    if (e) e->flags |= F_COMP;
+    return e;
+  }
   Node *left = parse_binary(p, 1);
   while (at(p, TOK_KW_CATCH)) {
     Token c = advance(p);
@@ -998,6 +1011,30 @@ static Node *parse_item(P *p) {
 
   Node *item;
   switch (cur(p).kind) {
+    case TOK_KW_COMP: { /* comp if <cond> { items } [else { items }] */
+      Token c = advance(p); /* comp */
+      expect(p, TOK_KW_IF, "expected `if` after top-level `comp`");
+      Node *cif = node_new(ND_IF, c);
+      cif->flags |= F_COMP;
+      int saved = p->no_struct_lit;
+      p->no_struct_lit = 1;              /* `{` after the cond starts the block */
+      node_add(cif, parse_expr(p));
+      p->no_struct_lit = saved;
+      Node *thn = node_new(ND_BLOCK, cur(p));
+      expect(p, TOK_LBRACE, "expected `{`");
+      while (!at(p, TOK_RBRACE) && !at(p, TOK_EOF_)) node_add(thn, parse_item(p));
+      expect(p, TOK_RBRACE, "expected `}`");
+      node_add(cif, thn);
+      if (match(p, TOK_KW_ELSE)) {
+        Node *els = node_new(ND_BLOCK, cur(p));
+        expect(p, TOK_LBRACE, "expected `{`");
+        while (!at(p, TOK_RBRACE) && !at(p, TOK_EOF_)) node_add(els, parse_item(p));
+        expect(p, TOK_RBRACE, "expected `}`");
+        node_add(cif, els);
+      }
+      item = cif;
+      break;
+    }
     case TOK_KW_PROFILE: {
       advance(p);
       item = node_new(ND_PROFILE, cur(p));

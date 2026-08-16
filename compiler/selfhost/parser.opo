@@ -1,0 +1,92 @@
+// Self-hosting, slice 3: a recursive-descent parser written IN opossum and
+// compiled by the bootstrap `opo`. It parses arithmetic with correct operator
+// precedence and parentheses — the classic proof that recursive descent works.
+// (Correct results are the proof the parse tree is built correctly.)
+profile app
+
+struct Parser {
+  src: string
+  pos: i32
+  cur: string      // one-token lookahead (the current token's text)
+
+  // scan the next token from `src` into `self.cur` ("" at end of input)
+  func advance(self: *Parser) {
+    while self.pos < self.src.len && self.src[self.pos] == ' ' {
+      self.pos = self.pos + 1
+    }
+    if self.pos >= self.src.len {
+      self.cur = ""
+      return
+    }
+    let c = self.src[self.pos]
+    if c >= '0' && c <= '9' {
+      let start = self.pos
+      while self.pos < self.src.len && self.src[self.pos] >= '0' && self.src[self.pos] <= '9' {
+        self.pos = self.pos + 1
+      }
+      self.cur = self.src[start..<self.pos]
+    } else {
+      self.cur = self.src[self.pos..<self.pos + 1]
+      self.pos = self.pos + 1
+    }
+  }
+
+  // factor := number | '(' expr ')'
+  func factor(self: *Parser) -> i32 {
+    if self.cur == "(" {
+      self.advance()
+      let v = self.expr()
+      self.advance()          // consume ')'
+      return v
+    }
+    let v = self.cur.toInt() catch 0
+    self.advance()
+    return v
+  }
+
+  // term := factor ( ('*' | '/') factor )*
+  func term(self: *Parser) -> i32 {
+    var v = self.factor()
+    while self.cur == "*" || self.cur == "/" {
+      let op = self.cur
+      self.advance()
+      let r = self.factor()
+      if op == "*" { v = v * r } else { v = v / r }
+    }
+    return v
+  }
+
+  // expr := term ( ('+' | '-') term )*
+  func expr(self: *Parser) -> i32 {
+    var v = self.term()
+    while self.cur == "+" || self.cur == "-" {
+      let op = self.cur
+      self.advance()
+      let r = self.term()
+      if op == "+" { v = v + r } else { v = v - r }
+    }
+    return v
+  }
+}
+
+func eval(src: string) -> i32 {
+  var p = Parser{ src: src, pos: 0, cur: "" }
+  p.advance()
+  return p.expr()
+}
+
+func main(ctx: Context) {
+  ctx.io.println(format("1 + 2 * 3      = {}", eval("1 + 2 * 3")))
+  ctx.io.println(format("(1 + 2) * 3    = {}", eval("(1 + 2) * 3")))
+  ctx.io.println(format("2 * 3 + 4 * 5  = {}", eval("2 * 3 + 4 * 5")))
+  ctx.io.println(format("100 / 5 / 2    = {}", eval("100 / 5 / 2")))
+}
+
+test "recursive-descent respects precedence and parentheses" {
+  assert(eval("1 + 2 * 3") == 7)          // precedence: * before +
+  assert(eval("(1 + 2) * 3") == 9)        // parentheses override
+  assert(eval("2 * 3 + 4 * 5") == 26)
+  assert(eval("10 - 4 - 3") == 3)         // left-associative
+  assert(eval("100 / 5 / 2") == 10)
+  assert(eval("2 * (3 + 4) * 5") == 70)   // nested parens
+}

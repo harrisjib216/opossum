@@ -60,6 +60,8 @@ typedef struct {
   Token name;
   Ty ty;
   Node *type; /* the field's type node (for collections/optionals/slices) */
+  int is_box;  /* 1 if the field is a Box (ARC-managed) */
+  int is_weak; /* 1 if a `weak` field (doesn't retain — breaks cycles, §11a) */
 } FieldInfo;
 
 typedef struct {
@@ -101,6 +103,7 @@ typedef struct {
   Node *res_type; /* success return type node (NULL if no return type) */
   Token res_name; /* success type name for Res_<name> (len 0 if none) */
   int res_void;   /* function has no return type */
+  Node *decl;     /* the ND_FUNC node (for param types at call sites) */
 } FuncInfo;
 
 typedef struct {
@@ -138,6 +141,19 @@ typedef struct {
   int ndefer;
   int in_main;        /* emitting main()'s body */
   int tmp;            /* counter for generated temporaries */
+  int profile_app;    /* 1 if `profile app` → ARC is on (§11a) */
+  Token boxes[64];    /* refcounted heap-box locals in the current function */
+  int nbox;
+  Token boxholders[64]; /* struct locals holding Box fields (release at scope) */
+  int nboxholder;
+  Token freecolls[64];  /* List/Map locals that don't escape → free at scope exit */
+  int nfreecoll;
+  Node *lambdas[64];    /* lambdas assigned to locals → hoisted to C functions */
+  char lamname[64][24];
+  int nlam;
+  Token gconst[64];     /* top-level const names + their scalar type */
+  Ty gconst_ty[64];
+  int ngconst;
 } Gen;
 
 static Token mk_tok(const char *lit); /* an identifier token for a literal name */
@@ -149,6 +165,32 @@ static int name_is(Token t, const char *w) {
 static int tok_eq(Token a, Token b) {
   return a.len == b.len && a.len > 0 &&
          memcmp(a.start, b.start, (size_t)a.len) == 0;
+}
+
+/* --- ARC box tracking (current function) --- */
+static int is_box_local(Gen *g, Token name) {
+  for (int i = 0; i < g->nbox; i++)
+    if (name.len == g->boxes[i].len && name.len > 0 &&
+        memcmp(name.start, g->boxes[i].start, (size_t)name.len) == 0)
+      return 1;
+  return 0;
+}
+static void box_add(Gen *g, Token name) {
+  if (g->nbox < 64) g->boxes[g->nbox++] = name;
+}
+/* is `init` a Box.new(...) constructor call? */
+static int is_box_new(Node *init) {
+  return init && init->kind == ND_CALL && init->kids[0]->kind == ND_MEMBER &&
+         init->kids[0]->kids[0]->kind == ND_IDENT &&
+         name_is(init->kids[0]->kids[0]->tok, "Box") &&
+         name_is(init->kids[0]->tok, "new");
+}
+static FuncInfo *func_info(Gen *g, Token name); /* fwd */
+/* is `init` a call to a free function that returns a Box? (ownership transfers) */
+static int call_returns_box(Gen *g, Node *init) {
+  if (!init || init->kind != ND_CALL || init->kids[0]->kind != ND_IDENT) return 0;
+  FuncInfo *fi = func_info(g, init->kids[0]->tok);
+  return fi && fi->res_name.len && name_is(fi->res_name, "Box");
 }
 
 static void unsupported(Gen *g, Token at, const char *what) {
@@ -332,6 +374,8 @@ static void emit_ctype(Gen *g, Node *type) {
     if (name_is(type->tok, "Map")) { bemit(&g->out, "OpoMap"); return; }
     if (name_is(type->tok, "List")) { bemit(&g->out, "OpoList"); return; }
     if (name_is(type->tok, "Allocator")) { bemit(&g->out, "OpoAllocator"); return; }
+    if (name_is(type->tok, "Arena")) { bemit(&g->out, "OpoArena"); return; }
+    if (name_is(type->tok, "Box")) { bemit(&g->out, "OpoBox*"); return; }
     if (name_is(type->tok, "Console") || name_is(type->tok, "FakeConsole")) {
       bemit(&g->out, "OpoConsole"); return;
     }
@@ -415,9 +459,29 @@ static StructInfo *recv_struct(Gen *g, Node *recv) {
   return NULL;
 }
 
+/* the FieldInfo for a `recv.field` access, or NULL */
+static FieldInfo *member_field(Gen *g, Node *n) {
+  if (n->kind != ND_MEMBER) return NULL;
+  StructInfo *s = recv_struct(g, n->kids[0]);
+  if (!s) return NULL;
+  for (int i = 0; i < s->nfields; i++)
+    if (tok_eq(s->fields[i].name, n->tok)) return &s->fields[i];
+  return NULL;
+}
+/* a Box-valued expression: a box local, or a struct field of type Box */
+static int is_box_expr(Gen *g, Node *n) {
+  if (n->kind == ND_IDENT && is_box_local(g, n->tok)) return 1;
+  FieldInfo *f = member_field(g, n);
+  return f && f->is_box;
+}
+
 static int is_string(Gen *g, Node *n);
 static Token slice_elem_of(Gen *g, Node *n);
 static Token opt_elem_of(Gen *g, Node *n);
+static Token optmember_field_type(Gen *g, Node *n);
+static int type_node(NodeKind k);
+static Node *param_type(Node *param);
+static const char *lambda_name(Gen *g, Node *lam);
 static Token coll_elem_of(Gen *g, Node *n);
 static Token expr_struct_name(Gen *g, Node *n);
 static Node *field_type_node(Gen *g, Node *member);
@@ -439,26 +503,45 @@ static Token ty_token(Ty t) {
 
 static Ty infer(Gen *g, Node *n) {
   switch (n->kind) {
-    case ND_INT: return TY_INT;
+    case ND_INT: case ND_CHAR: return TY_INT;
     case ND_FLOAT: return TY_FLOAT;
     case ND_STRING: return TY_STR;
     case ND_BOOL: return TY_BOOL;
-    case ND_IDENT: return var_ty(g, n->tok);
+    case ND_IDENT: {
+      Ty t = var_ty(g, n->tok);
+      if (t == TY_UNK) /* maybe a top-level const */
+        for (int i = 0; i < g->ngconst; i++)
+          if (tok_eq(g->gconst[i], n->tok)) return g->gconst_ty[i];
+      return t;
+    }
     case ND_ORELSE: { /* type of the unwrapped optional, else the default's */
       Token e = opt_elem_of(g, n->kids[0]);
       if (e.len) return ty_from_name(e);
       return infer(g, n->kids[1]);
     }
+    case ND_OPTMEMBER: { /* a?.v — the field's type (wrapped as optional) */
+      Token ft = optmember_field_type(g, n);
+      return ft.len ? ty_from_name(ft) : TY_UNK;
+    }
     case ND_CALL: {
       Node *callee = n->kids[0];
       if (callee->kind == ND_IDENT) {
         if (name_is(callee->tok, "format")) return TY_STR;
+        if (name_is(callee->tok, "arcLive") || name_is(callee->tok, "rcOf") ||
+            name_is(callee->tok, "collLive"))
+          return TY_INT; /* ARC introspection */
+        /* call through a lambda-valued local: its recorded return type */
+        Binding *lb = var_find(g, callee->tok);
+        if (lb) return lb->ty;
         /* numeric conversion T(x) has type T */
         Ty ct = ty_from_name(callee->tok);
         if ((ct == TY_INT || ct == TY_FLOAT) && c_prim(callee->tok)) return ct;
         return func_ret(g, callee->tok);
       }
       if (callee->kind == ND_MEMBER) {
+        /* box.get() → the boxed value (int payload in this slice) */
+        if (name_is(callee->tok, "get") && is_box_expr(g, callee->kids[0]))
+          return TY_INT;
         /* string builtin methods */
         if (name_is(callee->tok, "fromBytesLossy")) return TY_STR;
         if (is_string(g, callee->kids[0])) {
@@ -498,7 +581,8 @@ static Ty infer(Gen *g, Node *n) {
       return TY_UNK;
     }
     case ND_INDEX: {
-      if (n->kids[1]->kind == ND_RANGE && is_string(g, n->kids[0])) return TY_STR;
+      if (is_string(g, n->kids[0]))
+        return n->kids[1]->kind == ND_RANGE ? TY_STR : TY_INT; /* s[i] = a byte */
       Token elem = slice_elem_of(g, n->kids[0]);
       return elem.len ? ty_from_name(elem) : TY_UNK;
     }
@@ -599,15 +683,34 @@ static Token slice_elem_of(Gen *g, Node *n) {
  * (a method call returning T?, or an optional-typed variable); len 0 if not. */
 static Token coll_name(Gen *g, Node *n);
 
+/* the declared type name of field `n->tok` on the struct wrapped by the
+ * optional receiver of an `?.` chain (`a?.v`), or len 0 */
+static Token optmember_field_type(Gen *g, Node *n) {
+  Token e = opt_elem_of(g, n->kids[0]);
+  StructInfo *s = e.len ? struct_find(g, e) : NULL;
+  if (s)
+    for (int i = 0; i < s->nfields; i++)
+      if (tok_eq(s->fields[i].name, n->tok) && s->fields[i].type &&
+          s->fields[i].type->kind == ND_TYPE_NAME)
+        return s->fields[i].type->tok;
+  return (Token){0};
+}
+
 static Token opt_elem_of(Gen *g, Node *n) {
   if (n->kind == ND_IDENT) {
     Binding *b = var_find(g, n->tok);
     if (b && b->opt_elem.len) return b->opt_elem;
   }
+  /* optional chaining `a?.v` yields an optional of the field's type */
+  if (n->kind == ND_OPTMEMBER) return optmember_field_type(g, n);
   if (n->kind == ND_CALL && n->kids[0]->kind == ND_MEMBER) {
     Node *callee = n->kids[0];
     /* Map.get yields string? */
     if (name_is(callee->tok, "get") && name_is(coll_name(g, callee->kids[0]), "Map"))
+      return mk_tok("string");
+    /* ctx.args.get(i) yields string? (program arguments) */
+    if (name_is(callee->tok, "get") && callee->kids[0]->kind == ND_MEMBER &&
+        name_is(callee->kids[0]->tok, "args"))
       return mk_tok("string");
     /* string.indexOf yields usize? */
     if (name_is(callee->tok, "indexOf") && is_string(g, callee->kids[0]))
@@ -620,6 +723,7 @@ static Token opt_elem_of(Gen *g, Node *n) {
   return (Token){0};
 }
 
+static Token coll_elem_of(Gen *g, Node *n);
 /* the struct/tagged type name an expression evaluates to (len 0 if none) */
 static Token expr_struct_name(Gen *g, Node *n) {
   if (!n) return (Token){0};
@@ -627,6 +731,17 @@ static Token expr_struct_name(Gen *g, Node *n) {
   if (n->kind == ND_IDENT) {
     Binding *b = var_find(g, n->tok);
     if (b && b->sname.len) return b->sname;
+  }
+  if (n->kind == ND_INDEX) { /* List[i] / slice[i] with a struct element */
+    Token e = coll_elem_of(g, n->kids[0]);
+    if (!e.len) e = slice_elem_of(g, n->kids[0]);
+    if (e.len && (struct_find(g, e) || tagged_find(g, e))) return e;
+  }
+  if (n->kind == ND_MEMBER) { /* a struct-typed field */
+    FieldInfo *f = member_field(g, n);
+    if (f && f->type && f->type->kind == ND_TYPE_NAME &&
+        (struct_find(g, f->type->tok) || tagged_find(g, f->type->tok)))
+      return f->type->tok;
   }
   if (n->kind == ND_ORELSE) {
     Token e = opt_elem_of(g, n->kids[0]);
@@ -641,6 +756,22 @@ static Token expr_struct_name(Gen *g, Node *n) {
         (struct_find(g, m->ret_type->tok) || tagged_find(g, m->ret_type->tok)))
       return m->ret_type->tok;
   }
+  return (Token){0};
+}
+
+/* the plain-enum type name an expression evaluates to (Enum.variant, an enum
+ * local, or an if-expression whose branches are enum values); else len 0 */
+static Token expr_enum_name(Gen *g, Node *n) {
+  if (!n) return (Token){0};
+  if (n->kind == ND_MEMBER && n->kids[0]->kind == ND_IDENT) {
+    EnumInfo *e = enum_find(g, n->kids[0]->tok);
+    if (e && enum_has_variant(e, n->tok)) return e->name;
+  }
+  if (n->kind == ND_IDENT) {
+    Binding *b = var_find(g, n->tok);
+    if (b && b->sname.len && enum_find(g, b->sname)) return b->sname;
+  }
+  if (n->kind == ND_IF && n->nkids > 1) return expr_enum_name(g, block_value(n->kids[1]));
   return (Token){0};
 }
 
@@ -876,6 +1007,20 @@ static void gen_format(Gen *g, Node *n) {
 }
 
 static void gen_structlit(Gen *g, Node *n) {
+  /* a collection literal as an expression: List<T>{} / Map<K,V>{} → fresh
+   * runtime collection (works anywhere: struct fields, args, returns) */
+  if (n->kids[0]->kind == ND_GENERIC) {
+    Token head = n->kids[0]->tok;
+    if (name_is(head, "List")) {
+      Node *args = find_kid(n->kids[0], ND_TYPE_ARGS);
+      bemit(&g->out, "opo_list_new(sizeof(");
+      if (args && args->nkids > 0) emit_elem_ctype(g, args->kids[args->nkids - 1]->tok);
+      else bemit(&g->out, "long long");
+      bemit(&g->out, "))");
+      return;
+    }
+    if (name_is(head, "Map")) { bemit(&g->out, "opo_map_new()"); return; }
+  }
   bemit(&g->out, "(");
   bemit_tok(&g->out, n->kids[0]->tok); /* the type name */
   bemit(&g->out, "){");
@@ -1172,6 +1317,72 @@ static void gen_call(Gen *g, Node *n) {
     }
   }
 
+  /* ARC (§11a): Box.new(v), box.get(), rcOf(box), and arcLive() introspection */
+  if (callee->kind == ND_IDENT && name_is(callee->tok, "arcLive") && call_argc(n) == 0) {
+    bemit(&g->out, "opo_arc_live_count()");
+    return;
+  }
+  if (callee->kind == ND_IDENT && name_is(callee->tok, "collLive") && call_argc(n) == 0) {
+    bemit(&g->out, "opo_coll_live_count()");
+    return;
+  }
+  if (callee->kind == ND_IDENT && name_is(callee->tok, "rcOf") && call_argc(n) == 1) {
+    bemit(&g->out, "opo_box_rc(");
+    for (int i = 1; i < n->nkids; i++)
+      if (n->kids[i]->kind == ND_ARG) { gen_expr(g, arg_value(n->kids[i])); break; }
+    bemit(&g->out, ")");
+    return;
+  }
+  if (callee->kind == ND_MEMBER && callee->kids[0]->kind == ND_IDENT &&
+      name_is(callee->kids[0]->tok, "Box") && name_is(callee->tok, "new")) {
+    bemit(&g->out, "opo_box_new(");
+    for (int i = 1; i < n->nkids; i++)
+      if (n->kids[i]->kind == ND_ARG) { gen_expr(g, arg_value(n->kids[i])); break; }
+    bemit(&g->out, ")");
+    return;
+  }
+  if (callee->kind == ND_MEMBER && name_is(callee->tok, "get") &&
+      is_box_expr(g, callee->kids[0])) {
+    bemit(&g->out, "opo_box_get(");
+    gen_expr(g, callee->kids[0]);
+    bemit(&g->out, ")");
+    return;
+  }
+
+  /* arena (§11c): Arena.init(parent), arena.alloc(T, n), arena.deinit() */
+  if (callee->kind == ND_MEMBER && callee->kids[0]->kind == ND_IDENT &&
+      name_is(callee->kids[0]->tok, "Arena") && name_is(callee->tok, "init")) {
+    bemit(&g->out, "opo_arena_new(");
+    for (int i = 1; i < n->nkids; i++)
+      if (n->kids[i]->kind == ND_ARG) { gen_expr(g, arg_value(n->kids[i])); break; }
+    bemit(&g->out, ")");
+    return;
+  }
+  if (callee->kind == ND_MEMBER && callee->kids[0]->kind == ND_IDENT) {
+    Binding *rb = var_find(g, callee->kids[0]->tok);
+    if (rb && name_is(rb->sname, "Arena")) {
+      if (name_is(callee->tok, "alloc") && call_argc(n) == 2) {
+        Node *ty = NULL, *cnt = NULL;
+        for (int i = 1; i < n->nkids; i++)
+          if (n->kids[i]->kind == ND_ARG) { if (!ty) ty = arg_value(n->kids[i]); else cnt = arg_value(n->kids[i]); }
+        bemit(&g->out, "opo_arena_alloc(&");
+        gen_expr(g, callee->kids[0]);
+        bemit(&g->out, ", ");
+        gen_expr(g, cnt);
+        bemit(&g->out, ", sizeof(");
+        emit_elem_ctype(g, ty->tok);
+        bemit(&g->out, "))");
+        return;
+      }
+      if (name_is(callee->tok, "deinit")) {
+        bemit(&g->out, "opo_arena_deinit(&");
+        gen_expr(g, callee->kids[0]);
+        bemit(&g->out, ")");
+        return;
+      }
+    }
+  }
+
   /* allocator builtins: alloc.alloc(T, n) / alloc.free(slice) */
   if (callee->kind == ND_MEMBER && name_is(callee->tok, "alloc") && call_argc(n) == 2) {
     Node *ty = NULL, *cnt = NULL;
@@ -1210,9 +1421,7 @@ static void gen_call(Gen *g, Node *n) {
           return;
         }
       } else { /* List */
-        Token elem = slice_elem_of(g, recv); /* recorded in slice_elem */
-        Binding *rb = recv->kind == ND_IDENT ? var_find(g, recv->tok) : NULL;
-        if (rb && rb->slice_elem.len) elem = rb->slice_elem;
+        Token elem = coll_elem_of(g, recv); /* element type (list local OR field) */
         if (name_is(callee->tok, "append")) {
           bemit(&g->out, "(*("); emit_elem_ctype(g, elem); bemit(&g->out, "*)opo_list_slot(&(");
           gen_expr(g, recv); bemit(&g->out, ")) = ("); gen_expr(g, a0); bemit(&g->out, "))");
@@ -1260,13 +1469,23 @@ static void gen_call(Gen *g, Node *n) {
 
   /* plain function call */
   if (callee->kind == ND_IDENT) {
+    FuncInfo *fi = func_info(g, callee->tok);
+    Node *params = fi && fi->decl ? find_kid(fi->decl, ND_PARAMS) : NULL;
     bemit_tok(&g->out, callee->tok);
     bemit(&g->out, "(");
-    int printed = 0;
+    int printed = 0, pi = 0;
     for (int i = 1; i < n->nkids; i++) {
       if (n->kids[i]->kind != ND_ARG) continue;
       if (printed++) bemit(&g->out, ", ");
-      gen_expr(g, arg_value(n->kids[i]));
+      Node *arg = arg_value(n->kids[i]);
+      /* value→optional coercion: a `T` passed where the param is `T?` */
+      Node *pt = params && pi < params->nkids ? param_type(params->kids[pi]) : NULL;
+      if (pt && pt->kind == ND_TYPE_OPTIONAL && pt->kids[0]->kind == ND_TYPE_NAME &&
+          !opt_elem_of(g, arg).len && arg->kind != ND_NULLLIT)
+        gen_opt_rhs(g, pt->kids[0]->tok, arg);
+      else
+        gen_expr(g, arg);
+      pi++;
     }
     bemit(&g->out, ")");
     return;
@@ -1276,6 +1495,12 @@ static void gen_call(Gen *g, Node *n) {
 
 static void gen_member(Gen *g, Node *n) {
   Node *base = n->kids[0];
+  /* a built-in allocator value (std.testing.allocator, std.mem.*) → the dummy
+   * OpoAllocator (0), unless it's an actual struct field named `allocator` */
+  if (name_is(n->tok, "allocator") && base->kind == ND_MEMBER) {
+    bemit(&g->out, "0");
+    return;
+  }
   /* ctx.<capability> — pull a real capability out of the Context bundle */
   if (base->kind == ND_IDENT) {
     Binding *cb = var_find(g, base->tok);
@@ -1345,15 +1570,116 @@ static void gen_member(Gen *g, Node *n) {
   bemit_tok(&g->out, n->tok);
 }
 
+/* --- comptime: fold constant int/bool expressions at compile time --- */
+typedef struct { int ok; long long v; } CTVal;
+/* parse an integer-literal token (underscores allowed; 0x/0o/0b via strtoll) */
+static long long ct_int(Token t) {
+  char buf[40]; int j = 0;
+  for (int i = 0; i < t.len && j < 39; i++)
+    if (t.start[i] != '_') buf[j++] = t.start[i];
+  buf[j] = '\0';
+  int base = 10;
+  const char *s = buf;
+  if (buf[0] == '0' && (buf[1] == 'x' || buf[1] == 'X')) { base = 16; s = buf + 2; }
+  else if (buf[0] == '0' && (buf[1] == 'o' || buf[1] == 'O')) { base = 8; s = buf + 2; }
+  else if (buf[0] == '0' && (buf[1] == 'b' || buf[1] == 'B')) { base = 2; s = buf + 2; }
+  return strtoll(s, NULL, base);
+}
+/* `target.arch` — the one target field the minimal model knows about */
+static int is_target_arch(Node *n) {
+  return n->kind == ND_MEMBER && name_is(n->tok, "arch") &&
+         n->kids[0]->kind == ND_IDENT && name_is(n->kids[0]->tok, "target");
+}
+static CTVal cteval(Node *n) {
+  CTVal bad = {0, 0};
+  if (!n) return bad;
+  switch (n->kind) {
+    case ND_INT: return (CTVal){1, ct_int(n->tok)};
+    case ND_CHAR: return (CTVal){1, n->tok.len >= 3 ? (unsigned char)n->tok.start[1] : 0};
+    case ND_BOOL: return (CTVal){1, name_is(n->tok, "true") ? 1 : 0};
+    case ND_UNARY: {
+      CTVal a = cteval(n->kids[0]);
+      if (!a.ok) return bad;
+      if (n->tok.kind == TOK_MINUS) return (CTVal){1, -a.v};
+      if (n->tok.kind == TOK_BANG) return (CTVal){1, !a.v};
+      return bad;
+    }
+    case ND_BINARY: {
+      /* target model: `target.arch == .aarch64` (we target aarch64) */
+      if (n->tok.kind == TOK_EQEQ || n->tok.kind == TOK_BANGEQ) {
+        Node *a = n->kids[0], *b = n->kids[1];
+        int a_is_arch = is_target_arch(a), b_is_arch = is_target_arch(b);
+        Node *lit = a_is_arch ? b : b_is_arch ? a : NULL;
+        if (lit && lit->kind == ND_IDENT) {
+          int eq = name_is(lit->tok, "aarch64"); /* our sole target */
+          return (CTVal){1, n->tok.kind == TOK_EQEQ ? eq : !eq};
+        }
+      }
+      CTVal a = cteval(n->kids[0]), b = cteval(n->kids[1]);
+      if (!a.ok || !b.ok) return bad;
+      switch (n->tok.kind) {
+        case TOK_PLUS: case TOK_PLUSPCT: return (CTVal){1, a.v + b.v};
+        case TOK_MINUS: case TOK_MINUSPCT: return (CTVal){1, a.v - b.v};
+        case TOK_STAR: case TOK_STARPCT: return (CTVal){1, a.v * b.v};
+        case TOK_SLASH: return b.v ? (CTVal){1, a.v / b.v} : bad;
+        case TOK_PERCENT: return b.v ? (CTVal){1, a.v % b.v} : bad;
+        case TOK_EQEQ: return (CTVal){1, a.v == b.v};
+        case TOK_BANGEQ: return (CTVal){1, a.v != b.v};
+        case TOK_LT: return (CTVal){1, a.v < b.v};
+        case TOK_LE: return (CTVal){1, a.v <= b.v};
+        case TOK_GT: return (CTVal){1, a.v > b.v};
+        case TOK_GE: return (CTVal){1, a.v >= b.v};
+        case TOK_AMPAMP: return (CTVal){1, a.v && b.v};
+        case TOK_PIPEPIPE: return (CTVal){1, a.v || b.v};
+        case TOK_SHL: return (CTVal){1, a.v << b.v};
+        case TOK_SHR: return (CTVal){1, a.v >> b.v};
+        default: return bad;
+      }
+    }
+    default: return bad;
+  }
+}
+
 static void gen_expr(Gen *g, Node *n) {
+  /* comptime: a `comp <expr>` folds to its constant value */
+  if ((n->flags & F_COMP) && n->kind != ND_INT) {
+    CTVal c = cteval(n);
+    if (c.ok) { char b[24]; snprintf(b, sizeof(b), "%lld", c.v); bemit(&g->out, b); return; }
+  }
   switch (n->kind) {
     case ND_INT: case ND_FLOAT: case ND_BOOL: case ND_IDENT:
       bemit_tok(&g->out, n->tok);
       return;
+    case ND_CHAR: { /* 'a' / '\n' → its integer byte value */
+      Token t = n->tok; /* includes the surrounding quotes */
+      int v = 0;
+      if (t.len >= 3 && t.start[1] == '\\') {
+        char e = t.start[2];
+        v = e=='n'?'\n':e=='t'?'\t':e=='r'?'\r':e=='0'?'\0':e=='\\'?'\\':e=='\''?'\'':e;
+      } else if (t.len >= 3) {
+        v = (unsigned char)t.start[1];
+      }
+      char b[16]; snprintf(b, sizeof(b), "%d", v); bemit(&g->out, b);
+      return;
+    }
     case ND_SELF: bemit(&g->out, "self"); return;
     case ND_STRING:
-      if (n->tok.len >= 3 && n->tok.start[0] == '"' && n->tok.start[1] == '"') {
-        unsupported(g, n->tok, "multi-line strings");
+      /* multi-line string """...""" → an escaped C string literal */
+      if (n->tok.len >= 6 && n->tok.start[0] == '"' && n->tok.start[1] == '"' &&
+          n->tok.start[2] == '"') {
+        const char *s = n->tok.start + 3;
+        int len = n->tok.len - 6; /* strip both triple-quote delimiters */
+        if (len > 0 && *s == '\n') { s++; len--; } /* drop the leading newline */
+        bemit(&g->out, "\"");
+        for (int i = 0; i < len; i++) {
+          char c = s[i];
+          if (c == '\n') bemit(&g->out, "\\n");
+          else if (c == '"') bemit(&g->out, "\\\"");
+          else if (c == '\\') bemit(&g->out, "\\\\");
+          else if (c == '\t') bemit(&g->out, "\\t");
+          else { char b[2] = {c, 0}; bemit(&g->out, b); }
+        }
+        bemit(&g->out, "\"");
         return;
       }
       bemit_tok(&g->out, n->tok);
@@ -1469,11 +1795,19 @@ static void gen_expr(Gen *g, Node *n) {
         bemit(&g->out, ")");
         return;
       }
-      /* List[i] -> OPO_LIST_AT(elem, list, i) */
+      /* string[i] -> the byte at i as an integer (0..255) */
+      if (idx->kind != ND_RANGE && is_string(g, base)) {
+        bemit(&g->out, "((unsigned char)(");
+        gen_expr(g, base);
+        bemit(&g->out, ")[");
+        gen_expr(g, idx);
+        bemit(&g->out, "])");
+        return;
+      }
+      /* List[i] -> OPO_LIST_AT(elem, list, i) (list local OR struct field) */
       Token lcoll = coll_name(g, base);
       if (name_is(lcoll, "List")) {
-        Binding *b = base->kind == ND_IDENT ? var_find(g, base->tok) : NULL;
-        Token elem = b ? b->slice_elem : (Token){0};
+        Token elem = coll_elem_of(g, base); /* works for idents and fields */
         bemit(&g->out, "OPO_LIST_AT(");
         emit_elem_ctype(g, elem);
         bemit(&g->out, ", ");
@@ -1504,6 +1838,20 @@ static void gen_expr(Gen *g, Node *n) {
       bemit(&g->out, ") : (");
       if (els) gen_expr(g, block_value(els)); else bemit(&g->out, "0");
       bemit(&g->out, "))");
+      return;
+    }
+    case ND_OPTMEMBER: { /* a?.v → present ? (field as optional) : absent */
+      Node *recv = n->kids[0];
+      Token E = opt_elem_of(g, recv);          /* struct inside the optional */
+      Token ft = optmember_field_type(g, n);   /* the field's type */
+      if (!E.len || !ft.len) { unsupported(g, n->tok, "this optional chain"); return; }
+      char t[32]; snprintf(t, sizeof(t), "__oc%d", g->tmp++);
+      bemit(&g->out, "({ Opt_"); bemit_tok(&g->out, E); bemit(&g->out, " ");
+      bemit(&g->out, t); bemit(&g->out, " = "); gen_expr(g, recv); bemit(&g->out, "; ");
+      bemit(&g->out, t); bemit(&g->out, ".has ? (Opt_"); bemit_tok(&g->out, ft);
+      bemit(&g->out, "){ .has = true, .val = "); bemit(&g->out, t); bemit(&g->out, ".val.");
+      bemit_tok(&g->out, n->tok); bemit(&g->out, " } : (Opt_"); bemit_tok(&g->out, ft);
+      bemit(&g->out, "){ .has = false, .val = 0 }; })");
       return;
     }
     case ND_MEMBER: gen_member(g, n); return;
@@ -1860,8 +2208,100 @@ static void gen_catch(Gen *g, Node *catchNode, Node *bind) {
   bemit(&g->out, "\n");
 }
 
+/* does the subtree reference the identifier `name`? */
+static int node_refs_ident(Node *n, Token name) {
+  if (!n) return 0;
+  if (n->kind == ND_IDENT && tok_eq(n->tok, name)) return 1;
+  for (int i = 0; i < n->nkids; i++)
+    if (node_refs_ident(n->kids[i], name)) return 1;
+  return 0;
+}
+/* conservatively: does collection local `name` ESCAPE its scope? (returned,
+ * stored in a struct literal, aliased by another let, or passed to a call) */
+static int coll_escapes(Node *n, Token name) {
+  if (!n) return 0;
+  if (n->kind == ND_RETURN) { for (int i=0;i<n->nkids;i++) if (node_refs_ident(n->kids[i], name)) return 1; }
+  if (n->kind == ND_STRUCTLIT)
+    for (int i = 1; i < n->nkids; i++) {
+      Node *f = n->kids[i];
+      Node *v = f->kind == ND_FIELDINIT ? f->kids[0] : f;
+      if (node_refs_ident(v, name)) return 1;
+    }
+  if (n->kind == ND_VARDECL)
+    for (int i = 0; i < n->nkids; i++)
+      if (!type_node(n->kids[i]->kind) && node_refs_ident(n->kids[i], name)) return 1;
+  if (n->kind == ND_ARG && node_refs_ident(arg_value(n), name)) return 1;
+  for (int i = 0; i < n->nkids; i++) if (coll_escapes(n->kids[i], name)) return 1;
+  return 0;
+}
+/* a VARDECL that introduces a List/Map local; returns the local name or {0} */
+static Token vardecl_coll_name(Node *vd) {
+  Node *type = NULL, *init = NULL;
+  for (int i = 0; i < vd->nkids; i++) {
+    if (type_node(vd->kids[i]->kind)) type = vd->kids[i]; else init = vd->kids[i];
+  }
+  if (type && type->kind == ND_TYPE_NAME &&
+      (name_is(type->tok, "List") || name_is(type->tok, "Map"))) return vd->tok;
+  if (init && init->kind == ND_STRUCTLIT && init->kids[0]->kind == ND_GENERIC &&
+      (name_is(init->kids[0]->tok, "List") || name_is(init->kids[0]->tok, "Map")))
+    return vd->tok;
+  return (Token){0};
+}
+/* find non-escaping List/Map locals in `body` → free them at scope exit */
+static void collect_free_colls(Gen *g, Node *body, Node *root) {
+  if (!body) return;
+  if (body->kind == ND_VARDECL) {
+    Token nm = vardecl_coll_name(body);
+    if (nm.len && !coll_escapes(root, nm) && g->nfreecoll < 64)
+      g->freecolls[g->nfreecoll++] = nm;
+  }
+  for (int i = 0; i < body->nkids; i++) collect_free_colls(g, body->kids[i], root);
+}
+/* free the non-escaping collection locals' heap backing at a scope exit */
+static void emit_coll_frees(Gen *g) {
+  if (!g->profile_app) return;
+  for (int i = 0; i < g->nfreecoll; i++) {
+    Binding *b = var_find(g, g->freecolls[i]);
+    if (!b) continue;
+    bemit(&g->out, name_is(b->sname, "Map") ? "opo_map_free(&" : "opo_list_free(&");
+    bemit_tok(&g->out, g->freecolls[i]);
+    bemit(&g->out, ");\n");
+  }
+}
+
 /* emit registered defers in reverse (LIFO) order at a scope exit.
  * on_error: regular `defer`s always run; `errdefer`s run only on error. */
+/* ARC: at a scope exit, release every box local. If the exit returns a box
+ * local, retain it first so it survives the releases (ownership transfers to
+ * the caller). App profile only — `core` frees are manual (§11b). */
+static void emit_box_releases(Gen *g, Node *retval) {
+  if (!g->profile_app) return;
+  if (retval && retval->kind == ND_IDENT && is_box_local(g, retval->tok)) {
+    bemit(&g->out, "opo_retain(");
+    gen_expr(g, retval);
+    bemit(&g->out, ");\n");
+  }
+  for (int i = 0; i < g->nbox; i++) {
+    bemit(&g->out, "opo_release(");
+    bemit_tok(&g->out, g->boxes[i]);
+    bemit(&g->out, ");\n");
+  }
+  /* release the strong (non-weak) Box fields of struct-box-holder locals */
+  for (int i = 0; i < g->nboxholder; i++) {
+    Binding *b = var_find(g, g->boxholders[i]);
+    StructInfo *s = b && b->sname.len ? struct_find(g, b->sname) : NULL;
+    if (!s) continue;
+    for (int f = 0; f < s->nfields; f++)
+      if (s->fields[f].is_box && !s->fields[f].is_weak) {
+        bemit(&g->out, "opo_release(");
+        bemit_tok(&g->out, g->boxholders[i]);
+        bemit(&g->out, ".");
+        bemit_tok(&g->out, s->fields[f].name);
+        bemit(&g->out, ");\n");
+      }
+  }
+}
+
 static void emit_defers(Gen *g, int on_error) {
   for (int i = g->ndefer - 1; i >= 0; i--) {
     if (g->defer_err[i] && !on_error) continue;
@@ -1884,7 +2324,8 @@ static void gen_stmt(Gen *g, Node *n) {
       Node *type = NULL, *init = NULL;
       for (int i = 0; i < n->nkids; i++) {
         NodeKind k = n->kids[i]->kind;
-        if (k == ND_TYPE_NAME || k == ND_TYPE_PTR || k == ND_TYPE_OPTIONAL)
+        if (k == ND_TYPE_NAME || k == ND_TYPE_PTR || k == ND_TYPE_OPTIONAL ||
+            k == ND_TYPE_SLICE || k == ND_TYPE_ARRAY)
           type = n->kids[i];
         else init = n->kids[i];
       }
@@ -1920,6 +2361,69 @@ static void gen_stmt(Gen *g, Node *n) {
         bemit_tok(&g->out, n->tok);
         bemit(&g->out, " = 0;\n");
         var_set(g, n->tok, TY_UNK, (Token){0}, 0);
+        return;
+      }
+      /* lambda-as-value: `let f = (params) => body` → a function pointer to the
+       * hoisted static function (non-capturing). */
+      if (init && init->kind == ND_LAMBDA) {
+        const char *ln = lambda_name(g, init);
+        Node *params = find_kid(init, ND_PARAMS);
+        Node *bodyexpr = init->kids[init->nkids - 1];
+        /* infer the lambda's return type with its params in scope */
+        int save = g->nvars;
+        if (params)
+          for (int p = 0; p < params->nkids; p++)
+            var_set(g, params->kids[p]->tok, ty_from_typename(param_type(params->kids[p])), (Token){0}, 0);
+        Ty rt = infer(g, bodyexpr);
+        g->nvars = save;
+        const char *rc = c_from_ty(rt); if (!rc) rc = "long long";
+        bemit(&g->out, rc);
+        bemit(&g->out, " (*");
+        bemit_tok(&g->out, n->tok);
+        bemit(&g->out, ")(");
+        if (params && params->nkids)
+          for (int p = 0; p < params->nkids; p++) {
+            if (p) bemit(&g->out, ", ");
+            emit_ctype(g, param_type(params->kids[p]));
+          }
+        else bemit(&g->out, "void");
+        bemit(&g->out, ") = ");
+        bemit(&g->out, ln ? ln : "0");
+        bemit(&g->out, ";\n");
+        var_set(g, n->tok, rt, (Token){0}, 0); /* ty = the lambda's return type */
+        return;
+      }
+      /* ARC box local: `let x = Box.new(v)` / a function returning Box (both
+       * transfer ownership, no retain) or `let y = x` (retain a co-owner) */
+      if (is_box_new(init) || call_returns_box(g, init) ||
+          (init && init->kind == ND_IDENT && is_box_local(g, init->tok)) ||
+          (type && type->kind == ND_TYPE_NAME && name_is(type->tok, "Box"))) {
+        bemit(&g->out, "OpoBox* ");
+        bemit_tok(&g->out, n->tok);
+        bemit(&g->out, " = ");
+        if (init && init->kind == ND_IDENT && is_box_local(g, init->tok)) {
+          bemit(&g->out, "opo_retain("); gen_expr(g, init); bemit(&g->out, ")"); /* co-own */
+        } else if (init) {
+          gen_expr(g, init); /* Box.new(...) — fresh, rc=1 */
+        } else {
+          bemit(&g->out, "0");
+        }
+        bemit(&g->out, ";\n");
+        var_set(g, n->tok, TY_UNK, (Token){0}, 0);
+        box_add(g, n->tok);
+        return;
+      }
+      /* arena value: `var arena = Arena.init(parent)` (or a typed `: Arena`) */
+      if ((type && type->kind == ND_TYPE_NAME && name_is(type->tok, "Arena")) ||
+          (init && init->kind == ND_CALL && init->kids[0]->kind == ND_MEMBER &&
+           init->kids[0]->kids[0]->kind == ND_IDENT &&
+           name_is(init->kids[0]->kids[0]->tok, "Arena") &&
+           name_is(init->kids[0]->tok, "init"))) {
+        bemit(&g->out, "OpoArena ");
+        bemit_tok(&g->out, n->tok);
+        if (init) { bemit(&g->out, " = "); gen_expr(g, init); }
+        bemit(&g->out, ";\n");
+        var_set(g, n->tok, TY_UNK, mk_tok("Arena"), 0);
         return;
       }
       /* optional-typed variable: `var x: T? = null | value` */
@@ -2007,10 +2511,12 @@ static void gen_stmt(Gen *g, Node *n) {
           return;
         }
       }
-      /* struct/tagged-union variable (declared type, struct-literal, or ctor) */
+      /* struct/tagged-union/enum variable (declared type, struct-literal, ctor,
+       * or an enum-valued initializer such as an if-expression over variants) */
       Token sname = (Token){0};
       if (type && type->kind == ND_TYPE_NAME &&
-          (struct_find(g, type->tok) || tagged_find(g, type->tok)))
+          (struct_find(g, type->tok) || tagged_find(g, type->tok) ||
+           enum_find(g, type->tok)))
         sname = type->tok;
       else if (init && init->kind == ND_STRUCTLIT)
         sname = init->kids[0]->tok;
@@ -2018,6 +2524,8 @@ static void gen_stmt(Gen *g, Node *n) {
         sname = tagged_ctor_enum(g, init);
       else if (init && expr_struct_name(g, init).len)
         sname = expr_struct_name(g, init);
+      else if (init && expr_enum_name(g, init).len)
+        sname = expr_enum_name(g, init);
       if (sname.len) {
         bemit_tok(&g->out, sname);
         bemit(&g->out, " ");
@@ -2025,6 +2533,21 @@ static void gen_stmt(Gen *g, Node *n) {
         if (init) { bemit(&g->out, " = "); gen_expr(g, init); }
         bemit(&g->out, ";\n");
         var_set(g, n->tok, TY_UNK, sname, 0);
+        /* ARC: a struct local co-owns its strong Box fields — retain them now,
+         * and register the holder so they're released at scope exit. */
+        StructInfo *si = g->profile_app ? struct_find(g, sname) : NULL;
+        int has_box = 0;
+        if (si)
+          for (int f = 0; f < si->nfields; f++)
+            if (si->fields[f].is_box && !si->fields[f].is_weak) {
+              bemit(&g->out, "opo_retain(");
+              bemit_tok(&g->out, n->tok);
+              bemit(&g->out, ".");
+              bemit_tok(&g->out, si->fields[f].name);
+              bemit(&g->out, ");\n");
+              has_box = 1;
+            }
+        if (has_box && g->nboxholder < 64) g->boxholders[g->nboxholder++] = n->tok;
         return;
       }
       /* slice/array variable: `let xs = [..]` or `var xs: []T = ..` */
@@ -2054,6 +2577,14 @@ static void gen_stmt(Gen *g, Node *n) {
       return;
     }
     case ND_ASSIGN: {
+      /* discard: `_ = expr` evaluates the rhs for effect and drops the value */
+      if (n->tok.kind == TOK_EQ && n->kids[0]->kind == ND_IDENT &&
+          name_is(n->kids[0]->tok, "_")) {
+        bemit(&g->out, "(void)(");
+        gen_expr(g, n->kids[1]);
+        bemit(&g->out, ");\n");
+        return;
+      }
       /* plain assignment to an optional var wraps the rhs into Opt_<elem> */
       if (n->tok.kind == TOK_EQ && n->kids[0]->kind == ND_IDENT) {
         Binding *b = var_find(g, n->kids[0]->tok);
@@ -2095,9 +2626,10 @@ static void gen_stmt(Gen *g, Node *n) {
       }
       return;
     case ND_RETURN: {
-      /* success exit. with defers, capture the value first so cleanup runs
-       * after the return value is computed. */
-      if (g->ndefer > 0 && g->cur_throw_kind != 1 &&
+      /* success exit. with defers OR ARC box locals, capture the value first so
+       * cleanup runs after the return value is computed (no use-after-free). */
+      if ((g->ndefer > 0 || (g->profile_app && g->nbox > 0)) &&
+          g->cur_throw_kind != 1 &&
           (g->cur_throw_kind == 2 || g->ret_opt.len || g->cur_ret_type)) {
         char r[32];
         snprintf(r, sizeof(r), "__ret%d", g->tmp++);
@@ -2121,12 +2653,16 @@ static void gen_stmt(Gen *g, Node *n) {
         }
         bemit(&g->out, ";\n");
         emit_defers(g, 0);
+        emit_box_releases(g, n->nkids > 0 ? n->kids[0] : NULL);
+emit_coll_frees(g);
         bemit(&g->out, "return ");
         bemit(&g->out, r);
         bemit(&g->out, ";\n");
         return;
       }
       emit_defers(g, 0); /* no return value depends on the defers */
+      emit_box_releases(g, n->nkids > 0 ? n->kids[0] : NULL);
+emit_coll_frees(g);
       if (g->cur_throw_kind == 1) { bemit(&g->out, "return 0;\n"); return; }
       if (g->cur_throw_kind == 2) {
         bemit(&g->out, "return (Res_");
@@ -2401,7 +2937,30 @@ static void gen_stmt(Gen *g, Node *n) {
 /* ------------------------------------------------------------------ */
 
 /* emit a boolean test of `subj` against one pattern */
+/* the plain enum a switch subject has, or NULL (for bare-variant patterns) */
+static EnumInfo *subject_enum(Gen *g, Node *subj) {
+  if (subj->kind == ND_IDENT) {
+    Binding *b = var_find(g, subj->tok);
+    if (b && b->sname.len) return enum_find(g, b->sname);
+  }
+  return NULL;
+}
+
 static void emit_pat_cond(Gen *g, Node *subj, Node *pat) {
+  /* bare enum-variant pattern (`red =>`): qualify against the subject's enum */
+  if (pat->kind == ND_IDENT) {
+    EnumInfo *e = subject_enum(g, subj);
+    if (e && enum_has_variant(e, pat->tok)) {
+      bemit(&g->out, "(");
+      gen_expr(g, subj);
+      bemit(&g->out, " == ");
+      bemit_tok(&g->out, e->name);
+      bemit(&g->out, "_");
+      bemit_tok(&g->out, pat->tok);
+      bemit(&g->out, ")");
+      return;
+    }
+  }
   if (pat->kind == ND_RANGE) {
     bemit(&g->out, "(");
     gen_expr(g, subj);
@@ -2755,6 +3314,9 @@ static void seed_body(Gen *g, Node *fn, Token sname, int self_is_ptr) {
                         : (Token){0};
   g->cur_ret_type = ret ? ret->kids[0] : NULL;
   g->ndefer = 0;
+  g->nbox = 0;
+  g->nboxholder = 0;
+  g->nfreecoll = 0;
   g->in_main = 0;
   Node *params = find_kid(fn, ND_PARAMS);
   if (!params) return;
@@ -2780,7 +3342,8 @@ static void seed_body(Gen *g, Node *fn, Token sname, int self_is_ptr) {
     int ptr = (pt && pt->kind == ND_TYPE_PTR);
     Node *named = (pt && pt->kind == ND_TYPE_PTR) ? pt->kids[0] : pt;
     if (named && named->kind == ND_TYPE_NAME &&
-        (struct_find(g, named->tok) || tagged_find(g, named->tok)))
+        (struct_find(g, named->tok) || tagged_find(g, named->tok) ||
+         enum_find(g, named->tok))) /* enum name tracked for bare switch patterns */
       ps = named->tok;
     else if (named && named->kind == ND_TYPE_NAME && name_is(named->tok, "Context"))
       ps = mk_tok("Context"); /* opaque capability bundle */
@@ -2807,13 +3370,69 @@ static void emit_requires(Gen *g, Node *fn) {
   }
 }
 
+/* the hoisted C name for a lambda node, or NULL if not registered */
+static const char *lambda_name(Gen *g, Node *lam) {
+  for (int i = 0; i < g->nlam; i++)
+    if (g->lambdas[i] == lam) return g->lamname[i];
+  return NULL;
+}
+/* register every `let x = (params) => body` lambda for hoisting */
+static void collect_lambdas(Gen *g, Node *n) {
+  if (!n) return;
+  if (n->kind == ND_VARDECL)
+    for (int i = 0; i < n->nkids; i++)
+      if (n->kids[i]->kind == ND_LAMBDA && g->nlam < 64) {
+        snprintf(g->lamname[g->nlam], 24, "__lam%d", g->nlam);
+        g->lambdas[g->nlam++] = n->kids[i];
+      }
+  for (int i = 0; i < n->nkids; i++) collect_lambdas(g, n->kids[i]);
+}
+/* emit each collected lambda as a top-level static function (non-capturing) */
+static void gen_lambda_defs(Gen *g) {
+  for (int i = 0; i < g->nlam; i++) {
+    Node *lam = g->lambdas[i];
+    Node *params = find_kid(lam, ND_PARAMS);
+    Node *bodyexpr = lam->kids[lam->nkids - 1];
+    /* seed a tiny scope so the body can reference its params by type */
+    g->nvars = 0;
+    if (params)
+      for (int p = 0; p < params->nkids; p++) {
+        Node *pt = param_type(params->kids[p]);
+        var_set(g, params->kids[p]->tok, ty_from_typename(pt), (Token){0}, 0);
+      }
+    Ty rt = infer(g, bodyexpr);
+    const char *rc = c_from_ty(rt); if (!rc) rc = "long long";
+    bemit(&g->out, "static ");
+    bemit(&g->out, rc);
+    bemit(&g->out, " ");
+    bemit(&g->out, g->lamname[i]);
+    bemit(&g->out, "(");
+    if (params && params->nkids)
+      for (int p = 0; p < params->nkids; p++) {
+        if (p) bemit(&g->out, ", ");
+        emit_ctype(g, param_type(params->kids[p]));
+        bemit(&g->out, " ");
+        bemit_tok(&g->out, params->kids[p]->tok);
+      }
+    else bemit(&g->out, "void");
+    bemit(&g->out, ") { return ");
+    gen_expr(g, bodyexpr);
+    bemit(&g->out, "; }\n");
+  }
+  if (g->nlam) bemit(&g->out, "\n");
+  g->nvars = 0;
+}
+
 static void gen_body(Gen *g, Node *fn) {
   Node *body = find_kid(fn, ND_BLOCK);
+  collect_free_colls(g, body, body); /* non-escaping collections to auto-free */
   bemit(&g->out, " {\n");
   emit_requires(g, fn);
   if (body)
     for (int i = 0; i < body->nkids; i++) gen_stmt(g, body->kids[i]);
   emit_defers(g, 0); /* defers run on fall-through (success) exit */
+  emit_box_releases(g, NULL); /* ARC: release box locals at scope end */
+  emit_coll_frees(g);         /* ARC: free non-escaping collection locals */
   if (g->cur_throw_kind == 1) bemit(&g->out, "return 0;\n"); /* throws-void: ok */
   bemit(&g->out, "}\n\n");
 }
@@ -2888,9 +3507,12 @@ static void gen_free_func(Gen *g, Node *fn) {
         bemit(&g->out, ";\n");
       }
     Node *body = find_kid(fn, ND_BLOCK);
+    collect_free_colls(g, body, body);
     if (body)
       for (int i = 0; i < body->nkids; i++) gen_stmt(g, body->kids[i]);
     emit_defers(g, 0);
+    emit_box_releases(g, NULL);
+    emit_coll_frees(g);
     bemit(&g->out, "return 0;\n}\n\n");
     return;
   }
@@ -2911,14 +3533,20 @@ static void gen_test_func(Gen *g, Node *t, int idx) {
   g->cur_res_name = (Token){0};
   g->cur_ret_type = NULL;
   g->ndefer = 0;
+  g->nbox = 0;
+  g->nboxholder = 0;
+  g->nfreecoll = 0;
   g->in_main = 0;
   char sig[64];
   snprintf(sig, sizeof(sig), "static int opo_test_%d(void) {\n", idx);
   bemit(&g->out, sig);
   Node *body = find_kid(t, ND_BLOCK);
+  collect_free_colls(g, body, body);
   if (body)
     for (int i = 0; i < body->nkids; i++) gen_stmt(g, body->kids[i]);
   emit_defers(g, 0);
+  emit_box_releases(g, NULL);
+  emit_coll_frees(g);
   bemit(&g->out, "return 0;\n}\n\n");
 }
 
@@ -3082,9 +3710,12 @@ static void record_struct(Gen *g, Node *st) {
   for (int i = 0; i < st->nkids; i++) {
     Node *m = st->kids[i];
     if (m->kind == ND_FIELD && si->nfields < 64) {
+      Node *ft = param_type(m);
       si->fields[si->nfields].name = m->tok;
-      si->fields[si->nfields].ty = ty_from_typename(param_type(m));
-      si->fields[si->nfields].type = param_type(m);
+      si->fields[si->nfields].ty = ty_from_typename(ft);
+      si->fields[si->nfields].type = ft;
+      si->fields[si->nfields].is_box = ft && ft->kind == ND_TYPE_NAME && name_is(ft->tok, "Box");
+      si->fields[si->nfields].is_weak = (m->flags & F_WEAK) != 0;
       si->nfields++;
     } else if (m->kind == ND_FUNC) {
       record_method(g, si, m);
@@ -3121,6 +3752,11 @@ static void collect_optionals(Gen *g, Node *n) {
   if (n->kind == ND_TYPE_OPTIONAL && n->nkids > 0 &&
       n->kids[0]->kind == ND_TYPE_NAME)
     opt_add(g, n->kids[0]->tok);
+  /* optional chaining `a?.v` yields Opt_<fieldtype> — make sure it's defined */
+  if (n->kind == ND_OPTMEMBER) {
+    Token ft = optmember_field_type(g, n);
+    if (ft.len) opt_add(g, ft);
+  }
   for (int i = 0; i < n->nkids; i++) collect_optionals(g, n->kids[i]);
 }
 static void gen_opt_defs(Gen *g) {
@@ -3245,9 +3881,10 @@ static const char *RUNTIME =
     /* --- string->string map (linear probe over parallel arrays) --- */
     "typedef struct { const char **k, **v; size_t len, cap; } OpoMap;\n"
     "static OpoMap opo_map_new(void){ OpoMap m={0,0,0,0}; return m; }\n"
+    "static void opo_coll_born(void);\n"
     "static void opo_map_put(OpoMap *m, const char *k, const char *v){\n"
     "  for (size_t i=0;i<m->len;i++) if (strcmp(m->k[i],k)==0){ m->v[i]=v; return; }\n"
-    "  if (m->len==m->cap){ m->cap=m->cap?m->cap*2:8;\n"
+    "  if (m->len==m->cap){ if(!m->k) opo_coll_born(); m->cap=m->cap?m->cap*2:8;\n"
     "    m->k=(const char**)realloc(m->k,m->cap*sizeof(char*));\n"
     "    m->v=(const char**)realloc(m->v,m->cap*sizeof(char*)); }\n"
     "  m->k[m->len]=k; m->v[m->len]=v; m->len++; }\n"
@@ -3263,6 +3900,33 @@ static const char *RUNTIME =
     "  Res_slice r; r.value.ptr = calloc(n?n:1, esz); r.value.len = n;\n"
     "  r.err = r.value.ptr ? 0 : 1; return r; }\n"
     "static void opo_free(OpoSlice s){ free(s.ptr); }\n"
+    /* --- arena (§11c): bump-allocate into a chain of blocks, free all at once --- */
+    "typedef struct OpoArenaBlk { struct OpoArenaBlk *next; size_t used, cap; } OpoArenaBlk;\n"
+    "typedef struct { OpoArenaBlk *head; } OpoArena;\n"
+    "static OpoArena opo_arena_new(OpoAllocator a){ (void)a; OpoArena r; r.head=0; return r; }\n"
+    "static void *opo_arena_bump(OpoArena *ar, size_t sz){\n"
+    "  sz = (sz + 15) & ~((size_t)15);\n"
+    "  OpoArenaBlk *b = ar->head;\n"
+    "  if (!b || b->used + sz > b->cap) {\n"
+    "    size_t cap = sz > 65536 ? sz : 65536;\n"
+    "    OpoArenaBlk *nb = (OpoArenaBlk*)malloc(sizeof(OpoArenaBlk) + cap);\n"
+    "    nb->next = ar->head; nb->used = 0; nb->cap = cap; ar->head = nb; b = nb; }\n"
+    "  void *p = (char*)(b+1) + b->used; b->used += sz; return p; }\n"
+    "static OpoSlice opo_arena_alloc(OpoArena *ar, size_t n, size_t esz){\n"
+    "  size_t total=(n?n:1)*esz; OpoSlice s; s.ptr=opo_arena_bump(ar,total); s.len=n;\n"
+    "  memset(s.ptr,0,total); return s; }\n"
+    "static void opo_arena_deinit(OpoArena *ar){\n"
+    "  OpoArenaBlk *b=ar->head; while(b){ OpoArenaBlk *nx=b->next; free(b); b=nx; } ar->head=0; }\n"
+    /* --- ARC (§11a): reference-counted heap boxes; live count proves no leaks --- */
+    "typedef struct { long rc; long long val; } OpoBox;\n"
+    "static long opo_arc_live = 0;\n"
+    "static OpoBox *opo_box_new(long long v){ OpoBox *b=(OpoBox*)malloc(sizeof(OpoBox));\n"
+    "  b->rc=1; b->val=v; opo_arc_live++; return b; }\n"
+    "static OpoBox *opo_retain(OpoBox *b){ if(b) b->rc++; return b; }\n"
+    "static void opo_release(OpoBox *b){ if(b && --b->rc==0){ free(b); opo_arc_live--; } }\n"
+    "static long long opo_box_get(OpoBox *b){ return b->val; }\n"
+    "static long opo_box_rc(OpoBox *b){ return b?b->rc:0; }\n"
+    "static long opo_arc_live_count(void){ return opo_arc_live; }\n"
     /* capabilities: Console / FileSystem / args — one concrete type each, with a
      * runtime flag so a Fake is the same C type as the real one */
     "typedef struct { char *s; size_t len, cap; } OpoStrBuf;\n"
@@ -3320,9 +3984,16 @@ static const char *RUNTIME =
     "static Res_resp opo_net_fetch(OpoNet n, const char *url){ (void)n; Res_resp r; r.err=0;\n"
     "  r.value.status=200; r.value.body.ptr=(void*)url; r.value.body.len=strlen(url); return r; }\n"
     "static void *opo_list_slot(OpoList *l){\n"
-    "  if (l->len==l->cap){ l->cap=l->cap?l->cap*2:8; l->p=realloc(l->p,l->cap*l->esz); }\n"
+    "  if (l->len==l->cap){ if(!l->p) opo_coll_born(); l->cap=l->cap?l->cap*2:8; l->p=realloc(l->p,l->cap*l->esz); }\n"
     "  return (char*)l->p + (l->len++)*l->esz; }\n"
     "#define OPO_LIST_AT(T,l,i) (((T*)(l).p)[(i)])\n"
+    /* pervasive-ARC (collections): free a non-escaping local's backing at scope
+     * exit; a live counter proves the leak is gone. */
+    "static long opo_coll_live = 0;\n"
+    "static void opo_coll_born(void){ opo_coll_live++; }\n"
+    "static long opo_coll_live_count(void){ return opo_coll_live; }\n"
+    "static void opo_list_free(OpoList *l){ if(l->p){ free(l->p); l->p=0; opo_coll_live--; } }\n"
+    "static void opo_map_free(OpoMap *m){ if(m->k){ free(m->k); free(m->v); m->k=0; opo_coll_live--; } }\n"
     "static Opt_usize opo_str_index(const char *s, const char *p){\n"
     "  const char *at = strstr(s,p); Opt_usize r;\n"
     "  r.has = at!=NULL; r.val = at? (size_t)(at-s):0; return r; }\n"
@@ -3344,12 +4015,50 @@ static const char *RUNTIME =
     "  char *end; long long v = strtoll(s,&end,10);\n"
     "  if (*end) { r.err=1; return r; } r.value=v; return r; }\n\n";
 
+/* comptime conditional compilation: replace each top-level `comp if` with the
+ * items of the branch its (compile-time) condition selects. */
+static void lower_comptime(Node *root) {
+  int changed = 1;
+  while (changed) {
+    changed = 0;
+    int cap = root->nkids;
+    for (int i = 0; i < root->nkids; i++)
+      if (root->kids[i]->kind == ND_IF && (root->kids[i]->flags & F_COMP))
+        cap += root->kids[i]->nkids; /* room for spliced branch items */
+    Node **nk = malloc((size_t)(cap + 1) * sizeof(Node *));
+    int nn = 0;
+    for (int i = 0; i < root->nkids; i++) {
+      Node *it = root->kids[i];
+      if (it->kind == ND_IF && (it->flags & F_COMP)) {
+        changed = 1;
+        CTVal c = cteval(it->kids[0]);
+        Node *branch = (c.ok && c.v) ? it->kids[1] : (it->nkids > 2 ? it->kids[2] : NULL);
+        if (branch)
+          for (int j = 0; j < branch->nkids; j++) nk[nn++] = branch->kids[j];
+      } else {
+        nk[nn++] = it;
+      }
+    }
+    free(root->kids);
+    root->kids = nk;
+    root->nkids = nn;
+    root->kid_cap = cap + 1;
+  }
+}
+
 char *codegen_c(Node *root, Diagnostics *out) {
   Gen *g = calloc(1, sizeof(Gen));
   g->d = out;
 
-  /* expand generics into concrete specializations before anything else */
+  /* comptime conditional compilation, then generic specialization */
+  lower_comptime(root);
   monomorphize(root);
+
+  /* profile: `profile app` turns ARC on (§11a); default to app if unset */
+  g->profile_app = 1;
+  for (int i = 0; i < root->nkids; i++)
+    if (root->kids[i]->kind == ND_PROFILE)
+      g->profile_app = name_is(root->kids[i]->tok, "app");
 
   /* pre-pass: tables */
   for (int i = 0; i < root->nkids; i++) {
@@ -3358,6 +4067,7 @@ char *codegen_c(Node *root, Diagnostics *out) {
       Node *ret = find_kid(it, ND_RET);
       FuncInfo *fi = &g->funcs[g->nfuncs++];
       fi->name = it->tok;
+      fi->decl = it;
       fi->throws = (it->flags & F_THROWS) != 0;
       fi->res_type = ret ? ret->kids[0] : NULL;
       fi->res_void = (ret == NULL);
@@ -3410,8 +4120,19 @@ char *codegen_c(Node *root, Diagnostics *out) {
     bemit_tok(&g->out, it->tok);
     if (init) { bemit(&g->out, " = "); gen_expr(g, init); }
     bemit(&g->out, ";\n");
+    /* remember its type so references infer correctly (e.g. in format) */
+    if (g->ngconst < 64) {
+      Ty cty = type ? ty_from_typename(type) : (init ? infer(g, init) : TY_INT);
+      if (cty == TY_UNK) cty = TY_INT;
+      g->gconst[g->ngconst] = it->tok;
+      g->gconst_ty[g->ngconst++] = cty;
+    }
   }
   bemit(&g->out, "\n");
+
+  /* hoist lambdas assigned to locals into top-level static functions */
+  collect_lambdas(g, root);
+  gen_lambda_defs(g);
 
   /* forward declarations: free funcs (non-main) + methods */
   for (int i = 0; i < root->nkids; i++) {

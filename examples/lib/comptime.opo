@@ -1,0 +1,30 @@
+// Compile-time evaluation (§13). `comp <expr>` is folded to a constant at
+// compile time; `comp if` selects code by a compile-time condition.
+profile app
+
+const KB = comp 1 << 10           // folded → 1024
+const AREA = comp 8 * 8           // folded → 64
+const HALF = comp (100 + 20) / 2  // folded → 60
+
+// conditional compilation over a minimal `target` model
+comp if target.arch == .aarch64 {
+  const CACHE_LINE = 64
+} else {
+  const CACHE_LINE = 32
+}
+
+// a normal function can use compile-time-folded constants
+pub func kilobytes(n: i32) -> i32 { return n * KB }
+
+test "comptime folds expressions and selects code" {
+  assert(KB == 1024)
+  assert(AREA == 64)
+  assert(HALF == 60)
+  assert(CACHE_LINE == 64)         // aarch64 branch chosen at compile time
+  assert(kilobytes(4) == 4096)
+  assert(comp 2 + 3 * 4 == 14)     // comp expression in an assertion
+}
+
+func main(ctx: Context) {
+  ctx.io.println(format("KB={} AREA={} CACHE_LINE={}", KB, AREA, CACHE_LINE))
+}
