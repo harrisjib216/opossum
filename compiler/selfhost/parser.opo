@@ -9,7 +9,10 @@ profile app
 import { lex, Token, TokKind } from lexer   // List comes transitively via the lexer
 
 // AST node kinds
-enum NK { prog, fn, param, letd, ret, estmt, call, binop, num, name, str_, block }
+enum NK {
+  prog, fn, param, letd, ret, estmt, call, binop, num, name, str_, block,
+  ifst, whilest, forst, switchst, arm, structd, field, enumd, variant, brk, cont, assign
+}
 
 // child/sibling arena node: `first` = first child, `next` = next sibling (-1 = none)
 struct Node {
@@ -21,18 +24,30 @@ struct Node {
 
 func nkName(k: NK) -> string {
   return switch k {
-    NK.prog   => "prog"
-    NK.fn     => "fn"
-    NK.param  => "param"
-    NK.letd   => "let"
-    NK.ret    => "return"
-    NK.estmt  => "expr"
-    NK.call   => "call"
-    NK.binop  => "binop"
-    NK.num    => "num"
-    NK.name   => "name"
-    NK.str_   => "str"
-    else      => "block"
+    NK.prog     => "prog"
+    NK.fn       => "fn"
+    NK.param    => "param"
+    NK.letd     => "let"
+    NK.ret      => "return"
+    NK.estmt    => "expr"
+    NK.call     => "call"
+    NK.binop    => "binop"
+    NK.num      => "num"
+    NK.name     => "name"
+    NK.str_     => "str"
+    NK.block    => "block"
+    NK.ifst     => "if"
+    NK.whilest  => "while"
+    NK.forst    => "for"
+    NK.switchst => "switch"
+    NK.arm      => "arm"
+    NK.structd  => "struct"
+    NK.field    => "field"
+    NK.enumd    => "enum"
+    NK.variant  => "variant"
+    NK.brk      => "break"
+    NK.cont     => "continue"
+    else        => "assign"
   }
 }
 
@@ -60,6 +75,11 @@ struct Parser {
   func curKind(self: *Parser) -> TokKind {
     if self.pos >= self.toks.len { return TokKind.op }
     return self.toks[self.pos].kind
+  }
+  func peekText(self: *Parser, k: i32) -> string {
+    let j = self.pos + k
+    if j >= self.toks.len { return "" }
+    return self.toks[j].text
   }
   func advance(self: *Parser) { self.pos = self.pos + 1 }
 
@@ -100,6 +120,8 @@ struct Parser {
   func primary(self: *Parser) -> i32 {
     let k = self.curKind()
     let t = self.curText()
+    if t == "if" { return self.ifStmt() }         // if/switch are also expressions
+    if t == "switch" { return self.switchStmt() }
     if k == TokKind.intlit || k == TokKind.floatlit {
       self.advance()
       return self.mk(NK.num, t)
@@ -151,6 +173,12 @@ struct Parser {
   // ---- statements ----
   func stmt(self: *Parser) -> i32 {
     let t = self.curText()
+    if t == "if" { return self.ifStmt() }
+    if t == "while" { return self.whileStmt() }
+    if t == "for" { return self.forStmt() }
+    if t == "switch" { return self.switchStmt() }
+    if t == "break" { self.advance()  return self.mk(NK.brk, "") }
+    if t == "continue" { self.advance()  return self.mk(NK.cont, "") }
     if t == "let" || t == "var" {
       self.advance()
       let nm = self.curText()
@@ -168,8 +196,73 @@ struct Parser {
       }
       return n
     }
+    // an expression statement — or an assignment `lvalue = expr` (incl. += …)
+    let e = self.expr(1)
+    let op = self.curText()
+    if op == "=" || op == "+=" || op == "-=" || op == "*=" || op == "/=" || op == "%=" {
+      self.advance()
+      let n = self.mk(NK.assign, op)
+      self.addKid(n, e)                    // lvalue
+      self.addKid(n, self.expr(1))         // right-hand side
+      return n
+    }
     let n = self.mk(NK.estmt, "")
-    self.addKid(n, self.expr(1))
+    self.addKid(n, e)
+    return n
+  }
+
+  // ---- control flow ----
+  func ifStmt(self: *Parser) -> i32 {
+    self.advance()                         // 'if'
+    let n = self.mk(NK.ifst, "")
+    self.addKid(n, self.expr(1))           // condition
+    self.addKid(n, self.block())           // then-block
+    if self.curText() == "else" {
+      self.advance()
+      if self.curText() == "if" {
+        self.addKid(n, self.ifStmt())      // else-if chain
+      } else {
+        self.addKid(n, self.block())       // else-block
+      }
+    }
+    return n
+  }
+  func whileStmt(self: *Parser) -> i32 {
+    self.advance()                         // 'while'
+    let n = self.mk(NK.whilest, "")
+    self.addKid(n, self.expr(1))           // condition
+    self.addKid(n, self.block())
+    return n
+  }
+  func forStmt(self: *Parser) -> i32 {
+    self.advance()                         // 'for'
+    let nm = self.curText()
+    self.advance()                         // loop variable
+    self.advance()                         // 'in'
+    let n = self.mk(NK.forst, nm)
+    self.addKid(n, self.expr(1))           // iterable
+    self.addKid(n, self.block())
+    return n
+  }
+  func switchStmt(self: *Parser) -> i32 {
+    self.advance()                         // 'switch'
+    let n = self.mk(NK.switchst, "")
+    self.addKid(n, self.expr(1))           // subject
+    self.advance()                         // '{'
+    while self.curText() != "}" && self.curText() != "" {
+      let label = self.curText()           // pattern (first token; e.g. Kind.add / else)
+      while self.curText() != "=>" && self.curText() != "" { self.advance() }
+      self.advance()                       // '=>'
+      let arm = self.mk(NK.arm, label)
+      if self.curText() == "{" {
+        self.addKid(arm, self.block())
+      } else {
+        self.addKid(arm, self.expr(1))
+      }
+      self.addKid(n, arm)
+      if self.curText() == "," { self.advance() }
+    }
+    self.advance()                         // '}'
     return n
   }
   func block(self: *Parser) -> i32 {
@@ -204,13 +297,70 @@ struct Parser {
     self.addKid(f, self.block())
     return f
   }
+  func structDecl(self: *Parser) -> i32 {
+    self.advance()                         // 'struct'
+    let nm = self.curText()
+    self.advance()                         // name
+    let s = self.mk(NK.structd, nm)
+    while self.curText() != "{" && self.curText() != "" { self.advance() }  // skip <T>/conforms
+    self.advance()                         // '{'
+    while self.curText() != "}" && self.curText() != "" {
+      if self.curText() == "func" || self.curText() == "pub" {
+        if self.curText() == "pub" { self.advance() }
+        self.addKid(s, self.fnDecl())      // a method
+      } else {
+        if self.curText() == "weak" { self.advance() }   // field modifier
+        self.addKid(s, self.mk(NK.field, self.curText()))
+        self.advance()                     // field name
+        self.advance()                     // ':'
+        // skip the type: until the next member (IDENT ':'), a method, or '}'
+        while self.curText() != "}" && self.curText() != "func" && self.curText() != "" &&
+              !(self.curKind() == TokKind.ident && self.peekText(1) == ":") {
+          self.advance()
+        }
+      }
+    }
+    self.advance()                         // '}'
+    return s
+  }
+  func enumDecl(self: *Parser) -> i32 {
+    self.advance()                         // 'enum'
+    let nm = self.curText()
+    self.advance()                         // name
+    let e = self.mk(NK.enumd, nm)
+    while self.curText() != "{" && self.curText() != "" { self.advance() }  // skip ': backing'
+    self.advance()                         // '{'
+    while self.curText() != "}" && self.curText() != "" {
+      if self.curKind() == TokKind.ident {
+        self.addKid(e, self.mk(NK.variant, self.curText()))
+        self.advance()                     // variant name
+        // skip any payload/value until the next variant, ',', or '}'
+        while self.curText() != "," && self.curText() != "}" && self.curText() != "" &&
+              self.curKind() != TokKind.ident {
+          self.advance()
+        }
+        if self.curText() == "," { self.advance() }
+      } else {
+        self.advance()
+      }
+    }
+    self.advance()                         // '}'
+    return e
+  }
   func program(self: *Parser) -> i32 {
     let prog = self.mk(NK.prog, "")
     while self.curText() != "" {
-      if self.curText() == "func" {
+      let t = self.curText()
+      if t == "func" {
         self.addKid(prog, self.fnDecl())
+      } else if t == "struct" {
+        self.addKid(prog, self.structDecl())
+      } else if t == "enum" {
+        self.addKid(prog, self.enumDecl())
+      } else if t == "pub" && (self.peekText(1) == "func" || self.peekText(1) == "struct" || self.peekText(1) == "enum") {
+        self.advance()                     // `pub` on a top-level decl
       } else {
-        self.advance()                     // skip `profile`, `import`, etc.
+        self.advance()                     // skip `profile`, `import`, consts, etc.
       }
     }
     return prog
@@ -300,4 +450,54 @@ test "parses a multi-function program" {
   let root = p.program()
   assert(p.kidCount(root) == 3)              // three functions
   assert(p.nodes[p.kid(root, 2)].text == "c")
+}
+
+test "parses if/else, while, for, and assignment" {
+  var p = newParser("func f() { if x > 0 { return 1 } else { return 0 } }")
+  let fn = p.kid(p.program(), 0)
+  let body = p.kid(fn, p.kidCount(fn) - 1)
+  let iff = p.kid(body, 0)
+  assert(p.nodes[iff].kind == NK.ifst)
+  assert(p.kidCount(iff) == 3)               // cond, then-block, else-block
+  assert(p.nodes[p.kid(iff, 0)].kind == NK.binop)   // condition
+  assert(p.nodes[p.kid(iff, 1)].kind == NK.block)   // then
+  assert(p.nodes[p.kid(iff, 2)].kind == NK.block)   // else
+
+  var q = newParser("func g() { var t = 0\n while t < 10 { t += 1 }\n for x in xs { t = t + x } }")
+  let gb = q.kid(q.kid(q.program(), 0), q.kidCount(q.kid(q.program(), 0)) - 1)
+  // statements: let t, while, for
+  assert(q.nodes[q.kid(gb, 1)].kind == NK.whilest)
+  assert(q.nodes[q.kid(gb, 2)].kind == NK.forst && q.nodes[q.kid(gb, 2)].text == "x")
+  // inside the while: an assignment `t += 1`
+  let wbody = q.kid(q.kid(gb, 1), 1)
+  assert(q.nodes[q.kid(wbody, 0)].kind == NK.assign && q.nodes[q.kid(wbody, 0)].text == "+=")
+}
+
+test "parses struct and enum declarations" {
+  var p = newParser("enum Kind { num, add, sub }\nstruct Node { kind: Kind  value: i32 }")
+  let root = p.program()
+  assert(p.kidCount(root) == 2)
+
+  let en = p.kid(root, 0)
+  assert(p.nodes[en].kind == NK.enumd && p.nodes[en].text == "Kind")
+  assert(p.kidCount(en) == 3)                // three variants
+  assert(p.nodes[p.kid(en, 1)].kind == NK.variant && p.nodes[p.kid(en, 1)].text == "add")
+
+  let st = p.kid(root, 1)
+  assert(p.nodes[st].kind == NK.structd && p.nodes[st].text == "Node")
+  assert(p.kidCount(st) == 2)                // two fields
+  assert(p.nodes[p.kid(st, 0)].kind == NK.field && p.nodes[p.kid(st, 0)].text == "kind")
+  assert(p.nodes[p.kid(st, 1)].text == "value")
+}
+
+test "parses a switch expression with arms" {
+  var p = newParser("func f(k: i32) -> i32 { return switch k { 1 => 10  2 => 20  else => 0 } }")
+  let fn = p.kid(p.program(), 0)
+  let body = p.kid(fn, p.kidCount(fn) - 1)
+  let ret = p.kid(body, 0)
+  let sw = p.kid(ret, 0)
+  assert(p.nodes[sw].kind == NK.switchst)
+  // subject + 3 arms
+  assert(p.kidCount(sw) == 4)
+  assert(p.nodes[p.kid(sw, 3)].kind == NK.arm && p.nodes[p.kid(sw, 3)].text == "else")
 }
