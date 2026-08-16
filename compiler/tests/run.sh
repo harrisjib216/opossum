@@ -149,6 +149,13 @@ else
   printf "  FAIL  comptime.opo passed %s/1 tests\n" "$ctout"
   status=1
 fi
+tvout=$(./build/opo test ../examples/lib/typesvalues.opo 2>/dev/null | grep -c "^ok  ")
+if [ "$tvout" = "2" ]; then
+  printf "  ok    typesvalues.opo tests pass (types-as-values: type-functions → generic structs — §13)\n"
+else
+  printf "  FAIL  typesvalues.opo passed %s/2 tests\n" "$tvout"
+  status=1
+fi
 stdout=$(./build/opo test ../examples/lib/stdlib.opo 2>/dev/null | grep -c "^ok  ")
 if [ "$stdout" = "1" ]; then
   printf "  ok    stdlib.opo tests pass (multi-file import: std.math compiled in from std/math.opo)\n"
@@ -305,18 +312,20 @@ fi
 echo
 echo "== self-hosting: a compiler component written in opossum =="
 shlex=$(./build/opo test selfhost/lexer.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shlex" = "2" ]; then
-  printf "  ok    selfhost/lexer.opo — opossum tokenizer runs (Token list, enum kinds)\n"
+if [ "$shlex" = "3" ]; then
+  printf "  ok    selfhost/lexer.opo — full opossum tokenizer (multi-char ops, floats/hex, chars, raw asm)\n"
 else
-  printf "  FAIL  selfhost/lexer.opo tests: %s/2 passed\n" "$shlex"; status=1
+  printf "  FAIL  selfhost/lexer.opo tests: %s/3 passed\n" "$shlex"; status=1
 fi
-# reads a real .opo file from disk and tokenizes it (FileSystem capability)
+# reads a real .opo file from disk and tokenizes it (FileSystem capability),
+# matching the C lexer's count exactly
 ./build/opo build selfhost/lexer.opo -o /tmp/opo_lexer >/dev/null 2>&1
-filetoks=$(/tmp/opo_lexer ../examples/fib.opo 2>/dev/null | grep -cE "^(kw|ident|op|int|str)	")
-if [ "$filetoks" = "90" ]; then
-  printf "  ok    opossum lexer reads fib.opo from disk and tokenizes it (90 tokens)\n"
+filetoks=$(/tmp/opo_lexer ../examples/fib.opo 2>/dev/null | grep -cE "^(kw|ident|int|float|str|char|op)	")
+cfib=$(./build/opo tokens ../examples/fib.opo 2>/dev/null | grep -vE "EOF_|tokens," | grep -c .)
+if [ "$filetoks" = "$cfib" ]; then
+  printf "  ok    opossum lexer reads fib.opo from disk and matches the C lexer (%s tokens)\n" "$filetoks"
 else
-  printf "  FAIL  lexer on fib.opo produced %s tokens (expected 90)\n" "$filetoks"; status=1
+  printf "  FAIL  lexer on fib.opo produced %s tokens (C lexer: %s)\n" "$filetoks" "$cfib"; status=1
 fi
 shpar=$(./build/opo test selfhost/parser.opo 2>/dev/null | grep -c "^ok  ")
 if [ "$shpar" = "1" ]; then
@@ -341,14 +350,20 @@ case "$mlrun" in
   *"5 21 30"*) printf "  ok    minilang runs a program end-to-end (a=5, b+1=21, c*2=30)\n" ;;
   *) printf "  FAIL  minilang program output unexpected: %s\n" "$mlrun"; status=1 ;;
 esac
-# cross-check: the opossum lexer and the C bootstrap lexer agree on token count
-printf 'func add(a: i32, b: i32) -> i32 { return a + b }\n' > /tmp/opo_snip.opo
-clex=$(./build/opo tokens /tmp/opo_snip.opo 2>/dev/null | grep -vE "EOF|NEWLINE" | grep -c .)
-olex=$(./build/opo run selfhost/lexer.opo 2>/dev/null | grep -cE "^(kw|ident|op|int|str)")
-if [ "$clex" = "20" ] && [ "$olex" = "20" ]; then
-  printf "  ok    opossum lexer agrees with the C bootstrap lexer (20 tokens)\n"
-else
-  printf "  FAIL  token counts: C=%s opossum=%s (expected 20/20)\n" "$clex" "$olex"; status=1
+# cross-check: the self-hosted opossum lexer agrees with the C bootstrap lexer's
+# token count on REAL source files (multi-char ops, floats/hex, strings/chars,
+# raw asm lines, attributes) — a faithful port of the real lexer.
+lexmatch=0; lextotal=0
+for f in ../examples/hello.opo ../examples/lib/safe_math.opo ../examples/lib/language.opo \
+         ../examples/app/worker_pool.opo ../examples/kernel/boot.opo; do
+  lextotal=$((lextotal + 1))
+  cN=$(./build/opo tokens "$f" 2>/dev/null | grep -vE "EOF_|tokens," | grep -c .)
+  oN=$(./build/opo run selfhost/lexer.opo "$f" 2>/dev/null | grep -cE "^(kw|ident|int|float|str|char|op)	")
+  if [ "$cN" = "$oN" ]; then lexmatch=$((lexmatch + 1))
+  else printf "  FAIL  lexer count mismatch on %s: C=%s self=%s\n" "$f" "$cN" "$oN"; status=1; fi
+done
+if [ "$lexmatch" = "$lextotal" ]; then
+  printf "  ok    self-hosted lexer matches the C lexer's token count on %s real files\n" "$lextotal"
 fi
 
 echo

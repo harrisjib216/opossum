@@ -408,7 +408,55 @@ static void collect_gfunc(Mono *m, Node *fn) {
 /* driver                                                              */
 /* ------------------------------------------------------------------ */
 
+static int tok_is(Token t, const char *s) {
+  int n = (int)strlen(s);
+  return t.len == n && memcmp(t.start, s, (size_t)n) == 0;
+}
+
+/* types-as-values: lower a comptime type-function to a generic struct.
+ *   func Name(comp T: type, …) -> type { return struct { fields } }
+ * becomes
+ *   struct Name<T, …> { fields }
+ * so the existing generic machinery instantiates it — via `Name<T>` or the
+ * call-style `Name(T)` the parser rewrites to the same shape. Types are thus
+ * first-class compile-time values: a function computes and returns one. */
+static void lower_type_functions(Node *root) {
+  for (int i = 0; i < root->nkids; i++) {
+    Node *fn = root->kids[i];
+    if (fn->kind != ND_FUNC) continue;
+    Node *ret = find_child(fn, ND_RET);
+    if (!ret || ret->nkids == 0 || ret->kids[0]->kind != ND_TYPE_NAME ||
+        !tok_is(ret->kids[0]->tok, "type"))
+      continue;
+    Node *body = find_child(fn, ND_BLOCK);
+    if (!body) continue;
+    Node *stexpr = NULL; /* the returned `struct { … }` type expression */
+    for (int j = 0; j < body->nkids; j++) {
+      Node *st = body->kids[j];
+      if (st->kind == ND_RETURN && st->nkids > 0 && st->kids[0]->kind == ND_STRUCT) {
+        stexpr = st->kids[0];
+        break;
+      }
+    }
+    if (!stexpr) continue;
+
+    Node *st = node_new(ND_STRUCT, fn->tok);
+    st->flags = fn->flags;
+    Node *params = find_child(fn, ND_PARAMS);
+    if (params && params->nkids > 0) {
+      Node *gens = node_new(ND_GENERICS, fn->tok);
+      for (int p = 0; p < params->nkids; p++)
+        if (params->kids[p]->kind == ND_PARAM)
+          node_add(gens, node_new(ND_GENERIC_PARAM, params->kids[p]->tok));
+      node_add(st, gens);
+    }
+    for (int f = 0; f < stexpr->nkids; f++) node_add(st, stexpr->kids[f]);
+    root->kids[i] = st; /* replace the function with the struct (fn leaked) */
+  }
+}
+
 void monomorphize(Node *root) {
+  lower_type_functions(root); /* types-as-values → generic structs (before mono) */
   Mono *m = calloc(1, sizeof(Mono));
 
   /* 1. collect generic struct declarations + all parameter names */

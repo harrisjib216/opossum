@@ -689,10 +689,17 @@ const SUMSQ = comp {              // comp {} execution block → folds to its re
 const N = comp fieldCount(Vec3)  // reflection intrinsics: fieldCount / sizeOf / alignOf / typeName
 ```
 A shared step budget bounds evaluation, so a runaway `comp` computation fails the fold
-(degrading to a normal runtime call) rather than hanging the compiler. NOT yet done from the
-full Zig model: **types-as-values** (`func List(comp T: type) -> type` — surface `<T>` generics
-work via monomorphization instead), full `typeInfo` reflection over field lists, and
-compile-time floats/strings/aggregates.
+(degrading to a normal runtime call) rather than hanging the compiler.
+
+**Types-as-values** work at the definitional level — a function computes and returns a type:
+```opossum
+func Pair(comp T: type) -> type { return struct { first: T  second: T } }
+let p = Pair(i32){ first: 3, second: 4 }   // call-style instantiation
+let q = Pair<i32>{ first: 3, second: 4 }   // …or the familiar <>-style
+```
+These lower to generic structs, so existing monomorphization instantiates them. NOT yet done: type
+*computation* (conditionals over types, calling one type-function from another, `typeInfo` reflection
+over field lists) and compile-time floats/strings/aggregates.
 
 ---
 

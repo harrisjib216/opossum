@@ -322,11 +322,14 @@ static int cmd_build(const char *path, const char *out) {
   return 0;
 }
 
-static int cmd_run(const char *path) {
+static int cmd_run(const char *path, int nargs, char **args) {
   const char *bin = "/tmp/opo_run";
   if (compile_file(path, bin) != 0) return 1;
-  char cmd[600];
-  snprintf(cmd, sizeof(cmd), "'%s'", bin);
+  char cmd[1200];
+  int off = snprintf(cmd, sizeof(cmd), "'%s'", bin);
+  /* forward extra CLI args to the program (→ ctx.args): opo run f.opo a b */
+  for (int i = 0; i < nargs && off < (int)sizeof(cmd) - 4; i++)
+    off += snprintf(cmd + off, sizeof(cmd) - (size_t)off, " '%s'", args[i]);
   int status = system(cmd);
   if (status == -1) return 1;
   return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
@@ -556,7 +559,7 @@ int main(int argc, char **argv) {
       usage();
       return 2;
     }
-    return cmd_run(argv[2]);
+    return cmd_run(argv[2], argc - 3, &argv[3]);
   }
   if (strcmp(argv[1], "test") == 0) {
     if (argc < 3) {

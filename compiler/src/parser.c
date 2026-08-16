@@ -88,6 +88,7 @@ static Node *parse_expr(P *p);
 static Node *parse_block(P *p);
 static Node *parse_stmt(P *p);
 static Node *parse_item(P *p);
+static Node *parse_member(P *p);
 
 /* ------------------------------------------------------------------ */
 /* Types                                                               */
@@ -151,7 +152,8 @@ static Node *parse_core_type(P *p) {
     }
     return n;
   }
-  if (at(p, TOK_IDENT) || at(p, TOK_KW_SELF)) {
+  if (at(p, TOK_IDENT) || at(p, TOK_KW_SELF) || at(p, TOK_KW_TYPE)) {
+    /* `type` is the type-of-types — usable as a type name (comp T: type). */
     Node *n = node_new(ND_TYPE_NAME, advance(p));
     if (at(p, TOK_LT)) node_add(n, parse_type_args(p));
     /* dotted path: a.b.C */
@@ -290,6 +292,17 @@ static Node *parse_primary(P *p) {
     case TOK_KW_ERROR: advance(p); return node_new(ND_IDENT, t);
     case TOK_KW_IF: return parse_if(p);
     case TOK_KW_SWITCH: return parse_switch(p);
+    case TOK_KW_STRUCT: { /* an anonymous struct *type* as a value (types-as-values) */
+      advance(p); /* 'struct' */
+      Node *s = node_new(ND_STRUCT, t);
+      expect(p, TOK_LBRACE, "expected '{' to open struct type");
+      while (!at(p, TOK_RBRACE) && !at_end(p)) {
+        node_add(s, parse_member(p));
+        match(p, TOK_COMMA);
+      }
+      expect(p, TOK_RBRACE, "expected '}' to close struct type");
+      return s;
+    }
     case TOK_DOT: { /* leading-dot enum shorthand: `.aarch64` */
       advance(p);
       Token name = cur(p);
@@ -382,6 +395,17 @@ static Node *parse_call_args(P *p, Node *callee) {
   return call;
 }
 
+/* every argument of a call is a bare identifier (a plausible type name) —
+ * used to recognize `Name(T, U){…}` call-style generic instantiation. */
+static int all_type_args(Node *call) {
+  for (int i = 1; i < call->nkids; i++) {
+    Node *arg = call->kids[i];
+    Node *val = (arg->kind == ND_ARG && arg->nkids > 0) ? arg->kids[0] : arg;
+    if (val->kind != ND_IDENT) return 0;
+  }
+  return call->nkids >= 2;
+}
+
 static Node *parse_postfix(P *p) {
   Node *e = parse_primary(p);
   for (;;) {
@@ -408,6 +432,20 @@ static Node *parse_postfix(P *p) {
       e = m;
     } else if (at(p, TOK_LBRACE) && !p->no_struct_lit && is_type_like(e->kind)) {
       e = parse_struct_lit(p, e);
+    } else if (at(p, TOK_LBRACE) && !p->no_struct_lit && e->kind == ND_CALL &&
+               e->nkids >= 2 && e->kids[0]->kind == ND_IDENT &&
+               all_type_args(e)) {
+      /* Name(T, …){ … } — call-style generic instantiation (types-as-values):
+       * rewrite to the same GENERIC struct-literal shape as Name<T, …>{ … }. */
+      Node *gen = node_new(ND_GENERIC, e->kids[0]->tok);
+      Node *targs = node_new(ND_TYPE_ARGS, e->kids[0]->tok);
+      for (int i = 1; i < e->nkids; i++) {
+        Node *arg = e->kids[i];
+        Node *val = (arg->kind == ND_ARG && arg->nkids > 0) ? arg->kids[0] : arg;
+        node_add(targs, node_new(ND_TYPE_NAME, val->tok));
+      }
+      node_add(gen, targs);
+      e = parse_struct_lit(p, gen);
     } else {
       break;
     }

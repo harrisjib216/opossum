@@ -1,0 +1,43 @@
+// Types-as-values (§13): a type is an ordinary compile-time value, so a plain
+// function can *compute and return a type*. Under the hood these lower to
+// generic structs, so instantiation works both call-style `Name(T){…}` and with
+// the familiar `Name<T>{…}`.
+profile app
+
+// a function from a type to a type — the desugaring behind `<T>` generics
+func Pair(comp T: type) -> type {
+  return struct { first: T  second: T }
+}
+
+func Triple(comp T: type) -> type {
+  return struct { a: T  b: T  c: T }
+}
+
+// two type parameters
+func KV(comp K: type, comp V: type) -> type {
+  return struct { key: K  value: V }
+}
+
+test "a function returns a struct type, instantiated call-style" {
+  let p = Pair(i32){ first: 3, second: 4 }
+  assert(p.first + p.second == 7)
+
+  let t = Triple(i32){ a: 5, b: 6, c: 7 }
+  assert(t.a * t.b * t.c == 210)
+
+  let e = KV(i32, i32){ key: 1, value: 99 }
+  assert(e.key == 1)
+  assert(e.value == 99)
+}
+
+test "the same type-function also instantiates with <>" {
+  let p = Pair<i32>{ first: 10, second: 20 }   // <>-style is equivalent
+  assert(p.first + p.second == 30)
+}
+
+func main(ctx: Context) {
+  let p = Pair(i32){ first: 3, second: 4 }
+  ctx.io.println(format("Pair(i32): {} {}", p.first, p.second))
+  let kv = KV(i32, i32){ key: 7, value: 42 }
+  ctx.io.println(format("KV(i32,i32): {} -> {}", kv.key, kv.value))
+}

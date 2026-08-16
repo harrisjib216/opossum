@@ -199,6 +199,7 @@ static void fmt_stmt(F *f, Node *n);
 static void fmt_stmt_inline(F *f, Node *n);
 static void fmt_block(F *f, Node *blk);
 static void fmt_decl(F *f, Node *n);
+static void fmt_field(F *f, Node *n);
 static void fmt_switch(F *f, Node *n);
 static void fmt_if(F *f, Node *n);
 static void fmt_iflet(F *f, Node *n);
@@ -441,6 +442,17 @@ static void fmt_expr(F *f, Node *n) {
       emit_tok(&f->out, n->tok);
       return;
     case ND_STRUCTLIT: fmt_structlit(f, n); return;
+    case ND_STRUCT: { /* anonymous struct *type* as a value (types-as-values) */
+      emit(&f->out, "struct { ");
+      int p = 0;
+      for (int i = 0; i < n->nkids; i++) {
+        if (n->kids[i]->kind == ND_GENERICS || n->kids[i]->kind == ND_CONFORMS) continue;
+        if (p++) emit(&f->out, "  ");
+        fmt_field(f, n->kids[i]);
+      }
+      emit(&f->out, " }");
+      return;
+    }
     case ND_SWITCH: fmt_switch(f, n); return;
     case ND_IF: fmt_if(f, n); return;       /* if is also an expression */
     case ND_IFLET: fmt_iflet(f, n); return;
@@ -761,6 +773,7 @@ static void fmt_params(F *f, Node *params) {
   for (int i = 0; i < params->nkids; i++) {
     Node *p = params->kids[i];
     if (printed++) emit(&f->out, ", ");
+    if (p->flags & F_COMP) emit(&f->out, "comp "); /* comptime parameter */
     emit_tok(&f->out, p->tok);
     Node *ty = NULL, *def = NULL;
     for (int j = 0; j < p->nkids; j++) {
