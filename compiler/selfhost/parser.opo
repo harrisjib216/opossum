@@ -19,6 +19,7 @@ enum NK {
 struct Node {
   kind: NK
   text: string
+  typ: string       // base type name for params/fields/fn-returns ("" if none)
   first: i32
   next: i32
 }
@@ -92,8 +93,18 @@ struct Parser {
 
   // ---- arena + child links ----
   func mk(self: *Parser, k: NK, text: string) -> i32 {
-    self.nodes.append(Node{ kind: k, text: text, first: -1, next: -1 })
+    self.nodes.append(Node{ kind: k, text: text, typ: "", first: -1, next: -1 })
     return self.nodes.len - 1
+  }
+  // consume a type, returning its base name (skips *, [], and <…> generic args)
+  func typeBase(self: *Parser) -> string {
+    while self.curText() == "*" || self.curText() == "[" || self.curText() == "]" {
+      self.advance()
+    }
+    let base = self.curText()
+    self.advance()
+    if self.curText() == "<" { let ok = self.skipTypeArgs() }
+    return base
   }
   func addKid(self: *Parser, parent: i32, child: i32) {
     if parent < 0 || child < 0 { return }
@@ -376,17 +387,21 @@ struct Parser {
     let f = self.mk(NK.fn, nm)
     self.advance()                         // '('
     while self.curText() != ")" && self.curText() != "" {
-      self.addKid(f, self.mk(NK.param, self.curText()))
+      let pn = self.mk(NK.param, self.curText())
       self.advance()                       // param name
-      while self.curText() != "," && self.curText() != ")" && self.curText() != "" {
-        self.advance()                     // skip ': Type'
+      if self.curText() == ":" {
+        self.advance()                     // ':'
+        self.nodes[pn].typ = self.typeBase()   // capture the param's base type
       }
+      self.addKid(f, pn)
       if self.curText() == "," { self.advance() }
     }
     self.advance()                         // ')'
-    while self.curText() != "{" && self.curText() != "" {
-      self.advance()                       // skip '-> ReturnType'
+    if self.curText() == "->" {
+      self.advance()
+      self.nodes[f].typ = self.typeBase()  // capture the return base type
     }
+    while self.curText() != "{" && self.curText() != "" { self.advance() }
     self.addKid(f, self.block())
     return f
   }
@@ -403,14 +418,13 @@ struct Parser {
         self.addKid(s, self.fnDecl())      // a method
       } else {
         if self.curText() == "weak" { self.advance() }   // field modifier
-        self.addKid(s, self.mk(NK.field, self.curText()))
+        let fn2 = self.mk(NK.field, self.curText())
         self.advance()                     // field name
-        self.advance()                     // ':'
-        // skip the type: until the next member (IDENT ':'), a method, or '}'
-        while self.curText() != "}" && self.curText() != "func" && self.curText() != "" &&
-              !(self.curKind() == TokKind.ident && self.peekText(1) == ":") {
-          self.advance()
+        if self.curText() == ":" {
+          self.advance()                   // ':'
+          self.nodes[fn2].typ = self.typeBase()   // capture the field's base type
         }
+        self.addKid(s, fn2)
       }
     }
     self.advance()                         // '}'

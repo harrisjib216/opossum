@@ -354,10 +354,10 @@ else
   printf "  FAIL  sema on frontend.opo reported problems\n"; status=1
 fi
 shcg=$(./build/opo test selfhost/codegen.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shcg" = "3" ]; then
-  printf "  ok    selfhost/codegen.opo — emits C from the AST (funcs, control flow, calls, recursion)\n"
+if [ "$shcg" = "4" ]; then
+  printf "  ok    selfhost/codegen.opo — emits C: int/bool/string/void, control flow, structs, methods\n"
 else
-  printf "  FAIL  selfhost/codegen.opo tests: %s/3 passed\n" "$shcg"; status=1
+  printf "  FAIL  selfhost/codegen.opo tests: %s/4 passed\n" "$shcg"; status=1
 fi
 # END-TO-END self-hosted compiler: source → tokens → AST → C → executable
 cat > /tmp/opo_sh_prog.opo <<'PROG'
@@ -371,6 +371,33 @@ if cc /tmp/opo_sh_out.c -o /tmp/opo_sh_bin 2>/dev/null && [ "$(/tmp/opo_sh_bin)"
   printf "  ok    self-hosted compiler builds a working executable (fib(10)=55, C emitted by opossum)\n"
 else
   printf "  FAIL  self-hosted codegen end-to-end (fib(10) != 55)\n"; status=1
+fi
+# END-TO-END with structs + methods
+cat > /tmp/opo_sh_pt.opo <<'PROG'
+profile app
+struct Point { x: i32  y: i32
+  func sum(self: *Point) -> i32 { return self.x + self.y }
+  func scale(self: *Point, k: i32) -> i32 { return (self.x + self.y) * k }
+}
+func run() -> i32 { let p = Point{ x: 3, y: 4 }
+  return p.sum() + p.scale(2) }
+PROG
+./build/opo run selfhost/codegen.opo /tmp/opo_sh_pt.opo > /tmp/opo_sh_pt.c 2>/dev/null
+if cc /tmp/opo_sh_pt.c -o /tmp/opo_sh_ptbin 2>/dev/null && [ "$(/tmp/opo_sh_ptbin)" = "21" ]; then
+  printf "  ok    self-hosted compiler builds a struct/method program (Point sum+scale = 21)\n"
+else
+  printf "  FAIL  self-hosted codegen struct/method end-to-end (!= 21)\n"; status=1
+fi
+# END-TO-END with strings + println
+cat > /tmp/opo_sh_hi.opo <<'PROG'
+profile app
+func run() { println("self-hosted-ok") }
+PROG
+./build/opo run selfhost/codegen.opo /tmp/opo_sh_hi.opo > /tmp/opo_sh_hi.c 2>/dev/null
+if cc /tmp/opo_sh_hi.c -o /tmp/opo_sh_hibin 2>/dev/null && [ "$(/tmp/opo_sh_hibin)" = "self-hosted-ok" ]; then
+  printf "  ok    self-hosted compiler builds a string/println program\n"
+else
+  printf "  FAIL  self-hosted codegen string/println end-to-end\n"; status=1
 fi
 shfe=$(./build/opo test selfhost/frontend.opo 2>/dev/null | grep -c "^ok  ")
 if [ "$shfe" = "2" ]; then
