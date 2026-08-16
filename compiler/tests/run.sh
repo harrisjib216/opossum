@@ -328,10 +328,17 @@ else
   printf "  FAIL  lexer on fib.opo produced %s tokens (C lexer: %s)\n" "$filetoks" "$cfib"; status=1
 fi
 shpar=$(./build/opo test selfhost/parser.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shpar" = "1" ]; then
-  printf "  ok    selfhost/parser.opo — recursive-descent parser (precedence + parens)\n"
+if [ "$shpar" = "3" ]; then
+  printf "  ok    selfhost/parser.opo — parser over the lexer's tokens → real AST (funcs, calls, precedence)\n"
 else
-  printf "  FAIL  selfhost/parser.opo test did not pass\n"; status=1
+  printf "  FAIL  selfhost/parser.opo tests: %s/3 passed\n" "$shpar"; status=1
+fi
+# lexer → parser is a real self-hosted front-end pipeline (imports the lexer)
+ppipe=$(./build/opo run selfhost/parser.opo ../examples/fib.opo 2>/dev/null | grep -c "AST nodes")
+if [ "$ppipe" = "1" ]; then
+  printf "  ok    parser imports the lexer and parses a real file end-to-end (lexer→parser)\n"
+else
+  printf "  FAIL  parser pipeline on fib.opo did not run\n"; status=1
 fi
 shfe=$(./build/opo test selfhost/frontend.opo 2>/dev/null | grep -c "^ok  ")
 if [ "$shfe" = "2" ]; then

@@ -142,6 +142,11 @@ static void resolve_imports(Node *root, const char *mainpath) {
     for (int j = 0; j < mr.root->nkids; j++) {
       Node *d = mr.root->kids[j];
       if (d->kind == ND_PROFILE) continue; /* module's own `profile` line */
+      /* a module contributes its declarations, not its entry point or tests */
+      if (d->kind == ND_TEST || d->kind == ND_FUZZ) continue;
+      if (d->kind == ND_FUNC && d->tok.len == 4 &&
+          memcmp(d->tok.start, "main", 4) == 0)
+        continue;
       node_add(root, d);
     }
     mr.root->nkids = 0; /* detach so node_free doesn't free spliced kids */

@@ -1,92 +1,303 @@
-// Self-hosting, slice 3: a recursive-descent parser written IN opossum and
-// compiled by the bootstrap `opo`. It parses arithmetic with correct operator
-// precedence and parentheses — the classic proof that recursive descent works.
-// (Correct results are the proof the parse tree is built correctly.)
+// Self-hosting: a recursive-descent PARSER for real opossum, written IN opossum.
+// It *imports the self-hosted lexer* and consumes its Token list, so lexer→parser
+// is a genuine self-hosted front-end pipeline. It builds a real AST (functions,
+// params, let/var, return, calls, binary operators with precedence) using a
+// child/sibling node arena — the shape the actual compiler's AST uses.
+//   opo run selfhost/parser.opo <file.opo>
 profile app
 
-struct Parser {
-  src: string
-  pos: i32
-  cur: string      // one-token lookahead (the current token's text)
+import { lex, Token, TokKind } from lexer   // List comes transitively via the lexer
 
-  // scan the next token from `src` into `self.cur` ("" at end of input)
-  func advance(self: *Parser) {
-    while self.pos < self.src.len && self.src[self.pos] == ' ' {
-      self.pos = self.pos + 1
-    }
-    if self.pos >= self.src.len {
-      self.cur = ""
-      return
-    }
-    let c = self.src[self.pos]
-    if c >= '0' && c <= '9' {
-      let start = self.pos
-      while self.pos < self.src.len && self.src[self.pos] >= '0' && self.src[self.pos] <= '9' {
-        self.pos = self.pos + 1
-      }
-      self.cur = self.src[start..<self.pos]
-    } else {
-      self.cur = self.src[self.pos..<self.pos + 1]
-      self.pos = self.pos + 1
-    }
-  }
+// AST node kinds
+enum NK { prog, fn, param, letd, ret, estmt, call, binop, num, name, str_, block }
 
-  // factor := number | '(' expr ')'
-  func factor(self: *Parser) -> i32 {
-    if self.cur == "(" {
-      self.advance()
-      let v = self.expr()
-      self.advance()          // consume ')'
-      return v
-    }
-    let v = self.cur.toInt() catch 0
-    self.advance()
-    return v
-  }
+// child/sibling arena node: `first` = first child, `next` = next sibling (-1 = none)
+struct Node {
+  kind: NK
+  text: string
+  first: i32
+  next: i32
+}
 
-  // term := factor ( ('*' | '/') factor )*
-  func term(self: *Parser) -> i32 {
-    var v = self.factor()
-    while self.cur == "*" || self.cur == "/" {
-      let op = self.cur
-      self.advance()
-      let r = self.factor()
-      if op == "*" { v = v * r } else { v = v / r }
-    }
-    return v
-  }
-
-  // expr := term ( ('+' | '-') term )*
-  func expr(self: *Parser) -> i32 {
-    var v = self.term()
-    while self.cur == "+" || self.cur == "-" {
-      let op = self.cur
-      self.advance()
-      let r = self.term()
-      if op == "+" { v = v + r } else { v = v - r }
-    }
-    return v
+func nkName(k: NK) -> string {
+  return switch k {
+    NK.prog   => "prog"
+    NK.fn     => "fn"
+    NK.param  => "param"
+    NK.letd   => "let"
+    NK.ret    => "return"
+    NK.estmt  => "expr"
+    NK.call   => "call"
+    NK.binop  => "binop"
+    NK.num    => "num"
+    NK.name   => "name"
+    NK.str_   => "str"
+    else      => "block"
   }
 }
 
-func eval(src: string) -> i32 {
-  var p = Parser{ src: src, pos: 0, cur: "" }
-  p.advance()
-  return p.expr()
+// binary-operator precedence (0 = not a binary operator)
+func prec(op: string) -> i32 {
+  if op == "||" { return 1 }
+  if op == "&&" { return 2 }
+  if op == "==" || op == "!=" { return 3 }
+  if op == "<" || op == "<=" || op == ">" || op == ">=" { return 4 }
+  if op == "+" || op == "-" { return 5 }
+  if op == "*" || op == "/" || op == "%" { return 6 }
+  return 0
+}
+
+struct Parser {
+  toks: List<Token>
+  pos: i32
+  nodes: List<Node>
+
+  // ---- token cursor ----
+  func curText(self: *Parser) -> string {
+    if self.pos >= self.toks.len { return "" }
+    return self.toks[self.pos].text
+  }
+  func curKind(self: *Parser) -> TokKind {
+    if self.pos >= self.toks.len { return TokKind.op }
+    return self.toks[self.pos].kind
+  }
+  func advance(self: *Parser) { self.pos = self.pos + 1 }
+
+  // ---- arena + child links ----
+  func mk(self: *Parser, k: NK, text: string) -> i32 {
+    self.nodes.append(Node{ kind: k, text: text, first: -1, next: -1 })
+    return self.nodes.len - 1
+  }
+  func addKid(self: *Parser, parent: i32, child: i32) {
+    if parent < 0 || child < 0 { return }
+    if self.nodes[parent].first == -1 {
+      self.nodes[parent].first = child
+      return
+    }
+    var s = self.nodes[parent].first
+    while self.nodes[s].next != -1 { s = self.nodes[s].next }
+    self.nodes[s].next = child
+  }
+  func kidCount(self: *Parser, i: i32) -> i32 {
+    var n = 0
+    var c = self.nodes[i].first
+    while c != -1 { n = n + 1  c = self.nodes[c].next }
+    return n
+  }
+  // the (0-based) k-th child index, or -1
+  func kid(self: *Parser, i: i32, k: i32) -> i32 {
+    var c = self.nodes[i].first
+    var j = 0
+    while c != -1 {
+      if j == k { return c }
+      j = j + 1
+      c = self.nodes[c].next
+    }
+    return -1
+  }
+
+  // ---- expressions (precedence climbing) ----
+  func primary(self: *Parser) -> i32 {
+    let k = self.curKind()
+    let t = self.curText()
+    if k == TokKind.intlit || k == TokKind.floatlit {
+      self.advance()
+      return self.mk(NK.num, t)
+    }
+    if k == TokKind.strlit {
+      self.advance()
+      return self.mk(NK.str_, t)
+    }
+    if t == "(" {
+      self.advance()
+      let e = self.expr(1)
+      self.advance()                       // ')'
+      return e
+    }
+    if k == TokKind.ident {
+      self.advance()
+      if self.curText() == "(" {           // a call: name( args )
+        let c = self.mk(NK.call, t)
+        self.advance()                     // '('
+        while self.curText() != ")" && self.curText() != "" {
+          let a = self.expr(1)
+          self.addKid(c, a)
+          if self.curText() == "," { self.advance() }
+        }
+        self.advance()                     // ')'
+        return c
+      }
+      return self.mk(NK.name, t)
+    }
+    self.advance()                         // error recovery: skip one token
+    return self.mk(NK.name, t)
+  }
+  func expr(self: *Parser, minPrec: i32) -> i32 {
+    var left = self.primary()
+    while true {
+      let op = self.curText()
+      let p = prec(op)
+      if p == 0 || p < minPrec { break }
+      self.advance()
+      let right = self.expr(p + 1)
+      let n = self.mk(NK.binop, op)
+      self.addKid(n, left)
+      self.addKid(n, right)
+      left = n
+    }
+    return left
+  }
+
+  // ---- statements ----
+  func stmt(self: *Parser) -> i32 {
+    let t = self.curText()
+    if t == "let" || t == "var" {
+      self.advance()
+      let nm = self.curText()
+      self.advance()                       // name
+      self.advance()                       // '='
+      let n = self.mk(NK.letd, nm)
+      self.addKid(n, self.expr(1))
+      return n
+    }
+    if t == "return" {
+      self.advance()
+      let n = self.mk(NK.ret, "")
+      if self.curText() != "}" && self.curText() != "" {
+        self.addKid(n, self.expr(1))
+      }
+      return n
+    }
+    let n = self.mk(NK.estmt, "")
+    self.addKid(n, self.expr(1))
+    return n
+  }
+  func block(self: *Parser) -> i32 {
+    let b = self.mk(NK.block, "")
+    self.advance()                         // '{'
+    while self.curText() != "}" && self.curText() != "" {
+      self.addKid(b, self.stmt())
+    }
+    self.advance()                         // '}'
+    return b
+  }
+
+  // ---- declarations ----
+  func fnDecl(self: *Parser) -> i32 {
+    self.advance()                         // 'func'
+    let nm = self.curText()
+    self.advance()                         // name
+    let f = self.mk(NK.fn, nm)
+    self.advance()                         // '('
+    while self.curText() != ")" && self.curText() != "" {
+      self.addKid(f, self.mk(NK.param, self.curText()))
+      self.advance()                       // param name
+      while self.curText() != "," && self.curText() != ")" && self.curText() != "" {
+        self.advance()                     // skip ': Type'
+      }
+      if self.curText() == "," { self.advance() }
+    }
+    self.advance()                         // ')'
+    while self.curText() != "{" && self.curText() != "" {
+      self.advance()                       // skip '-> ReturnType'
+    }
+    self.addKid(f, self.block())
+    return f
+  }
+  func program(self: *Parser) -> i32 {
+    let prog = self.mk(NK.prog, "")
+    while self.curText() != "" {
+      if self.curText() == "func" {
+        self.addKid(prog, self.fnDecl())
+      } else {
+        self.advance()                     // skip `profile`, `import`, etc.
+      }
+    }
+    return prog
+  }
+
+  // ---- pretty-print the AST as an indented tree ----
+  func dump(self: *Parser, i: i32, depth: i32, io: Console) {
+    var d = 0
+    while d < depth { io.print("  ")  d = d + 1 }   // indent (no string concat)
+    let n = self.nodes[i]
+    if n.text.len > 0 {
+      io.println(format("{} {}", nkName(n.kind), n.text))
+    } else {
+      io.println(nkName(n.kind))
+    }
+    var c = n.first
+    while c != -1 {
+      self.dump(c, depth + 1, io)
+      c = self.nodes[c].next
+    }
+  }
+}
+
+func newParser(src: string) -> Parser {
+  return Parser{ toks: lex(src), pos: 0, nodes: List<Node>{} }
 }
 
 func main(ctx: Context) {
-  ctx.io.println(format("1 + 2 * 3      = {}", eval("1 + 2 * 3")))
-  ctx.io.println(format("(1 + 2) * 3    = {}", eval("(1 + 2) * 3")))
-  ctx.io.println(format("2 * 3 + 4 * 5  = {}", eval("2 * 3 + 4 * 5")))
-  ctx.io.println(format("100 / 5 / 2    = {}", eval("100 / 5 / 2")))
+  var src = "func add(a: i32, b: i32) -> i32 { return a + b }\nfunc main() { let x = add(2, 3 * 4) }"
+  let path = ctx.args.get(1) orelse ""
+  if path.len > 0 { src = ctx.fs.readAll(path) catch src }
+
+  var p = newParser(src)
+  let root = p.program()
+  ctx.io.println(format("parsed {} AST nodes", p.nodes.len))
+  p.dump(root, 0, ctx.io)
 }
 
-test "recursive-descent respects precedence and parentheses" {
-  assert(eval("1 + 2 * 3") == 7)          // precedence: * before +
-  assert(eval("(1 + 2) * 3") == 9)        // parentheses override
-  assert(eval("2 * 3 + 4 * 5") == 26)
-  assert(eval("10 - 4 - 3") == 3)         // left-associative
-  assert(eval("100 / 5 / 2") == 10)
-  assert(eval("2 * (3 + 4) * 5") == 70)   // nested parens
+test "parses a function signature and body into an AST" {
+  var p = newParser("func add(a: i32, b: i32) -> i32 { return a + b }")
+  let root = p.program()
+  assert(p.nodes[root].kind == NK.prog)
+  assert(p.kidCount(root) == 1)              // one function
+
+  let fn = p.kid(root, 0)
+  assert(p.nodes[fn].kind == NK.fn)
+  assert(p.nodes[fn].text == "add")
+  assert(p.kidCount(fn) == 3)                // param a, param b, block
+
+  let pa = p.kid(fn, 0)
+  let pb = p.kid(fn, 1)
+  assert(p.nodes[pa].kind == NK.param && p.nodes[pa].text == "a")
+  assert(p.nodes[pb].kind == NK.param && p.nodes[pb].text == "b")
+
+  let body = p.kid(fn, 2)
+  assert(p.nodes[body].kind == NK.block)
+  assert(p.kidCount(body) == 1)              // one statement
+
+  let r = p.kid(body, 0)
+  assert(p.nodes[r].kind == NK.ret)
+  let sum = p.kid(r, 0)
+  assert(p.nodes[sum].kind == NK.binop && p.nodes[sum].text == "+")
+}
+
+test "parses calls and respects operator precedence" {
+  var p = newParser("func f() { let y = add(2, 3 * 4) + 1 }")
+  let root = p.program()
+  let fn = p.kid(root, 0)
+  let body = p.kid(fn, p.kidCount(fn) - 1)   // block is the last child (after params)
+  let ld = p.kid(body, 0)
+  assert(p.nodes[ld].kind == NK.letd && p.nodes[ld].text == "y")
+
+  // y = (add(2, 3*4)) + 1  → top node is binop '+', left is a call
+  let top = p.kid(ld, 0)
+  assert(p.nodes[top].kind == NK.binop && p.nodes[top].text == "+")
+  let call = p.kid(top, 0)
+  assert(p.nodes[call].kind == NK.call && p.nodes[call].text == "add")
+  assert(p.kidCount(call) == 2)              // two arguments
+
+  // the second argument is `3 * 4` (a binop), proving precedence inside args
+  let arg2 = p.kid(call, 1)
+  assert(p.nodes[arg2].kind == NK.binop && p.nodes[arg2].text == "*")
+}
+
+test "parses a multi-function program" {
+  var p = newParser("func a() { return 1 }\nfunc b() { return 2 }\nfunc c() { return 3 }")
+  let root = p.program()
+  assert(p.kidCount(root) == 3)              // three functions
+  assert(p.nodes[p.kid(root, 2)].text == "c")
 }

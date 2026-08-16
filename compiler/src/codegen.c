@@ -2918,6 +2918,23 @@ static void gen_stmt(Gen *g, Node *n) {
       Ty ty = type ? ty_from_typename(type) : (init ? infer(g, init) : TY_UNK);
       const char *ct = (type && type->kind == ND_TYPE_NAME) ? c_prim(type->tok) : NULL;
       if (!ct) ct = c_from_ty(ty);
+      /* local bound to a call returning an enum/tagged type → emit that C type
+       * (structs are handled by the sname path above; this covers `let k =
+       * self.curKind()` where the method returns an enum). */
+      if (!ct && !type && init) {
+        Node *rt = call_ret_type_node(g, init);
+        if (rt && rt->kind == ND_TYPE_NAME &&
+            (enum_find(g, rt->tok) || tagged_find(g, rt->tok))) {
+          emit_elem_ctype(g, rt->tok);
+          bemit(&g->out, " ");
+          bemit_tok(&g->out, n->tok);
+          bemit(&g->out, " = ");
+          gen_expr(g, init);
+          bemit(&g->out, ";\n");
+          var_set(g, n->tok, TY_INT, rt->tok, 0);
+          return;
+        }
+      }
       if (!ct) { unsupported(g, n->tok, "this variable type"); return; }
       bemit(&g->out, ct);
       bemit(&g->out, " ");
