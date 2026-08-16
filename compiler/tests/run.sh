@@ -137,23 +137,30 @@ else
 fi
 langout=$(./build/opo test ../examples/lib/language.opo 2>/dev/null | grep -c "^ok  ")
 if [ "$langout" = "1" ]; then
-  printf "  ok    language.opo tests pass (discard, multi-line, optional chaining, compound assign, arg coercion, closures)\n"
+  printf "  ok    language.opo tests pass (discard, multi-line, optional chaining, compound assign, arg coercion, capturing closures)\n"
 else
   printf "  FAIL  language.opo passed %s/1 tests\n" "$langout"
   status=1
 fi
 ctout=$(./build/opo test ../examples/lib/comptime.opo 2>/dev/null | grep -c "^ok  ")
 if [ "$ctout" = "1" ]; then
-  printf "  ok    comptime.opo tests pass (comp expr folding + comp if conditional compilation — §13)\n"
+  printf "  ok    comptime.opo tests pass (comp expr folding, const refs, pure-fn eval, comp if — §13)\n"
 else
   printf "  FAIL  comptime.opo passed %s/1 tests\n" "$ctout"
   status=1
 fi
-arcout=$(./build/opo test ../examples/lib/arc.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$arcout" = "3" ]; then
-  printf "  ok    arc.opo tests pass (ARC boxes + weak fields + collection auto-free — §11a)\n"
+stdout=$(./build/opo test ../examples/lib/stdlib.opo 2>/dev/null | grep -c "^ok  ")
+if [ "$stdout" = "1" ]; then
+  printf "  ok    stdlib.opo tests pass (multi-file import: std.math compiled in from std/math.opo)\n"
 else
-  printf "  FAIL  arc.opo passed %s/3 tests\n" "$arcout"
+  printf "  FAIL  stdlib.opo passed %s/1 tests\n" "$stdout"
+  status=1
+fi
+arcout=$(./build/opo test ../examples/lib/arc.opo 2>/dev/null | grep -c "^ok  ")
+if [ "$arcout" = "4" ]; then
+  printf "  ok    arc.opo tests pass (ARC boxes + weak fields + weak-nil-on-dealloc + auto-free — §11a)\n"
+else
+  printf "  FAIL  arc.opo passed %s/4 tests\n" "$arcout"
   status=1
 fi
 rbout=$(./build/opo run ../examples/lib/ring_buffer.opo 2>/dev/null | grep -c "^ok  ")
@@ -323,6 +330,17 @@ if [ "$shfe" = "2" ]; then
 else
   printf "  FAIL  selfhost/frontend.opo test did not pass\n"; status=1
 fi
+shml=$(./build/opo test selfhost/minilang.opo 2>/dev/null | grep -c "^ok  ")
+if [ "$shml" = "2" ]; then
+  printf "  ok    selfhost/minilang.opo — imperative mini-language: variables, symbol table, print\n"
+else
+  printf "  FAIL  selfhost/minilang.opo tests: %s/2 passed\n" "$shml"; status=1
+fi
+mlrun=$(./build/opo run selfhost/minilang.opo 2>/dev/null | tr '\n' ' ')
+case "$mlrun" in
+  *"5 21 30"*) printf "  ok    minilang runs a program end-to-end (a=5, b+1=21, c*2=30)\n" ;;
+  *) printf "  FAIL  minilang program output unexpected: %s\n" "$mlrun"; status=1 ;;
+esac
 # cross-check: the opossum lexer and the C bootstrap lexer agree on token count
 printf 'func add(a: i32, b: i32) -> i32 { return a + b }\n' > /tmp/opo_snip.opo
 clex=$(./build/opo tokens /tmp/opo_snip.opo 2>/dev/null | grep -vE "EOF|NEWLINE" | grep -c .)

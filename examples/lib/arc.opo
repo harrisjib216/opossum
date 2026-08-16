@@ -25,6 +25,15 @@ func sumOwned() -> i32 {
 struct StrongHolder { item: Box }
 struct WeakHolder   { weak item: Box }
 
+// A weak reference observes deallocation: after the value's last strong owner is
+// released, `weakAlive` reads false — safe nil-on-dealloc, no dangling pointer.
+// (The box struct itself lives until the weak holder is gone; that's how a
+// strong/weak cycle avoids both a leak and a use-after-free.)
+func makeWeak() -> WeakHolder {
+  let strong = Box.new(42)
+  return WeakHolder{ item: strong }   // weak-stores; value freed as the owner drops at return
+}
+
 func strongFieldRc() -> i32 {
   let box = Box.new(7)
   let h = StrongHolder{ item: box }   // strong: retained → rc 2
@@ -48,6 +57,16 @@ test "weak fields don't retain (no cycles), strong fields do" {
   assert(strongFieldRc() == 2)   // strong field co-owns the box
   assert(weakFieldRc() == 1)     // weak field does not keep it alive
   assert(arcLive() == 0)         // no leaks in either case
+}
+
+test "weak references nil out when the referent is deallocated" {
+  assert(arcLive() == 0)
+  let live = Box.new(7)
+  let h = WeakHolder{ item: live }
+  assert(weakAlive(h.item))       // referent still alive
+  let w = makeWeak()             // that box's value has now been deallocated
+  assert(!weakAlive(w.item))      // weak ref safely reads as nil — no dangling access
+  assert(arcLive() == 1)          // only `live` counts; the dead box leaks nothing
 }
 
 // A purely-local collection is freed automatically at scope exit (conservative

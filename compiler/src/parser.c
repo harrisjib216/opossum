@@ -459,9 +459,15 @@ static Node *parse_binary(P *p, int min_prec) {
 }
 
 static Node *parse_expr(P *p) {
-  /* `comp <expr>` — a compile-time-evaluated expression (folded to a literal) */
+  /* `comp <expr>` — a compile-time-evaluated expression (folded to a literal).
+   * `comp { … }` — a compile-time execution block that folds to its returned value. */
   if (at(p, TOK_KW_COMP)) {
     advance(p);
+    if (at(p, TOK_LBRACE)) {
+      Node *b = parse_block(p);
+      if (b) b->flags |= F_COMP;
+      return b;
+    }
     Node *e = parse_expr(p);
     if (e) e->flags |= F_COMP;
     return e;

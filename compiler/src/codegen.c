@@ -151,9 +151,18 @@ typedef struct {
   Node *lambdas[64];    /* lambdas assigned to locals → hoisted to C functions */
   char lamname[64][24];
   int nlam;
+  Token lamcap[64][8];  /* captured (free) variables per lambda — closures */
+  int lamncap[64];
+  const Token *cur_caps; /* captures of the lambda body being emitted (or NULL) */
+  int cur_ncap;
+  Token closloc[64];    /* locals bound to a capturing lambda */
+  int closlam[64];      /* → index into lambdas[] */
+  char closenv[64][40]; /* → the C name of its heap-allocated env */
+  int nclos;
   Token gconst[64];     /* top-level const names + their scalar type */
   Ty gconst_ty[64];
   int ngconst;
+  Node *root;           /* the program root — for comptime const/func lookup */
 } Gen;
 
 static Token mk_tok(const char *lit); /* an identifier token for a literal name */
@@ -186,6 +195,7 @@ static int is_box_new(Node *init) {
          name_is(init->kids[0]->tok, "new");
 }
 static FuncInfo *func_info(Gen *g, Token name); /* fwd */
+static int tokset_has(const Token *set, int n, Token t); /* fwd */
 /* is `init` a call to a free function that returns a Box? (ownership transfers) */
 static int call_returns_box(Gen *g, Node *init) {
   if (!init || init->kind != ND_CALL || init->kids[0]->kind != ND_IDENT) return 0;
@@ -527,9 +537,14 @@ static Ty infer(Gen *g, Node *n) {
       Node *callee = n->kids[0];
       if (callee->kind == ND_IDENT) {
         if (name_is(callee->tok, "format")) return TY_STR;
+        if (name_is(callee->tok, "typeName")) return TY_STR; /* reflection */
+        if (name_is(callee->tok, "sizeOf") || name_is(callee->tok, "alignOf") ||
+            name_is(callee->tok, "fieldCount"))
+          return TY_INT; /* reflection intrinsics */
         if (name_is(callee->tok, "arcLive") || name_is(callee->tok, "rcOf") ||
             name_is(callee->tok, "collLive"))
           return TY_INT; /* ARC introspection */
+        if (name_is(callee->tok, "weakAlive")) return TY_BOOL;
         /* call through a lambda-valued local: its recorded return type */
         Binding *lb = var_find(g, callee->tok);
         if (lb) return lb->ty;
@@ -584,6 +599,7 @@ static Ty infer(Gen *g, Node *n) {
       if (is_string(g, n->kids[0]))
         return n->kids[1]->kind == ND_RANGE ? TY_STR : TY_INT; /* s[i] = a byte */
       Token elem = slice_elem_of(g, n->kids[0]);
+      if (!elem.len) elem = coll_elem_of(g, n->kids[0]); /* List/Map element (incl. fields) */
       return elem.len ? ty_from_name(elem) : TY_UNK;
     }
     case ND_IF: /* if-expression: type of the then-branch value */
@@ -755,6 +771,14 @@ static Token expr_struct_name(Gen *g, Node *n) {
     if (m && m->ret_type && m->ret_type->kind == ND_TYPE_NAME &&
         (struct_find(g, m->ret_type->tok) || tagged_find(g, m->ret_type->tok)))
       return m->ret_type->tok;
+  }
+  if (n->kind == ND_CALL && n->kids[0]->kind == ND_IDENT) {
+    /* a plain function call whose declared return type is a struct/tagged enum */
+    FuncInfo *fi = func_info(g, n->kids[0]->tok);
+    Node *ret = fi && fi->decl ? find_kid(fi->decl, ND_RET) : NULL;
+    if (ret && ret->nkids > 0 && ret->kids[0]->kind == ND_TYPE_NAME &&
+        (struct_find(g, ret->kids[0]->tok) || tagged_find(g, ret->kids[0]->tok)))
+      return ret->kids[0]->tok;
   }
   return (Token){0};
 }
@@ -1089,6 +1113,37 @@ static void gen_call(Gen *g, Node *n) {
     return;
   }
 
+  /* comptime reflection intrinsics over a type argument (§13):
+   *   sizeOf(T) alignOf(T) → integer; typeName(T) → string; fieldCount(T) → int.
+   * The argument is a bare type name; C constant-folds sizeof/_Alignof. */
+  if (callee->kind == ND_IDENT && call_argc(n) == 1 &&
+      (name_is(callee->tok, "sizeOf") || name_is(callee->tok, "alignOf") ||
+       name_is(callee->tok, "typeName") || name_is(callee->tok, "fieldCount"))) {
+    Node *arg = NULL;
+    for (int i = 1; i < n->nkids; i++)
+      if (n->kids[i]->kind == ND_ARG) { arg = arg_value(n->kids[i]); break; }
+    if (arg && arg->kind == ND_IDENT) {
+      if (name_is(callee->tok, "sizeOf")) {
+        bemit(&g->out, "(long long)sizeof("); emit_elem_ctype(g, arg->tok); bemit(&g->out, ")");
+        return;
+      }
+      if (name_is(callee->tok, "alignOf")) {
+        bemit(&g->out, "(long long)_Alignof("); emit_elem_ctype(g, arg->tok); bemit(&g->out, ")");
+        return;
+      }
+      if (name_is(callee->tok, "typeName")) {
+        bemit(&g->out, "\""); bemit_tok(&g->out, arg->tok); bemit(&g->out, "\"");
+        return;
+      }
+      if (name_is(callee->tok, "fieldCount")) {
+        StructInfo *s = struct_find(g, arg->tok);
+        char b[16]; snprintf(b, sizeof(b), "%d", s ? s->nfields : 0);
+        bemit(&g->out, b);
+        return;
+      }
+    }
+  }
+
   /* string builtin methods: recv.method(args) where recv is a string */
   if (callee->kind == ND_MEMBER && is_string(g, callee->kids[0])) {
     Node *recv = callee->kids[0];
@@ -1333,6 +1388,14 @@ static void gen_call(Gen *g, Node *n) {
     bemit(&g->out, ")");
     return;
   }
+  /* weakAlive(box) — false once the referent's value has been deallocated */
+  if (callee->kind == ND_IDENT && name_is(callee->tok, "weakAlive") && call_argc(n) == 1) {
+    bemit(&g->out, "opo_weak_alive(");
+    for (int i = 1; i < n->nkids; i++)
+      if (n->kids[i]->kind == ND_ARG) { gen_expr(g, arg_value(n->kids[i])); break; }
+    bemit(&g->out, ")");
+    return;
+  }
   if (callee->kind == ND_MEMBER && callee->kids[0]->kind == ND_IDENT &&
       name_is(callee->kids[0]->tok, "Box") && name_is(callee->tok, "new")) {
     bemit(&g->out, "opo_box_new(");
@@ -1467,6 +1530,23 @@ static void gen_call(Gen *g, Node *n) {
     return;
   }
 
+  /* call through a capturing-closure local: __lamN(env, args) */
+  if (callee->kind == ND_IDENT) {
+    for (int c = 0; c < g->nclos; c++) {
+      if (!tok_eq(g->closloc[c], callee->tok)) continue;
+      bemit(&g->out, g->lamname[g->closlam[c]]);
+      bemit(&g->out, "(");
+      bemit(&g->out, g->closenv[c]); /* the env pointer */
+      for (int i = 1; i < n->nkids; i++) {
+        if (n->kids[i]->kind != ND_ARG) continue;
+        bemit(&g->out, ", ");
+        gen_expr(g, arg_value(n->kids[i]));
+      }
+      bemit(&g->out, ")");
+      return;
+    }
+  }
+
   /* plain function call */
   if (callee->kind == ND_IDENT) {
     FuncInfo *fi = func_info(g, callee->tok);
@@ -1590,18 +1670,193 @@ static int is_target_arch(Node *n) {
   return n->kind == ND_MEMBER && name_is(n->tok, "arch") &&
          n->kids[0]->kind == ND_IDENT && name_is(n->kids[0]->tok, "target");
 }
-static CTVal cteval(Node *n) {
+
+/* comptime interpreter: folds integer/bool constant expressions, including
+ * references to top-level `const`s and calls to pure integer functions
+ * (recursion, if/while/let/assign). A shared step budget bounds evaluation so a
+ * runaway comptime computation fails the fold instead of hanging the compiler. */
+typedef struct { Token name; long long val; } CTBind;
+typedef struct { CTBind b[64]; int n; } CTEnv;
+
+static int ctenv_get(CTEnv *e, Token t, long long *out) {
+  if (!e) return 0;
+  for (int i = e->n - 1; i >= 0; i--) /* last binding wins (shadowing) */
+    if (tok_eq(e->b[i].name, t)) { *out = e->b[i].val; return 1; }
+  return 0;
+}
+static void ctenv_set(CTEnv *e, Token t, long long v) {
+  for (int i = e->n - 1; i >= 0; i--)
+    if (tok_eq(e->b[i].name, t)) { e->b[i].val = v; return; }
+  if (e->n < 64) { e->b[e->n].name = t; e->b[e->n].val = v; e->n++; }
+}
+
+/* the init expression of a top-level `const NAME = …`, or NULL */
+static Node *ct_find_const(Node *root, Token name) {
+  for (int i = 0; i < root->nkids; i++) {
+    Node *it = root->kids[i];
+    if (it->kind != ND_VARDECL || !tok_eq(it->tok, name)) continue;
+    for (int j = 0; j < it->nkids; j++) {
+      NodeKind k = it->kids[j]->kind;
+      if (k != ND_TYPE_NAME && k != ND_TYPE_OPTIONAL && k != ND_TYPE_PTR)
+        return it->kids[j]; /* the initializer */
+    }
+  }
+  return NULL;
+}
+static Node *ct_find_func(Node *root, Token name) {
+  for (int i = 0; i < root->nkids; i++)
+    if (root->kids[i]->kind == ND_FUNC && tok_eq(root->kids[i]->tok, name))
+      return root->kids[i];
+  return NULL;
+}
+
+static CTVal ct_expr(Node *root, Node *n, CTEnv *env, int *budget);
+static int ct_call(Node *root, Node *fn, long long *args, int nargs, int *budget, long long *out);
+
+/* execute a statement/block; returns 1 if it hit a `return` (value in *ret),
+ * 0 on normal completion, -1 on an un-foldable construct or budget/overflow. */
+static int ct_exec(Node *root, Node *n, CTEnv *env, int *budget, long long *ret) {
+  if (!n) return 0;
+  if ((*budget)-- <= 0) return -1;
+  switch (n->kind) {
+    case ND_BLOCK:
+      for (int i = 0; i < n->nkids; i++) {
+        int s = ct_exec(root, n->kids[i], env, budget, ret);
+        if (s != 0) return s;
+      }
+      return 0;
+    case ND_RETURN: {
+      if (n->nkids == 0) return -1; /* bare return in an int fn — give up */
+      CTVal v = ct_expr(root, n->kids[0], env, budget);
+      if (!v.ok) return -1;
+      *ret = v.v;
+      return 1;
+    }
+    case ND_VARDECL: {
+      Node *init = NULL;
+      for (int j = 0; j < n->nkids; j++) {
+        NodeKind k = n->kids[j]->kind;
+        if (k != ND_TYPE_NAME && k != ND_TYPE_OPTIONAL && k != ND_TYPE_PTR) init = n->kids[j];
+      }
+      if (!init) return -1;
+      CTVal v = ct_expr(root, init, env, budget);
+      if (!v.ok) return -1;
+      ctenv_set(env, n->tok, v.v);
+      return 0;
+    }
+    case ND_ASSIGN: {
+      if (n->nkids < 2 || n->kids[0]->kind != ND_IDENT) return -1;
+      CTVal r = ct_expr(root, n->kids[1], env, budget);
+      if (!r.ok) return -1;
+      long long cur = 0;
+      TokenKind op = n->tok.kind;
+      if (op != TOK_EQ && !ctenv_get(env, n->kids[0]->tok, &cur)) return -1;
+      long long nv = r.v;
+      switch (op) {
+        case TOK_EQ: nv = r.v; break;
+        case TOK_PLUSEQ: nv = cur + r.v; break;
+        case TOK_MINUSEQ: nv = cur - r.v; break;
+        case TOK_STAREQ: nv = cur * r.v; break;
+        case TOK_SLASHEQ: if (!r.v) return -1; nv = cur / r.v; break;
+        case TOK_PERCENTEQ: if (!r.v) return -1; nv = cur % r.v; break;
+        default: return -1;
+      }
+      ctenv_set(env, n->kids[0]->tok, nv);
+      return 0;
+    }
+    case ND_IF: {
+      CTVal c = ct_expr(root, n->kids[0], env, budget);
+      if (!c.ok) return -1;
+      if (c.v) return ct_exec(root, n->kids[1], env, budget, ret);
+      if (n->nkids >= 3) return ct_exec(root, n->kids[2], env, budget, ret); /* else */
+      return 0;
+    }
+    case ND_WHILE: {
+      for (;;) {
+        if ((*budget)-- <= 0) return -1;
+        CTVal c = ct_expr(root, n->kids[0], env, budget);
+        if (!c.ok) return -1;
+        if (!c.v) return 0;
+        int s = ct_exec(root, n->kids[1], env, budget, ret);
+        if (s != 0) return s;
+      }
+    }
+    default:
+      return -1; /* an un-foldable statement kind */
+  }
+}
+
+/* bind args to params in a fresh scope and run the function body */
+static int ct_call(Node *root, Node *fn, long long *args, int nargs, int *budget, long long *out) {
+  if ((*budget)-- <= 0) return 0;
+  CTEnv env = {0};
+  Node *params = NULL, *body = NULL;
+  for (int i = 0; i < fn->nkids; i++) {
+    if (fn->kids[i]->kind == ND_PARAMS) params = fn->kids[i];
+    else if (fn->kids[i]->kind == ND_BLOCK) body = fn->kids[i];
+  }
+  if (!body) return 0;
+  int np = params ? params->nkids : 0;
+  if (nargs != np) return 0; /* only exact-arity pure calls fold */
+  for (int i = 0; i < np; i++) ctenv_set(&env, params->kids[i]->tok, args[i]);
+  long long ret = 0;
+  int s = ct_exec(root, body, &env, budget, &ret);
+  if (s != 1) return 0; /* must have returned a value */
+  *out = ret;
+  return 1;
+}
+
+static CTVal ct_expr(Node *root, Node *n, CTEnv *env, int *budget) {
   CTVal bad = {0, 0};
-  if (!n) return bad;
+  if (!n || (*budget)-- <= 0) return bad;
   switch (n->kind) {
     case ND_INT: return (CTVal){1, ct_int(n->tok)};
     case ND_CHAR: return (CTVal){1, n->tok.len >= 3 ? (unsigned char)n->tok.start[1] : 0};
     case ND_BOOL: return (CTVal){1, name_is(n->tok, "true") ? 1 : 0};
+    case ND_IDENT: {
+      long long v;
+      if (ctenv_get(env, n->tok, &v)) return (CTVal){1, v};
+      Node *cinit = ct_find_const(root, n->tok); /* a top-level const */
+      if (cinit) return ct_expr(root, cinit, NULL, budget);
+      return bad;
+    }
+    case ND_CALL: {
+      Node *callee = n->kids[0];
+      if (callee->kind != ND_IDENT) return bad;
+      /* reflection intrinsic foldable to an int: fieldCount(T) */
+      if (name_is(callee->tok, "fieldCount")) {
+        Node *a = NULL;
+        for (int i = 1; i < n->nkids; i++)
+          if (n->kids[i]->kind == ND_ARG) { a = n->kids[i]->nkids ? n->kids[i]->kids[0] : n->kids[i]; break; }
+        if (a && a->kind == ND_IDENT)
+          for (int i = 0; i < root->nkids; i++) {
+            Node *it = root->kids[i];
+            if (it->kind != ND_STRUCT || !tok_eq(it->tok, a->tok)) continue;
+            int nf = 0;
+            for (int j = 0; j < it->nkids; j++) if (it->kids[j]->kind == ND_FIELD) nf++;
+            return (CTVal){1, nf};
+          }
+        return bad;
+      }
+      Node *fn = ct_find_func(root, callee->tok);
+      if (!fn) return bad;
+      long long args[16]; int na = 0;
+      for (int i = 1; i < n->nkids && na < 16; i++) {
+        if (n->kids[i]->kind != ND_ARG) continue;
+        CTVal a = ct_expr(root, n->kids[i]->nkids ? n->kids[i]->kids[0] : n->kids[i], env, budget);
+        if (!a.ok) return bad;
+        args[na++] = a.v;
+      }
+      long long out;
+      if (ct_call(root, fn, args, na, budget, &out)) return (CTVal){1, out};
+      return bad;
+    }
     case ND_UNARY: {
-      CTVal a = cteval(n->kids[0]);
+      CTVal a = ct_expr(root, n->kids[0], env, budget);
       if (!a.ok) return bad;
       if (n->tok.kind == TOK_MINUS) return (CTVal){1, -a.v};
       if (n->tok.kind == TOK_BANG) return (CTVal){1, !a.v};
+      if (n->tok.kind == TOK_TILDE) return (CTVal){1, ~a.v};
       return bad;
     }
     case ND_BINARY: {
@@ -1615,7 +1870,7 @@ static CTVal cteval(Node *n) {
           return (CTVal){1, n->tok.kind == TOK_EQEQ ? eq : !eq};
         }
       }
-      CTVal a = cteval(n->kids[0]), b = cteval(n->kids[1]);
+      CTVal a = ct_expr(root, n->kids[0], env, budget), b = ct_expr(root, n->kids[1], env, budget);
       if (!a.ok || !b.ok) return bad;
       switch (n->tok.kind) {
         case TOK_PLUS: case TOK_PLUSPCT: return (CTVal){1, a.v + b.v};
@@ -1631,6 +1886,9 @@ static CTVal cteval(Node *n) {
         case TOK_GE: return (CTVal){1, a.v >= b.v};
         case TOK_AMPAMP: return (CTVal){1, a.v && b.v};
         case TOK_PIPEPIPE: return (CTVal){1, a.v || b.v};
+        case TOK_AMP: return (CTVal){1, a.v & b.v};
+        case TOK_PIPE: return (CTVal){1, a.v | b.v};
+        case TOK_CARET: return (CTVal){1, a.v ^ b.v};
         case TOK_SHL: return (CTVal){1, a.v << b.v};
         case TOK_SHR: return (CTVal){1, a.v >> b.v};
         default: return bad;
@@ -1640,14 +1898,35 @@ static CTVal cteval(Node *n) {
   }
 }
 
+/* entry point: fold `n` against the program `root` (const/func lookup).
+ * A `comp { … }` block runs as a statement sequence and folds to its return. */
+static CTVal cteval(Node *root, Node *n) {
+  int budget = 2000000; /* generous cap; bounds runaway comptime */
+  if (n && n->kind == ND_BLOCK) {
+    CTEnv env = {0};
+    long long ret = 0;
+    return ct_exec(root, n, &env, &budget, &ret) == 1 ? (CTVal){1, ret} : (CTVal){0, 0};
+  }
+  return ct_expr(root, n, NULL, &budget);
+}
+
 static void gen_expr(Gen *g, Node *n) {
   /* comptime: a `comp <expr>` folds to its constant value */
   if ((n->flags & F_COMP) && n->kind != ND_INT) {
-    CTVal c = cteval(n);
+    CTVal c = cteval(g->root, n);
     if (c.ok) { char b[24]; snprintf(b, sizeof(b), "%lld", c.v); bemit(&g->out, b); return; }
   }
   switch (n->kind) {
-    case ND_INT: case ND_FLOAT: case ND_BOOL: case ND_IDENT:
+    case ND_IDENT:
+      /* inside a capturing lambda body, a captured variable lives in `__e` */
+      if (g->cur_ncap && tokset_has(g->cur_caps, g->cur_ncap, n->tok)) {
+        bemit(&g->out, "__e->");
+        bemit_tok(&g->out, n->tok);
+        return;
+      }
+      bemit_tok(&g->out, n->tok);
+      return;
+    case ND_INT: case ND_FLOAT: case ND_BOOL:
       bemit_tok(&g->out, n->tok);
       return;
     case ND_CHAR: { /* 'a' / '\n' → its integer byte value */
@@ -2281,19 +2560,40 @@ static void emit_box_releases(Gen *g, Node *retval) {
     gen_expr(g, retval);
     bemit(&g->out, ");\n");
   }
+  /* returning a struct literal that captures box locals: retain its box fields
+   * before the locals are released so ownership transfers to the caller. A weak
+   * field only bumps the weak count, so its box's value still dies here (and the
+   * caller's weak ref reads as nil-on-dealloc). */
+  if (retval && retval->kind == ND_STRUCTLIT && retval->nkids > 0) {
+    StructInfo *s = struct_find(g, retval->kids[0]->tok);
+    if (s)
+      for (int i = 1; i < retval->nkids; i++) {
+        Node *fi = retval->kids[i];
+        if (fi->kind != ND_FIELDINIT || fi->nkids < 1) continue;
+        Node *val = fi->kids[0];
+        if (val->kind != ND_IDENT || !is_box_local(g, val->tok)) continue;
+        for (int f = 0; f < s->nfields; f++)
+          if (s->fields[f].is_box && tok_eq(s->fields[f].name, fi->tok)) {
+            bemit(&g->out, s->fields[f].is_weak ? "opo_weak_retain(" : "opo_retain(");
+            bemit_tok(&g->out, val->tok);
+            bemit(&g->out, ");\n");
+          }
+      }
+  }
   for (int i = 0; i < g->nbox; i++) {
     bemit(&g->out, "opo_release(");
     bemit_tok(&g->out, g->boxes[i]);
     bemit(&g->out, ");\n");
   }
-  /* release the strong (non-weak) Box fields of struct-box-holder locals */
+  /* release the Box fields of struct-box-holder locals: strong fields drop a
+   * value co-owner; weak fields drop the box-struct keep-alive. */
   for (int i = 0; i < g->nboxholder; i++) {
     Binding *b = var_find(g, g->boxholders[i]);
     StructInfo *s = b && b->sname.len ? struct_find(g, b->sname) : NULL;
     if (!s) continue;
     for (int f = 0; f < s->nfields; f++)
-      if (s->fields[f].is_box && !s->fields[f].is_weak) {
-        bemit(&g->out, "opo_release(");
+      if (s->fields[f].is_box) {
+        bemit(&g->out, s->fields[f].is_weak ? "opo_weak_release(" : "opo_release(");
         bemit_tok(&g->out, g->boxholders[i]);
         bemit(&g->out, ".");
         bemit_tok(&g->out, s->fields[f].name);
@@ -2363,19 +2663,58 @@ static void gen_stmt(Gen *g, Node *n) {
         var_set(g, n->tok, TY_UNK, (Token){0}, 0);
         return;
       }
-      /* lambda-as-value: `let f = (params) => body` → a function pointer to the
-       * hoisted static function (non-capturing). */
+      /* lambda-as-value: `let f = (params) => body`. A non-capturing lambda
+       * becomes a plain function pointer; a capturing one becomes a pointer to
+       * a heap environment holding the captured values (calls thread `__e`). */
       if (init && init->kind == ND_LAMBDA) {
         const char *ln = lambda_name(g, init);
+        int li = -1;
+        for (int k = 0; k < g->nlam; k++) if (g->lambdas[k] == init) { li = k; break; }
+        int ncap = li >= 0 ? g->lamncap[li] : 0;
         Node *params = find_kid(init, ND_PARAMS);
         Node *bodyexpr = init->kids[init->nkids - 1];
-        /* infer the lambda's return type with its params in scope */
+        /* infer the lambda's return type with its params (and captures) in scope */
         int save = g->nvars;
         if (params)
           for (int p = 0; p < params->nkids; p++)
             var_set(g, params->kids[p]->tok, ty_from_typename(param_type(params->kids[p])), (Token){0}, 0);
+        for (int c = 0; c < ncap; c++) var_set(g, g->lamcap[li][c], TY_INT, (Token){0}, 0);
         Ty rt = infer(g, bodyexpr);
         g->nvars = save;
+
+        if (ncap) {
+          /* guard: captured values are held as long long — scalars only */
+          for (int c = 0; c < ncap; c++) {
+            Binding *cb = var_find(g, g->lamcap[li][c]);
+            if (cb && (cb->ty == TY_FLOAT || cb->ty == TY_STR || cb->sname.len)) {
+              unsupported(g, n->tok, "closures capture only integer/bool values");
+              return;
+            }
+          }
+          /* __Env<li> *f = ({ __Env<li> *__t = malloc(...); __t->cap = cap; …; __t; }); */
+          char idx[16]; snprintf(idx, sizeof(idx), "%d", li);
+          bemit(&g->out, "__Env"); bemit(&g->out, idx); bemit(&g->out, " *");
+          bemit_tok(&g->out, n->tok);
+          bemit(&g->out, " = ({ __Env"); bemit(&g->out, idx);
+          bemit(&g->out, " *__t = malloc(sizeof *__t); ");
+          for (int c = 0; c < ncap; c++) {
+            bemit(&g->out, "__t->"); bemit_tok(&g->out, g->lamcap[li][c]);
+            bemit(&g->out, " = "); bemit_tok(&g->out, g->lamcap[li][c]); bemit(&g->out, "; ");
+          }
+          bemit(&g->out, "__t; });\n");
+          if (g->nclos < 64) {
+            g->closloc[g->nclos] = n->tok;
+            g->closlam[g->nclos] = li;
+            /* the env pointer is the local itself */
+            int len = n->tok.len < 39 ? n->tok.len : 39;
+            memcpy(g->closenv[g->nclos], n->tok.start, (size_t)len);
+            g->closenv[g->nclos][len] = '\0';
+            g->nclos++;
+          }
+          var_set(g, n->tok, rt, (Token){0}, 0);
+          return;
+        }
+
         const char *rc = c_from_ty(rt); if (!rc) rc = "long long";
         bemit(&g->out, rc);
         bemit(&g->out, " (*");
@@ -2539,8 +2878,10 @@ static void gen_stmt(Gen *g, Node *n) {
         int has_box = 0;
         if (si)
           for (int f = 0; f < si->nfields; f++)
-            if (si->fields[f].is_box && !si->fields[f].is_weak) {
-              bemit(&g->out, "opo_retain(");
+            if (si->fields[f].is_box) {
+              /* strong fields co-own the value; weak fields keep only the box
+               * struct alive (weak count) so they can observe deallocation. */
+              bemit(&g->out, si->fields[f].is_weak ? "opo_weak_retain(" : "opo_retain(");
               bemit_tok(&g->out, n->tok);
               bemit(&g->out, ".");
               bemit_tok(&g->out, si->fields[f].name);
@@ -2562,6 +2903,16 @@ static void gen_stmt(Gen *g, Node *n) {
         if (init) { bemit(&g->out, " = "); gen_expr(g, init); }
         bemit(&g->out, ";\n");
         var_set_slice(g, n->tok, elem);
+        return;
+      }
+      /* a comp-folded initializer (`let x = comp {…}` / `comp expr`) → int local */
+      if (!type && init && (init->flags & F_COMP) && cteval(g->root, init).ok) {
+        bemit(&g->out, "long long ");
+        bemit_tok(&g->out, n->tok);
+        bemit(&g->out, " = ");
+        gen_expr(g, init);
+        bemit(&g->out, ";\n");
+        var_set(g, n->tok, TY_INT, (Token){0}, 0);
         return;
       }
       Ty ty = type ? ty_from_typename(type) : (init ? infer(g, init) : TY_UNK);
@@ -3317,6 +3668,7 @@ static void seed_body(Gen *g, Node *fn, Token sname, int self_is_ptr) {
   g->nbox = 0;
   g->nboxholder = 0;
   g->nfreecoll = 0;
+  g->nclos = 0;
   g->in_main = 0;
   Node *params = find_kid(fn, ND_PARAMS);
   if (!params) return;
@@ -3376,6 +3728,62 @@ static const char *lambda_name(Gen *g, Node *lam) {
     if (g->lambdas[i] == lam) return g->lamname[i];
   return NULL;
 }
+/* --- capture analysis for closures ---------------------------------------- */
+
+static int tokset_has(const Token *set, int n, Token t) {
+  for (int i = 0; i < n; i++) if (tok_eq(set[i], t)) return 1;
+  return 0;
+}
+
+/* collect the names bound by `let`/`var` anywhere inside `n` (a lambda body). */
+static void gather_lets(Node *n, Token *out, int *nout, int cap) {
+  if (!n) return;
+  if (n->kind == ND_VARDECL && *nout < cap && !tokset_has(out, *nout, n->tok))
+    out[(*nout)++] = n->tok;
+  for (int i = 0; i < n->nkids; i++) gather_lets(n->kids[i], out, nout, cap);
+}
+
+/* collect identifiers that appear as *values* inside `n`: every ND_IDENT except
+ * a call's callee (a function name, not a captured value). */
+static void gather_value_idents(Node *n, Token *out, int *nout, int cap) {
+  if (!n) return;
+  if (n->kind == ND_IDENT && *nout < cap && !tokset_has(out, *nout, n->tok))
+    out[(*nout)++] = n->tok;
+  for (int i = 0; i < n->nkids; i++) {
+    if (n->kind == ND_CALL && i == 0) continue; /* skip the callee name */
+    gather_value_idents(n->kids[i], out, nout, cap);
+  }
+}
+
+/* Compute lambda i's free variables (captures): value identifiers in its body
+ * that are neither its parameters, nor locals it declares, nor top-level names
+ * (consts, structs). What remains must come from the enclosing function. */
+static void compute_lambda_caps(Gen *g, int i) {
+  Node *lam = g->lambdas[i];
+  Node *params = find_kid(lam, ND_PARAMS);
+  Node *body = lam->kids[lam->nkids - 1];
+  Token pnames[16]; int npn = 0;
+  if (params)
+    for (int p = 0; p < params->nkids && npn < 16; p++) pnames[npn++] = params->kids[p]->tok;
+  Token lets[32]; int nlet = 0;
+  gather_lets(body, lets, &nlet, 32);
+  Token idents[64]; int nid = 0;
+  gather_value_idents(body, idents, &nid, 64);
+
+  g->lamncap[i] = 0;
+  for (int k = 0; k < nid; k++) {
+    Token t = idents[k];
+    if (tokset_has(pnames, npn, t) || tokset_has(lets, nlet, t)) continue;
+    if (name_is(t, "self") || name_is(t, "true") || name_is(t, "false") ||
+        name_is(t, "null"))
+      continue;
+    int is_const = 0;
+    for (int c = 0; c < g->ngconst; c++) if (tok_eq(g->gconst[c], t)) { is_const = 1; break; }
+    if (is_const || struct_find(g, t)) continue;
+    if (g->lamncap[i] < 8) g->lamcap[i][g->lamncap[i]++] = t;
+  }
+}
+
 /* register every `let x = (params) => body` lambda for hoisting */
 static void collect_lambdas(Gen *g, Node *n) {
   if (!n) return;
@@ -3383,23 +3791,47 @@ static void collect_lambdas(Gen *g, Node *n) {
     for (int i = 0; i < n->nkids; i++)
       if (n->kids[i]->kind == ND_LAMBDA && g->nlam < 64) {
         snprintf(g->lamname[g->nlam], 24, "__lam%d", g->nlam);
-        g->lambdas[g->nlam++] = n->kids[i];
+        g->lambdas[g->nlam] = n->kids[i];
+        compute_lambda_caps(g, g->nlam);
+        g->nlam++;
       }
   for (int i = 0; i < n->nkids; i++) collect_lambdas(g, n->kids[i]);
 }
-/* emit each collected lambda as a top-level static function (non-capturing) */
+/* emit each collected lambda as a top-level static function. A capturing lambda
+ * takes a heap-allocated environment as its leading `__e` argument; references
+ * to captured variables in the body are rewritten to `__e->name`. */
 static void gen_lambda_defs(Gen *g) {
   for (int i = 0; i < g->nlam; i++) {
     Node *lam = g->lambdas[i];
     Node *params = find_kid(lam, ND_PARAMS);
     Node *bodyexpr = lam->kids[lam->nkids - 1];
-    /* seed a tiny scope so the body can reference its params by type */
+    int ncap = g->lamncap[i];
+
+    /* the environment struct for a capturing lambda (captured values are held
+     * as `long long`; captures are limited to integer/bool scalars). */
+    if (ncap) {
+      bemit(&g->out, "typedef struct { ");
+      for (int c = 0; c < ncap; c++) {
+        bemit(&g->out, "long long ");
+        bemit_tok(&g->out, g->lamcap[i][c]);
+        bemit(&g->out, "; ");
+      }
+      bemit(&g->out, "} __Env");
+      { char b[16]; snprintf(b, sizeof(b), "%d", i); bemit(&g->out, b); }
+      bemit(&g->out, ";\n");
+    }
+
+    /* seed a tiny scope so the body can reference its params (and captures) by type */
     g->nvars = 0;
     if (params)
       for (int p = 0; p < params->nkids; p++) {
         Node *pt = param_type(params->kids[p]);
         var_set(g, params->kids[p]->tok, ty_from_typename(pt), (Token){0}, 0);
       }
+    for (int c = 0; c < ncap; c++) var_set(g, g->lamcap[i][c], TY_INT, (Token){0}, 0);
+
+    g->cur_caps = ncap ? g->lamcap[i] : NULL; /* rewrite captured idents in body */
+    g->cur_ncap = ncap;
     Ty rt = infer(g, bodyexpr);
     const char *rc = c_from_ty(rt); if (!rc) rc = "long long";
     bemit(&g->out, "static ");
@@ -3407,17 +3839,26 @@ static void gen_lambda_defs(Gen *g) {
     bemit(&g->out, " ");
     bemit(&g->out, g->lamname[i]);
     bemit(&g->out, "(");
+    int printed = 0;
+    if (ncap) {
+      bemit(&g->out, "__Env");
+      { char b[16]; snprintf(b, sizeof(b), "%d", i); bemit(&g->out, b); }
+      bemit(&g->out, " *__e");
+      printed = 1;
+    }
     if (params && params->nkids)
       for (int p = 0; p < params->nkids; p++) {
-        if (p) bemit(&g->out, ", ");
+        if (printed++) bemit(&g->out, ", ");
         emit_ctype(g, param_type(params->kids[p]));
         bemit(&g->out, " ");
         bemit_tok(&g->out, params->kids[p]->tok);
       }
-    else bemit(&g->out, "void");
+    else if (!ncap) bemit(&g->out, "void");
     bemit(&g->out, ") { return ");
     gen_expr(g, bodyexpr);
     bemit(&g->out, "; }\n");
+    g->cur_caps = NULL;
+    g->cur_ncap = 0;
   }
   if (g->nlam) bemit(&g->out, "\n");
   g->nvars = 0;
@@ -3536,6 +3977,7 @@ static void gen_test_func(Gen *g, Node *t, int idx) {
   g->nbox = 0;
   g->nboxholder = 0;
   g->nfreecoll = 0;
+  g->nclos = 0;
   g->in_main = 0;
   char sig[64];
   snprintf(sig, sizeof(sig), "static int opo_test_%d(void) {\n", idx);
@@ -3917,15 +4359,24 @@ static const char *RUNTIME =
     "  memset(s.ptr,0,total); return s; }\n"
     "static void opo_arena_deinit(OpoArena *ar){\n"
     "  OpoArenaBlk *b=ar->head; while(b){ OpoArenaBlk *nx=b->next; free(b); b=nx; } ar->head=0; }\n"
-    /* --- ARC (§11a): reference-counted heap boxes; live count proves no leaks --- */
-    "typedef struct { long rc; long long val; } OpoBox;\n"
+    /* --- ARC (§11a): reference-counted heap boxes; live count proves no leaks.
+     * Two counts: `strong` owns the value; `weak` keeps the box struct alive so a
+     * weak reference can safely observe deallocation. When strong hits 0 the value
+     * is dead (arc_live--, `dead=1`); the struct is freed once weak also hits 0. A
+     * weak ref reads as "not alive" after the value dies — nil-on-dealloc, and how
+     * a strong/weak cycle avoids both a leak and a dangling read. --- */
+    "typedef struct { long strong; long weak; int dead; long long val; } OpoBox;\n"
     "static long opo_arc_live = 0;\n"
     "static OpoBox *opo_box_new(long long v){ OpoBox *b=(OpoBox*)malloc(sizeof(OpoBox));\n"
-    "  b->rc=1; b->val=v; opo_arc_live++; return b; }\n"
-    "static OpoBox *opo_retain(OpoBox *b){ if(b) b->rc++; return b; }\n"
-    "static void opo_release(OpoBox *b){ if(b && --b->rc==0){ free(b); opo_arc_live--; } }\n"
-    "static long long opo_box_get(OpoBox *b){ return b->val; }\n"
-    "static long opo_box_rc(OpoBox *b){ return b?b->rc:0; }\n"
+    "  b->strong=1; b->weak=0; b->dead=0; b->val=v; opo_arc_live++; return b; }\n"
+    "static OpoBox *opo_retain(OpoBox *b){ if(b) b->strong++; return b; }\n"
+    "static void opo_release(OpoBox *b){ if(b && --b->strong==0){ b->dead=1; opo_arc_live--;\n"
+    "  if(b->weak==0) free(b); } }\n"
+    "static OpoBox *opo_weak_retain(OpoBox *b){ if(b) b->weak++; return b; }\n"
+    "static void opo_weak_release(OpoBox *b){ if(b && --b->weak==0 && b->dead) free(b); }\n"
+    "static int opo_weak_alive(OpoBox *b){ return b && !b->dead; }\n"
+    "static long long opo_box_get(OpoBox *b){ return b?b->val:0; }\n"
+    "static long opo_box_rc(OpoBox *b){ return b?b->strong:0; }\n"
     "static long opo_arc_live_count(void){ return opo_arc_live; }\n"
     /* capabilities: Console / FileSystem / args — one concrete type each, with a
      * runtime flag so a Fake is the same C type as the real one */
@@ -4031,7 +4482,7 @@ static void lower_comptime(Node *root) {
       Node *it = root->kids[i];
       if (it->kind == ND_IF && (it->flags & F_COMP)) {
         changed = 1;
-        CTVal c = cteval(it->kids[0]);
+        CTVal c = cteval(root, it->kids[0]);
         Node *branch = (c.ok && c.v) ? it->kids[1] : (it->nkids > 2 ? it->kids[2] : NULL);
         if (branch)
           for (int j = 0; j < branch->nkids; j++) nk[nn++] = branch->kids[j];
@@ -4049,6 +4500,7 @@ static void lower_comptime(Node *root) {
 char *codegen_c(Node *root, Diagnostics *out) {
   Gen *g = calloc(1, sizeof(Gen));
   g->d = out;
+  g->root = root;
 
   /* comptime conditional compilation, then generic specialization */
   lower_comptime(root);

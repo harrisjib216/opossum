@@ -39,6 +39,7 @@ enum {
   SEMA_E_NONBOOL_OP = 10, /* operand of &&/||/! is not bool */
   SEMA_E_NUM_MIX = 11,    /* mixing distinct numeric types without conversion */
   SEMA_E_ASSIGN_TYPE = 12,/* initializer/assignment type mismatch */
+  SEMA_E_ARITY = 13,      /* wrong number of arguments in a call */
 };
 
 #endif /* OPO_SEMA_H */

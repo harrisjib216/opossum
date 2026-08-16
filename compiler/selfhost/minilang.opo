@@ -1,0 +1,240 @@
+// Deep self-hosting: a small *imperative* language — variables, assignment,
+// arithmetic with precedence, and `print` — lexed, parsed, and interpreted
+// entirely in opossum and compiled by the bootstrap `opo`. A step up from the
+// arithmetic frontend: multiple statements and a symbol table.
+//
+//   a = 2 + 3
+//   b = a * 4
+//   print a          // 5
+//   print b + 1      // 21
+profile app
+
+import { List } from std.collections
+
+// ---- AST: expressions are a List<Node> arena keyed by integer index ----
+enum Kind { num, ref, add, sub, mul, div }
+
+struct Node {
+  kind: Kind
+  value: i32      // for `num`
+  name: string    // for `ref` (a variable read)
+  left: i32       // child index (or -1)
+  right: i32
+}
+
+// ---- statements ----
+enum StKind { assign, show }
+
+struct Stmt {
+  kind: StKind
+  name: string    // assignment target
+  expr: i32       // root expression node index
+}
+
+func opName(k: Kind) -> string {
+  return switch k {
+    Kind.add => "+"
+    Kind.sub => "-"
+    Kind.mul => "*"
+    Kind.div => "/"
+    else     => "?"
+  }
+}
+
+struct Compiler {
+  src: string
+  pos: i32
+  cur: string
+  nodes: List<Node>
+  stmts: List<Stmt>
+  // symbol table: append-only parallel lists; the last binding of a name wins,
+  // so reassignment is just another append (no List element mutation needed).
+  names: List<string>
+  vals: List<i32>
+
+  // ---- lexer: one token of lookahead in `cur` (numbers, identifiers, ops) ----
+  func advance(self: *Compiler) {
+    while self.pos < self.src.len &&
+          (self.src[self.pos] == ' ' || self.src[self.pos] == '\n' || self.src[self.pos] == '\t') {
+      self.pos = self.pos + 1
+    }
+    if self.pos >= self.src.len { self.cur = "" return }
+    let c = self.src[self.pos]
+    if c >= '0' && c <= '9' {
+      let start = self.pos
+      while self.pos < self.src.len && self.src[self.pos] >= '0' && self.src[self.pos] <= '9' {
+        self.pos = self.pos + 1
+      }
+      self.cur = self.src[start..<self.pos]
+    } else if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+      let start = self.pos
+      while self.pos < self.src.len &&
+            ((self.src[self.pos] >= 'a' && self.src[self.pos] <= 'z') ||
+             (self.src[self.pos] >= 'A' && self.src[self.pos] <= 'Z')) {
+        self.pos = self.pos + 1
+      }
+      self.cur = self.src[start..<self.pos]
+    } else {
+      self.cur = self.src[self.pos..<self.pos + 1]
+      self.pos = self.pos + 1
+    }
+  }
+
+  // ---- AST builders (return the new node's index) ----
+  func mkNum(self: *Compiler, v: i32) -> i32 {
+    self.nodes.append(Node{ kind: Kind.num, value: v, name: "", left: -1, right: -1 })
+    return self.nodes.len - 1
+  }
+  func mkRef(self: *Compiler, nm: string) -> i32 {
+    self.nodes.append(Node{ kind: Kind.ref, value: 0, name: nm, left: -1, right: -1 })
+    return self.nodes.len - 1
+  }
+  func mkBin(self: *Compiler, k: Kind, l: i32, r: i32) -> i32 {
+    self.nodes.append(Node{ kind: k, value: 0, name: "", left: l, right: r })
+    return self.nodes.len - 1
+  }
+
+  // ---- recursive-descent expression parser (precedence) ----
+  func factor(self: *Compiler) -> i32 {
+    if self.cur == "(" {
+      self.advance()
+      let e = self.expr()
+      self.advance()            // consume ')'
+      return e
+    }
+    let c0 = self.cur[0]
+    if c0 >= '0' && c0 <= '9' {
+      let v = self.cur.toInt() catch 0
+      self.advance()
+      return self.mkNum(v)
+    }
+    let nm = self.cur           // an identifier → variable reference
+    self.advance()
+    return self.mkRef(nm)
+  }
+  func term(self: *Compiler) -> i32 {
+    var node = self.factor()
+    while self.cur == "*" || self.cur == "/" {
+      let op = self.cur
+      self.advance()
+      let r = self.factor()
+      if op == "*" { node = self.mkBin(Kind.mul, node, r) } else { node = self.mkBin(Kind.div, node, r) }
+    }
+    return node
+  }
+  func expr(self: *Compiler) -> i32 {
+    var node = self.term()
+    while self.cur == "+" || self.cur == "-" {
+      let op = self.cur
+      self.advance()
+      let r = self.term()
+      if op == "+" { node = self.mkBin(Kind.add, node, r) } else { node = self.mkBin(Kind.sub, node, r) }
+    }
+    return node
+  }
+
+  // ---- statement parser: `print <expr>` or `<name> = <expr>` ----
+  func statement(self: *Compiler) {
+    if self.cur == "print" {
+      self.advance()
+      let e = self.expr()
+      self.stmts.append(Stmt{ kind: StKind.show, name: "", expr: e })
+    } else {
+      let nm = self.cur
+      self.advance()            // consume the name
+      self.advance()            // consume '='
+      let e = self.expr()
+      self.stmts.append(Stmt{ kind: StKind.assign, name: nm, expr: e })
+    }
+  }
+  func parseProgram(self: *Compiler) {
+    self.advance()
+    while self.cur != "" { self.statement() }
+  }
+
+  // ---- symbol table (last binding wins) ----
+  func setVar(self: *Compiler, nm: string, v: i32) {
+    self.names.append(nm)
+    self.vals.append(v)
+  }
+  func getVar(self: *Compiler, nm: string) -> i32 {
+    var i = self.names.len - 1
+    while i >= 0 {
+      if self.names[i] == nm { return self.vals[i] }
+      i = i - 1
+    }
+    return 0
+  }
+
+  // ---- evaluator over the expression AST ----
+  func eval(self: *Compiler, i: i32) -> i32 {
+    let n = self.nodes[i]
+    return switch n.kind {
+      Kind.num => n.value
+      Kind.ref => self.getVar(n.name)
+      Kind.add => self.eval(n.left) + self.eval(n.right)
+      Kind.sub => self.eval(n.left) - self.eval(n.right)
+      Kind.mul => self.eval(n.left) * self.eval(n.right)
+      else     => self.eval(n.left) / self.eval(n.right)
+    }
+  }
+
+  // ---- run the whole program: execute each statement in order ----
+  func run(self: *Compiler, io: Console) {
+    var i = 0
+    while i < self.stmts.len {
+      let s = self.stmts[i]
+      if s.kind == StKind.assign {
+        self.setVar(s.name, self.eval(s.expr))
+      } else {
+        io.println(format("{}", self.eval(s.expr)))
+      }
+      i = i + 1
+    }
+  }
+}
+
+func newCompiler(src: string) -> Compiler {
+  return Compiler{
+    src: src, pos: 0, cur: "",
+    nodes: List<Node>{}, stmts: List<Stmt>{},
+    names: List<string>{}, vals: List<i32>{}
+  }
+}
+
+func main(ctx: Context) {
+  let program = "a = 2 + 3\nb = a * 4\nprint a\nprint b + 1\nc = b - a\nprint c * 2"
+  var c = newCompiler(program)
+  c.parseProgram()
+  ctx.io.println(format("parsed {} statements, {} AST nodes", c.stmts.len, c.nodes.len))
+  c.run(ctx.io)      // expects: 5, 21, 30
+}
+
+test "mini-language: variables, precedence, and print" {
+  var c = newCompiler("x = 10\ny = x * 2 + 1\nz = y - x")
+  c.parseProgram()
+  assert(c.stmts.len == 3)
+
+  // execute the assignments so the symbol table is populated
+  var i = 0
+  while i < c.stmts.len {
+    let s = c.stmts[i]
+    if s.kind == StKind.assign { c.setVar(s.name, c.eval(s.expr)) }
+    i = i + 1
+  }
+  assert(c.getVar("x") == 10)
+  assert(c.getVar("y") == 21)     // 10*2+1, precedence: * before +
+  assert(c.getVar("z") == 11)     // 21-10
+}
+
+test "mini-language: reassignment uses the latest binding" {
+  var c = newCompiler("n = 1\nn = n + 5\nn = n * 3")
+  c.parseProgram()
+  var i = 0
+  while i < c.stmts.len {
+    let s = c.stmts[i]
+    if s.kind == StKind.assign { c.setVar(s.name, c.eval(s.expr)) }
+    i = i + 1
+  }
+  assert(c.getVar("n") == 18)     // ((1)+5)*3
+}

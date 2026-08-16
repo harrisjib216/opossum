@@ -41,6 +41,119 @@ static char *read_file(const char *path) {
   return buf;
 }
 
+/* Like read_file but silent on a missing file — used to probe import search
+   roots without spewing "cannot open" for every candidate that misses. */
+static char *read_file_quiet(const char *path) {
+  FILE *f = fopen(path, "rb");
+  if (!f) return NULL;
+  fseek(f, 0, SEEK_END);
+  long size = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  if (size < 0) { fclose(f); return NULL; }
+  char *buf = malloc((size_t)size + 1);
+  size_t got = fread(buf, 1, (size_t)size, f);
+  fclose(f);
+  buf[got] = '\0';
+  return buf;
+}
+
+/* dirname(path) into buf ("." if no slash). */
+static void dir_of(const char *path, char *buf, size_t n) {
+  const char *slash = strrchr(path, '/');
+  if (!slash) { snprintf(buf, n, "."); return; }
+  size_t len = (size_t)(slash - path);
+  if (len >= n) len = n - 1;
+  memcpy(buf, path, len);
+  buf[len] = '\0';
+}
+
+/* Find the ND_PATH child of an ND_IMPORT. */
+static Node *import_path_node(Node *imp) {
+  for (int i = 0; i < imp->nkids; i++)
+    if (imp->kids[i]->kind == ND_PATH) return imp->kids[i];
+  return NULL;
+}
+
+/* Build "a/b/c.opo" from an ND_PATH's IDENT kids (malloc'd). */
+static char *import_relpath(Node *path) {
+  size_t cap = 8;
+  for (int i = 0; i < path->nkids; i++) cap += (size_t)path->kids[i]->tok.len + 1;
+  char *out = malloc(cap);
+  size_t p = 0;
+  for (int i = 0; i < path->nkids; i++) {
+    if (i) out[p++] = '/';
+    memcpy(out + p, path->kids[i]->tok.start, (size_t)path->kids[i]->tok.len);
+    p += (size_t)path->kids[i]->tok.len;
+  }
+  memcpy(out + p, ".opo", 5); /* includes NUL */
+  return out;
+}
+
+/* Resolve `import { … } from a.b` to a.b.opo and splice its top-level decls
+   into `root`. Search roots walk up from the main file's directory, so a repo
+   layout like a `<repo>/std/` folder is reachable from programs in examples/.
+   Imports with no matching .opo are left alone — those name builtin modules
+   (std.collections, std.io, …) the runtime already provides. Transitively
+   imported modules are appended too and picked up by the same loop (deduped),
+   so a module may import other modules. */
+static void resolve_imports(Node *root, const char *mainpath) {
+  char base[1024];
+  dir_of(mainpath, base, sizeof base);
+  const char *suffixes[] = {"", "/..", "/../..", "/../../.."};
+  char loaded[128][512];
+  int nloaded = 0;
+
+  for (int i = 0; i < root->nkids; i++) { /* root->nkids grows as we append */
+    Node *imp = root->kids[i];
+    if (imp->kind != ND_IMPORT) continue;
+    Node *path = import_path_node(imp);
+    if (!path || path->nkids == 0) continue;
+    char *rel = import_relpath(path);
+
+    int dup = 0;
+    for (int k = 0; k < nloaded; k++)
+      if (strcmp(loaded[k], rel) == 0) { dup = 1; break; }
+    if (dup) { free(rel); continue; }
+
+    char full[1200];
+    char *src = NULL;
+    for (size_t s = 0; s < sizeof suffixes / sizeof suffixes[0] && !src; s++) {
+      snprintf(full, sizeof full, "%s%s/%s", base, suffixes[s], rel);
+      src = read_file_quiet(full);
+    }
+    if (!src) { free(rel); continue; } /* builtin/missing module → leave as-is */
+
+    if (nloaded < 128) {
+      strncpy(loaded[nloaded], rel, 511);
+      loaded[nloaded][511] = '\0';
+      nloaded++;
+    }
+    free(rel);
+
+    /* Module tokens point into `src`, and the spliced Nodes outlive this call,
+       so `src` is deliberately not freed (compiler process is short-lived). */
+    ParseResult mr = parse(full, src);
+    if (mr.error_count > 0) {
+      fprintf(stderr, "%s: %d parse error(s) in imported module\n", full,
+              mr.error_count);
+      node_free(mr.root);
+      continue;
+    }
+    for (int j = 0; j < mr.root->nkids; j++) {
+      Node *d = mr.root->kids[j];
+      if (d->kind == ND_PROFILE) continue; /* module's own `profile` line */
+      node_add(root, d);
+    }
+    mr.root->nkids = 0; /* detach so node_free doesn't free spliced kids */
+    node_free(mr.root);
+
+    /* The real definitions are now present, so neutralize this import: keeping
+       it would make sema register the imported names a second time (a spurious
+       redefinition). Downgrade to a benign top-level node codegen ignores. */
+    imp->kind = ND_PROFILE;
+  }
+}
+
 /* Print a lexeme on one line, escaping control characters, capped in length. */
 static void print_lexeme(const char *s, int len) {
   const int cap = 40;
@@ -99,6 +212,7 @@ static int cmd_check(const char *path) {
     fprintf(stderr, "%s: %d parse error(s)\n", path, r.error_count);
     rc = 1;
   } else {
+    resolve_imports(r.root, path);
     Diagnostics d;
     diag_init(&d, path);
     sema_analyze(path, r.root, &d);
@@ -156,6 +270,7 @@ static int compile_file(const char *path, const char *out_bin) {
     free(src);
     return -1;
   }
+  resolve_imports(r.root, path);
 
   Diagnostics d;
   diag_init(&d, path);

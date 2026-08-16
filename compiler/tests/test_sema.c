@@ -91,6 +91,42 @@ int main(void) {
   expect("assign mismatch",
          "func f(s: string) { var x: i32 = 0\n x = s }", SEMA_E_ASSIGN_TYPE);
 
+  /* slice 3: call arity checking against collected signatures */
+  expect("too few args",
+         "func add(a: i32, b: i32) -> i32 { return a + b }\n"
+         "func f() { let r = add(1) }", SEMA_E_ARITY);
+  expect("too many args",
+         "func one(a: i32) -> i32 { return a }\n"
+         "func f() { let r = one(1, 2) }", SEMA_E_ARITY);
+  expect("exact args ok",
+         "func add(a: i32, b: i32) -> i32 { return a + b }\n"
+         "func f() { let r = add(1, 2) }", 0);
+  expect("default param fewer args ok",
+         "func add(a: i32, b: i32 = 5) -> i32 { return a + b }\n"
+         "func f() { let r = add(1) }", 0);
+  expect("forward call ok (signatures collected first)",
+         "func f() { let r = g(1) }\n"
+         "func g(a: i32) -> i32 { return a }", 0);
+
+  /* slice 3: return types flow into later type checks */
+  expect("return type into numeric mix",
+         "func half(a: i32) -> i32 { return a / 2 }\n"
+         "func f(b: i64) { let c = half(4) + b }", SEMA_E_NUM_MIX);
+  expect("return type into typed init",
+         "func mk() -> i32 { return 1 }\n"
+         "func f() { let x: bool = mk() }", SEMA_E_ASSIGN_TYPE);
+  expect("return type ok",
+         "func mk() -> i32 { return 1 }\n"
+         "func f() { let x: i32 = mk() }", 0);
+
+  /* slice 3: struct field-access types flow through */
+  expect("field type into numeric mix",
+         "struct P { x: i32\n y: i64 }\n"
+         "func f(p: P) { let c = p.x + p.y }", SEMA_E_NUM_MIX);
+  expect("field type ok",
+         "struct P { x: i32\n y: i32 }\n"
+         "func f(p: P) { let c = p.x + p.y }", 0);
+
   /* a fuller valid program stays clean */
   expect("valid program",
          "pub struct Counter {\n"

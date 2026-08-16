@@ -94,9 +94,34 @@ static void scope_add(Scope *s, Token t, int flags, Type type) {
 /* Analysis context                                                    */
 /* ------------------------------------------------------------------ */
 
+/* Program-wide signatures, collected before checking bodies so calls can be
+ * resolved regardless of declaration order (slice 3: cross-item type flow). */
+typedef struct {
+  Token name;
+  Type ret;
+  int nreq;    /* parameters without a default (minimum arg count) */
+  int nparams; /* total parameters (maximum arg count) */
+} FnSig;
+
+typedef struct {
+  Token name;
+  struct { Token name; Type type; } fields[48];
+  int nfields;
+  struct { Token name; Type ret; } methods[48];
+  int nmethods;
+} StructSig;
+
+typedef struct {
+  FnSig fns[256];
+  int nfns;
+  StructSig structs[128];
+  int nstructs;
+} SemaTables;
+
 typedef struct {
   Diagnostics *d;
   Scope *scope;
+  SemaTables *t; /* shared signature tables (never copied by value) */
   int loop_depth;
   int fn_throws;  /* may the current function emit errors? */
   int fn_has_ret; /* does it declare a `-> T` return type? */
@@ -151,7 +176,87 @@ static Node *decl_type_node(Node *n) {
   return NULL;
 }
 
+/* ------------------------------------------------------------------ */
+/* Signature collection (slice 3)                                      */
+/* ------------------------------------------------------------------ */
+
+/* the `-> T` return type of a func, or void if it declares none */
+static Type fn_return_type(Node *fn) {
+  for (int i = 0; i < fn->nkids; i++)
+    if (fn->kids[i]->kind == ND_RET)
+      return type_of_typenode(fn->kids[i]->nkids ? fn->kids[i]->kids[0] : NULL);
+  return t_of(T_VOID);
+}
+
+/* a parameter is required unless it carries a default-value expression */
+static int param_has_default(Node *p) {
+  for (int i = 0; i < p->nkids; i++) {
+    NodeKind k = p->kids[i]->kind;
+    if (k != ND_TYPE_NAME && k != ND_TYPE_OPTIONAL && k != ND_TYPE_PTR &&
+        k != ND_TYPE_MANYPTR && k != ND_TYPE_SLICE && k != ND_TYPE_ARRAY &&
+        k != ND_TYPE_FUNC && k != ND_TYPE_MEMBER)
+      return 1; /* a non-type child = a default expression */
+  }
+  return 0;
+}
+
+static void fnsig_of(Node *fn, int *nreq, int *nparams) {
+  *nreq = *nparams = 0;
+  for (int i = 0; i < fn->nkids; i++) {
+    if (fn->kids[i]->kind != ND_PARAMS) continue;
+    Node *ps = fn->kids[i];
+    for (int j = 0; j < ps->nkids; j++) {
+      if (ps->kids[j]->kind != ND_PARAM) continue;
+      (*nparams)++;
+      if (!param_has_default(ps->kids[j])) (*nreq)++;
+    }
+  }
+}
+
+static FnSig *fn_lookup(Ctx *c, Token name) {
+  for (int i = 0; i < c->t->nfns; i++)
+    if (tok_eq(c->t->fns[i].name, name)) return &c->t->fns[i];
+  return NULL;
+}
+static StructSig *struct_lookup(Ctx *c, Token name) {
+  for (int i = 0; i < c->t->nstructs; i++)
+    if (tok_eq(c->t->structs[i].name, name)) return &c->t->structs[i];
+  return NULL;
+}
+
+/* collect every top-level function and struct signature */
+static void collect_signatures(Ctx *c, Node *root) {
+  for (int i = 0; i < root->nkids; i++) {
+    Node *it = root->kids[i];
+    if (it->kind == ND_FUNC && c->t->nfns < 256) {
+      FnSig *f = &c->t->fns[c->t->nfns++];
+      f->name = it->tok;
+      f->ret = fn_return_type(it);
+      fnsig_of(it, &f->nreq, &f->nparams);
+    } else if ((it->kind == ND_STRUCT || it->kind == ND_EXTEND) &&
+               c->t->nstructs < 128) {
+      StructSig *s = struct_lookup(c, it->tok);
+      if (!s) { s = &c->t->structs[c->t->nstructs++]; *s = (StructSig){0}; s->name = it->tok; }
+      for (int j = 0; j < it->nkids; j++) {
+        Node *m = it->kids[j];
+        if (m->kind == ND_FIELD && s->nfields < 48) {
+          s->fields[s->nfields].name = m->tok;
+          s->fields[s->nfields].type = type_of_typenode(decl_type_node(m));
+          s->nfields++;
+        } else if (m->kind == ND_FUNC && s->nmethods < 48) {
+          s->methods[s->nmethods].name = m->tok;
+          s->methods[s->nmethods].ret = fn_return_type(m);
+          s->nmethods++;
+        }
+      }
+    }
+  }
+}
+
 static Type infer(Ctx *c, Node *n);
+
+/* the value expression inside a call's ND_ARG wrapper */
+static Node *arg_value(Node *a) { return a->nkids ? a->kids[0] : a; }
 
 /* require an expression to be bool (unknown is tolerated) */
 static void need_bool(Ctx *c, Node *n, int code, const char *what) {
@@ -197,8 +302,10 @@ static int same_name(Type a, Type b) {
 static int assignable(Type target, Type v) {
   if (target.kind == T_UNKNOWN || v.kind == T_UNKNOWN) return 1;
   switch (target.kind) {
-    case T_INT:   return v.kind == T_INT && (v.untyped || same_name(target, v));
-    case T_FLOAT: return (v.kind == T_FLOAT && (v.untyped || same_name(target, v))) ||
+    /* `target.untyped` = a binding inferred from a literal (`var x = 1`); it
+     * adapts to any concrete value of the same numeric kind on later assignment. */
+    case T_INT:   return v.kind == T_INT && (target.untyped || v.untyped || same_name(target, v));
+    case T_FLOAT: return (v.kind == T_FLOAT && (target.untyped || v.untyped || same_name(target, v))) ||
                          (v.kind == T_INT && v.untyped); /* int literal → float */
     case T_BOOL:   return v.kind == T_BOOL;
     case T_STRING: return v.kind == T_STRING;
@@ -270,21 +377,58 @@ static Type infer(Ctx *c, Node *n) {
       return infer(c, n->kids[1]); /* the default's type */
     case ND_CALL: {
       Node *callee = n->kids[0];
-      for (int i = 1; i < n->nkids; i++) infer(c, n->kids[i]); /* check args */
+      int nargs = 0;
+      for (int i = 1; i < n->nkids; i++)
+        if (n->kids[i]->kind == ND_ARG) { infer(c, arg_value(n->kids[i])); nargs++; }
+        else infer(c, n->kids[i]); /* check other children */
       if (callee->kind == ND_IDENT) {
         if (name_is(callee->tok, "format")) return t_of(T_STRING);
         if (is_int_name(callee->tok)) return (Type){T_INT, 0, callee->tok};
         if (is_float_name(callee->tok)) return (Type){T_FLOAT, 0, callee->tok};
         if (name_is(callee->tok, "bool")) return t_of(T_BOOL);
+        /* a call to a known top-level function: arity-check + return type */
+        FnSig *f = fn_lookup(c, callee->tok);
+        if (f) {
+          if (nargs < f->nreq || nargs > f->nparams) {
+            if (f->nreq == f->nparams)
+              ERR(c, SEMA_E_ARITY, callee->tok,
+                  "`%.*s` takes %d argument%s but %d were given",
+                  callee->tok.len, callee->tok.start, f->nparams,
+                  f->nparams == 1 ? "" : "s", nargs);
+            else
+              ERR(c, SEMA_E_ARITY, callee->tok,
+                  "`%.*s` takes %d to %d arguments but %d were given",
+                  callee->tok.len, callee->tok.start, f->nreq, f->nparams, nargs);
+          }
+          return f->ret;
+        }
       }
-      return t_of(T_UNKNOWN); /* function/method return types: not yet tracked */
+      /* method call recv.m(...): resolve the return type from the struct */
+      if (callee->kind == ND_MEMBER) {
+        Type rt = infer(c, callee->kids[0]);
+        if (rt.kind == T_NAMED) {
+          StructSig *s = struct_lookup(c, rt.name);
+          if (s)
+            for (int m = 0; m < s->nmethods; m++)
+              if (tok_eq(s->methods[m].name, callee->tok)) return s->methods[m].ret;
+        }
+      }
+      return t_of(T_UNKNOWN);
     }
     case ND_STRUCTLIT:
       for (int i = 1; i < n->nkids; i++) infer(c, n->kids[i]);
       return (Type){T_NAMED, 0, n->kids[0]->tok};
-    case ND_MEMBER:
-      infer(c, n->kids[0]);
+    case ND_MEMBER: {
+      Type base = infer(c, n->kids[0]);
+      /* field access on a value of known struct type → the field's type */
+      if (base.kind == T_NAMED) {
+        StructSig *s = struct_lookup(c, base.name);
+        if (s)
+          for (int f = 0; f < s->nfields; f++)
+            if (tok_eq(s->fields[f].name, n->tok)) return s->fields[f].type;
+      }
       return t_of(T_UNKNOWN);
+    }
     case ND_INDEX:
     case ND_TRY:
     case ND_CATCH:
@@ -324,7 +468,11 @@ static void check(Ctx *c, Node *n) {
       scope_init(&s, c->scope);
       Scope *saved = c->scope;
       c->scope = &s;
+      /* a `comp { … }` execution block is its own value-returning scope */
+      int saved_ret = c->fn_has_ret;
+      if (n->flags & F_COMP) c->fn_has_ret = 1;
       check_kids(c, n);
+      c->fn_has_ret = saved_ret;
       c->scope = saved;
       scope_free(&s);
       return;
@@ -621,9 +769,11 @@ static void check_item(Ctx *c, Node *item) {
 int sema_analyze(const char *path, Node *root, Diagnostics *out) {
   Scope module;
   scope_init(&module, NULL);
-  Ctx c = {.d = out, .scope = &module};
+  SemaTables tables = {0};
+  Ctx c = {.d = out, .scope = &module, .t = &tables};
   (void)path;
 
+  collect_signatures(&c, root); /* slice 3: signatures first, for cross-item flow */
   for (int i = 0; i < root->nkids; i++) register_toplevel(&c, root->kids[i]);
   for (int i = 0; i < root->nkids; i++) check_item(&c, root->kids[i]);
 

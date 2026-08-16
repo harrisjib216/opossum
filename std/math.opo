@@ -1,0 +1,57 @@
+// std.math — a real standard-library module, written in opossum and compiled
+// into any program that does `import { … } from std.math`. These build on the
+// language's primitives; nothing here is a compiler builtin.
+profile app
+
+pub func absI(x: i32) -> i32 {
+  if x < 0 { return -x }
+  return x
+}
+
+pub func minI(a: i32, b: i32) -> i32 {
+  if a < b { return a }
+  return b
+}
+
+pub func maxI(a: i32, b: i32) -> i32 {
+  if a > b { return a }
+  return b
+}
+
+pub func clampI(x: i32, lo: i32, hi: i32) -> i32 {
+  return minI(maxI(x, lo), hi)
+}
+
+pub func signI(x: i32) -> i32 {
+  if x > 0 { return 1 }
+  if x < 0 { return -1 }
+  return 0
+}
+
+// integer exponentiation by squaring
+pub func powI(base: i32, exp: i32) -> i32 {
+  var result = 1
+  var b = base
+  var e = exp
+  while e > 0 {
+    if e % 2 == 1 { result = result * b }
+    b = b * b
+    e = e / 2
+  }
+  return result
+}
+
+// greatest common divisor (Euclid)
+pub func gcdI(a: i32, b: i32) -> i32 {
+  var x = absI(a)
+  var y = absI(b)
+  while y != 0 {
+    let t = y
+    y = x % y
+    x = t
+  }
+  return x
+}
+
+pub func isEven(x: i32) -> bool { return x % 2 == 0 }
+pub func isOdd(x: i32) -> bool { return x % 2 != 0 }

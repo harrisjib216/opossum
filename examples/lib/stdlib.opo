@@ -1,0 +1,24 @@
+// Multi-file compilation: `import { … } from std.math` resolves to std/math.opo
+// (searched up from this file's directory), whose functions are compiled into
+// this program. A real, growing standard library written in opossum itself.
+profile app
+
+import { minI, maxI, clampI, powI, gcdI, absI, isEven } from std.math
+
+test "stdlib math functions imported from std.math" {
+  assert(minI(3, 7) == 3)
+  assert(maxI(3, 7) == 7)
+  assert(absI(-9) == 9)
+  assert(clampI(15, 0, 10) == 10)
+  assert(clampI(-4, 0, 10) == 0)
+  assert(powI(2, 10) == 1024)     // exponentiation by squaring
+  assert(gcdI(48, 36) == 12)      // Euclid's algorithm
+  assert(isEven(8))
+  assert(!isEven(7))
+}
+
+func main(ctx: Context) {
+  ctx.io.println(format("2^10 = {}", powI(2, 10)))
+  ctx.io.println(format("gcd(48,36) = {}", gcdI(48, 36)))
+  ctx.io.println(format("clamp(15,0,10) = {}", clampI(15, 0, 10)))
+}

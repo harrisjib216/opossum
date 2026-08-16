@@ -367,6 +367,8 @@ static void fmt_structlit(F *f, Node *n) {
 static void fmt_expr(F *f, Node *n) {
   if (!n) return;
   if ((n->flags & F_COMP) && n->kind != ND_IF) emit(&f->out, "comp ");
+  /* a `comp { … }` execution block in value position */
+  if (n->kind == ND_BLOCK) { fmt_block(f, n); return; }
   switch (n->kind) {
     case ND_INT: case ND_FLOAT: case ND_STRING: case ND_RAWSTRING:
     case ND_CHAR: case ND_BOOL: case ND_IDENT:

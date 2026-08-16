@@ -672,6 +672,28 @@ func fieldNames(comp T: type) -> [][]const byte {
 }
 ```
 
+**Bootstrap status.** The bootstrap compiler implements `comp` as an integer/bool
+constant-folder that runs a small AST interpreter at compile time:
+```opossum
+const KB    = comp 1 << 10        // literal + arithmetic folding
+const MB    = comp KB * 1024      // references to other consts
+const FACT5 = comp fact(5)        // calls to pure int functions (recursion)
+const G     = comp gcd(48, 36)    // ...including if / while / let / assign
+comp if target.arch == .aarch64 { const CACHE_LINE = 64 }   // conditional compilation
+
+const SUMSQ = comp {              // comp {} execution block → folds to its return
+  var t = 0  var i = 1
+  while i <= 5 { t = t + i*i  i = i + 1 }
+  return t
+}
+const N = comp fieldCount(Vec3)  // reflection intrinsics: fieldCount / sizeOf / alignOf / typeName
+```
+A shared step budget bounds evaluation, so a runaway `comp` computation fails the fold
+(degrading to a normal runtime call) rather than hanging the compiler. NOT yet done from the
+full Zig model: **types-as-values** (`func List(comp T: type) -> type` — surface `<T>` generics
+work via monomorphization instead), full `typeInfo` reflection over field lists, and
+compile-time floats/strings/aggregates.
+
 ---
 
 ## 14. Modules, imports, visibility
@@ -693,6 +715,12 @@ pub import { Allocator } from std.mem
 - One file = one module. A folder with a `mod.opo` is a package.
 - `pub` makes a declaration visible outside its module; default is module-private. This is the
   API boundary the rest of the codebase (and the security model) depends on.
+- **Bootstrap status:** `import { … } from a.b` resolves `a.b` to `a/b.opo`, searched upward
+  from the importing file's directory, and compiles that module's `pub` declarations into the
+  program (transitive imports followed, deduped). A module with no matching `.opo` names a
+  builtin the runtime provides (`std.collections`, `std.io`, …). The shipped stdlib lives in
+  `<repo>/std/` (e.g. `std/math.opo`). Whole-module `import a.b` / `as` aliasing / `pub import`
+  re-export are parsed but selective `{ … }` import is what the bootstrap resolver wires up.
 - Modules expose **pure code and types**; doing I/O still requires a capability (§12), so a
   plain `import` can never grant ambient authority.
 - Entry point: `func main(ctx: Context) throws` (app), or an `@export`-ed symbol (kernel, §15).

@@ -3,8 +3,35 @@
 profile app
 
 const KB = comp 1 << 10           // folded → 1024
+const MB = comp KB * 1024         // a const referencing another const → 1048576
 const AREA = comp 8 * 8           // folded → 64
 const HALF = comp (100 + 20) / 2  // folded → 60
+
+// pure functions evaluated at compile time (recursion + loops)
+func fact(n: i32) -> i32 {
+  if n <= 1 { return 1 }
+  return n * fact(n - 1)
+}
+func gcd(a: i32, b: i32) -> i32 {
+  var x = a
+  var y = b
+  while y != 0 { let t = y  y = x % y  x = t }
+  return x
+}
+const FACT5 = comp fact(5)        // compile-time recursion → 120
+const GCD = comp gcd(48, 36)      // compile-time while loop → 12
+
+// comp {} — a compile-time execution block that folds to its returned value
+const SUMSQ = comp {
+  var total = 0
+  var i = 1
+  while i <= 5 { total = total + i * i  i = i + 1 }   // 1+4+9+16+25
+  return total
+}
+
+// reflection intrinsics over a type
+struct Vec3 { x: f32  y: f32  z: f32 }
+const V3_FIELDS = comp fieldCount(Vec3)   // 3 (folded from the AST)
 
 // conditional compilation over a minimal `target` model
 comp if target.arch == .aarch64 {
@@ -18,13 +45,21 @@ pub func kilobytes(n: i32) -> i32 { return n * KB }
 
 test "comptime folds expressions and selects code" {
   assert(KB == 1024)
+  assert(MB == 1048576)            // const referencing another const
   assert(AREA == 64)
   assert(HALF == 60)
   assert(CACHE_LINE == 64)         // aarch64 branch chosen at compile time
   assert(kilobytes(4) == 4096)
   assert(comp 2 + 3 * 4 == 14)     // comp expression in an assertion
+  assert(FACT5 == 120)             // pure function evaluated at compile time
+  assert(GCD == 12)                // ...including while-loop functions
+  assert(comp fact(6) == 720)      // comp call inline in an expression
+  assert(SUMSQ == 55)              // comp {} execution block
+  assert(V3_FIELDS == 3)           // reflection: fieldCount
+  assert(sizeOf(Vec3) == 12)       // reflection: sizeOf (3 × f32)
 }
 
 func main(ctx: Context) {
-  ctx.io.println(format("KB={} AREA={} CACHE_LINE={}", KB, AREA, CACHE_LINE))
+  ctx.io.println(format("KB={} AREA={} CACHE_LINE={} SUMSQ={}", KB, AREA, CACHE_LINE, SUMSQ))
+  ctx.io.println(format("Vec3: {} bytes, {} fields, name={}", sizeOf(Vec3), fieldCount(Vec3), typeName(Vec3)))
 }

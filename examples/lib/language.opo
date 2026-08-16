@@ -40,4 +40,13 @@ test "language surface: discard, multi-line, optional chaining, compound assign"
   let inc = (n: i32) => n + 1
   assert(dbl(5) == 10)
   assert(inc(dbl(20)) == 41)
+
+  // capturing closures: a lambda closes over enclosing variables
+  let base = 100
+  let addBase = (x: i32) => x + base            // captures `base`
+  assert(addBase(5) == 105)
+  let factor = 3
+  let bias = 10
+  let affine = (x: i32) => x * factor + bias    // captures two variables
+  assert(affine(4) == 22)
 }
