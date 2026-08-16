@@ -399,6 +399,35 @@ if cc /tmp/opo_sh_hi.c -o /tmp/opo_sh_hibin 2>/dev/null && [ "$(/tmp/opo_sh_hibi
 else
   printf "  FAIL  self-hosted codegen string/println end-to-end\n"; status=1
 fi
+# NATIVE aarch64 self-hosted backend (no C emitted): opossum → aarch64 asm → binary
+shcgarm=$(./build/opo test selfhost/codegen_arm.opo 2>/dev/null | grep -c "^ok  ")
+if [ "$shcgarm" = "4" ]; then
+  printf "  ok    selfhost/codegen_arm.opo — emits native aarch64 (frames, calls, if/while, recursion)\n"
+else
+  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/4 passed\n" "$shcgarm"; status=1
+fi
+if command -v clang >/dev/null 2>&1; then
+  cat > /tmp/opo_arm_prog.opo <<'PROG'
+profile app
+func gcd(a: i32, b: i32) -> i32 { if b == 0 { return a }  return gcd(b, a % b) }
+func run() -> i32 {
+  var total = 0
+  var i = 1
+  while i <= 10 { total += i  i += 1 }
+  return total + gcd(48, 60)
+}
+PROG
+  ./build/opo run selfhost/codegen_arm.opo /tmp/opo_arm_prog.opo > /tmp/opo_arm.s 2>/dev/null
+  clang /tmp/opo_arm.s -o /tmp/opo_arm_bin 2>/dev/null
+  set +e; /tmp/opo_arm_bin; armrc=$?; set -e   # the exit code IS the result (55+12)
+  if [ "$armrc" = "67" ]; then   # sum(1..10)=55 + gcd(48,60)=12 = 67 (exit code)
+    printf "  ok    self-hosted aarch64 binary runs natively (55 + gcd 12 = 67, no C in codegen)\n"
+  else
+    printf "  FAIL  self-hosted aarch64 end-to-end: exit %s (expected 67)\n" "$armrc"; status=1
+  fi
+else
+  printf "  --    skipped aarch64 end-to-end (no clang)\n"
+fi
 shfe=$(./build/opo test selfhost/frontend.opo 2>/dev/null | grep -c "^ok  ")
 if [ "$shfe" = "2" ]; then
   printf "  ok    selfhost/frontend.opo — full compiler in opossum: parse→AST→sema→eval→codegen\n"

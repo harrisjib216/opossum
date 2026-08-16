@@ -1,0 +1,272 @@
+// Self-hosting: a NATIVE aarch64 code generator, written IN opossum. It imports
+// the parser (→ lexer), walks the AST, and emits real aarch64 assembly (AAPCS64:
+// args in x0–x7, result in x0, x29/x30 frame) — no C in the loop. Scoped to the
+// integer core (functions, params, arithmetic/comparison/logical, calls, if/else,
+// while, assignment, recursion). Locals live in stack slots at [x29,#off]; the
+// `run()` entry's result becomes the process exit code, so tests check `$?`.
+//   opo run selfhost/codegen_arm.opo <file.opo> > out.s && clang out.s -o out && ./out; echo $?
+profile app
+
+import { newParser, Parser, Node, NK } from parser   // brings the lexer too
+
+struct Arm {
+  scopeNames: List<string>   // local/param name → frame offset (parallel lists)
+  scopeOffs: List<i32>
+  fnName: string             // current function (for its Lret_ epilogue label)
+  lbl: i32                   // label counter
+
+  func nextLbl(self: *Arm) -> i32 { self.lbl = self.lbl + 1  return self.lbl }
+  func off(self: *Arm, name: string) -> i32 {
+    var i = 0
+    while i < self.scopeNames.len {
+      if self.scopeNames[i] == name { return self.scopeOffs[i] }
+      i = i + 1
+    }
+    return -1
+  }
+  // gather params/lets/for-vars of a function into fixed 8-byte frame slots
+  func collect(self: *Arm, p: *Parser, i: i32) {
+    let n = p.nodes[i]
+    if n.kind == NK.param || n.kind == NK.letd || n.kind == NK.forst {
+      if n.text.len > 0 && self.off(n.text) < 0 {
+        let idx = self.scopeNames.len
+        self.scopeNames.append(n.text)
+        self.scopeOffs.append(16 + idx * 8)
+      }
+    }
+    var c = n.first
+    while c != -1 {
+      self.collect(p, c)
+      c = p.nodes[c].next
+    }
+  }
+
+  // x0 = x0 <op> x1
+  func binOp(self: *Arm, op: string, io: Console) {
+    if op == "+" { io.println("\tadd\tx0, x0, x1") }
+    else if op == "-" { io.println("\tsub\tx0, x0, x1") }
+    else if op == "*" { io.println("\tmul\tx0, x0, x1") }
+    else if op == "/" { io.println("\tsdiv\tx0, x0, x1") }
+    else if op == "%" { io.println("\tsdiv\tx2, x0, x1")  io.println("\tmsub\tx0, x2, x1, x0") }
+    else if op == "&&" { io.println("\tand\tx0, x0, x1") }
+    else if op == "||" { io.println("\torr\tx0, x0, x1") }
+    else if op == "==" { io.println("\tcmp\tx0, x1")  io.println("\tcset\tx0, eq") }
+    else if op == "!=" { io.println("\tcmp\tx0, x1")  io.println("\tcset\tx0, ne") }
+    else if op == "<"  { io.println("\tcmp\tx0, x1")  io.println("\tcset\tx0, lt") }
+    else if op == "<=" { io.println("\tcmp\tx0, x1")  io.println("\tcset\tx0, le") }
+    else if op == ">"  { io.println("\tcmp\tx0, x1")  io.println("\tcset\tx0, gt") }
+    else if op == ">=" { io.println("\tcmp\tx0, x1")  io.println("\tcset\tx0, ge") }
+  }
+
+  // evaluate an expression, leaving its result in x0
+  func genExpr(self: *Arm, p: *Parser, i: i32, io: Console) {
+    let n = p.nodes[i]
+    if n.kind == NK.num {
+      io.println(format("\tmov\tx0, #{}", n.text))
+    } else if n.kind == NK.name {
+      if n.text == "true" {
+        io.println("\tmov\tx0, #1")
+      } else if n.text == "false" {
+        io.println("\tmov\tx0, #0")
+      } else {
+        let o = self.off(n.text)
+        if o >= 0 { io.println(format("\tldr\tx0, [x29, #{}]", o)) } else { io.println("\tmov\tx0, #0") }
+      }
+    } else if n.kind == NK.binop {
+      self.genExpr(p, p.kid(i, 0), io)
+      io.println("\tstr\tx0, [sp, #-16]!")     // push left
+      self.genExpr(p, p.kid(i, 1), io)
+      io.println("\tmov\tx1, x0")
+      io.println("\tldr\tx0, [sp], #16")        // pop left
+      self.binOp(n.text, io)
+    } else if n.kind == NK.call && n.text.len > 0 {
+      var c = n.first
+      var argc = 0
+      while c != -1 {                            // evaluate + push each argument
+        self.genExpr(p, c, io)
+        io.println("\tstr\tx0, [sp, #-16]!")
+        argc = argc + 1
+        c = p.nodes[c].next
+      }
+      var k = argc - 1
+      while k >= 0 {                             // pop into x{argc-1}..x0
+        io.println(format("\tldr\tx{}, [sp], #16", k))
+        k = k - 1
+      }
+      io.println(format("\tbl\t_{}", n.text))
+    }
+    // strings/structs/members are outside the integer core (added in a later slice)
+  }
+
+  // ---- statements ----
+  func genStmt(self: *Arm, p: *Parser, i: i32, io: Console) {
+    let n = p.nodes[i]
+    if n.kind == NK.letd {
+      self.genExpr(p, p.kid(i, 0), io)
+      let o = self.off(n.text)
+      io.println(format("\tstr\tx0, [x29, #{}]", o))
+    } else if n.kind == NK.assign {
+      let lv = p.kid(i, 0)
+      if p.nodes[lv].kind == NK.name {
+        let o = self.off(p.nodes[lv].text)
+        self.genExpr(p, p.kid(i, 1), io)        // rhs → x0
+        if n.text == "=" {
+          io.println(format("\tstr\tx0, [x29, #{}]", o))
+        } else {
+          io.println(format("\tldr\tx1, [x29, #{}]", o))   // x1 = current
+          if n.text == "+=" { io.println("\tadd\tx0, x1, x0") }
+          else if n.text == "-=" { io.println("\tsub\tx0, x1, x0") }
+          else if n.text == "*=" { io.println("\tmul\tx0, x1, x0") }
+          else if n.text == "/=" { io.println("\tsdiv\tx0, x1, x0") }
+          else if n.text == "%=" { io.println("\tsdiv\tx2, x1, x0")  io.println("\tmsub\tx0, x2, x0, x1") }
+          io.println(format("\tstr\tx0, [x29, #{}]", o))
+        }
+      }
+    } else if n.kind == NK.ret {
+      if p.kidCount(i) > 0 { self.genExpr(p, p.kid(i, 0), io) }
+      io.println(format("\tb\tLret_{}", self.fnName))
+    } else if n.kind == NK.ifst {
+      let id = self.nextLbl()
+      self.genExpr(p, p.kid(i, 0), io)
+      if p.kidCount(i) >= 3 {
+        io.println(format("\tcbz\tx0, Lelse{}", id))
+        self.genBlock(p, p.kid(i, 1), io)
+        io.println(format("\tb\tLend{}", id))
+        io.println(format("Lelse{}:", id))
+        let e = p.kid(i, 2)
+        if p.nodes[e].kind == NK.ifst { self.genStmt(p, e, io) } else { self.genBlock(p, e, io) }
+        io.println(format("Lend{}:", id))
+      } else {
+        io.println(format("\tcbz\tx0, Lend{}", id))
+        self.genBlock(p, p.kid(i, 1), io)
+        io.println(format("Lend{}:", id))
+      }
+    } else if n.kind == NK.whilest {
+      let id = self.nextLbl()
+      io.println(format("Lwhile{}:", id))
+      self.genExpr(p, p.kid(i, 0), io)
+      io.println(format("\tcbz\tx0, Lwend{}", id))
+      self.genBlock(p, p.kid(i, 1), io)
+      io.println(format("\tb\tLwhile{}", id))
+      io.println(format("Lwend{}:", id))
+    } else if n.kind == NK.estmt {
+      self.genExpr(p, p.kid(i, 0), io)          // evaluate for effect (e.g. a call)
+    }
+  }
+  func genBlock(self: *Arm, p: *Parser, i: i32, io: Console) {
+    var c = p.nodes[i].first
+    while c != -1 {
+      self.genStmt(p, c, io)
+      c = p.nodes[c].next
+    }
+  }
+
+  func genFunc(self: *Arm, p: *Parser, i: i32, io: Console) {
+    let n = p.nodes[i]
+    self.fnName = n.text
+    self.scopeNames = List<string>{}
+    self.scopeOffs = List<i32>{}
+    self.collect(p, i)
+    var frame = ((16 + self.scopeNames.len * 8) + 15) / 16 * 16
+    if frame < 16 { frame = 16 }
+    io.println("\t.p2align 2")
+    io.println(format("\t.globl\t_{}", n.text))
+    io.println(format("_{}:", n.text))
+    io.println(format("\tstp\tx29, x30, [sp, #-{}]!", frame))
+    io.println("\tmov\tx29, sp")
+    var pi = 0
+    var c = n.first
+    while c != -1 {                              // spill incoming register params
+      if p.nodes[c].kind == NK.param {
+        io.println(format("\tstr\tx{}, [x29, #{}]", pi, 16 + pi * 8))
+        pi = pi + 1
+      }
+      c = p.nodes[c].next
+    }
+    let body = p.kid(i, p.kidCount(i) - 1)
+    if body >= 0 && p.nodes[body].kind == NK.block { self.genBlock(p, body, io) }
+    io.println(format("Lret_{}:", n.text))
+    io.println("\tmov\tsp, x29")
+    io.println(format("\tldp\tx29, x30, [sp], #{}", frame))
+    io.println("\tret")
+  }
+
+  func genProgram(self: *Arm, p: *Parser, root: i32, io: Console) {
+    io.println("\t.text")
+    var hasRun = false
+    var runVoid = true
+    var c = p.nodes[root].first
+    while c != -1 {
+      let n = p.nodes[c]
+      if n.kind == NK.fn {
+        self.genFunc(p, c, io)
+        if n.text == "run" { hasRun = true  if n.typ != "" { runVoid = false } }
+      }
+      c = p.nodes[c].next
+    }
+    if hasRun {
+      // entry: call run(); its result is the process exit code (low byte)
+      io.println("\t.p2align 2")
+      io.println("\t.globl\t_main")
+      io.println("_main:")
+      io.println("\tstp\tx29, x30, [sp, #-16]!")
+      io.println("\tmov\tx29, sp")
+      io.println("\tbl\t_run")
+      if runVoid { io.println("\tmov\tw0, #0") }
+      io.println("\tldp\tx29, x30, [sp], #16")
+      io.println("\tret")
+    }
+  }
+}
+
+func newArm() -> Arm {
+  return Arm{ scopeNames: List<string>{}, scopeOffs: List<i32>{}, fnName: "", lbl: 0 }
+}
+
+func emitAsm(src: string, io: Console) {
+  var p = newParser(src)
+  let root = p.program()
+  var a = newArm()
+  a.genProgram(&p, root, io)
+}
+
+func main(ctx: Context) {
+  var src = "func fib(n: i32) -> i32 { if n < 2 { return n }\n return fib(n - 1) + fib(n - 2) }\nfunc run() -> i32 { return fib(10) }"
+  let path = ctx.args.get(1) orelse ""
+  if path.len > 0 { src = ctx.fs.readAll(path) catch src }
+  emitAsm(src, ctx.io)
+}
+
+test "emits an aarch64 function frame and arithmetic" {
+  var io = FakeConsole{}
+  emitAsm("func add(a: i32, b: i32) -> i32 { return a + b }", io)
+  assert(io.out.contains(".globl\t_add"))
+  assert(io.out.contains("stp\tx29, x30, [sp, #-"))
+  assert(io.out.contains("add\tx0, x0, x1"))
+  assert(io.out.contains("Lret_add:"))
+  assert(io.out.contains("ret"))
+}
+
+test "emits a stack-machine push/pop for binary operands" {
+  var io = FakeConsole{}
+  emitAsm("func f(a: i32, b: i32, c: i32) -> i32 { return a + b * c }", io)
+  assert(io.out.contains("str\tx0, [sp, #-16]!"))   // push
+  assert(io.out.contains("ldr\tx0, [sp], #16"))     // pop
+  assert(io.out.contains("mul\tx0, x0, x1"))
+}
+
+test "emits if/else, while, comparisons, and calls" {
+  var io = FakeConsole{}
+  emitAsm("func f(n: i32) -> i32 { var t = 0\n while n > 0 { t += g(n)\n n -= 1 }\n if t > 9 { return 1 } else { return 0 } }\nfunc g(x: i32) -> i32 { return x }", io)
+  assert(io.out.contains("cset\tx0, gt"))
+  assert(io.out.contains("cbz\tx0, Lwend"))
+  assert(io.out.contains("bl\t_g"))
+  assert(io.out.contains("cbz\tx0, Lelse"))
+}
+
+test "emits a main entry that calls run" {
+  var io = FakeConsole{}
+  emitAsm("func run() -> i32 { return 42 }", io)
+  assert(io.out.contains(".globl\t_main"))
+  assert(io.out.contains("bl\t_run"))
+}
