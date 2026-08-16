@@ -401,10 +401,10 @@ else
 fi
 # NATIVE aarch64 self-hosted backend (no C emitted): opossum → aarch64 asm → binary
 shcgarm=$(./build/opo test selfhost/codegen_arm.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shcgarm" = "4" ]; then
-  printf "  ok    selfhost/codegen_arm.opo — emits native aarch64 (frames, calls, if/while, recursion)\n"
+if [ "$shcgarm" = "5" ]; then
+  printf "  ok    selfhost/codegen_arm.opo — native aarch64: frames, control flow, recursion, strings/print\n"
 else
-  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/4 passed\n" "$shcgarm"; status=1
+  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/5 passed\n" "$shcgarm"; status=1
 fi
 if command -v clang >/dev/null 2>&1; then
   cat > /tmp/opo_arm_prog.opo <<'PROG'
@@ -424,6 +424,19 @@ PROG
     printf "  ok    self-hosted aarch64 binary runs natively (55 + gcd 12 = 67, no C in codegen)\n"
   else
     printf "  FAIL  self-hosted aarch64 end-to-end: exit %s (expected 67)\n" "$armrc"; status=1
+  fi
+  # native strings + printf: a program that prints text and a computed int
+  cat > /tmp/opo_arm_hi.opo <<'PROG'
+profile app
+func run() { println("native-hello")  println(6 * 7) }
+PROG
+  ./build/opo run selfhost/codegen_arm.opo /tmp/opo_arm_hi.opo > /tmp/opo_arm_hi.s 2>/dev/null
+  clang /tmp/opo_arm_hi.s -o /tmp/opo_arm_hibin 2>/dev/null
+  hiout=$(/tmp/opo_arm_hibin)
+  if [ "$hiout" = "$(printf 'native-hello\n42')" ]; then
+    printf "  ok    self-hosted aarch64 prints strings + ints natively (via printf)\n"
+  else
+    printf "  FAIL  self-hosted aarch64 string/print end-to-end\n"; status=1
   fi
 else
   printf "  --    skipped aarch64 end-to-end (no clang)\n"

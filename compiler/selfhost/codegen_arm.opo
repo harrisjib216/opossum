@@ -10,8 +10,12 @@ profile app
 import { newParser, Parser, Node, NK } from parser   // brings the lexer too
 
 struct Arm {
-  scopeNames: List<string>   // local/param name → frame offset (parallel lists)
+  scopeNames: List<string>   // local/param name → frame offset + type (parallel lists)
   scopeOffs: List<i32>
+  scopeTypes: List<string>
+  fnNames: List<string>      // function name → return base type (parallel lists)
+  fnRets: List<string>
+  strNodes: List<i32>        // AST indices of string literals → label = position
   fnName: string             // current function (for its Lret_ epilogue label)
   lbl: i32                   // label counter
 
@@ -24,6 +28,72 @@ struct Arm {
     }
     return -1
   }
+  func localType(self: *Arm, name: string) -> string {
+    var i = 0
+    while i < self.scopeNames.len {
+      if self.scopeNames[i] == name { return self.scopeTypes[i] }
+      i = i + 1
+    }
+    return ""
+  }
+  func fnRet(self: *Arm, name: string) -> string {
+    var i = 0
+    while i < self.fnNames.len {
+      if self.fnNames[i] == name { return self.fnRets[i] }
+      i = i + 1
+    }
+    return "i32"
+  }
+  func strLabel(self: *Arm, node: i32) -> i32 {
+    var i = 0
+    while i < self.strNodes.len {
+      if self.strNodes[i] == node { return i }
+      i = i + 1
+    }
+    return -1
+  }
+  func exprType(self: *Arm, p: *Parser, i: i32) -> string {
+    let n = p.nodes[i]
+    if n.kind == NK.str_ { return "string" }
+    if n.kind == NK.num { return "i32" }
+    if n.kind == NK.name {
+      if n.text == "true" || n.text == "false" { return "bool" }
+      let lt = self.localType(n.text)
+      if lt != "" { return lt }
+      return "i32"
+    }
+    if n.kind == NK.call && n.text.len > 0 { return self.fnRet(n.text) }
+    if n.kind == NK.binop {
+      let op = n.text
+      if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" ||
+         op == ">=" || op == "&&" || op == "||" { return "bool" }
+      return "i32"
+    }
+    return "i32"
+  }
+  // collect string-literal node indices in traversal order (label = position)
+  func collectStrs(self: *Arm, p: *Parser, i: i32) {
+    if p.nodes[i].kind == NK.str_ { self.strNodes.append(i) }
+    var c = p.nodes[i].first
+    while c != -1 {
+      self.collectStrs(p, c)
+      c = p.nodes[c].next
+    }
+  }
+  // print detection: bare `println(x)` or `ctx.io.println(x)`
+  func printKind(self: *Arm, p: *Parser, i: i32) -> string {
+    let n = p.nodes[i]
+    if n.text == "print" || n.text == "println" { return n.text }
+    if n.text == "" && n.first != -1 {
+      let c = p.nodes[n.first]
+      if c.kind == NK.member && (c.text == "print" || c.text == "println") { return c.text }
+    }
+    return ""
+  }
+  func printArg(self: *Arm, p: *Parser, i: i32) -> i32 {
+    if p.nodes[i].text != "" { return p.kid(i, 0) }
+    return p.kid(i, 1)
+  }
   // gather params/lets/for-vars of a function into fixed 8-byte frame slots
   func collect(self: *Arm, p: *Parser, i: i32) {
     let n = p.nodes[i]
@@ -32,6 +102,13 @@ struct Arm {
         let idx = self.scopeNames.len
         self.scopeNames.append(n.text)
         self.scopeOffs.append(16 + idx * 8)
+        if n.kind == NK.param {
+          self.scopeTypes.append(if n.typ != "" { n.typ } else { "i32" })
+        } else if n.kind == NK.letd {
+          self.scopeTypes.append(self.exprType(p, p.kid(i, 0)))
+        } else {
+          self.scopeTypes.append("i32")
+        }
       }
     }
     var c = n.first
@@ -79,23 +156,45 @@ struct Arm {
       io.println("\tmov\tx1, x0")
       io.println("\tldr\tx0, [sp], #16")        // pop left
       self.binOp(n.text, io)
-    } else if n.kind == NK.call && n.text.len > 0 {
-      var c = n.first
-      var argc = 0
-      while c != -1 {                            // evaluate + push each argument
-        self.genExpr(p, c, io)
-        io.println("\tstr\tx0, [sp, #-16]!")
-        argc = argc + 1
-        c = p.nodes[c].next
+    } else if n.kind == NK.str_ {
+      let lb = self.strLabel(i)
+      io.println(format("\tadrp\tx0, Lstr{}@PAGE", lb))
+      io.println(format("\tadd\tx0, x0, Lstr{}@PAGEOFF", lb))
+    } else if n.kind == NK.call {
+      let pk = self.printKind(p, i)
+      if pk != "" {
+        let arg = self.printArg(p, i)
+        let at = self.exprType(p, arg)
+        self.genExpr(p, arg, io)                 // value (int) or char* (string) in x0
+        io.println("\tsub\tsp, sp, #16")         // variadic arg on the stack (darwin)
+        io.println("\tstr\tx0, [sp]")
+        var fl = "Lfmt_dn"
+        if at == "string" { if pk == "println" { fl = "Lfmt_sn" } else { fl = "Lfmt_s" } }
+        else { if pk == "println" { fl = "Lfmt_dn" } else { fl = "Lfmt_d" } }
+        io.println(format("\tadrp\tx0, {}@PAGE", fl))
+        io.println(format("\tadd\tx0, x0, {}@PAGEOFF", fl))
+        io.println("\tbl\t_printf")
+        io.println("\tadd\tsp, sp, #16")
+        return
       }
-      var k = argc - 1
-      while k >= 0 {                             // pop into x{argc-1}..x0
-        io.println(format("\tldr\tx{}, [sp], #16", k))
-        k = k - 1
+      if n.text.len > 0 {
+        var c = n.first
+        var argc = 0
+        while c != -1 {                          // evaluate + push each argument
+          self.genExpr(p, c, io)
+          io.println("\tstr\tx0, [sp, #-16]!")
+          argc = argc + 1
+          c = p.nodes[c].next
+        }
+        var k = argc - 1
+        while k >= 0 {                           // pop into x{argc-1}..x0
+          io.println(format("\tldr\tx{}, [sp], #16", k))
+          k = k - 1
+        }
+        io.println(format("\tbl\t_{}", n.text))
       }
-      io.println(format("\tbl\t_{}", n.text))
     }
-    // strings/structs/members are outside the integer core (added in a later slice)
+    // structs/members are added in a later slice
   }
 
   // ---- statements ----
@@ -192,10 +291,31 @@ struct Arm {
   }
 
   func genProgram(self: *Arm, p: *Parser, root: i32, io: Console) {
+    // pass 1: function return types (for exprType of calls)
+    var c = p.nodes[root].first
+    while c != -1 {
+      if p.nodes[c].kind == NK.fn {
+        self.fnNames.append(p.nodes[c].text)
+        self.fnRets.append(p.nodes[c].typ)
+      }
+      c = p.nodes[c].next
+    }
+    // read-only data: printf formats + every string literal
+    self.collectStrs(p, root)
+    io.println("\t.section __TEXT,__cstring,cstring_literals")
+    io.println("Lfmt_s:\t.asciz \"%s\"")
+    io.println("Lfmt_sn:\t.asciz \"%s\\n\"")
+    io.println("Lfmt_d:\t.asciz \"%lld\"")
+    io.println("Lfmt_dn:\t.asciz \"%lld\\n\"")
+    var s = 0
+    while s < self.strNodes.len {
+      io.println(format("Lstr{}:\t.asciz {}", s, p.nodes[self.strNodes[s]].text))
+      s = s + 1
+    }
     io.println("\t.text")
     var hasRun = false
     var runVoid = true
-    var c = p.nodes[root].first
+    c = p.nodes[root].first
     while c != -1 {
       let n = p.nodes[c]
       if n.kind == NK.fn {
@@ -269,4 +389,15 @@ test "emits a main entry that calls run" {
   emitAsm("func run() -> i32 { return 42 }", io)
   assert(io.out.contains(".globl\t_main"))
   assert(io.out.contains("bl\t_run"))
+}
+
+test "emits string literals and printf-based println" {
+  var io = FakeConsole{}
+  emitAsm("func run() { println(\"hi\")  println(6 * 7) }", io)
+  assert(io.out.contains("__TEXT,__cstring"))
+  assert(io.out.contains(".asciz \"hi\""))
+  assert(io.out.contains("adrp\tx0, Lstr0@PAGE"))   // load a string literal (PIC)
+  assert(io.out.contains("bl\t_printf"))
+  assert(io.out.contains("Lfmt_sn:"))               // "%s\n" and "%lld\n" formats
+  assert(io.out.contains("Lfmt_dn:"))
 }
