@@ -1,0 +1,190 @@
+// Self-hosting: a CODE GENERATOR for opossum, written IN opossum. It imports the
+// parser (→ lexer), walks the AST, and emits C — so source → tokens → AST → C is
+// a complete self-hosted compiler for the integer subset (functions, let/return,
+// arithmetic/comparison, calls, if/else, while, assignment, recursion). The
+// emitted C is compiled and run to prove it works (e.g. fib(10) = 55).
+//   opo run selfhost/codegen.opo <file.opo> > out.c && cc out.c && ./a.out
+profile app
+
+import { newParser, Parser, Node, NK } from parser   // brings the lexer too
+
+struct Codegen {
+  // ---- expressions ----
+  func genExpr(self: *Codegen, p: *Parser, i: i32, io: Console) {
+    let n = p.nodes[i]
+    if n.kind == NK.num {
+      io.print(n.text)
+    } else if n.kind == NK.name {
+      io.print(n.text)
+    } else if n.kind == NK.binop {
+      io.print("(")
+      self.genExpr(p, p.kid(i, 0), io)
+      io.print(" ")
+      io.print(n.text)
+      io.print(" ")
+      self.genExpr(p, p.kid(i, 1), io)
+      io.print(")")
+    } else if n.kind == NK.call {
+      io.print(n.text)
+      io.print("(")
+      var c = n.first
+      var first = true
+      while c != -1 {
+        if !first { io.print(", ") }
+        self.genExpr(p, c, io)
+        first = false
+        c = p.nodes[c].next
+      }
+      io.print(")")
+    }
+    // member/index/structlit/str are outside the integer subset — skipped
+  }
+
+  // ---- statements ----
+  func genStmt(self: *Codegen, p: *Parser, i: i32, io: Console) {
+    let n = p.nodes[i]
+    if n.kind == NK.letd {
+      io.print("  long long ")
+      io.print(n.text)
+      io.print(" = ")
+      self.genExpr(p, p.kid(i, 0), io)
+      io.println(";")
+    } else if n.kind == NK.assign {
+      io.print("  ")
+      self.genExpr(p, p.kid(i, 0), io)     // lvalue
+      io.print(" ")
+      io.print(n.text)                     // = / += / -= …
+      io.print(" ")
+      self.genExpr(p, p.kid(i, 1), io)
+      io.println(";")
+    } else if n.kind == NK.ret {
+      io.print("  return ")
+      if p.kidCount(i) > 0 { self.genExpr(p, p.kid(i, 0), io) } else { io.print("0") }
+      io.println(";")
+    } else if n.kind == NK.ifst {
+      io.print("  if (")
+      self.genExpr(p, p.kid(i, 0), io)
+      io.println(") {")
+      self.genBlock(p, p.kid(i, 1), io)
+      if p.kidCount(i) >= 3 {
+        io.println("  } else {")
+        let e = p.kid(i, 2)
+        if p.nodes[e].kind == NK.ifst { self.genStmt(p, e, io) } else { self.genBlock(p, e, io) }
+        io.println("  }")
+      } else {
+        io.println("  }")
+      }
+    } else if n.kind == NK.whilest {
+      io.print("  while (")
+      self.genExpr(p, p.kid(i, 0), io)
+      io.println(") {")
+      self.genBlock(p, p.kid(i, 1), io)
+      io.println("  }")
+    } else if n.kind == NK.estmt {
+      io.print("  ")
+      self.genExpr(p, p.kid(i, 0), io)
+      io.println(";")
+    }
+  }
+  func genBlock(self: *Codegen, p: *Parser, i: i32, io: Console) {
+    var c = p.nodes[i].first
+    while c != -1 {
+      self.genStmt(p, c, io)
+      c = p.nodes[c].next
+    }
+  }
+
+  // ---- declarations ----
+  func genSig(self: *Codegen, p: *Parser, i: i32, io: Console) {
+    let n = p.nodes[i]
+    io.print("long long ")
+    io.print(n.text)
+    io.print("(")
+    var c = n.first
+    var first = true
+    while c != -1 {
+      if p.nodes[c].kind == NK.param {
+        if !first { io.print(", ") }
+        io.print("long long ")
+        io.print(p.nodes[c].text)
+        first = false
+      }
+      c = p.nodes[c].next
+    }
+    if first { io.print("void") }
+    io.print(")")
+  }
+  func genFunc(self: *Codegen, p: *Parser, i: i32, io: Console) {
+    self.genSig(p, i, io)
+    io.println(" {")
+    let body = p.kid(i, p.kidCount(i) - 1)   // block is the last child
+    if body >= 0 && p.nodes[body].kind == NK.block { self.genBlock(p, body, io) }
+    io.println("}")
+  }
+
+  func genProgram(self: *Codegen, p: *Parser, root: i32, io: Console) {
+    io.println("#include <stdio.h>")
+    // forward declarations first, so any call order (and mutual recursion) works
+    var c = p.nodes[root].first
+    while c != -1 {
+      if p.nodes[c].kind == NK.fn {
+        self.genSig(p, c, io)
+        io.println(";")
+      }
+      c = p.nodes[c].next
+    }
+    // definitions
+    var hasRun = false
+    c = p.nodes[root].first
+    while c != -1 {
+      if p.nodes[c].kind == NK.fn {
+        self.genFunc(p, c, io)
+        if p.nodes[c].text == "run" { hasRun = true }
+      }
+      c = p.nodes[c].next
+    }
+    // an entry point that prints run()'s result (the verification hook)
+    if hasRun {
+      io.println("int main(void){ printf(\"%lld\\n\", run()); return 0; }")
+    }
+  }
+}
+
+// emit C for `src` to the given console
+func emit(src: string, io: Console) {
+  var p = newParser(src)
+  let root = p.program()
+  var cg = Codegen{}
+  cg.genProgram(&p, root, io)
+}
+
+func main(ctx: Context) {
+  var src = "func fib(n: i32) -> i32 { if n < 2 { return n }\n return fib(n - 1) + fib(n - 2) }\nfunc run() -> i32 { return fib(10) }"
+  let path = ctx.args.get(1) orelse ""
+  if path.len > 0 { src = ctx.fs.readAll(path) catch src }
+  emit(src, ctx.io)
+}
+
+test "emits a C function signature and arithmetic body" {
+  var io = FakeConsole{}
+  emit("func add(a: i32, b: i32) -> i32 { return a + b }", io)
+  assert(io.out.contains("long long add(long long a, long long b)"))
+  assert(io.out.contains("return (a + b);"))
+}
+
+test "emits if/else and while with fully-parenthesized conditions" {
+  var io = FakeConsole{}
+  emit("func f(n: i32) -> i32 { var t = 0\n while n > 0 { t += n\n n -= 1 }\n if t > 100 { return 1 } else { return 0 } }", io)
+  assert(io.out.contains("while ((n > 0)) {"))
+  assert(io.out.contains("t += n;"))
+  assert(io.out.contains("if ((t > 100)) {"))
+  assert(io.out.contains("} else {"))
+}
+
+test "emits forward declarations, calls, and a main for run()" {
+  var io = FakeConsole{}
+  emit("func sq(x: i32) -> i32 { return x * x }\nfunc run() -> i32 { return sq(9) }", io)
+  assert(io.out.contains("long long sq(long long x);"))   // prototype
+  assert(io.out.contains("return sq(9);"))                 // call
+  assert(io.out.contains("printf(\"%lld\\n\", run())"))    // entry point
+}

@@ -328,10 +328,10 @@ else
   printf "  FAIL  lexer on fib.opo produced %s tokens (C lexer: %s)\n" "$filetoks" "$cfib"; status=1
 fi
 shpar=$(./build/opo test selfhost/parser.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shpar" = "6" ]; then
-  printf "  ok    selfhost/parser.opo — real AST: funcs, if/while/for/switch, struct/enum, precedence\n"
+if [ "$shpar" = "8" ]; then
+  printf "  ok    selfhost/parser.opo — real AST: control flow, struct/enum, struct literals, member/index\n"
 else
-  printf "  FAIL  selfhost/parser.opo tests: %s/6 passed\n" "$shpar"; status=1
+  printf "  FAIL  selfhost/parser.opo tests: %s/8 passed\n" "$shpar"; status=1
 fi
 # lexer → parser is a real self-hosted front-end pipeline (imports the lexer)
 ppipe=$(./build/opo run selfhost/parser.opo ../examples/fib.opo 2>/dev/null | grep -c "AST nodes")
@@ -339,6 +339,38 @@ if [ "$ppipe" = "1" ]; then
   printf "  ok    parser imports the lexer and parses a real file end-to-end (lexer→parser)\n"
 else
   printf "  FAIL  parser pipeline on fib.opo did not run\n"; status=1
+fi
+shsem=$(./build/opo test selfhost/sema.opo 2>/dev/null | grep -c "^ok  ")
+if [ "$shsem" = "6" ]; then
+  printf "  ok    selfhost/sema.opo — semantic analysis: undefined names, arity, duplicates, scope\n"
+else
+  printf "  FAIL  selfhost/sema.opo tests: %s/6 passed\n" "$shsem"; status=1
+fi
+# lexer → parser → sema cleanly analyzes the self-hosted compiler's OWN source
+sempipe=$(./build/opo run selfhost/sema.opo selfhost/frontend.opo 2>/dev/null | grep -c "no problems found")
+if [ "$sempipe" = "1" ]; then
+  printf "  ok    sema analyzes the self-hosted front-end (frontend.opo) with no false positives\n"
+else
+  printf "  FAIL  sema on frontend.opo reported problems\n"; status=1
+fi
+shcg=$(./build/opo test selfhost/codegen.opo 2>/dev/null | grep -c "^ok  ")
+if [ "$shcg" = "3" ]; then
+  printf "  ok    selfhost/codegen.opo — emits C from the AST (funcs, control flow, calls, recursion)\n"
+else
+  printf "  FAIL  selfhost/codegen.opo tests: %s/3 passed\n" "$shcg"; status=1
+fi
+# END-TO-END self-hosted compiler: source → tokens → AST → C → executable
+cat > /tmp/opo_sh_prog.opo <<'PROG'
+profile app
+func fib(n: i32) -> i32 { if n < 2 { return n }
+  return fib(n - 1) + fib(n - 2) }
+func run() -> i32 { return fib(10) }
+PROG
+./build/opo run selfhost/codegen.opo /tmp/opo_sh_prog.opo > /tmp/opo_sh_out.c 2>/dev/null
+if cc /tmp/opo_sh_out.c -o /tmp/opo_sh_bin 2>/dev/null && [ "$(/tmp/opo_sh_bin)" = "55" ]; then
+  printf "  ok    self-hosted compiler builds a working executable (fib(10)=55, C emitted by opossum)\n"
+else
+  printf "  FAIL  self-hosted codegen end-to-end (fib(10) != 55)\n"; status=1
 fi
 shfe=$(./build/opo test selfhost/frontend.opo 2>/dev/null | grep -c "^ok  ")
 if [ "$shfe" = "2" ]; then

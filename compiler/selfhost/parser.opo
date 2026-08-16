@@ -11,7 +11,8 @@ import { lex, Token, TokKind } from lexer   // List comes transitively via the l
 // AST node kinds
 enum NK {
   prog, fn, param, letd, ret, estmt, call, binop, num, name, str_, block,
-  ifst, whilest, forst, switchst, arm, structd, field, enumd, variant, brk, cont, assign
+  ifst, whilest, forst, switchst, arm, structd, field, enumd, variant, brk, cont, assign,
+  member, index, structlit, fieldinit
 }
 
 // child/sibling arena node: `first` = first child, `next` = next sibling (-1 = none)
@@ -47,18 +48,23 @@ func nkName(k: NK) -> string {
     NK.variant  => "variant"
     NK.brk      => "break"
     NK.cont     => "continue"
-    else        => "assign"
+    NK.assign   => "assign"
+    NK.member   => "member"
+    NK.index    => "index"
+    NK.structlit => "structlit"
+    else        => "fieldinit"
   }
 }
 
 // binary-operator precedence (0 = not a binary operator)
 func prec(op: string) -> i32 {
-  if op == "||" { return 1 }
-  if op == "&&" { return 2 }
-  if op == "==" || op == "!=" { return 3 }
-  if op == "<" || op == "<=" || op == ">" || op == ">=" { return 4 }
-  if op == "+" || op == "-" { return 5 }
-  if op == "*" || op == "/" || op == "%" { return 6 }
+  if op == "orelse" || op == "catch" { return 1 }   // error-handling infix ops
+  if op == "||" { return 2 }
+  if op == "&&" { return 3 }
+  if op == "==" || op == "!=" { return 4 }
+  if op == "<" || op == "<=" || op == ">" || op == ">=" { return 5 }
+  if op == "+" || op == "-" { return 6 }
+  if op == "*" || op == "/" || op == "%" { return 7 }
   return 0
 }
 
@@ -66,6 +72,7 @@ struct Parser {
   toks: List<Token>
   pos: i32
   nodes: List<Node>
+  nsl: bool          // "no struct literal": suppress `Name{…}` in control-flow headers
 
   // ---- token cursor ----
   func curText(self: *Parser) -> string {
@@ -117,7 +124,8 @@ struct Parser {
   }
 
   // ---- expressions (precedence climbing) ----
-  func primary(self: *Parser) -> i32 {
+  // atom := literal | ident | '(' expr ')' | if | switch
+  func atom(self: *Parser) -> i32 {
     let k = self.curKind()
     let t = self.curText()
     if t == "if" { return self.ifStmt() }         // if/switch are also expressions
@@ -132,30 +140,100 @@ struct Parser {
     }
     if t == "(" {
       self.advance()
+      let save = self.nsl
+      self.nsl = false                     // inside parens, `{` is a struct literal again
       let e = self.expr(1)
+      self.nsl = save
       self.advance()                       // ')'
       return e
     }
     if k == TokKind.ident {
       self.advance()
-      if self.curText() == "(" {           // a call: name( args )
-        let c = self.mk(NK.call, t)
-        self.advance()                     // '('
-        while self.curText() != ")" && self.curText() != "" {
-          let a = self.expr(1)
-          self.addKid(c, a)
-          if self.curText() == "," { self.advance() }
+      // a generic instantiation `Name<T…>` before `{` or `(` (e.g. List<Node>{})
+      if self.curText() == "<" {
+        let save = self.pos
+        if self.skipTypeArgs() && (self.curText() == "{" || self.curText() == "(") {
+          return self.mk(NK.name, t)       // consumed <…>; postfix handles { / (
         }
-        self.advance()                     // ')'
-        return c
+        self.pos = save                    // it was a comparison — backtrack
       }
       return self.mk(NK.name, t)
     }
     self.advance()                         // error recovery: skip one token
     return self.mk(NK.name, t)
   }
+  // consume a balanced `< … >` type-argument list; false if it isn't one.
+  // (`>>` is a single token, so it closes two levels.)
+  func skipTypeArgs(self: *Parser) -> bool {
+    self.advance()                         // '<'
+    var depth = 1
+    while depth > 0 && self.curText() != "" {
+      let t = self.curText()
+      if t == "<" { depth = depth + 1 }
+      else if t == ">" { depth = depth - 1 }
+      else if t == ">>" { depth = depth - 2 }
+      else if t == "{" || t == "}" || t == "(" || t == ")" { return false }
+      self.advance()
+    }
+    return depth == 0
+  }
+  // postfix := atom ( '.' field | '(' args ')' | '[' expr ']' )*
+  func postfix(self: *Parser) -> i32 {
+    var e = self.atom()
+    while true {
+      let t = self.curText()
+      if t == "." {
+        self.advance()
+        let m = self.mk(NK.member, self.curText())
+        self.advance()                     // field name
+        self.addKid(m, e)
+        e = m
+      } else if t == "(" {
+        self.advance()
+        var c = -1
+        if self.nodes[e].kind == NK.name {
+          c = self.mk(NK.call, self.nodes[e].text)   // bare call: text = name, kids = args
+        } else {
+          c = self.mk(NK.call, "")                    // method/other: callee is the first kid
+          self.addKid(c, e)
+        }
+        while self.curText() != ")" && self.curText() != "" {
+          self.addKid(c, self.expr(1))
+          if self.curText() == "," { self.advance() }
+        }
+        self.advance()                     // ')'
+        e = c
+      } else if t == "[" {
+        self.advance()
+        let ix = self.mk(NK.index, "")
+        self.addKid(ix, e)
+        self.addKid(ix, self.expr(1))
+        self.advance()                     // ']'
+        e = ix
+      } else if t == "{" && !self.nsl && self.nodes[e].kind == NK.name {
+        // Name{ field: value, … } — a struct literal
+        let sl = self.mk(NK.structlit, self.nodes[e].text)
+        self.advance()                     // '{'
+        while self.curText() != "}" && self.curText() != "" {
+          let fi = self.mk(NK.fieldinit, self.curText())
+          self.advance()                   // field name
+          if self.curText() == ":" {
+            self.advance()                 // ':'
+            self.addKid(fi, self.expr(1))
+          }
+          self.addKid(sl, fi)
+          if self.curText() == "," { self.advance() }
+        }
+        self.advance()                     // '}'
+        e = sl
+      } else {
+        break
+      }
+    }
+    return e
+  }
   func expr(self: *Parser, minPrec: i32) -> i32 {
-    var left = self.primary()
+    var left = self.postfix()
     while true {
       let op = self.curText()
       let p = prec(op)
@@ -215,7 +293,10 @@ struct Parser {
   func ifStmt(self: *Parser) -> i32 {
     self.advance()                         // 'if'
     let n = self.mk(NK.ifst, "")
+    let save = self.nsl
+    self.nsl = true                        // `if x {` — the `{` is the block, not a literal
     self.addKid(n, self.expr(1))           // condition
+    self.nsl = save
     self.addKid(n, self.block())           // then-block
     if self.curText() == "else" {
       self.advance()
@@ -230,7 +311,10 @@ struct Parser {
   func whileStmt(self: *Parser) -> i32 {
     self.advance()                         // 'while'
     let n = self.mk(NK.whilest, "")
+    let save = self.nsl
+    self.nsl = true
     self.addKid(n, self.expr(1))           // condition
+    self.nsl = save
     self.addKid(n, self.block())
     return n
   }
@@ -240,14 +324,20 @@ struct Parser {
     self.advance()                         // loop variable
     self.advance()                         // 'in'
     let n = self.mk(NK.forst, nm)
+    let save = self.nsl
+    self.nsl = true
     self.addKid(n, self.expr(1))           // iterable
+    self.nsl = save
     self.addKid(n, self.block())
     return n
   }
   func switchStmt(self: *Parser) -> i32 {
     self.advance()                         // 'switch'
     let n = self.mk(NK.switchst, "")
+    let save = self.nsl
+    self.nsl = true
     self.addKid(n, self.expr(1))           // subject
+    self.nsl = save
     self.advance()                         // '{'
     while self.curText() != "}" && self.curText() != "" {
       let label = self.curText()           // pattern (first token; e.g. Kind.add / else)
@@ -268,9 +358,12 @@ struct Parser {
   func block(self: *Parser) -> i32 {
     let b = self.mk(NK.block, "")
     self.advance()                         // '{'
+    let save = self.nsl
+    self.nsl = false                       // struct literals are allowed inside a block
     while self.curText() != "}" && self.curText() != "" {
       self.addKid(b, self.stmt())
     }
+    self.nsl = save
     self.advance()                         // '}'
     return b
   }
@@ -385,7 +478,7 @@ struct Parser {
 }
 
 func newParser(src: string) -> Parser {
-  return Parser{ toks: lex(src), pos: 0, nodes: List<Node>{} }
+  return Parser{ toks: lex(src), pos: 0, nodes: List<Node>{}, nsl: false }
 }
 
 func main(ctx: Context) {
@@ -488,6 +581,32 @@ test "parses struct and enum declarations" {
   assert(p.kidCount(st) == 2)                // two fields
   assert(p.nodes[p.kid(st, 0)].kind == NK.field && p.nodes[p.kid(st, 0)].text == "kind")
   assert(p.nodes[p.kid(st, 1)].text == "value")
+}
+
+test "parses struct literals and member/index access" {
+  var p = newParser("func f() { let pt = Point{ x: 1, y: 2 }\n let a = pt.x + xs[0] }")
+  let fn = p.kid(p.program(), 0)
+  let body = p.kid(fn, p.kidCount(fn) - 1)
+  let ld = p.kid(body, 0)
+  let sl = p.kid(ld, 0)
+  assert(p.nodes[sl].kind == NK.structlit && p.nodes[sl].text == "Point")
+  assert(p.kidCount(sl) == 2)                 // two field initializers
+  assert(p.nodes[p.kid(sl, 0)].kind == NK.fieldinit && p.nodes[p.kid(sl, 0)].text == "x")
+
+  // second statement: pt.x + xs[0] → binop over (member, index)
+  let a2 = p.kid(p.kid(body, 1), 0)
+  assert(p.nodes[a2].kind == NK.binop)
+  assert(p.nodes[p.kid(a2, 0)].kind == NK.member && p.nodes[p.kid(a2, 0)].text == "x")
+  assert(p.nodes[p.kid(a2, 1)].kind == NK.index)
+}
+
+test "if-condition is not misread as a struct literal" {
+  var p = newParser("func f(x: i32) { if x > 0 { return 1 } }")
+  let fn = p.kid(p.program(), 0)
+  let body = p.kid(fn, p.kidCount(fn) - 1)
+  let iff = p.kid(body, 0)
+  assert(p.nodes[iff].kind == NK.ifst)        // `x > 0 {` parsed as if, not `0{...}`
+  assert(p.nodes[p.kid(iff, 0)].kind == NK.binop)
 }
 
 test "parses a switch expression with arms" {

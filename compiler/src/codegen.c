@@ -3703,6 +3703,18 @@ static void seed_body(Gen *g, Node *fn, Token sname, int self_is_ptr) {
       var_set_slice(g, p->tok, elem);
       continue;
     }
+    /* a List<T>/Map<K,V> parameter — record the collection kind + element type
+     * so indexing/append/iteration work on it (mirrors a List/Map local). */
+    if (pt && pt->kind == ND_TYPE_NAME &&
+        (name_is(pt->tok, "List") || name_is(pt->tok, "Map"))) {
+      Node *args = find_kid(pt, ND_TYPE_ARGS);
+      Token elem = (args && args->nkids > 0)
+                       ? args->kids[args->nkids - 1]->tok : (Token){0};
+      if (g->nvars < 256)
+        g->vars[g->nvars++] =
+            (Binding){p->tok, TY_UNK, pt->tok, 0, (Token){0}, elem, 0};
+      continue;
+    }
     if (pt && pt->kind == ND_TYPE_NAME && name_is(pt->tok, "Channel")) {
       Node *args = find_kid(pt, ND_TYPE_ARGS);
       var_set_chan(g, p->tok, args && args->nkids > 0 ? args->kids[0]->tok : (Token){0});

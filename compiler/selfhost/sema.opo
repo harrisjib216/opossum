@@ -1,0 +1,185 @@
+// Self-hosting: a semantic-analysis pass for opossum, written IN opossum. It
+// *imports the parser* (which imports the lexer), so source → tokens → AST →
+// sema is now a genuine self-hosted front-end. It walks the AST and reports
+// diagnostics: undefined names, call-arity mismatches, and duplicate functions.
+//   opo run selfhost/sema.opo <file.opo>
+profile app
+
+import { newParser, Parser, Node, NK } from parser   // brings the lexer too
+
+struct Sema {
+  errs: List<string>       // diagnostics
+  fnames: List<string>     // declared function names
+  fparams: List<i32>       // parameter count per function (parallel to fnames)
+  types: List<string>      // struct + enum names (known globals)
+  scope: List<string>      // in-scope names for the function being checked
+
+  func has(self: *Sema, xs: List<string>, s: string) -> bool {
+    var i = 0
+    while i < xs.len {
+      if xs[i] == s { return true }
+      i = i + 1
+    }
+    return false
+  }
+  func isBuiltin(self: *Sema, s: string) -> bool {
+    return s == "format" || s == "print" || s == "println" || s == "eprint" ||
+           s == "eprintln" || s == "assert" || s == "true" || s == "false" ||
+           s == "null" || s == "self" || s == "len"
+  }
+  func known(self: *Sema, s: string) -> bool {
+    return self.has(self.scope, s) || self.has(self.fnames, s) ||
+           self.has(self.types, s) || self.isBuiltin(s)
+  }
+  func paramCount(self: *Sema, name: string) -> i32 {
+    var i = 0
+    while i < self.fnames.len {
+      if self.fnames[i] == name { return self.fparams[i] }
+      i = i + 1
+    }
+    return -1                 // not a declared function
+  }
+
+  // gather all locals (params, let/var, for-vars) of a function into `scope`
+  func collectNames(self: *Sema, p: *Parser, i: i32) {
+    let n = p.nodes[i]
+    if n.kind == NK.param || n.kind == NK.letd || n.kind == NK.forst {
+      if n.text.len > 0 { self.scope.append(n.text) }
+    }
+    var c = n.first
+    while c != -1 {
+      self.collectNames(p, c)
+      c = p.nodes[c].next
+    }
+  }
+
+  // walk an expression/statement subtree, checking references and calls
+  func checkExpr(self: *Sema, p: *Parser, i: i32) {
+    let n = p.nodes[i]
+    if n.kind == NK.name {
+      // only real identifiers are references (skip parser error-recovery artifacts)
+      var isIdent = false
+      if n.text.len > 0 {
+        let c0 = n.text[0]
+        isIdent = (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_'
+      }
+      if isIdent && !self.known(n.text) {
+        self.errs.append(format("undefined name '{}'", n.text))
+      }
+    } else if n.kind == NK.call && n.text.len > 0 {
+      let want = self.paramCount(n.text)
+      if want >= 0 {
+        let got = p.kidCount(i)        // bare-call kids are its arguments
+        if got != want {
+          self.errs.append(format("wrong arg count to '{}': expected {}, got {}", n.text, want, got))
+        }
+      }
+    }
+    var c = n.first
+    while c != -1 {
+      self.checkExpr(p, c)
+      c = p.nodes[c].next
+    }
+  }
+
+  func analyze(self: *Sema, p: *Parser, root: i32) {
+    // pass 1: collect function signatures and type names
+    var c = p.nodes[root].first
+    while c != -1 {
+      let n = p.nodes[c]
+      if n.kind == NK.fn {
+        if self.has(self.fnames, n.text) {
+          self.errs.append(format("duplicate function '{}'", n.text))
+        }
+        var pc = 0
+        var k = n.first
+        while k != -1 {
+          if p.nodes[k].kind == NK.param { pc = pc + 1 }
+          k = p.nodes[k].next
+        }
+        self.fnames.append(n.text)
+        self.fparams.append(pc)
+      } else if n.kind == NK.structd || n.kind == NK.enumd {
+        self.types.append(n.text)
+      }
+      c = p.nodes[c].next
+    }
+    // pass 2: check each function body against its scope
+    c = p.nodes[root].first
+    while c != -1 {
+      let n = p.nodes[c]
+      if n.kind == NK.fn {
+        self.scope = List<string>{}          // fresh scope per function
+        self.collectNames(p, c)
+        let body = p.kid(c, p.kidCount(c) - 1)   // block is the last child
+        if body >= 0 { self.checkExpr(p, body) }
+      }
+      c = p.nodes[c].next
+    }
+  }
+}
+
+func newSema() -> Sema {
+  return Sema{
+    errs: List<string>{}, fnames: List<string>{}, fparams: List<i32>{},
+    types: List<string>{}, scope: List<string>{}
+  }
+}
+
+// analyze `src` and return the diagnostics list
+func check(src: string) -> List<string> {
+  var p = newParser(src)
+  let root = p.program()
+  var s = newSema()
+  s.analyze(&p, root)      // pass the parser (its AST) by pointer
+  return s.errs
+}
+
+func main(ctx: Context) {
+  var src = "func add(a: i32, b: i32) -> i32 { return a + b }\nfunc main() { let x = add(1, 2)  return bogus }"
+  let path = ctx.args.get(1) orelse ""
+  if path.len > 0 { src = ctx.fs.readAll(path) catch src }
+
+  let errs = check(src)
+  if errs.len == 0 {
+    ctx.io.println("ok — no problems found")
+  } else {
+    for e in errs { ctx.io.println(format("error: {}", e)) }
+    ctx.io.println(format("=== {} problem(s) ===", errs.len))
+  }
+}
+
+test "clean program has no diagnostics" {
+  let errs = check("func add(a: i32, b: i32) -> i32 { return a + b }\nfunc main() { let x = add(1, 2) }")
+  assert(errs.len == 0)
+}
+
+test "detects an undefined name" {
+  let errs = check("func f() { let x = 1\n return y }")   // y is not defined
+  assert(errs.len == 1)
+  assert(errs[0].contains("undefined name 'y'"))
+}
+
+test "in-scope names (params, lets, for-vars) are not flagged" {
+  let errs = check("func f(a: i32) { var b = a\n for c in items { let d = b }\n return a }")
+  // a=param, b=let, c=for-var, d=let, items is a builtin-ish free name → 1 error for `items`
+  assert(errs.len == 1)
+  assert(errs[0].contains("items"))
+}
+
+test "detects a call-arity mismatch" {
+  let errs = check("func add(a: i32, b: i32) -> i32 { return a + b }\nfunc f() { let z = add(1) }")
+  assert(errs.len == 1)
+  assert(errs[0].contains("wrong arg count to 'add'"))
+}
+
+test "detects a duplicate function" {
+  let errs = check("func a() { return 1 }\nfunc a() { return 2 }")
+  assert(errs.len == 1)
+  assert(errs[0].contains("duplicate function 'a'"))
+}
+
+test "enum/struct names and their members are known globals" {
+  let errs = check("enum Kind { num, add }\nstruct Node { k: Kind }\nfunc f(n: i32) { let x = Kind.add }")
+  assert(errs.len == 0)     // Kind is a known type; `.add` is a member, not a name ref
+}
