@@ -1067,11 +1067,35 @@ func emitAsm(src: string, io: Console) {
   a.genProgram(&p, root, io)
 }
 
+// compile two source files together by merging their token streams (module first,
+// then main). This is multi-file compilation without string path-building; true
+// `import path`-resolution is deferred until the self-hosted codegen has format/
+// string-concat to construct file paths.
+func emitTwo(modSrc: string, mainSrc: string, io: Console) {
+  var toks = lex(modSrc)
+  let mt = lex(mainSrc)
+  var i = 0
+  while i < mt.len {
+    toks.append(mt[i])
+    i = i + 1
+  }
+  var p = Parser{ toks: toks, pos: 0, nodes: List<Node>{}, nsl: false }
+  let root = p.program()
+  var a = newArm()
+  a.genProgram(&p, root, io)
+}
+
 func main(ctx: Context) {
   var src = "func fib(n: i32) -> i32 { if n < 2 { return n }\n return fib(n - 1) + fib(n - 2) }\nfunc run() -> i32 { return fib(10) }"
   let path = ctx.args.get(1) orelse ""
   if path.len > 0 { src = ctx.fs.readAll(path) catch src }
-  emitAsm(src, ctx.io)
+  let path2 = ctx.args.get(2) orelse ""
+  if path2.len > 0 {
+    let mod = ctx.fs.readAll(path2) catch ""     // opo codegen_arm main.opo module.opo
+    emitTwo(mod, src, ctx.io)
+  } else {
+    emitAsm(src, ctx.io)
+  }
 }
 
 test "emits an aarch64 function frame and arithmetic" {
@@ -1203,4 +1227,11 @@ test "emits closures (hoisted lambda + function-pointer local + blr)" {
   assert(io.out.contains("_opo_lam1:"))          // second lambda hoisted
   assert(io.out.contains("adrp\tx0, _opo_lam0@PAGE"))  // fn-pointer local
   assert(io.out.contains("blr\tx9"))             // call through the pointer
+}
+
+test "compiles two source files together (multi-file token merge)" {
+  var io = FakeConsole{}
+  emitTwo("func helper(x: i32) -> i32 { return x * 10 }", "func run() -> i32 { return helper(5) + 2 }", io)
+  assert(io.out.contains("_helper:"))            // module function present
+  assert(io.out.contains("bl\t_helper"))         // main calls into the module
 }
