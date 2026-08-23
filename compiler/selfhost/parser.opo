@@ -105,6 +105,7 @@ struct Parser {
     let base = self.curText()
     self.advance()
     if self.curText() == "<" { let ok = self.skipTypeArgs() }
+    if self.curText() == "?" { self.advance() }   // optional type T?
     return base
   }
   func addKid(self: *Parser, parent: i32, child: i32) {

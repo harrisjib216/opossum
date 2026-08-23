@@ -401,10 +401,10 @@ else
 fi
 # NATIVE aarch64 self-hosted backend (no C emitted): opossum → aarch64 asm → binary
 shcgarm=$(./build/opo test selfhost/codegen_arm.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shcgarm" = "9" ]; then
-  printf "  ok    selfhost/codegen_arm.opo — native aarch64: control flow, strings, structs, switch, for-in, enums\n"
+if [ "$shcgarm" = "10" ]; then
+  printf "  ok    selfhost/codegen_arm.opo — native aarch64: control flow, structs, switch, for-in, enums, optionals\n"
 else
-  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/9 passed\n" "$shcgarm"; status=1
+  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/10 passed\n" "$shcgarm"; status=1
 fi
 if command -v clang >/dev/null 2>&1; then
   cat > /tmp/opo_arm_prog.opo <<'PROG'
@@ -505,6 +505,21 @@ PROG
     printf "  ok    self-hosted aarch64 enums + enum switch run natively (add(3,4)+mul(5,6) = 37)\n"
   else
     printf "  FAIL  self-hosted aarch64 enum end-to-end: exit %s (expected 37)\n" "$enrc"; status=1
+  fi
+  # native optionals: null sentinel + orelse
+  cat > /tmp/opo_arm_opt.opo <<'PROG'
+profile app
+func pick(a: i32, b: i32) -> i32 { return a orelse b }
+func run() -> i32 { let x: i32? = null
+  return pick(0, 42) + pick(7, 99) + (x orelse 5) }
+PROG
+  ./build/opo run selfhost/codegen_arm.opo /tmp/opo_arm_opt.opo > /tmp/opo_arm_opt.s 2>/dev/null
+  clang /tmp/opo_arm_opt.s -o /tmp/opo_arm_optbin 2>/dev/null
+  set +e; /tmp/opo_arm_optbin; optrc=$?; set -e
+  if [ "$optrc" = "54" ]; then
+    printf "  ok    self-hosted aarch64 optionals run natively (orelse: 42+7+5 = 54)\n"
+  else
+    printf "  FAIL  self-hosted aarch64 optionals end-to-end: exit %s (expected 54)\n" "$optrc"; status=1
   fi
 else
   printf "  --    skipped aarch64 end-to-end (no clang)\n"

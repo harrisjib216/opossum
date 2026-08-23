@@ -231,8 +231,8 @@ struct Arm {
     } else if n.kind == NK.name {
       if n.text == "true" {
         io.println("\tmov\tx0, #1")
-      } else if n.text == "false" {
-        io.println("\tmov\tx0, #0")
+      } else if n.text == "false" || n.text == "null" {
+        io.println("\tmov\tx0, #0")       // null = 0 sentinel (see orelse/catch)
       } else {
         let o = self.off(n.text)
         if o >= 0 {
@@ -258,6 +258,17 @@ struct Arm {
     } else if n.kind == NK.switchst {
       self.genSwitch(p, i, io)                      // switch is also an expression
     } else if n.kind == NK.binop {
+      if n.text == "orelse" || n.text == "catch" {
+        // optional fallback: a present (non-null/non-0) → a, else the default b.
+        // null/absent is the 0 sentinel; short-circuits (b only evaluated if a==0).
+        let id = self.nextLbl()
+        self.genExpr(p, p.kid(i, 0), io)        // a → x0
+        io.println("\tcmp\tx0, #0")
+        io.println(format("\tb.ne\tLorelse{}", id))
+        self.genExpr(p, p.kid(i, 1), io)        // else default → x0
+        io.println(format("Lorelse{}:", id))
+        return
+      }
       self.genExpr(p, p.kid(i, 0), io)
       io.println("\tstr\tx0, [sp, #-16]!")     // push left
       self.genExpr(p, p.kid(i, 1), io)
@@ -715,4 +726,11 @@ test "emits enum ordinals and enum switch patterns" {
   assert(io.out.contains("mov\tx0, #2"))     // Op.mul → ordinal 2 (the value)
   assert(io.out.contains("mov\tx1, #2"))     // switch pattern Op.mul → ordinal 2
   assert(io.out.contains("b.eq\tLarm"))
+}
+
+test "emits optionals: null sentinel + orelse short-circuit" {
+  var io = FakeConsole{}
+  emitAsm("func run() -> i32 { let x: i32? = null\n return x orelse 5 }", io)
+  assert(io.out.contains("cmp\tx0, #0"))     // present-check
+  assert(io.out.contains("b.ne\tLorelse"))   // short-circuit: skip default if present
 }
