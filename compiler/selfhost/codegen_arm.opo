@@ -249,12 +249,24 @@ struct Arm {
       let base = p.kid(i, 0)
       if p.nodes[base].kind == NK.name && self.isEnumName(p.nodes[base].text) {
         io.println(format("\tmov\tx0, #{}", self.variantOrd(n.text)))   // Enum.Variant → ordinal
+      } else if n.text == "len" && self.exprType(p, base) == "List" {
+        self.genExpr(p, base, io)                  // list ptr → x0
+        io.println("\tbl\t_opo_list_len")
       } else {
         let st = self.exprType(p, base)
         let foff = self.fieldIndex(st, n.text) * 8
         self.genExpr(p, base, io)                  // struct address in x0
         io.println(format("\tldr\tx0, [x0, #{}]", foff))
       }
+    } else if n.kind == NK.structlit {
+      if n.text == "List" { io.println("\tbl\t_opo_list_new") }   // List<T>{} → new header
+    } else if n.kind == NK.index {
+      self.genExpr(p, p.kid(i, 0), io)             // list ptr
+      io.println("\tstr\tx0, [sp, #-16]!")
+      self.genExpr(p, p.kid(i, 1), io)             // index
+      io.println("\tmov\tx1, x0")
+      io.println("\tldr\tx0, [sp], #16")
+      io.println("\tbl\t_opo_list_get")            // x0 = list[i]
     } else if n.kind == NK.switchst {
       self.genSwitch(p, i, io)                      // switch is also an expression
     } else if n.kind == NK.binop {
@@ -316,6 +328,25 @@ struct Arm {
         let callee = n.first
         let recv = p.kid(callee, 0)
         let st = self.exprType(p, recv)
+        let mname = p.nodes[callee].text
+        if st == "List" && mname == "append" {
+          self.genExpr(p, recv, io)              // list ptr
+          io.println("\tstr\tx0, [sp, #-16]!")
+          self.genExpr(p, p.nodes[callee].next, io)   // value argument
+          io.println("\tmov\tx1, x0")
+          io.println("\tldr\tx0, [sp], #16")
+          io.println("\tbl\t_opo_list_append")
+          return
+        }
+        if st == "List" && mname == "get" {
+          self.genExpr(p, recv, io)
+          io.println("\tstr\tx0, [sp, #-16]!")
+          self.genExpr(p, p.nodes[callee].next, io)
+          io.println("\tmov\tx1, x0")
+          io.println("\tldr\tx0, [sp], #16")
+          io.println("\tbl\t_opo_list_get")
+          return
+        }
         self.genExpr(p, recv, io)                // struct address (self) in x0
         io.println("\tstr\tx0, [sp, #-16]!")
         var a = p.nodes[callee].next
@@ -342,7 +373,7 @@ struct Arm {
     if n.kind == NK.letd {
       let it = p.kid(i, 0)
       let o = self.off(n.text)
-      if p.nodes[it].kind == NK.structlit {
+      if p.nodes[it].kind == NK.structlit && self.isStructName(p.nodes[it].text) {
         // initialize an inline struct value: store each field at off + index*8
         let sn = p.nodes[it].text
         var c = p.nodes[it].first
@@ -479,8 +510,29 @@ struct Arm {
       io.println(format("\tb\tLfor{}", id))
       io.println(format("Lforend{}:", id))
       io.println("\tadd\tsp, sp, #16")          // discard hi
+    } else if self.exprType(p, iter) == "List" {
+      // for v in list { … } — index 0..len, v = list[i]. x19=list, x20=i
+      // (callee-saved, so they survive the list-runtime calls and nest correctly)
+      let id = self.nextLbl()
+      io.println("\tstp\tx19, x20, [sp, #-16]!")
+      self.genExpr(p, iter, io)                 // list ptr
+      io.println("\tmov\tx19, x0")
+      io.println("\tmov\tx20, #0")
+      io.println(format("Lfor{}:", id))
+      io.println("\tmov\tx0, x19")
+      io.println("\tbl\t_opo_list_len")
+      io.println("\tcmp\tx20, x0")
+      io.println(format("\tb.ge\tLforend{}", id))
+      io.println("\tmov\tx0, x19")
+      io.println("\tmov\tx1, x20")
+      io.println("\tbl\t_opo_list_get")
+      io.println(format("\tstr\tx0, [x29, #{}]", xoff))   // loop var = element
+      self.genBlock(p, body, io)
+      io.println("\tadd\tx20, x20, #1")
+      io.println(format("\tb\tLfor{}", id))
+      io.println(format("Lforend{}:", id))
+      io.println("\tldp\tx19, x20, [sp], #16")
     }
-    // for-in over collections: added with the collections step
   }
   func genBlock(self: *Arm, p: *Parser, i: i32, io: Console) {
     var c = p.nodes[i].first
@@ -488,6 +540,68 @@ struct Arm {
       self.genStmt(p, c, io)
       c = p.nodes[c].next
     }
+  }
+
+  // A tiny malloc-based List runtime (header = {data, len, cap}, 8-byte slots).
+  // Elements are 8-byte values; struct-element lists (variable stride) are a
+  // later step. Uses libc malloc/realloc (already linked for printf).
+  func emitListRuntime(self: *Arm, io: Console) {
+    io.println("\t.p2align 2")
+    io.println("_opo_list_new:")               // () -> x0 = new {data=0,len=0,cap=0}
+    io.println("\tstp\tx29, x30, [sp, #-16]!")
+    io.println("\tmov\tx29, sp")
+    io.println("\tmov\tx0, #24")
+    io.println("\tbl\t_malloc")
+    io.println("\tstr\txzr, [x0]")
+    io.println("\tstr\txzr, [x0, #8]")
+    io.println("\tstr\txzr, [x0, #16]")
+    io.println("\tldp\tx29, x30, [sp], #16")
+    io.println("\tret")
+    io.println("\t.p2align 2")
+    io.println("_opo_list_append:")            // (x0=list, x1=val)
+    io.println("\tstp\tx29, x30, [sp, #-48]!")
+    io.println("\tmov\tx29, sp")
+    io.println("\tstr\tx0, [x29, #16]")         // list
+    io.println("\tstr\tx1, [x29, #24]")         // val
+    io.println("\tldr\tx2, [x0, #8]")           // len
+    io.println("\tldr\tx3, [x0, #16]")          // cap
+    io.println("\tcmp\tx2, x3")
+    io.println("\tb.ne\tLappstore")
+    io.println("\tcmp\tx3, #0")                 // grow: newcap = cap? cap*2 : 4
+    io.println("\tb.ne\tLappdbl")
+    io.println("\tmov\tx3, #4")
+    io.println("\tb\tLapprealloc")
+    io.println("Lappdbl:")
+    io.println("\tlsl\tx3, x3, #1")
+    io.println("Lapprealloc:")
+    io.println("\tstr\tx3, [x29, #32]")         // save newcap
+    io.println("\tldr\tx0, [x29, #16]")
+    io.println("\tldr\tx0, [x0]")               // data
+    io.println("\tlsl\tx1, x3, #3")             // newcap*8
+    io.println("\tbl\t_realloc")
+    io.println("\tldr\tx1, [x29, #16]")         // list
+    io.println("\tstr\tx0, [x1]")               // data = new
+    io.println("\tldr\tx3, [x29, #32]")
+    io.println("\tstr\tx3, [x1, #16]")          // cap = newcap
+    io.println("Lappstore:")
+    io.println("\tldr\tx1, [x29, #16]")         // list
+    io.println("\tldr\tx0, [x1]")               // data
+    io.println("\tldr\tx2, [x1, #8]")           // len
+    io.println("\tldr\tx4, [x29, #24]")         // val
+    io.println("\tstr\tx4, [x0, x2, lsl #3]")   // data[len] = val
+    io.println("\tadd\tx2, x2, #1")
+    io.println("\tstr\tx2, [x1, #8]")           // len++
+    io.println("\tldp\tx29, x30, [sp], #48")
+    io.println("\tret")
+    io.println("\t.p2align 2")
+    io.println("_opo_list_get:")               // (x0=list, x1=i) -> x0 = data[i]
+    io.println("\tldr\tx0, [x0]")
+    io.println("\tldr\tx0, [x0, x1, lsl #3]")
+    io.println("\tret")
+    io.println("\t.p2align 2")
+    io.println("_opo_list_len:")               // (x0=list) -> x0 = len
+    io.println("\tldr\tx0, [x0, #8]")
+    io.println("\tret")
   }
 
   // structName = owning struct for a method ("" for a free function); both it and
@@ -621,6 +735,7 @@ struct Arm {
       io.println("\tldp\tx29, x30, [sp], #16")
       io.println("\tret")
     }
+    self.emitListRuntime(io)                    // List runtime helpers (malloc-based)
   }
 }
 
@@ -733,4 +848,14 @@ test "emits optionals: null sentinel + orelse short-circuit" {
   emitAsm("func run() -> i32 { let x: i32? = null\n return x orelse 5 }", io)
   assert(io.out.contains("cmp\tx0, #0"))     // present-check
   assert(io.out.contains("b.ne\tLorelse"))   // short-circuit: skip default if present
+}
+
+test "emits a malloc-based List (new/append/index/len/for-in)" {
+  var io = FakeConsole{}
+  emitAsm("func run() -> i32 { var xs = List<i32>{}  xs.append(5)  var s = 0  for v in xs { s += v }  return s + xs.len + xs[0] }", io)
+  assert(io.out.contains("bl\t_opo_list_new"))
+  assert(io.out.contains("bl\t_opo_list_append"))
+  assert(io.out.contains("bl\t_opo_list_get"))
+  assert(io.out.contains("bl\t_opo_list_len"))
+  assert(io.out.contains("_opo_list_append:"))   // the runtime is emitted
 }
