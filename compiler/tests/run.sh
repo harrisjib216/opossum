@@ -401,10 +401,10 @@ else
 fi
 # NATIVE aarch64 self-hosted backend (no C emitted): opossum → aarch64 asm → binary
 shcgarm=$(./build/opo test selfhost/codegen_arm.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shcgarm" = "7" ]; then
-  printf "  ok    selfhost/codegen_arm.opo — native aarch64: control flow, recursion, strings, structs, switch\n"
+if [ "$shcgarm" = "8" ]; then
+  printf "  ok    selfhost/codegen_arm.opo — native aarch64: control flow, recursion, strings, structs, switch, for-in\n"
 else
-  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/7 passed\n" "$shcgarm"; status=1
+  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/8 passed\n" "$shcgarm"; status=1
 fi
 if command -v clang >/dev/null 2>&1; then
   cat > /tmp/opo_arm_prog.opo <<'PROG'
@@ -469,6 +469,24 @@ PROG
     printf "  ok    self-hosted aarch64 switch runs natively (c(2)+c(7) = 33+99 = 132)\n"
   else
     printf "  FAIL  self-hosted aarch64 switch end-to-end: exit %s (expected 132)\n" "$swrc"; status=1
+  fi
+  # native for-in over integer ranges
+  cat > /tmp/opo_arm_for.opo <<'PROG'
+profile app
+func run() -> i32 {
+  var s = 0
+  for i in 0..<5 { s += i }
+  for j in 1..=4 { s += j }
+  return s
+}
+PROG
+  ./build/opo run selfhost/codegen_arm.opo /tmp/opo_arm_for.opo > /tmp/opo_arm_for.s 2>/dev/null
+  clang /tmp/opo_arm_for.s -o /tmp/opo_arm_forbin 2>/dev/null
+  set +e; /tmp/opo_arm_forbin; forrc=$?; set -e
+  if [ "$forrc" = "20" ]; then
+    printf "  ok    self-hosted aarch64 for-in ranges run natively (sum 0..<5 + 1..=4 = 20)\n"
+  else
+    printf "  FAIL  self-hosted aarch64 for-in end-to-end: exit %s (expected 20)\n" "$forrc"; status=1
   fi
 else
   printf "  --    skipped aarch64 end-to-end (no clang)\n"

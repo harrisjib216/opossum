@@ -12,7 +12,7 @@ import { lex, Token, TokKind } from lexer   // List comes transitively via the l
 enum NK {
   prog, fn, param, letd, ret, estmt, call, binop, num, name, str_, block,
   ifst, whilest, forst, switchst, arm, structd, field, enumd, variant, brk, cont, assign,
-  member, index, structlit, fieldinit
+  member, index, structlit, fieldinit, range
 }
 
 // child/sibling arena node: `first` = first child, `next` = next sibling (-1 = none)
@@ -53,6 +53,7 @@ func nkName(k: NK) -> string {
     NK.member   => "member"
     NK.index    => "index"
     NK.structlit => "structlit"
+    NK.range    => "range"
     else        => "fieldinit"
   }
 }
@@ -337,7 +338,16 @@ struct Parser {
     let n = self.mk(NK.forst, nm)
     let save = self.nsl
     self.nsl = true
-    self.addKid(n, self.expr(1))           // iterable
+    let lo = self.expr(1)                   // iterable (or range lo)
+    if self.curText() == "..<" || self.curText() == "..=" {
+      let r = self.mk(NK.range, self.curText())
+      self.advance()
+      self.addKid(r, lo)
+      self.addKid(r, self.expr(1))          // range hi
+      self.addKid(n, r)
+    } else {
+      self.addKid(n, lo)                    // collection iterable (native: later)
+    }
     self.nsl = save
     self.addKid(n, self.block())
     return n

@@ -366,6 +366,8 @@ struct Arm {
       io.println(format("Lwend{}:", id))
     } else if n.kind == NK.switchst {
       self.genSwitch(p, i, io)                  // switch as a statement
+    } else if n.kind == NK.forst {
+      self.genFor(p, i, io)
     } else if n.kind == NK.estmt {
       self.genExpr(p, p.kid(i, 0), io)          // evaluate for effect (e.g. a call)
     }
@@ -407,6 +409,36 @@ struct Arm {
     }
     io.println(format("Lswend{}:", id))
     io.println("\tadd\tsp, sp, #16")            // discard saved subject
+  }
+  // for x in lo..<hi { body } — integer ranges (collection iteration: later)
+  func genFor(self: *Arm, p: *Parser, i: i32, io: Console) {
+    let iter = p.kid(i, 0)
+    let body = p.kid(i, 1)
+    let xoff = self.off(p.nodes[i].text)        // loop-variable slot
+    if p.nodes[iter].kind == NK.range {
+      let id = self.nextLbl()
+      self.genExpr(p, p.kid(iter, 0), io)       // x = lo
+      io.println(format("\tstr\tx0, [x29, #{}]", xoff))
+      self.genExpr(p, p.kid(iter, 1), io)       // hi → temp on the stack
+      io.println("\tstr\tx0, [sp, #-16]!")
+      io.println(format("Lfor{}:", id))
+      io.println(format("\tldr\tx0, [x29, #{}]", xoff))
+      io.println("\tldr\tx1, [sp]")             // peek hi
+      io.println("\tcmp\tx0, x1")
+      if p.nodes[iter].text == "..<" {
+        io.println(format("\tb.ge\tLforend{}", id))
+      } else {
+        io.println(format("\tb.gt\tLforend{}", id))
+      }
+      self.genBlock(p, body, io)
+      io.println(format("\tldr\tx0, [x29, #{}]", xoff))   // x = x + 1
+      io.println("\tadd\tx0, x0, #1")
+      io.println(format("\tstr\tx0, [x29, #{}]", xoff))
+      io.println(format("\tb\tLfor{}", id))
+      io.println(format("Lforend{}:", id))
+      io.println("\tadd\tsp, sp, #16")          // discard hi
+    }
+    // for-in over collections: added with the collections step
   }
   func genBlock(self: *Arm, p: *Parser, i: i32, io: Console) {
     var c = p.nodes[i].first
@@ -622,4 +654,12 @@ test "emits a switch with integer patterns and else" {
   assert(io.out.contains("cmp\tx0, x1"))
   assert(io.out.contains("b.eq\tLarm"))
   assert(io.out.contains("Lswend"))
+}
+
+test "emits a for-in integer range loop" {
+  var io = FakeConsole{}
+  emitAsm("func run() -> i32 { var s = 0  for i in 0..<5 { s += i }  return s }", io)
+  assert(io.out.contains("Lfor"))
+  assert(io.out.contains("b.ge\tLforend"))   // ..< uses >= to exit
+  assert(io.out.contains("add\tx0, x0, #1")) // loop-variable increment
 }
