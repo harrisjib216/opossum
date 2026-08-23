@@ -401,10 +401,10 @@ else
 fi
 # NATIVE aarch64 self-hosted backend (no C emitted): opossum → aarch64 asm → binary
 shcgarm=$(./build/opo test selfhost/codegen_arm.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shcgarm" = "8" ]; then
-  printf "  ok    selfhost/codegen_arm.opo — native aarch64: control flow, recursion, strings, structs, switch, for-in\n"
+if [ "$shcgarm" = "9" ]; then
+  printf "  ok    selfhost/codegen_arm.opo — native aarch64: control flow, strings, structs, switch, for-in, enums\n"
 else
-  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/8 passed\n" "$shcgarm"; status=1
+  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/9 passed\n" "$shcgarm"; status=1
 fi
 if command -v clang >/dev/null 2>&1; then
   cat > /tmp/opo_arm_prog.opo <<'PROG'
@@ -487,6 +487,24 @@ PROG
     printf "  ok    self-hosted aarch64 for-in ranges run natively (sum 0..<5 + 1..=4 = 20)\n"
   else
     printf "  FAIL  self-hosted aarch64 for-in end-to-end: exit %s (expected 20)\n" "$forrc"; status=1
+  fi
+  # native enums as values + enum switch patterns
+  cat > /tmp/opo_arm_en.opo <<'PROG'
+profile app
+enum Op { add, sub, mul, div }
+func apply(o: Op, a: i32, b: i32) -> i32 {
+  return switch o { Op.add => a + b  Op.sub => a - b  Op.mul => a * b  else => a / b }
+}
+func run() -> i32 { let plus = Op.add
+  return apply(plus, 3, 4) + apply(Op.mul, 5, 6) }
+PROG
+  ./build/opo run selfhost/codegen_arm.opo /tmp/opo_arm_en.opo > /tmp/opo_arm_en.s 2>/dev/null
+  clang /tmp/opo_arm_en.s -o /tmp/opo_arm_enbin 2>/dev/null
+  set +e; /tmp/opo_arm_enbin; enrc=$?; set -e
+  if [ "$enrc" = "37" ]; then
+    printf "  ok    self-hosted aarch64 enums + enum switch run natively (add(3,4)+mul(5,6) = 37)\n"
+  else
+    printf "  FAIL  self-hosted aarch64 enum end-to-end: exit %s (expected 37)\n" "$enrc"; status=1
   fi
 else
   printf "  --    skipped aarch64 end-to-end (no clang)\n"

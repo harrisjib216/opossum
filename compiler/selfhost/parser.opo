@@ -361,8 +361,12 @@ struct Parser {
     self.nsl = save
     self.advance()                         // '{'
     while self.curText() != "}" && self.curText() != "" {
-      let label = self.curText()           // pattern (first token; e.g. Kind.add / else)
-      while self.curText() != "=>" && self.curText() != "" { self.advance() }
+      // pattern label = the LAST token before `=>` (so Kind.add → "add", 1 → "1", else → "else")
+      var label = ""
+      while self.curText() != "=>" && self.curText() != "" {
+        label = self.curText()
+        self.advance()
+      }
       self.advance()                       // '=>'
       let arm = self.mk(NK.arm, label)
       if self.curText() == "{" {

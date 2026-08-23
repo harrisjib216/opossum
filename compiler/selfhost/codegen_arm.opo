@@ -22,6 +22,10 @@ struct Arm {
   sfField: List<string>
   sfType: List<string>
   sfIndex: List<i32>
+  enumNames: List<string>    // declared enum names
+  evEnum: List<string>       // enum-variant table: (enum, variant, ordinal) parallel
+  evName: List<string>
+  evOrd: List<i32>
   strNodes: List<i32>        // AST indices of string literals → label = position
   curStruct: string          // owning struct of the current method ("" for free fns) — stable
   fnName: string             // current function/method name (stable AST text)
@@ -93,6 +97,23 @@ struct Arm {
     }
     return 0
   }
+  func isEnumName(self: *Arm, t: string) -> bool {
+    var i = 0
+    while i < self.enumNames.len {
+      if self.enumNames[i] == t { return true }
+      i = i + 1
+    }
+    return false
+  }
+  // ordinal of a variant (matched by variant name; -1 if unknown)
+  func variantOrd(self: *Arm, variant: string) -> i32 {
+    var i = 0
+    while i < self.evName.len {
+      if self.evName[i] == variant { return self.evOrd[i] }
+      i = i + 1
+    }
+    return 0 - 1
+  }
   func strLabel(self: *Arm, node: i32) -> i32 {
     var i = 0
     while i < self.strNodes.len {
@@ -113,8 +134,11 @@ struct Arm {
     }
     if n.kind == NK.structlit { return n.text }
     if n.kind == NK.member {
-      let st = self.exprType(p, p.kid(i, 0))
-      return self.fieldType(st, n.text)
+      let base = p.kid(i, 0)
+      if p.nodes[base].kind == NK.name && self.isEnumName(p.nodes[base].text) {
+        return p.nodes[base].text                  // Enum.Variant has the enum's type
+      }
+      return self.fieldType(self.exprType(p, base), n.text)
     }
     if n.kind == NK.call {
       if n.text.len > 0 { return self.fnRet(n.text) }
@@ -222,10 +246,15 @@ struct Arm {
         }
       }
     } else if n.kind == NK.member {
-      let st = self.exprType(p, p.kid(i, 0))
-      let foff = self.fieldIndex(st, n.text) * 8
-      self.genExpr(p, p.kid(i, 0), io)             // struct address in x0
-      io.println(format("\tldr\tx0, [x0, #{}]", foff))
+      let base = p.kid(i, 0)
+      if p.nodes[base].kind == NK.name && self.isEnumName(p.nodes[base].text) {
+        io.println(format("\tmov\tx0, #{}", self.variantOrd(n.text)))   // Enum.Variant → ordinal
+      } else {
+        let st = self.exprType(p, base)
+        let foff = self.fieldIndex(st, n.text) * 8
+        self.genExpr(p, base, io)                  // struct address in x0
+        io.println(format("\tldr\tx0, [x0, #{}]", foff))
+      }
     } else if n.kind == NK.switchst {
       self.genSwitch(p, i, io)                      // switch is also an expression
     } else if n.kind == NK.binop {
@@ -388,7 +417,9 @@ struct Arm {
         elseArm = a
       } else {
         io.println("\tldr\tx0, [sp]")           // peek subject
-        io.println(format("\tmov\tx1, #{}", p.nodes[arm].text))
+        let ord = self.variantOrd(p.nodes[arm].text)   // enum variant → ordinal, else literal
+        if ord >= 0 { io.println(format("\tmov\tx1, #{}", ord)) }
+        else { io.println(format("\tmov\tx1, #{}", p.nodes[arm].text)) }
         io.println("\tcmp\tx0, x1")
         io.println(format("\tb.eq\tLarm{}_{}", id, a))
       }
@@ -519,6 +550,19 @@ struct Arm {
           }
           m = p.nodes[m].next
         }
+      } else if n.kind == NK.enumd {
+        self.enumNames.append(n.text)
+        var vi = 0
+        var m = n.first
+        while m != -1 {
+          if p.nodes[m].kind == NK.variant {
+            self.evEnum.append(n.text)
+            self.evName.append(p.nodes[m].text)
+            self.evOrd.append(vi)
+            vi = vi + 1
+          }
+          m = p.nodes[m].next
+        }
       }
       c = p.nodes[c].next
     }
@@ -575,8 +619,9 @@ func newArm() -> Arm {
     scopeKinds: List<i32>{}, cursor: 16,
     fnNames: List<string>{}, fnRets: List<string>{},
     structNames: List<string>{}, sfStruct: List<string>{}, sfField: List<string>{},
-    sfType: List<string>{}, sfIndex: List<i32>{}, strNodes: List<i32>{},
-    curStruct: "", fnName: "", lbl: 0
+    sfType: List<string>{}, sfIndex: List<i32>{},
+    enumNames: List<string>{}, evEnum: List<string>{}, evName: List<string>{}, evOrd: List<i32>{},
+    strNodes: List<i32>{}, curStruct: "", fnName: "", lbl: 0
   }
 }
 
@@ -662,4 +707,12 @@ test "emits a for-in integer range loop" {
   assert(io.out.contains("Lfor"))
   assert(io.out.contains("b.ge\tLforend"))   // ..< uses >= to exit
   assert(io.out.contains("add\tx0, x0, #1")) // loop-variable increment
+}
+
+test "emits enum ordinals and enum switch patterns" {
+  var io = FakeConsole{}
+  emitAsm("enum Op { add, sub, mul }\nfunc run() -> i32 { let o = Op.mul\n return switch o { Op.add => 10  Op.mul => 30  else => 0 } }", io)
+  assert(io.out.contains("mov\tx0, #2"))     // Op.mul → ordinal 2 (the value)
+  assert(io.out.contains("mov\tx1, #2"))     // switch pattern Op.mul → ordinal 2
+  assert(io.out.contains("b.eq\tLarm"))
 }
