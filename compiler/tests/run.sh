@@ -401,10 +401,10 @@ else
 fi
 # NATIVE aarch64 self-hosted backend (no C emitted): opossum → aarch64 asm → binary
 shcgarm=$(./build/opo test selfhost/codegen_arm.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shcgarm" = "16" ]; then
-  printf "  ok    selfhost/codegen_arm.opo — native aarch64: structs..closures + multi-file merge (16)\n"
+if [ "$shcgarm" = "17" ]; then
+  printf "  ok    selfhost/codegen_arm.opo — native aarch64: full surface + multi-file + format() (17)\n"
 else
-  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/16 passed\n" "$shcgarm"; status=1
+  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/17 passed\n" "$shcgarm"; status=1
 fi
 if command -v clang >/dev/null 2>&1; then
   cat > /tmp/opo_arm_prog.opo <<'PROG'
@@ -628,6 +628,22 @@ PROG
     printf "  ok    self-hosted aarch64 multi-file compiles natively (main + module = helper(5)*10+2 = 52)\n"
   else
     printf "  FAIL  self-hosted aarch64 multi-file end-to-end: exit %s (expected 52)\n" "$mfrc"; status=1
+  fi
+  # native format() — string interpolation with %lld/%s
+  cat > /tmp/opo_arm_fmt.opo <<'PROG'
+profile app
+func main(ctx: Context) {
+  let s = "world"
+  ctx.io.println(format("hi {} {} {}", s, 7, 8 * 8))
+}
+PROG
+  ./build/opo run selfhost/codegen_arm.opo /tmp/opo_arm_fmt.opo > /tmp/opo_arm_fmt.s 2>/dev/null
+  clang /tmp/opo_arm_fmt.s -o /tmp/opo_arm_fmtbin 2>/dev/null
+  fmtout=$(/tmp/opo_arm_fmtbin)
+  if [ "$fmtout" = "hi world 7 64" ]; then
+    printf "  ok    self-hosted aarch64 format() runs natively (interpolation → 'hi world 7 64')\n"
+  else
+    printf "  FAIL  self-hosted aarch64 format() end-to-end: got '%s'\n" "$fmtout"; status=1
   fi
 else
   printf "  --    skipped aarch64 end-to-end (no clang)\n"

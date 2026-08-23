@@ -147,6 +147,7 @@ struct Arm {
       return self.fieldType(self.exprType(p, base), n.text)
     }
     if n.kind == NK.call {
+      if n.text == "format" { return "string" }
       if n.text.len > 0 { return self.fnRet(n.text) }
       // method call: recv.m(...) → the method's return type (keyed by method name)
       let callee = n.first
@@ -364,6 +365,10 @@ struct Arm {
       io.println(format("\tadrp\tx0, Lstr{}@PAGE", lb))
       io.println(format("\tadd\tx0, x0, Lstr{}@PAGEOFF", lb))
     } else if n.kind == NK.call {
+      if n.text == "format" {
+        self.genFmt(p, i, io)
+        return
+      }
       let pk = self.printKind(p, i)
       if pk != "" {
         let arg = self.printArg(p, i)
@@ -659,6 +664,66 @@ struct Arm {
       self.genStmt(p, c, io)
       c = p.nodes[c].next
     }
+  }
+
+  // format("..{}..", a, b) → snprintf into a ring buffer, returning the buffer.
+  // The derived printf format string is emitted char-by-char (each {} becomes
+  // %lld or %s per the arg's type) into __cstring, then referenced. Value args
+  // are staged in callee-saved x19.. then laid on the stack (darwin varargs).
+  func genFmt(self: *Arm, p: *Parser, i: i32, io: Console) {
+    let k = self.nextLbl()
+    let lit = p.nodes[p.kid(i, 0)].text          // format string literal (with quotes)
+    var n = p.kidCount(i) - 1                     // value args (after the format string)
+    if n > 6 { n = 6 }
+    // derived format string
+    io.println("\t.section __TEXT,__cstring,cstring_literals")
+    io.print(format("Lfmtc{}:\t.asciz \"", k))
+    var j = 1
+    var ai = 0
+    while j < lit.len - 1 {
+      if lit[j] == '{' && j + 1 < lit.len && lit[j + 1] == '}' {
+        if ai < n && self.exprType(p, p.kid(i, ai + 1)) == "string" { io.print("%s") } else { io.print("%lld") }
+        ai = ai + 1
+        j = j + 2
+      } else {
+        io.print(lit[j..<j + 1])
+        j = j + 1
+      }
+    }
+    io.println("\"")
+    io.println("\t.text")
+    // save callee-saved scratch, get a ring buffer, evaluate args
+    io.println("\tstp\tx19, x20, [sp, #-64]!")
+    io.println("\tstp\tx21, x22, [sp, #16]")
+    io.println("\tstp\tx23, x24, [sp, #32]")
+    io.println("\tstp\tx25, x26, [sp, #48]")
+    io.println("\tbl\t_opo_fmt_buf")
+    io.println("\tmov\tx25, x0")                  // buf (callee-saved)
+    var a = 0
+    while a < n {
+      self.genExpr(p, p.kid(i, a + 1), io)
+      io.println(format("\tmov\tx{}, x0", 19 + a))
+      a = a + 1
+    }
+    var fr = ((n * 8) + 15) / 16 * 16
+    if fr < 16 { fr = 16 }
+    io.println(format("\tsub\tsp, sp, #{}", fr))
+    a = 0
+    while a < n {
+      io.println(format("\tstr\tx{}, [sp, #{}]", 19 + a, a * 8))
+      a = a + 1
+    }
+    io.println("\tmov\tx0, x25")                  // buf
+    io.println("\tmov\tx1, #1024")                // size
+    io.println(format("\tadrp\tx2, Lfmtc{}@PAGE", k))
+    io.println(format("\tadd\tx2, x2, Lfmtc{}@PAGEOFF", k))
+    io.println("\tbl\t_snprintf")
+    io.println(format("\tadd\tsp, sp, #{}", fr))
+    io.println("\tmov\tx0, x25")                  // result = the buffer
+    io.println("\tldp\tx25, x26, [sp, #48]")
+    io.println("\tldp\tx23, x24, [sp, #32]")
+    io.println("\tldp\tx21, x22, [sp, #16]")
+    io.println("\tldp\tx19, x20, [sp], #64")
   }
 
   // A tiny malloc-based List runtime (header = {data, len, cap}, 8-byte slots).
@@ -1011,6 +1076,31 @@ struct Arm {
     self.emitListRuntime(io)                    // List runtime helpers (malloc-based)
     self.emitCapRuntime(io)                     // argv/file capabilities
     self.emitArcRuntime(io)                     // Box/ARC (thin refcount, leak-based)
+    self.emitFmtRuntime(io)                     // format() ring buffer
+  }
+
+  // format()'s output buffers: an 8-slot ring of 1024-byte buffers (like the C
+  // runtime's opo_format), so a result stays valid across a few more format calls.
+  func emitFmtRuntime(self: *Arm, io: Console) {
+    io.println("\t.section __DATA,__data")
+    io.println("\t.p2align 3")
+    io.println("_opo_fmtidx:\t.quad 0")
+    io.println("_opo_fmtpool:\t.space 8192")     // 8 × 1024
+    io.println("\t.text")
+    io.println("\t.p2align 2")
+    io.println("_opo_fmt_buf:")                  // -> next ring buffer (rotating)
+    io.println("\tadrp\tx1, _opo_fmtidx@PAGE")
+    io.println("\tadd\tx1, x1, _opo_fmtidx@PAGEOFF")
+    io.println("\tldr\tx2, [x1]")
+    io.println("\tadd\tx3, x2, #1")
+    io.println("\tstr\tx3, [x1]")                // idx++
+    io.println("\tand\tx2, x2, #7")             // idx % 8
+    io.println("\tmov\tx4, #1024")
+    io.println("\tmul\tx2, x2, x4")
+    io.println("\tadrp\tx0, _opo_fmtpool@PAGE")
+    io.println("\tadd\tx0, x0, _opo_fmtpool@PAGEOFF")
+    io.println("\tadd\tx0, x0, x2")
+    io.println("\tret")
   }
 
   // ARC surface, native-bounded: Box = {rc, val} on the heap; a live counter for
@@ -1234,4 +1324,12 @@ test "compiles two source files together (multi-file token merge)" {
   emitTwo("func helper(x: i32) -> i32 { return x * 10 }", "func run() -> i32 { return helper(5) + 2 }", io)
   assert(io.out.contains("_helper:"))            // module function present
   assert(io.out.contains("bl\t_helper"))         // main calls into the module
+}
+
+test "emits format() with %lld/%s substitution via snprintf" {
+  var io = FakeConsole{}
+  emitAsm("func main(ctx: Context) { let n = 42\n ctx.io.println(format(\"x={} y={}\", n, \"hi\")) }", io)
+  assert(io.out.contains(".asciz \"x=%lld y=%s\""))   // {} → %lld / %s by arg type
+  assert(io.out.contains("bl\t_snprintf"))
+  assert(io.out.contains("_opo_fmt_buf:"))            // ring-buffer runtime
 }
