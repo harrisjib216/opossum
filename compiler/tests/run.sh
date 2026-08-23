@@ -401,10 +401,10 @@ else
 fi
 # NATIVE aarch64 self-hosted backend (no C emitted): opossum → aarch64 asm → binary
 shcgarm=$(./build/opo test selfhost/codegen_arm.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shcgarm" = "6" ]; then
-  printf "  ok    selfhost/codegen_arm.opo — native aarch64: control flow, recursion, strings, structs\n"
+if [ "$shcgarm" = "7" ]; then
+  printf "  ok    selfhost/codegen_arm.opo — native aarch64: control flow, recursion, strings, structs, switch\n"
 else
-  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/6 passed\n" "$shcgarm"; status=1
+  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/7 passed\n" "$shcgarm"; status=1
 fi
 if command -v clang >/dev/null 2>&1; then
   cat > /tmp/opo_arm_prog.opo <<'PROG'
@@ -455,6 +455,20 @@ PROG
     printf "  ok    self-hosted aarch64 structs + methods run natively (Point sum+scale = 21)\n"
   else
     printf "  FAIL  self-hosted aarch64 struct/method end-to-end: exit %s (expected 21)\n" "$ptrc"; status=1
+  fi
+  # native switch/match (integer patterns + else)
+  cat > /tmp/opo_arm_sw.opo <<'PROG'
+profile app
+func c(n: i32) -> i32 { return switch n { 0 => 11  1 => 22  2 => 33  else => 99 } }
+func run() -> i32 { return c(2) + c(7) }
+PROG
+  ./build/opo run selfhost/codegen_arm.opo /tmp/opo_arm_sw.opo > /tmp/opo_arm_sw.s 2>/dev/null
+  clang /tmp/opo_arm_sw.s -o /tmp/opo_arm_swbin 2>/dev/null
+  set +e; /tmp/opo_arm_swbin; swrc=$?; set -e
+  if [ "$swrc" = "132" ]; then
+    printf "  ok    self-hosted aarch64 switch runs natively (c(2)+c(7) = 33+99 = 132)\n"
+  else
+    printf "  FAIL  self-hosted aarch64 switch end-to-end: exit %s (expected 132)\n" "$swrc"; status=1
   fi
 else
   printf "  --    skipped aarch64 end-to-end (no clang)\n"
