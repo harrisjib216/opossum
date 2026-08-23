@@ -401,10 +401,10 @@ else
 fi
 # NATIVE aarch64 self-hosted backend (no C emitted): opossum → aarch64 asm → binary
 shcgarm=$(./build/opo test selfhost/codegen_arm.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shcgarm" = "11" ]; then
-  printf "  ok    selfhost/codegen_arm.opo — native aarch64: control flow, structs, switch, enums, optionals, List\n"
+if [ "$shcgarm" = "12" ]; then
+  printf "  ok    selfhost/codegen_arm.opo — native aarch64: structs, switch, enums, optionals, List, strings\n"
 else
-  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/11 passed\n" "$shcgarm"; status=1
+  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/12 passed\n" "$shcgarm"; status=1
 fi
 if command -v clang >/dev/null 2>&1; then
   cat > /tmp/opo_arm_prog.opo <<'PROG'
@@ -541,6 +541,27 @@ PROG
     printf "  ok    self-hosted aarch64 List runs natively (malloc: sum 60 + len 3 + xs[1] 20 = 83)\n"
   else
     printf "  FAIL  self-hosted aarch64 List end-to-end: exit %s (expected 83)\n" "$lstrc"; status=1
+  fi
+  # native string ops: len / == / index / substring
+  cat > /tmp/opo_arm_str.opo <<'PROG'
+profile app
+func run() -> i32 {
+  let s = "abcdef"
+  var acc = 0
+  if s == "abcdef" { acc += 1 }
+  if s[0..<3] == "abc" { acc += 1 }
+  acc = acc + s.len
+  acc = acc + s[0]
+  return acc
+}
+PROG
+  ./build/opo run selfhost/codegen_arm.opo /tmp/opo_arm_str.opo > /tmp/opo_arm_str.s 2>/dev/null
+  clang /tmp/opo_arm_str.s -o /tmp/opo_arm_strbin 2>/dev/null
+  set +e; /tmp/opo_arm_strbin; strrc=$?; set -e
+  if [ "$strrc" = "105" ]; then
+    printf "  ok    self-hosted aarch64 string ops run natively (==, len, index, substring = 105)\n"
+  else
+    printf "  FAIL  self-hosted aarch64 string ops end-to-end: exit %s (expected 105)\n" "$strrc"; status=1
   fi
 else
   printf "  --    skipped aarch64 end-to-end (no clang)\n"

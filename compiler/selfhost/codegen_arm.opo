@@ -133,6 +133,10 @@ struct Arm {
       return "i32"
     }
     if n.kind == NK.structlit { return n.text }
+    if n.kind == NK.index {
+      if p.nodes[p.kid(i, 1)].kind == NK.range { return "string" }   // substring
+      return "i32"                                 // string byte / list element (8-byte)
+    }
     if n.kind == NK.member {
       let base = p.kid(i, 0)
       if p.nodes[base].kind == NK.name && self.isEnumName(p.nodes[base].text) {
@@ -252,6 +256,9 @@ struct Arm {
       } else if n.text == "len" && self.exprType(p, base) == "List" {
         self.genExpr(p, base, io)                  // list ptr → x0
         io.println("\tbl\t_opo_list_len")
+      } else if n.text == "len" && self.exprType(p, base) == "string" {
+        self.genExpr(p, base, io)                  // char* → x0
+        io.println("\tbl\t_strlen")
       } else {
         let st = self.exprType(p, base)
         let foff = self.fieldIndex(st, n.text) * 8
@@ -261,15 +268,49 @@ struct Arm {
     } else if n.kind == NK.structlit {
       if n.text == "List" { io.println("\tbl\t_opo_list_new") }   // List<T>{} → new header
     } else if n.kind == NK.index {
-      self.genExpr(p, p.kid(i, 0), io)             // list ptr
-      io.println("\tstr\tx0, [sp, #-16]!")
-      self.genExpr(p, p.kid(i, 1), io)             // index
-      io.println("\tmov\tx1, x0")
-      io.println("\tldr\tx0, [sp], #16")
-      io.println("\tbl\t_opo_list_get")            // x0 = list[i]
+      let base = p.kid(i, 0)
+      let idx = p.kid(i, 1)
+      if p.nodes[idx].kind == NK.range {
+        // string substring s[lo..<hi] (..= → hi+1) via _opo_str_slice(s, lo, hi)
+        self.genExpr(p, base, io)
+        io.println("\tstr\tx0, [sp, #-16]!")
+        self.genExpr(p, p.kid(idx, 0), io)         // lo
+        io.println("\tstr\tx0, [sp, #-16]!")
+        self.genExpr(p, p.kid(idx, 1), io)         // hi
+        if p.nodes[idx].text == "..=" { io.println("\tadd\tx0, x0, #1") }
+        io.println("\tmov\tx2, x0")                 // hi
+        io.println("\tldr\tx1, [sp], #16")          // lo
+        io.println("\tldr\tx0, [sp], #16")          // s
+        io.println("\tbl\t_opo_str_slice")
+      } else if self.exprType(p, base) == "string" {
+        self.genExpr(p, base, io)                   // char* s
+        io.println("\tstr\tx0, [sp, #-16]!")
+        self.genExpr(p, idx, io)                    // i
+        io.println("\tmov\tx1, x0")
+        io.println("\tldr\tx0, [sp], #16")
+        io.println("\tldrb\tw0, [x0, x1]")          // s[i] byte (0-255)
+      } else {
+        self.genExpr(p, base, io)                   // list ptr
+        io.println("\tstr\tx0, [sp, #-16]!")
+        self.genExpr(p, idx, io)                    // index
+        io.println("\tmov\tx1, x0")
+        io.println("\tldr\tx0, [sp], #16")
+        io.println("\tbl\t_opo_list_get")           // x0 = list[i]
+      }
     } else if n.kind == NK.switchst {
       self.genSwitch(p, i, io)                      // switch is also an expression
     } else if n.kind == NK.binop {
+      if (n.text == "==" || n.text == "!=") && self.exprType(p, p.kid(i, 0)) == "string" {
+        self.genExpr(p, p.kid(i, 0), io)        // s → x0
+        io.println("\tstr\tx0, [sp, #-16]!")
+        self.genExpr(p, p.kid(i, 1), io)        // t → x0
+        io.println("\tmov\tx1, x0")
+        io.println("\tldr\tx0, [sp], #16")
+        io.println("\tbl\t_strcmp")             // x0 = 0 iff equal
+        io.println("\tcmp\tx0, #0")
+        if n.text == "==" { io.println("\tcset\tx0, eq") } else { io.println("\tcset\tx0, ne") }
+        return
+      }
       if n.text == "orelse" || n.text == "catch" {
         // optional fallback: a present (non-null/non-0) → a, else the default b.
         // null/absent is the 0 sentinel; short-circuits (b only evaluated if a==0).
@@ -602,6 +643,38 @@ struct Arm {
     io.println("_opo_list_len:")               // (x0=list) -> x0 = len
     io.println("\tldr\tx0, [x0, #8]")
     io.println("\tret")
+    // substring: (x0=s, x1=lo, x2=hi) -> malloc'd nul-terminated s[lo,hi)
+    io.println("\t.p2align 2")
+    io.println("_opo_str_slice:")
+    io.println("\tstp\tx29, x30, [sp, #-64]!")
+    io.println("\tmov\tx29, sp")
+    io.println("\tstr\tx0, [x29, #16]")         // s
+    io.println("\tstr\tx1, [x29, #24]")         // lo
+    io.println("\tsub\tx3, x2, x1")             // n = hi-lo
+    io.println("\tstr\tx3, [x29, #40]")         // n
+    io.println("\tadd\tx0, x3, #1")
+    io.println("\tbl\t_malloc")
+    io.println("\tstr\tx0, [x29, #48]")         // dst
+    io.println("\tmov\tx4, #0")                 // k
+    io.println("Lslice_loop:")
+    io.println("\tldr\tx5, [x29, #40]")         // n
+    io.println("\tcmp\tx4, x5")
+    io.println("\tb.ge\tLslice_done")
+    io.println("\tldr\tx6, [x29, #16]")         // s
+    io.println("\tldr\tx7, [x29, #24]")         // lo
+    io.println("\tadd\tx7, x7, x4")             // lo+k
+    io.println("\tldrb\tw8, [x6, x7]")          // s[lo+k]
+    io.println("\tldr\tx9, [x29, #48]")         // dst
+    io.println("\tstrb\tw8, [x9, x4]")          // dst[k]
+    io.println("\tadd\tx4, x4, #1")
+    io.println("\tb\tLslice_loop")
+    io.println("Lslice_done:")
+    io.println("\tldr\tx9, [x29, #48]")
+    io.println("\tldr\tx5, [x29, #40]")
+    io.println("\tstrb\twzr, [x9, x5]")         // dst[n] = 0
+    io.println("\tldr\tx0, [x29, #48]")         // return dst
+    io.println("\tldp\tx29, x30, [sp], #64")
+    io.println("\tret")
   }
 
   // structName = owning struct for a method ("" for a free function); both it and
@@ -858,4 +931,13 @@ test "emits a malloc-based List (new/append/index/len/for-in)" {
   assert(io.out.contains("bl\t_opo_list_get"))
   assert(io.out.contains("bl\t_opo_list_len"))
   assert(io.out.contains("_opo_list_append:"))   // the runtime is emitted
+}
+
+test "emits string runtime ops: len, ==, index, substring" {
+  var io = FakeConsole{}
+  emitAsm("func run() -> i32 { let s = \"abc\"\n if s == \"abc\" { return s.len + s[0] + (s[0..<2] == \"ab\") } return 0 }", io)
+  assert(io.out.contains("bl\t_strlen"))         // .len
+  assert(io.out.contains("bl\t_strcmp"))         // ==
+  assert(io.out.contains("ldrb\tw0, [x0, x1]"))  // s[i] byte
+  assert(io.out.contains("bl\t_opo_str_slice"))  // s[a..<b] substring
 }

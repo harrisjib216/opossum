@@ -220,7 +220,16 @@ struct Parser {
         self.advance()
         let ix = self.mk(NK.index, "")
         self.addKid(ix, e)
-        self.addKid(ix, self.expr(1))
+        let lo = self.expr(1)
+        if self.curText() == "..<" || self.curText() == "..=" {
+          let r = self.mk(NK.range, self.curText())   // s[lo..<hi] slice
+          self.advance()
+          self.addKid(r, lo)
+          self.addKid(r, self.expr(1))
+          self.addKid(ix, r)
+        } else {
+          self.addKid(ix, lo)
+        }
         self.advance()                     // ']'
         e = ix
       } else if t == "{" && !self.nsl && self.nodes[e].kind == NK.name {
