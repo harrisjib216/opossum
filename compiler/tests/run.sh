@@ -401,10 +401,10 @@ else
 fi
 # NATIVE aarch64 self-hosted backend (no C emitted): opossum → aarch64 asm → binary
 shcgarm=$(./build/opo test selfhost/codegen_arm.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shcgarm" = "14" ]; then
-  printf "  ok    selfhost/codegen_arm.opo — native aarch64: structs, enums, optionals, List, strings, caps, ARC\n"
+if [ "$shcgarm" = "15" ]; then
+  printf "  ok    selfhost/codegen_arm.opo — native aarch64: structs, enums, optionals, List, strings, caps, ARC, closures\n"
 else
-  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/14 passed\n" "$shcgarm"; status=1
+  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/15 passed\n" "$shcgarm"; status=1
 fi
 if command -v clang >/dev/null 2>&1; then
   cat > /tmp/opo_arm_prog.opo <<'PROG'
@@ -600,6 +600,23 @@ PROG
     printf "  ok    self-hosted aarch64 ARC/arena surface runs natively (Box 10+20 + rc 1 + live 2 = 33)\n"
   else
     printf "  FAIL  self-hosted aarch64 ARC end-to-end: exit %s (expected 33)\n" "$arcrc"; status=1
+  fi
+  # native closures (non-capturing): hoisted lambdas + fn-pointer calls
+  cat > /tmp/opo_arm_lam.opo <<'PROG'
+profile app
+func run() -> i32 {
+  let inc = (x: i32) => x + 1
+  let dbl = (x: i32) => x * 2
+  return inc(10) + dbl(20)
+}
+PROG
+  ./build/opo run selfhost/codegen_arm.opo /tmp/opo_arm_lam.opo > /tmp/opo_arm_lam.s 2>/dev/null
+  clang /tmp/opo_arm_lam.s -o /tmp/opo_arm_lambin 2>/dev/null
+  set +e; /tmp/opo_arm_lambin; lamrc=$?; set -e
+  if [ "$lamrc" = "51" ]; then
+    printf "  ok    self-hosted aarch64 closures run natively (inc(10)+dbl(20) = 11+40 = 51)\n"
+  else
+    printf "  FAIL  self-hosted aarch64 closures end-to-end: exit %s (expected 51)\n" "$lamrc"; status=1
   fi
 else
   printf "  --    skipped aarch64 end-to-end (no clang)\n"

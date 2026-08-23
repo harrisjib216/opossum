@@ -27,6 +27,7 @@ struct Arm {
   evName: List<string>
   evOrd: List<i32>
   strNodes: List<i32>        // AST indices of string literals → label = position
+  lamNodes: List<i32>        // AST indices of lambdas → hoisted _opo_lam<k> (k = position)
   curStruct: string          // owning struct of the current method ("" for free fns) — stable
   fnName: string             // current function/method name (stable AST text)
   lbl: i32                   // label counter
@@ -133,6 +134,7 @@ struct Arm {
       return "i32"
     }
     if n.kind == NK.structlit { return n.text }
+    if n.kind == NK.lambda { return "fn" }
     if n.kind == NK.index {
       if p.nodes[p.kid(i, 1)].kind == NK.range { return "string" }   // substring
       return "i32"                                 // string byte / list element (8-byte)
@@ -174,6 +176,23 @@ struct Arm {
       self.collectStrs(p, c)
       c = p.nodes[c].next
     }
+  }
+  // collect lambda node indices → each hoisted to _opo_lam<position>
+  func collectLambdas(self: *Arm, p: *Parser, i: i32) {
+    if p.nodes[i].kind == NK.lambda { self.lamNodes.append(i) }
+    var c = p.nodes[i].first
+    while c != -1 {
+      self.collectLambdas(p, c)
+      c = p.nodes[c].next
+    }
+  }
+  func lamLabel(self: *Arm, node: i32) -> i32 {
+    var i = 0
+    while i < self.lamNodes.len {
+      if self.lamNodes[i] == node { return i }
+      i = i + 1
+    }
+    return 0 - 1
   }
   // print detection: bare `println(x)` or `ctx.io.println(x)`
   func printKind(self: *Arm, p: *Parser, i: i32) -> string {
@@ -275,6 +294,10 @@ struct Arm {
       }
     } else if n.kind == NK.structlit {
       if n.text == "List" { io.println("\tbl\t_opo_list_new") }   // List<T>{} → new header
+    } else if n.kind == NK.lambda {
+      let k = self.lamLabel(i)                     // hoisted function's address
+      io.println(format("\tadrp\tx0, _opo_lam{}@PAGE", k))
+      io.println(format("\tadd\tx0, x0, _opo_lam{}@PAGEOFF", k))
     } else if n.kind == NK.index {
       let base = p.kid(i, 0)
       let idx = p.kid(i, 1)
@@ -380,7 +403,12 @@ struct Arm {
           io.println(format("\tldr\tx{}, [sp], #16", k))
           k = k - 1
         }
-        io.println(format("\tbl\t_{}", n.text))
+        if self.localType(n.text) == "fn" {      // call through a function-pointer local
+          io.println(format("\tldr\tx9, [x29, #{}]", self.off(n.text)))
+          io.println("\tblr\tx9")
+        } else {
+          io.println(format("\tbl\t_{}", n.text))
+        }
       } else {
         // method call recv.m(args) → _Struct_m(recv_addr, args) with self in x0
         let callee = n.first
@@ -841,6 +869,40 @@ struct Arm {
     io.println("\tret")
   }
 
+  // a hoisted lambda body: _opo_lam<k>(params) { return <body-expr> }
+  // (non-capturing; the body's value is left in x0, then we return)
+  func genLambda(self: *Arm, p: *Parser, i: i32, k: i32, io: Console) {
+    self.curStruct = ""
+    self.fnName = ""
+    self.scopeNames = List<string>{}
+    self.scopeOffs = List<i32>{}
+    self.scopeTypes = List<string>{}
+    self.scopeKinds = List<i32>{}
+    self.cursor = 16
+    self.collect(p, i)
+    var frame = (self.cursor + 15) / 16 * 16
+    if frame < 16 { frame = 16 }
+    io.println("\t.p2align 2")
+    io.println(format("\t.globl\t_opo_lam{}", k))
+    io.println(format("_opo_lam{}:", k))
+    io.println(format("\tstp\tx29, x30, [sp, #-{}]!", frame))
+    io.println("\tmov\tx29, sp")
+    var pi = 0
+    var c = p.nodes[i].first
+    while c != -1 {
+      if p.nodes[c].kind == NK.param {
+        io.println(format("\tstr\tx{}, [x29, #{}]", pi, self.off(p.nodes[c].text)))
+        pi = pi + 1
+      }
+      c = p.nodes[c].next
+    }
+    let body = p.kid(i, p.kidCount(i) - 1)         // last child = body
+    if p.nodes[body].kind == NK.block { self.genBlock(p, body, io) } else { self.genExpr(p, body, io) }
+    io.println("\tmov\tsp, x29")
+    io.println(format("\tldp\tx29, x30, [sp], #{}", frame))
+    io.println("\tret")
+  }
+
   func genProgram(self: *Arm, p: *Parser, root: i32, io: Console) {
     // pass 1: struct layouts, function + method return types (for exprType)
     var c = p.nodes[root].first
@@ -884,6 +946,7 @@ struct Arm {
     }
     // read-only data: printf formats + every string literal
     self.collectStrs(p, root)
+    self.collectLambdas(p, root)
     io.println("\t.section __TEXT,__cstring,cstring_literals")
     io.println("Lfmt_s:\t.asciz \"%s\"")
     io.println("Lfmt_sn:\t.asciz \"%s\\n\"")
@@ -940,6 +1003,11 @@ struct Arm {
       io.println("\tldp\tx29, x30, [sp], #16")
       io.println("\tret")
     }
+    var lk = 0                                  // hoisted lambda bodies
+    while lk < self.lamNodes.len {
+      self.genLambda(p, self.lamNodes[lk], lk, io)
+      lk = lk + 1
+    }
     self.emitListRuntime(io)                    // List runtime helpers (malloc-based)
     self.emitCapRuntime(io)                     // argv/file capabilities
     self.emitArcRuntime(io)                     // Box/ARC (thin refcount, leak-based)
@@ -988,7 +1056,7 @@ func newArm() -> Arm {
     structNames: List<string>{}, sfStruct: List<string>{}, sfField: List<string>{},
     sfType: List<string>{}, sfIndex: List<i32>{},
     enumNames: List<string>{}, evEnum: List<string>{}, evName: List<string>{}, evOrd: List<i32>{},
-    strNodes: List<i32>{}, curStruct: "", fnName: "", lbl: 0
+    strNodes: List<i32>{}, lamNodes: List<i32>{}, curStruct: "", fnName: "", lbl: 0
   }
 }
 
@@ -1126,4 +1194,13 @@ test "emits ARC surface (Box.new/get, rcOf, arcLive) + arena" {
   assert(io.out.contains("ldr\tx0, [x0, #8]"))   // .get value at offset 8
   assert(io.out.contains("bl\t_opo_arc_live"))   // arcLive()
   assert(io.out.contains("_opo_box_new:"))       // runtime emitted
+}
+
+test "emits closures (hoisted lambda + function-pointer local + blr)" {
+  var io = FakeConsole{}
+  emitAsm("func run() -> i32 { let inc = (x: i32) => x + 1\n let dbl = (x: i32) => x * 2\n return inc(41) + dbl(0) }", io)
+  assert(io.out.contains("_opo_lam0:"))          // first lambda hoisted
+  assert(io.out.contains("_opo_lam1:"))          // second lambda hoisted
+  assert(io.out.contains("adrp\tx0, _opo_lam0@PAGE"))  // fn-pointer local
+  assert(io.out.contains("blr\tx9"))             // call through the pointer
 }

@@ -12,7 +12,7 @@ import { lex, Token, TokKind } from lexer   // List comes transitively via the l
 enum NK {
   prog, fn, param, letd, ret, estmt, call, binop, num, name, str_, block,
   ifst, whilest, forst, switchst, arm, structd, field, enumd, variant, brk, cont, assign,
-  member, index, structlit, fieldinit, range
+  member, index, structlit, fieldinit, range, lambda
 }
 
 // child/sibling arena node: `first` = first child, `next` = next sibling (-1 = none)
@@ -54,6 +54,7 @@ func nkName(k: NK) -> string {
     NK.index    => "index"
     NK.structlit => "structlit"
     NK.range    => "range"
+    NK.lambda   => "lambda"
     else        => "fieldinit"
   }
 }
@@ -136,8 +137,25 @@ struct Parser {
     return -1
   }
 
+  // lambda := '(' params ')' '=>' (expr | block)
+  func lambda(self: *Parser) -> i32 {
+    let lam = self.mk(NK.lambda, "")
+    self.advance()                         // '('
+    while self.curText() != ")" && self.curText() != "" {
+      let pn = self.mk(NK.param, self.curText())
+      self.advance()                       // param name
+      if self.curText() == ":" { self.advance()  self.nodes[pn].typ = self.typeBase() }
+      self.addKid(lam, pn)
+      if self.curText() == "," { self.advance() }
+    }
+    self.advance()                         // ')'
+    self.advance()                         // '=>'
+    if self.curText() == "{" { self.addKid(lam, self.block()) } else { self.addKid(lam, self.expr(1)) }
+    return lam
+  }
+
   // ---- expressions (precedence climbing) ----
-  // atom := literal | ident | '(' expr ')' | if | switch
+  // atom := literal | ident | '(' expr ')' | lambda | if | switch
   func atom(self: *Parser) -> i32 {
     let k = self.curKind()
     let t = self.curText()
@@ -152,6 +170,10 @@ struct Parser {
       return self.mk(NK.str_, t)
     }
     if t == "(" {
+      // lambda: (params) => body  — detect `(x:` or `() =>`
+      if self.peekText(2) == ":" || (self.peekText(1) == ")" && self.peekText(2) == "=>") {
+        return self.lambda()
+      }
       self.advance()
       let save = self.nsl
       self.nsl = false                     // inside parens, `{` is a struct literal again
