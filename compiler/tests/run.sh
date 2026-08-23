@@ -401,10 +401,10 @@ else
 fi
 # NATIVE aarch64 self-hosted backend (no C emitted): opossum → aarch64 asm → binary
 shcgarm=$(./build/opo test selfhost/codegen_arm.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shcgarm" = "13" ]; then
-  printf "  ok    selfhost/codegen_arm.opo — native aarch64: structs, enums, optionals, List, strings, capabilities\n"
+if [ "$shcgarm" = "14" ]; then
+  printf "  ok    selfhost/codegen_arm.opo — native aarch64: structs, enums, optionals, List, strings, caps, ARC\n"
 else
-  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/13 passed\n" "$shcgarm"; status=1
+  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/14 passed\n" "$shcgarm"; status=1
 fi
 if command -v clang >/dev/null 2>&1; then
   cat > /tmp/opo_arm_prog.opo <<'PROG'
@@ -580,6 +580,26 @@ PROG
     printf "  ok    self-hosted aarch64 capabilities run natively (reads a file via ctx.fs/ctx.args)\n"
   else
     printf "  FAIL  self-hosted aarch64 capabilities end-to-end: got '%s'\n" "$capout"; status=1
+  fi
+  # native ARC surface (Box) + arena (thin/leak-based)
+  cat > /tmp/opo_arm_arc.opo <<'PROG'
+profile app
+func run() -> i32 {
+  let a = Box.new(10)
+  let b = Box.new(20)
+  var ar = Arena.init(0)
+  let buf = ar.alloc(i32, 4)
+  ar.deinit()
+  return a.get() + b.get() + rcOf(a) + arcLive()
+}
+PROG
+  ./build/opo run selfhost/codegen_arm.opo /tmp/opo_arm_arc.opo > /tmp/opo_arm_arc.s 2>/dev/null
+  clang /tmp/opo_arm_arc.s -o /tmp/opo_arm_arcbin 2>/dev/null
+  set +e; /tmp/opo_arm_arcbin; arcrc=$?; set -e
+  if [ "$arcrc" = "33" ]; then
+    printf "  ok    self-hosted aarch64 ARC/arena surface runs natively (Box 10+20 + rc 1 + live 2 = 33)\n"
+  else
+    printf "  FAIL  self-hosted aarch64 ARC end-to-end: exit %s (expected 33)\n" "$arcrc"; status=1
   fi
 else
   printf "  --    skipped aarch64 end-to-end (no clang)\n"

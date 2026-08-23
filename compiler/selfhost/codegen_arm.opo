@@ -149,9 +149,12 @@ struct Arm {
       // method call: recv.m(...) → the method's return type (keyed by method name)
       let callee = n.first
       let mn = p.nodes[callee].text
+      let cbase = p.kid(callee, 0)
       if mn == "readAll" { return "string" }        // ctx.fs.readAll → string
-      if mn == "get" && p.nodes[p.kid(callee, 0)].kind == NK.member &&
-         p.nodes[p.kid(callee, 0)].text == "args" { return "string" }   // argv[i]
+      if mn == "get" && p.nodes[cbase].kind == NK.member &&
+         p.nodes[cbase].text == "args" { return "string" }   // argv[i]
+      if mn == "new" && p.nodes[cbase].kind == NK.name && p.nodes[cbase].text == "Box" { return "Box" }
+      if mn == "init" && p.nodes[cbase].kind == NK.name && p.nodes[cbase].text == "Arena" { return "Arena" }
       return self.fnRet(mn)
     }
     if n.kind == NK.binop {
@@ -354,6 +357,15 @@ struct Arm {
         io.println("\tadd\tsp, sp, #16")
         return
       }
+      if n.text == "arcLive" {                   // ARC introspection (native: thin)
+        io.println("\tbl\t_opo_arc_live")
+        return
+      }
+      if n.text == "rcOf" {
+        self.genExpr(p, n.first, io)             // box ptr
+        io.println("\tldr\tx0, [x0]")            // rc is stored at offset 0
+        return
+      }
       if n.text.len > 0 {
         var c = n.first
         var argc = 0
@@ -385,7 +397,29 @@ struct Arm {
           io.println("\tbl\t_opo_readall")
           return
         }
+        // ARC: Box.new(v) / b.get(); arenas: Arena.init / arena.alloc / arena.deinit
+        if p.nodes[recv].kind == NK.name && p.nodes[recv].text == "Box" && mname == "new" {
+          self.genExpr(p, p.nodes[callee].next, io)   // value → x0
+          io.println("\tbl\t_opo_box_new")
+          return
+        }
+        if p.nodes[recv].kind == NK.name && p.nodes[recv].text == "Arena" && mname == "init" {
+          io.println("\tmov\tx0, #0")                 // dummy arena handle (malloc passthrough)
+          return
+        }
         let st = self.exprType(p, recv)
+        if st == "Box" && mname == "get" {
+          self.genExpr(p, recv, io)                   // box ptr
+          io.println("\tldr\tx0, [x0, #8]")           // value at offset 8
+          return
+        }
+        if st == "Arena" && mname == "alloc" {
+          self.genExpr(p, p.nodes[p.nodes[callee].next].next, io)  // count (2nd arg) → x0
+          io.println("\tlsl\tx0, x0, #3")             // *8 (8-byte slots)
+          io.println("\tbl\t_malloc")
+          return
+        }
+        if st == "Arena" && mname == "deinit" { return }   // no-op (leak; short-lived)
         if st == "List" && mname == "append" {
           self.genExpr(p, recv, io)              // list ptr
           io.println("\tstr\tx0, [sp, #-16]!")
@@ -908,6 +942,41 @@ struct Arm {
     }
     self.emitListRuntime(io)                    // List runtime helpers (malloc-based)
     self.emitCapRuntime(io)                     // argv/file capabilities
+    self.emitArcRuntime(io)                     // Box/ARC (thin refcount, leak-based)
+  }
+
+  // ARC surface, native-bounded: Box = {rc, val} on the heap; a live counter for
+  // arcLive(). NO automatic retain/release (rc stays 1) and boxes are never freed
+  // — acceptable for a short-lived compiler. rcOf/b.get read the header directly.
+  func emitArcRuntime(self: *Arm, io: Console) {
+    io.println("\t.section __DATA,__data")
+    io.println("\t.p2align 3")
+    io.println("_opo_arclive:\t.quad 0")
+    io.println("\t.text")
+    io.println("\t.p2align 2")
+    io.println("_opo_box_new:")                 // (x0=val) -> box {rc=1, val}
+    io.println("\tstp\tx29, x30, [sp, #-32]!")
+    io.println("\tmov\tx29, sp")
+    io.println("\tstr\tx0, [x29, #16]")          // val
+    io.println("\tmov\tx0, #16")
+    io.println("\tbl\t_malloc")
+    io.println("\tmov\tx1, #1")
+    io.println("\tstr\tx1, [x0]")                // rc = 1
+    io.println("\tldr\tx1, [x29, #16]")
+    io.println("\tstr\tx1, [x0, #8]")            // val
+    io.println("\tadrp\tx2, _opo_arclive@PAGE")
+    io.println("\tadd\tx2, x2, _opo_arclive@PAGEOFF")
+    io.println("\tldr\tx3, [x2]")
+    io.println("\tadd\tx3, x3, #1")
+    io.println("\tstr\tx3, [x2]")                // arclive++
+    io.println("\tldp\tx29, x30, [sp], #32")
+    io.println("\tret")
+    io.println("\t.p2align 2")
+    io.println("_opo_arc_live:")                 // -> live box count
+    io.println("\tadrp\tx0, _opo_arclive@PAGE")
+    io.println("\tadd\tx0, x0, _opo_arclive@PAGEOFF")
+    io.println("\tldr\tx0, [x0]")
+    io.println("\tret")
   }
 }
 
@@ -1048,4 +1117,13 @@ test "emits capabilities: argv access, file read, main entry" {
   assert(io.out.contains("bl\t_opo_readall"))    // ctx.fs.readAll
   assert(io.out.contains("_opo_usermain:"))      // user main renamed
   assert(io.out.contains("_opo_readall:"))       // runtime emitted
+}
+
+test "emits ARC surface (Box.new/get, rcOf, arcLive) + arena" {
+  var io = FakeConsole{}
+  emitAsm("func run() -> i32 { let a = Box.new(7)\n var ar = Arena.init(0)\n let b = ar.alloc(i32, 4)\n ar.deinit()\n return a.get() + rcOf(a) + arcLive() }", io)
+  assert(io.out.contains("bl\t_opo_box_new"))    // Box.new
+  assert(io.out.contains("ldr\tx0, [x0, #8]"))   // .get value at offset 8
+  assert(io.out.contains("bl\t_opo_arc_live"))   // arcLive()
+  assert(io.out.contains("_opo_box_new:"))       // runtime emitted
 }
