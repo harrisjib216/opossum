@@ -148,10 +148,15 @@ struct Arm {
       if n.text.len > 0 { return self.fnRet(n.text) }
       // method call: recv.m(...) → the method's return type (keyed by method name)
       let callee = n.first
-      return self.fnRet(p.nodes[callee].text)
+      let mn = p.nodes[callee].text
+      if mn == "readAll" { return "string" }        // ctx.fs.readAll → string
+      if mn == "get" && p.nodes[p.kid(callee, 0)].kind == NK.member &&
+         p.nodes[p.kid(callee, 0)].text == "args" { return "string" }   // argv[i]
+      return self.fnRet(mn)
     }
     if n.kind == NK.binop {
       let op = n.text
+      if op == "orelse" || op == "catch" { return self.exprType(p, p.kid(i, 0)) }
       if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" ||
          op == ">=" || op == "&&" || op == "||" { return "bool" }
       return "i32"
@@ -368,8 +373,19 @@ struct Arm {
         // method call recv.m(args) → _Struct_m(recv_addr, args) with self in x0
         let callee = n.first
         let recv = p.kid(callee, 0)
-        let st = self.exprType(p, recv)
         let mname = p.nodes[callee].text
+        // capability calls: ctx.args.get(i) → argv[i]; ctx.fs.readAll(path) → file
+        if mname == "get" && p.nodes[recv].kind == NK.member && p.nodes[recv].text == "args" {
+          self.genExpr(p, p.nodes[callee].next, io)   // index → x0
+          io.println("\tbl\t_opo_argget")
+          return
+        }
+        if mname == "readAll" && p.nodes[recv].kind == NK.member && p.nodes[recv].text == "fs" {
+          self.genExpr(p, p.nodes[callee].next, io)   // path → x0
+          io.println("\tbl\t_opo_readall")
+          return
+        }
+        let st = self.exprType(p, recv)
         if st == "List" && mname == "append" {
           self.genExpr(p, recv, io)              // list ptr
           io.println("\tstr\tx0, [sp, #-16]!")
@@ -677,13 +693,81 @@ struct Arm {
     io.println("\tret")
   }
 
+  // capabilities: argv access + whole-file read (libc fopen/fread)
+  func emitCapRuntime(self: *Arm, io: Console) {
+    io.println("\t.section __DATA,__data")
+    io.println("\t.p2align 3")
+    io.println("_opo_argc:\t.quad 0")
+    io.println("_opo_argv:\t.quad 0")
+    io.println("\t.section __TEXT,__cstring,cstring_literals")
+    io.println("Lmode_r:\t.asciz \"r\"")
+    io.println("\t.text")
+    io.println("\t.p2align 2")
+    io.println("_opo_argget:")                  // (x0=i) -> argv[i] or 0 (null)
+    io.println("\tadrp\tx1, _opo_argc@PAGE")
+    io.println("\tadd\tx1, x1, _opo_argc@PAGEOFF")
+    io.println("\tldr\tx1, [x1]")
+    io.println("\tcmp\tx0, x1")
+    io.println("\tb.ge\tLargnull")
+    io.println("\tadrp\tx1, _opo_argv@PAGE")
+    io.println("\tadd\tx1, x1, _opo_argv@PAGEOFF")
+    io.println("\tldr\tx1, [x1]")
+    io.println("\tldr\tx0, [x1, x0, lsl #3]")
+    io.println("\tret")
+    io.println("Largnull:")
+    io.println("\tmov\tx0, #0")
+    io.println("\tret")
+    io.println("\t.p2align 2")
+    io.println("_opo_readall:")                 // (x0=path) -> malloc'd contents or 0
+    io.println("\tstp\tx29, x30, [sp, #-64]!")
+    io.println("\tmov\tx29, sp")
+    io.println("\tadrp\tx1, Lmode_r@PAGE")
+    io.println("\tadd\tx1, x1, Lmode_r@PAGEOFF")
+    io.println("\tbl\t_fopen")                  // x0=path, x1="r"
+    io.println("\tcbz\tx0, Lreadfail")
+    io.println("\tstr\tx0, [x29, #16]")          // f
+    io.println("\tldr\tx0, [x29, #16]")
+    io.println("\tmov\tx1, #0")
+    io.println("\tmov\tx2, #2")
+    io.println("\tbl\t_fseek")                  // SEEK_END
+    io.println("\tldr\tx0, [x29, #16]")
+    io.println("\tbl\t_ftell")                  // x0 = size
+    io.println("\tstr\tx0, [x29, #24]")          // size
+    io.println("\tldr\tx0, [x29, #16]")
+    io.println("\tmov\tx1, #0")
+    io.println("\tmov\tx2, #0")
+    io.println("\tbl\t_fseek")                  // SEEK_SET
+    io.println("\tldr\tx0, [x29, #24]")
+    io.println("\tadd\tx0, x0, #1")
+    io.println("\tbl\t_malloc")                 // buf
+    io.println("\tstr\tx0, [x29, #32]")          // buf
+    io.println("\tldr\tx0, [x29, #32]")
+    io.println("\tmov\tx1, #1")
+    io.println("\tldr\tx2, [x29, #24]")          // size
+    io.println("\tldr\tx3, [x29, #16]")          // f
+    io.println("\tbl\t_fread")                  // x0 = nread
+    io.println("\tldr\tx1, [x29, #32]")          // buf
+    io.println("\tstrb\twzr, [x1, x0]")          // buf[nread] = 0
+    io.println("\tldr\tx0, [x29, #16]")
+    io.println("\tbl\t_fclose")
+    io.println("\tldr\tx0, [x29, #32]")          // return buf
+    io.println("\tldp\tx29, x30, [sp], #64")
+    io.println("\tret")
+    io.println("Lreadfail:")
+    io.println("\tmov\tx0, #0")
+    io.println("\tldp\tx29, x30, [sp], #64")
+    io.println("\tret")
+  }
+
   // structName = owning struct for a method ("" for a free function); both it and
   // n.text are STABLE AST strings — never store a format() result long-term (the
   // runtime's format buffer is an 8-slot ring and would be overwritten).
   func genFunc(self: *Arm, p: *Parser, i: i32, structName: string, io: Console) {
     let n = p.nodes[i]
     self.curStruct = structName
-    self.fnName = n.text
+    // a free `func main(ctx)` becomes _opo_usermain — the real C `_main` entry
+    // (with argc/argv) is emitted separately and calls it.
+    if structName == "" && n.text == "main" { self.fnName = "opo_usermain" } else { self.fnName = n.text }
     self.scopeNames = List<string>{}
     self.scopeOffs = List<i32>{}
     self.scopeTypes = List<string>{}
@@ -697,8 +781,8 @@ struct Arm {
       io.println(format("\t.globl\t_{}_{}", structName, n.text))
       io.println(format("_{}_{}:", structName, n.text))
     } else {
-      io.println(format("\t.globl\t_{}", n.text))
-      io.println(format("_{}:", n.text))
+      io.println(format("\t.globl\t_{}", self.fnName))
+      io.println(format("_{}:", self.fnName))
     }
     io.println(format("\tstp\tx29, x30, [sp, #-{}]!", frame))
     io.println("\tmov\tx29, sp")
@@ -716,7 +800,7 @@ struct Arm {
     if structName != "" {
       io.println(format("Lret_{}_{}:", structName, n.text))
     } else {
-      io.println(format("Lret_{}:", n.text))
+      io.println(format("Lret_{}:", self.fnName))
     }
     io.println("\tmov\tsp, x29")
     io.println(format("\tldp\tx29, x30, [sp], #{}", frame))
@@ -779,12 +863,14 @@ struct Arm {
     io.println("\t.text")
     var hasRun = false
     var runVoid = true
+    var hasMain = false
     c = p.nodes[root].first
     while c != -1 {
       let n = p.nodes[c]
       if n.kind == NK.fn {
         self.genFunc(p, c, "", io)
         if n.text == "run" { hasRun = true  if n.typ != "" { runVoid = false } }
+        if n.text == "main" { hasMain = true }
       } else if n.kind == NK.structd {
         var m = n.first
         while m != -1 {
@@ -796,19 +882,32 @@ struct Arm {
       }
       c = p.nodes[c].next
     }
-    if hasRun {
-      // entry: call run(); its result is the process exit code (low byte)
+    // C entry: stash argc/argv (capabilities), then call user main(ctx) or run()
+    if hasMain || hasRun {
       io.println("\t.p2align 2")
       io.println("\t.globl\t_main")
       io.println("_main:")
       io.println("\tstp\tx29, x30, [sp, #-16]!")
       io.println("\tmov\tx29, sp")
-      io.println("\tbl\t_run")
-      if runVoid { io.println("\tmov\tw0, #0") }
+      io.println("\tadrp\tx9, _opo_argc@PAGE")
+      io.println("\tadd\tx9, x9, _opo_argc@PAGEOFF")
+      io.println("\tstr\tx0, [x9]")                 // argc
+      io.println("\tadrp\tx9, _opo_argv@PAGE")
+      io.println("\tadd\tx9, x9, _opo_argv@PAGEOFF")
+      io.println("\tstr\tx1, [x9]")                 // argv
+      if hasMain {
+        io.println("\tmov\tx0, #0")                 // ctx (dummy; caps are globals)
+        io.println("\tbl\t_opo_usermain")
+        io.println("\tmov\tw0, #0")
+      } else {
+        io.println("\tbl\t_run")
+        if runVoid { io.println("\tmov\tw0, #0") }
+      }
       io.println("\tldp\tx29, x30, [sp], #16")
       io.println("\tret")
     }
     self.emitListRuntime(io)                    // List runtime helpers (malloc-based)
+    self.emitCapRuntime(io)                     // argv/file capabilities
   }
 }
 
@@ -940,4 +1039,13 @@ test "emits string runtime ops: len, ==, index, substring" {
   assert(io.out.contains("bl\t_strcmp"))         // ==
   assert(io.out.contains("ldrb\tw0, [x0, x1]"))  // s[i] byte
   assert(io.out.contains("bl\t_opo_str_slice"))  // s[a..<b] substring
+}
+
+test "emits capabilities: argv access, file read, main entry" {
+  var io = FakeConsole{}
+  emitAsm("func main(ctx: Context) { let p = ctx.args.get(1) orelse \"x\"\n let c = ctx.fs.readAll(p) catch \"\"\n ctx.io.println(c) }", io)
+  assert(io.out.contains("bl\t_opo_argget"))     // ctx.args.get
+  assert(io.out.contains("bl\t_opo_readall"))    // ctx.fs.readAll
+  assert(io.out.contains("_opo_usermain:"))      // user main renamed
+  assert(io.out.contains("_opo_readall:"))       // runtime emitted
 }

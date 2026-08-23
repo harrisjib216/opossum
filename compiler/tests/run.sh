@@ -401,10 +401,10 @@ else
 fi
 # NATIVE aarch64 self-hosted backend (no C emitted): opossum → aarch64 asm → binary
 shcgarm=$(./build/opo test selfhost/codegen_arm.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shcgarm" = "12" ]; then
-  printf "  ok    selfhost/codegen_arm.opo — native aarch64: structs, switch, enums, optionals, List, strings\n"
+if [ "$shcgarm" = "13" ]; then
+  printf "  ok    selfhost/codegen_arm.opo — native aarch64: structs, enums, optionals, List, strings, capabilities\n"
 else
-  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/12 passed\n" "$shcgarm"; status=1
+  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/13 passed\n" "$shcgarm"; status=1
 fi
 if command -v clang >/dev/null 2>&1; then
   cat > /tmp/opo_arm_prog.opo <<'PROG'
@@ -562,6 +562,24 @@ PROG
     printf "  ok    self-hosted aarch64 string ops run natively (==, len, index, substring = 105)\n"
   else
     printf "  FAIL  self-hosted aarch64 string ops end-to-end: exit %s (expected 105)\n" "$strrc"; status=1
+  fi
+  # native capabilities: read a file via ctx.args.get + ctx.fs.readAll
+  printf 'opossum-caps-ok' > /tmp/opo_arm_capdata.txt
+  cat > /tmp/opo_arm_cap.opo <<'PROG'
+profile app
+func main(ctx: Context) {
+  let path = ctx.args.get(1) orelse ""
+  let content = ctx.fs.readAll(path) catch "FAIL"
+  ctx.io.println(content)
+}
+PROG
+  ./build/opo run selfhost/codegen_arm.opo /tmp/opo_arm_cap.opo > /tmp/opo_arm_cap.s 2>/dev/null
+  clang /tmp/opo_arm_cap.s -o /tmp/opo_arm_capbin 2>/dev/null
+  capout=$(/tmp/opo_arm_capbin /tmp/opo_arm_capdata.txt)
+  if [ "$capout" = "opossum-caps-ok" ]; then
+    printf "  ok    self-hosted aarch64 capabilities run natively (reads a file via ctx.fs/ctx.args)\n"
+  else
+    printf "  FAIL  self-hosted aarch64 capabilities end-to-end: got '%s'\n" "$capout"; status=1
   fi
 else
   printf "  --    skipped aarch64 end-to-end (no clang)\n"
