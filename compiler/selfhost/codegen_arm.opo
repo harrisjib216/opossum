@@ -14,6 +14,9 @@ struct Arm {
   scopeOffs: List<i32>
   scopeTypes: List<string>
   scopeKinds: List<i32>      // 0 = scalar, 1 = inline struct value, 2 = pointer-to-struct
+  scopeElem: List<string>    // for a List/Map local: its element (or value) type
+  tmpNodes: List<i32>        // struct-literal AST index → frame temp offset (parallel)
+  tmpOffs: List<i32>
   cursor: i32                // next free frame offset while laying out a function
   fnNames: List<string>      // function/method(mangled) name → return base type (parallel)
   fnRets: List<string>
@@ -48,6 +51,32 @@ struct Arm {
       i = i + 1
     }
     return ""
+  }
+  // element (List) or value (Map) type of a local container, "" if unknown
+  func localElem(self: *Arm, name: string) -> string {
+    var i = 0
+    while i < self.scopeNames.len {
+      if self.scopeNames[i] == name { return self.scopeElem[i] }
+      i = i + 1
+    }
+    return ""
+  }
+  // frame offset of a struct-literal temp, -1 if it has no slot
+  func tmpOff(self: *Arm, node: i32) -> i32 {
+    var i = 0
+    while i < self.tmpNodes.len {
+      if self.tmpNodes[i] == node { return self.tmpOffs[i] }
+      i = i + 1
+    }
+    return -1
+  }
+  // bytes per element: a struct is stored inline (fieldCount*8), everything else is one word
+  func elemSize(self: *Arm, t: string) -> i32 {
+    if self.isStructName(t) {
+      let s = self.fieldCount(t) * 8
+      if s >= 8 { return s }
+    }
+    return 8
   }
   func fnRet(self: *Arm, name: string) -> string {
     var i = 0
@@ -137,7 +166,12 @@ struct Arm {
     if n.kind == NK.lambda { return "fn" }
     if n.kind == NK.index {
       if p.nodes[p.kid(i, 1)].kind == NK.range { return "string" }   // substring
-      return "i32"                                 // string byte / list element (8-byte)
+      let b = p.kid(i, 0)                          // list[i] → the list's element type
+      if p.nodes[b].kind == NK.name {
+        let et = self.localElem(p.nodes[b].text)
+        if et != "" { return et }
+      }
+      return "i32"                                 // string byte / untyped element
     }
     if n.kind == NK.member {
       let base = p.kid(i, 0)
@@ -157,6 +191,12 @@ struct Arm {
       if mn == "get" && p.nodes[cbase].kind == NK.member &&
          p.nodes[cbase].text == "args" { return "string" }   // argv[i]
       if mn == "new" && p.nodes[cbase].kind == NK.name && p.nodes[cbase].text == "Box" { return "Box" }
+      // xs.get(i) / m.get(k) → the container's element/value type
+      if mn == "get" && p.nodes[cbase].kind == NK.name {
+        let et = self.localElem(p.nodes[cbase].text)
+        if et != "" { return et }
+      }
+      if mn == "has" { return "bool" }
       if mn == "init" && p.nodes[cbase].kind == NK.name && p.nodes[cbase].text == "Arena" { return "Arena" }
       return self.fnRet(mn)
     }
@@ -217,19 +257,49 @@ struct Arm {
         var ty = "i32"
         var kind = 0
         var size = 8
+        var elem = ""
         if n.kind == NK.param {
           ty = if n.typ != "" { n.typ } else { "i32" }
           if self.isStructName(ty) { kind = 2 }   // struct params arrive by pointer
         } else if n.kind == NK.letd {
-          ty = self.exprType(p, p.kid(i, 0))
-          if self.isStructName(ty) { kind = 1  size = self.fieldCount(ty) * 8 }  // inline value
+          let init = p.kid(i, 0)
+          ty = self.exprType(p, init)
+          if p.nodes[init].kind == NK.structlit {
+            elem = p.nodes[init].typ              // List<T>{} / Map<K,V>{} → T / V
+          } else if p.nodes[init].kind == NK.name {
+            elem = self.localElem(p.nodes[init].text)   // aliasing another container
+          }
+          if self.isStructName(ty) {
+            if p.nodes[init].kind == NK.structlit {
+              kind = 1  size = self.fieldCount(ty) * 8    // a fresh inline struct value
+            } else {
+              kind = 2                            // an address into a list/another struct
+            }
+          }
+        } else {
+          // for v in <iterable>: a struct element binds by address
+          let it = p.kid(i, 0)
+          if p.nodes[it].kind == NK.name {
+            let et = self.localElem(p.nodes[it].text)
+            if et != "" {
+              ty = et
+              if self.isStructName(et) { kind = 2 }
+            }
+          }
         }
         self.scopeNames.append(n.text)
         self.scopeOffs.append(self.cursor)
         self.scopeTypes.append(ty)
         self.scopeKinds.append(kind)
+        self.scopeElem.append(elem)
         self.cursor = self.cursor + size
       }
+    }
+    // every struct literal used as a value gets a frame temp to materialize into
+    if n.kind == NK.structlit && self.isStructName(n.text) && self.tmpOff(i) < 0 {
+      self.tmpNodes.append(i)
+      self.tmpOffs.append(self.cursor)
+      self.cursor = self.cursor + self.fieldCount(n.text) * 8
     }
     var c = n.first
     while c != -1 {
@@ -284,6 +354,9 @@ struct Arm {
       } else if n.text == "len" && self.exprType(p, base) == "List" {
         self.genExpr(p, base, io)                  // list ptr → x0
         io.println("\tbl\t_opo_list_len")
+      } else if n.text == "len" && self.exprType(p, base) == "Map" {
+        self.genExpr(p, base, io)
+        io.println("\tbl\t_opo_map_len")
       } else if n.text == "len" && self.exprType(p, base) == "string" {
         self.genExpr(p, base, io)                  // char* → x0
         io.println("\tbl\t_strlen")
@@ -294,7 +367,23 @@ struct Arm {
         io.println(format("\tldr\tx0, [x0, #{}]", foff))
       }
     } else if n.kind == NK.structlit {
-      if n.text == "List" { io.println("\tbl\t_opo_list_new") }   // List<T>{} → new header
+      if n.text == "List" {
+        io.println(format("\tmov\tx0, #{}", self.elemSize(n.typ)))  // per-element stride
+        io.println("\tbl\t_opo_list_new")
+      } else if n.text == "Map" {
+        io.println("\tbl\t_opo_map_new")
+      } else if self.isStructName(n.text) {
+        // materialize into this literal's frame temp, then yield its address
+        let o = self.tmpOff(i)
+        var c = n.first
+        while c != -1 {
+          let foff = o + self.fieldIndex(n.text, p.nodes[c].text) * 8
+          if p.nodes[c].first != -1 { self.genExpr(p, p.nodes[c].first, io) } else { io.println("\tmov\tx0, #0") }
+          io.println(format("\tstr\tx0, [x29, #{}]", foff))
+          c = p.nodes[c].next
+        }
+        io.println(format("\tadd\tx0, x29, #{}", o))
+      }
     } else if n.kind == NK.lambda {
       let k = self.lamLabel(i)                     // hoisted function's address
       io.println(format("\tadrp\tx0, _opo_lam{}@PAGE", k))
@@ -460,6 +549,27 @@ struct Arm {
           io.println("\tmov\tx1, x0")
           io.println("\tldr\tx0, [sp], #16")
           io.println("\tbl\t_opo_list_append")
+          return
+        }
+        if st == "Map" && mname == "set" {
+          self.genExpr(p, recv, io)                   // map ptr
+          io.println("\tstr\tx0, [sp, #-16]!")
+          self.genExpr(p, p.nodes[callee].next, io)   // key
+          io.println("\tstr\tx0, [sp, #-16]!")
+          self.genExpr(p, p.nodes[p.nodes[callee].next].next, io)   // value
+          io.println("\tmov\tx2, x0")
+          io.println("\tldr\tx1, [sp], #16")
+          io.println("\tldr\tx0, [sp], #16")
+          io.println("\tbl\t_opo_map_set")
+          return
+        }
+        if st == "Map" && (mname == "get" || mname == "has") {
+          self.genExpr(p, recv, io)
+          io.println("\tstr\tx0, [sp, #-16]!")
+          self.genExpr(p, p.nodes[callee].next, io)   // key
+          io.println("\tmov\tx1, x0")
+          io.println("\tldr\tx0, [sp], #16")
+          if mname == "get" { io.println("\tbl\t_opo_map_get") } else { io.println("\tbl\t_opo_map_has") }
           return
         }
         if st == "List" && mname == "get" {
@@ -729,24 +839,165 @@ struct Arm {
   // A tiny malloc-based List runtime (header = {data, len, cap}, 8-byte slots).
   // Elements are 8-byte values; struct-element lists (variable stride) are a
   // later step. Uses libc malloc/realloc (already linked for printf).
-  func emitListRuntime(self: *Arm, io: Console) {
+  // Map: string keys, word values, as two parallel arrays {keys, vals, len, cap}.
+  // Lookup is a linear strcmp scan — simple and honest; a hash can replace it later.
+  func emitMapRuntime(self: *Arm, io: Console) {
     io.println("\t.p2align 2")
-    io.println("_opo_list_new:")               // () -> x0 = new {data=0,len=0,cap=0}
+    io.println("_opo_map_new:")                 // () -> x0 = new {0,0,0,0}
     io.println("\tstp\tx29, x30, [sp, #-16]!")
     io.println("\tmov\tx29, sp")
-    io.println("\tmov\tx0, #24")
+    io.println("\tmov\tx0, #32")
     io.println("\tbl\t_malloc")
     io.println("\tstr\txzr, [x0]")
     io.println("\tstr\txzr, [x0, #8]")
     io.println("\tstr\txzr, [x0, #16]")
+    io.println("\tstr\txzr, [x0, #24]")
     io.println("\tldp\tx29, x30, [sp], #16")
     io.println("\tret")
     io.println("\t.p2align 2")
-    io.println("_opo_list_append:")            // (x0=list, x1=val)
-    io.println("\tstp\tx29, x30, [sp, #-48]!")
+    io.println("_opo_map_find:")                // (x0=map, x1=key) -> index or -1
+    io.println("\tstp\tx29, x30, [sp, #-64]!")
+    io.println("\tmov\tx29, sp")
+    io.println("\tstr\tx0, [x29, #16]")         // map
+    io.println("\tstr\tx1, [x29, #24]")         // key
+    io.println("\tstr\txzr, [x29, #32]")        // i = 0
+    io.println("Lmfloop:")
+    io.println("\tldr\tx0, [x29, #16]")
+    io.println("\tldr\tx1, [x29, #32]")
+    io.println("\tldr\tx2, [x0, #16]")          // len
+    io.println("\tcmp\tx1, x2")
+    io.println("\tb.ge\tLmfno")
+    io.println("\tldr\tx3, [x0]")               // keys
+    io.println("\tldr\tx0, [x3, x1, lsl #3]")   // keys[i]
+    io.println("\tldr\tx1, [x29, #24]")
+    io.println("\tbl\t_strcmp")
+    io.println("\tcmp\tx0, #0")
+    io.println("\tb.eq\tLmfyes")
+    io.println("\tldr\tx1, [x29, #32]")
+    io.println("\tadd\tx1, x1, #1")
+    io.println("\tstr\tx1, [x29, #32]")
+    io.println("\tb\tLmfloop")
+    io.println("Lmfyes:")
+    io.println("\tldr\tx0, [x29, #32]")
+    io.println("\tldp\tx29, x30, [sp], #64")
+    io.println("\tret")
+    io.println("Lmfno:")
+    io.println("\tmov\tx0, #-1")
+    io.println("\tldp\tx29, x30, [sp], #64")
+    io.println("\tret")
+    io.println("\t.p2align 2")
+    io.println("_opo_map_set:")                 // (x0=map, x1=key, x2=val)
+    io.println("\tstp\tx29, x30, [sp, #-80]!")
+    io.println("\tmov\tx29, sp")
+    io.println("\tstr\tx0, [x29, #16]")
+    io.println("\tstr\tx1, [x29, #24]")
+    io.println("\tstr\tx2, [x29, #32]")
+    io.println("\tbl\t_opo_map_find")           // x0=map, x1=key already in place
+    io.println("\tcmp\tx0, #0")
+    io.println("\tb.lt\tLmsnew")
+    io.println("\tldr\tx1, [x29, #16]")         // overwrite an existing key
+    io.println("\tldr\tx1, [x1, #8]")           // vals
+    io.println("\tldr\tx2, [x29, #32]")
+    io.println("\tstr\tx2, [x1, x0, lsl #3]")
+    io.println("\tb\tLmsdone")
+    io.println("Lmsnew:")
+    io.println("\tldr\tx0, [x29, #16]")
+    io.println("\tldr\tx2, [x0, #16]")          // len
+    io.println("\tldr\tx3, [x0, #24]")          // cap
+    io.println("\tcmp\tx2, x3")
+    io.println("\tb.ne\tLmsstore")
+    io.println("\tcmp\tx3, #0")
+    io.println("\tb.ne\tLmsdbl")
+    io.println("\tmov\tx3, #4")
+    io.println("\tb\tLmsgrow")
+    io.println("Lmsdbl:")
+    io.println("\tlsl\tx3, x3, #1")
+    io.println("Lmsgrow:")
+    io.println("\tstr\tx3, [x29, #40]")         // newcap
+    io.println("\tldr\tx0, [x29, #16]")
+    io.println("\tldr\tx0, [x0]")               // keys
+    io.println("\tlsl\tx1, x3, #3")
+    io.println("\tbl\t_realloc")
+    io.println("\tldr\tx1, [x29, #16]")
+    io.println("\tstr\tx0, [x1]")
+    io.println("\tldr\tx3, [x29, #40]")
+    io.println("\tldr\tx0, [x1, #8]")           // vals
+    io.println("\tlsl\tx1, x3, #3")
+    io.println("\tbl\t_realloc")
+    io.println("\tldr\tx1, [x29, #16]")
+    io.println("\tstr\tx0, [x1, #8]")
+    io.println("\tldr\tx3, [x29, #40]")
+    io.println("\tstr\tx3, [x1, #24]")          // cap = newcap
+    io.println("Lmsstore:")
+    io.println("\tldr\tx1, [x29, #16]")
+    io.println("\tldr\tx2, [x1, #16]")          // len
+    io.println("\tldr\tx0, [x1]")               // keys
+    io.println("\tldr\tx4, [x29, #24]")
+    io.println("\tstr\tx4, [x0, x2, lsl #3]")
+    io.println("\tldr\tx0, [x1, #8]")           // vals
+    io.println("\tldr\tx4, [x29, #32]")
+    io.println("\tstr\tx4, [x0, x2, lsl #3]")
+    io.println("\tadd\tx2, x2, #1")
+    io.println("\tstr\tx2, [x1, #16]")          // len++
+    io.println("Lmsdone:")
+    io.println("\tldp\tx29, x30, [sp], #80")
+    io.println("\tret")
+    io.println("\t.p2align 2")
+    io.println("_opo_map_get:")                 // (x0=map, x1=key) -> val or 0
+    io.println("\tstp\tx29, x30, [sp, #-32]!")
+    io.println("\tmov\tx29, sp")
+    io.println("\tstr\tx0, [x29, #16]")
+    io.println("\tbl\t_opo_map_find")
+    io.println("\tcmp\tx0, #0")
+    io.println("\tb.lt\tLmgno")
+    io.println("\tldr\tx1, [x29, #16]")
+    io.println("\tldr\tx1, [x1, #8]")           // vals
+    io.println("\tldr\tx0, [x1, x0, lsl #3]")
+    io.println("\tldp\tx29, x30, [sp], #32")
+    io.println("\tret")
+    io.println("Lmgno:")
+    io.println("\tmov\tx0, #0")
+    io.println("\tldp\tx29, x30, [sp], #32")
+    io.println("\tret")
+    io.println("\t.p2align 2")
+    io.println("_opo_map_has:")                 // (x0=map, x1=key) -> bool
+    io.println("\tstp\tx29, x30, [sp, #-16]!")
+    io.println("\tmov\tx29, sp")
+    io.println("\tbl\t_opo_map_find")
+    io.println("\tcmp\tx0, #0")
+    io.println("\tcset\tx0, ge")
+    io.println("\tldp\tx29, x30, [sp], #16")
+    io.println("\tret")
+    io.println("\t.p2align 2")
+    io.println("_opo_map_len:")                 // (x0=map) -> len
+    io.println("\tldr\tx0, [x0, #16]")
+    io.println("\tret")
+  }
+  func emitListRuntime(self: *Arm, io: Console) {
+    io.println("\t.p2align 2")
+    // header = {data, len, cap, esz}: esz is the per-element stride in bytes, so a
+    // List<Node> stores its structs INLINE (fieldCount*8 each) rather than by value.
+    io.println("_opo_list_new:")               // (x0=esz) -> x0 = new {0,0,0,esz}
+    io.println("\tstp\tx29, x30, [sp, #-32]!")
+    io.println("\tmov\tx29, sp")
+    io.println("\tstr\tx0, [x29, #16]")         // esz
+    io.println("\tmov\tx0, #32")
+    io.println("\tbl\t_malloc")
+    io.println("\tldr\tx1, [x29, #16]")
+    io.println("\tstr\txzr, [x0]")
+    io.println("\tstr\txzr, [x0, #8]")
+    io.println("\tstr\txzr, [x0, #16]")
+    io.println("\tstr\tx1, [x0, #24]")
+    io.println("\tldp\tx29, x30, [sp], #32")
+    io.println("\tret")
+    io.println("\t.p2align 2")
+    // (x0=list, x1=val) — for esz==8 x1 is the value, otherwise it is the ADDRESS
+    // of an esz-byte element, which is copied into the slot.
+    io.println("_opo_list_append:")
+    io.println("\tstp\tx29, x30, [sp, #-64]!")
     io.println("\tmov\tx29, sp")
     io.println("\tstr\tx0, [x29, #16]")         // list
-    io.println("\tstr\tx1, [x29, #24]")         // val
+    io.println("\tstr\tx1, [x29, #24]")         // val / src address
     io.println("\tldr\tx2, [x0, #8]")           // len
     io.println("\tldr\tx3, [x0, #16]")          // cap
     io.println("\tcmp\tx2, x3")
@@ -760,8 +1011,9 @@ struct Arm {
     io.println("Lapprealloc:")
     io.println("\tstr\tx3, [x29, #32]")         // save newcap
     io.println("\tldr\tx0, [x29, #16]")
+    io.println("\tldr\tx4, [x0, #24]")          // esz
+    io.println("\tmul\tx1, x3, x4")             // newcap*esz
     io.println("\tldr\tx0, [x0]")               // data
-    io.println("\tlsl\tx1, x3, #3")             // newcap*8
     io.println("\tbl\t_realloc")
     io.println("\tldr\tx1, [x29, #16]")         // list
     io.println("\tstr\tx0, [x1]")               // data = new
@@ -771,21 +1023,47 @@ struct Arm {
     io.println("\tldr\tx1, [x29, #16]")         // list
     io.println("\tldr\tx0, [x1]")               // data
     io.println("\tldr\tx2, [x1, #8]")           // len
-    io.println("\tldr\tx4, [x29, #24]")         // val
-    io.println("\tstr\tx4, [x0, x2, lsl #3]")   // data[len] = val
+    io.println("\tldr\tx5, [x1, #24]")          // esz
+    io.println("\tmadd\tx0, x2, x5, x0")        // dst = data + len*esz
+    io.println("\tldr\tx4, [x29, #24]")         // val / src
+    io.println("\tcmp\tx5, #8")
+    io.println("\tb.ne\tLappcopy")
+    io.println("\tstr\tx4, [x0]")               // scalar element: store the value
+    io.println("\tb\tLappdone")
+    io.println("Lappcopy:")                     // struct element: copy esz bytes
+    io.println("\tmov\tx6, #0")
+    io.println("Lappcloop:")
+    io.println("\tcmp\tx6, x5")
+    io.println("\tb.ge\tLappdone")
+    io.println("\tldr\tx7, [x4, x6]")
+    io.println("\tstr\tx7, [x0, x6]")
+    io.println("\tadd\tx6, x6, #8")
+    io.println("\tb\tLappcloop")
+    io.println("Lappdone:")
+    io.println("\tldr\tx1, [x29, #16]")
+    io.println("\tldr\tx2, [x1, #8]")
     io.println("\tadd\tx2, x2, #1")
     io.println("\tstr\tx2, [x1, #8]")           // len++
-    io.println("\tldp\tx29, x30, [sp], #48")
+    io.println("\tldp\tx29, x30, [sp], #64")
     io.println("\tret")
     io.println("\t.p2align 2")
-    io.println("_opo_list_get:")               // (x0=list, x1=i) -> x0 = data[i]
-    io.println("\tldr\tx0, [x0]")
-    io.println("\tldr\tx0, [x0, x1, lsl #3]")
+    // (x0=list, x1=i) -> the value for scalars, the element's ADDRESS for structs
+    io.println("_opo_list_get:")
+    io.println("\tldr\tx2, [x0, #24]")          // esz
+    io.println("\tldr\tx3, [x0]")               // data
+    io.println("\tmadd\tx3, x1, x2, x3")        // p = data + i*esz
+    io.println("\tcmp\tx2, #8")
+    io.println("\tb.ne\tLgetaddr")
+    io.println("\tldr\tx0, [x3]")
+    io.println("\tret")
+    io.println("Lgetaddr:")
+    io.println("\tmov\tx0, x3")
     io.println("\tret")
     io.println("\t.p2align 2")
     io.println("_opo_list_len:")               // (x0=list) -> x0 = len
     io.println("\tldr\tx0, [x0, #8]")
     io.println("\tret")
+    self.emitMapRuntime(io)
     // substring: (x0=s, x1=lo, x2=hi) -> malloc'd nul-terminated s[lo,hi)
     io.println("\t.p2align 2")
     io.println("_opo_str_slice:")
@@ -899,6 +1177,9 @@ struct Arm {
     self.scopeOffs = List<i32>{}
     self.scopeTypes = List<string>{}
     self.scopeKinds = List<i32>{}
+    self.scopeElem = List<string>{}
+    self.tmpNodes = List<i32>{}
+    self.tmpOffs = List<i32>{}
     self.cursor = 16
     self.collect(p, i)
     var frame = (self.cursor + 15) / 16 * 16
@@ -943,6 +1224,9 @@ struct Arm {
     self.scopeOffs = List<i32>{}
     self.scopeTypes = List<string>{}
     self.scopeKinds = List<i32>{}
+    self.scopeElem = List<string>{}
+    self.tmpNodes = List<i32>{}
+    self.tmpOffs = List<i32>{}
     self.cursor = 16
     self.collect(p, i)
     var frame = (self.cursor + 15) / 16 * 16
@@ -1141,7 +1425,8 @@ struct Arm {
 func newArm() -> Arm {
   return Arm{
     scopeNames: List<string>{}, scopeOffs: List<i32>{}, scopeTypes: List<string>{},
-    scopeKinds: List<i32>{}, cursor: 16,
+    scopeKinds: List<i32>{}, scopeElem: List<string>{},
+    tmpNodes: List<i32>{}, tmpOffs: List<i32>{}, cursor: 16,
     fnNames: List<string>{}, fnRets: List<string>{},
     structNames: List<string>{}, sfStruct: List<string>{}, sfField: List<string>{},
     sfType: List<string>{}, sfIndex: List<i32>{},
@@ -1324,6 +1609,25 @@ test "compiles two source files together (multi-file token merge)" {
   emitTwo("func helper(x: i32) -> i32 { return x * 10 }", "func run() -> i32 { return helper(5) + 2 }", io)
   assert(io.out.contains("_helper:"))            // module function present
   assert(io.out.contains("bl\t_helper"))         // main calls into the module
+}
+
+test "List<Struct> uses a struct-sized element stride and copies elements" {
+  var io = FakeConsole{}
+  emitAsm("struct Pt { x: i32, y: i32 }\nfunc run() -> i32 { var ps = List<Pt>{}\n ps.append(Pt{x: 1, y: 2})\n let a = ps[0]\n return a.y }", io)
+  assert(io.out.contains("mov\tx0, #16"))          // esz = 2 fields * 8 for List<Pt>
+  assert(io.out.contains("madd\tx0, x2, x5, x0"))  // dst = data + len*esz
+  assert(io.out.contains("Lappcloop:"))            // the element-copy loop
+  assert(io.out.contains("Lgetaddr:"))             // struct elements come back by address
+}
+
+test "emits the Map runtime (string keys via strcmp) for set/get/has" {
+  var io = FakeConsole{}
+  emitAsm("func run() -> i32 { var m = Map<string, i32>{}\n m.set(\"a\", 7)\n if m.has(\"a\") { return m.get(\"a\") }\n return 0 }", io)
+  assert(io.out.contains("bl\t_opo_map_new"))
+  assert(io.out.contains("bl\t_opo_map_set"))
+  assert(io.out.contains("bl\t_opo_map_get"))
+  assert(io.out.contains("bl\t_opo_map_has"))
+  assert(io.out.contains("_opo_map_find:"))        // linear strcmp scan
 }
 
 test "emits format() with %lld/%s substitution via snprintf" {

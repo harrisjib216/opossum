@@ -76,6 +76,7 @@ struct Parser {
   pos: i32
   nodes: List<Node>
   nsl: bool          // "no struct literal": suppress `Name{…}` in control-flow headers
+  lastTypeArg: string // first type argument of the most recent `<…>` (List<Node> → "Node")
 
   // ---- token cursor ----
   func curText(self: *Parser) -> string {
@@ -188,7 +189,9 @@ struct Parser {
       if self.curText() == "<" {
         let save = self.pos
         if self.skipTypeArgs() && (self.curText() == "{" || self.curText() == "(") {
-          return self.mk(NK.name, t)       // consumed <…>; postfix handles { / (
+          let g = self.mk(NK.name, t)      // consumed <…>; postfix handles { / (
+          self.nodes[g].typ = self.lastTypeArg   // remember T of List<T> for codegen
+          return g
         }
         self.pos = save                    // it was a comparison — backtrack
       }
@@ -202,8 +205,12 @@ struct Parser {
   func skipTypeArgs(self: *Parser) -> bool {
     self.advance()                         // '<'
     var depth = 1
+    self.lastTypeArg = ""
     while depth > 0 && self.curText() != "" {
       let t = self.curText()
+      if depth == 1 && self.lastTypeArg == "" && t != ">" && t != ">>" {
+        self.lastTypeArg = t                // remember the first type argument
+      }
       if t == "<" { depth = depth + 1 }
       else if t == ">" { depth = depth - 1 }
       else if t == ">>" { depth = depth - 2 }
@@ -257,6 +264,7 @@ struct Parser {
       } else if t == "{" && !self.nsl && self.nodes[e].kind == NK.name {
         // Name{ field: value, … } — a struct literal
         let sl = self.mk(NK.structlit, self.nodes[e].text)
+        self.nodes[sl].typ = self.nodes[e].typ   // List<T>{} keeps T
         self.advance()                     // '{'
         while self.curText() != "}" && self.curText() != "" {
           let fi = self.mk(NK.fieldinit, self.curText())

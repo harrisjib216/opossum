@@ -4678,12 +4678,14 @@ char *codegen_c(Node *root, Diagnostics *out) {
     int k = 0;
     for (int i = 0; i < root->nkids; i++) {
       if (root->kids[i]->kind != ND_TEST) continue;
-      char line[256];
+      char line[512];
       Token nm = root->kids[i]->tok; /* the quoted test name */
       int inner = nm.len >= 2 ? nm.len - 2 : 0;
+      /* the name is passed as an ARGUMENT, never as the format string — a test
+         named "…%s…" would otherwise read garbage off the varargs list */
       snprintf(line, sizeof(line),
-               "  if (opo_test_%d()) { fprintf(stderr, \"FAIL %.*s\\n\"); __fail++; }\n"
-               "  else printf(\"ok   %.*s\\n\");\n",
+               "  if (opo_test_%d()) { fprintf(stderr, \"FAIL %%s\\n\", \"%.*s\"); __fail++; }\n"
+               "  else printf(\"ok   %%s\\n\", \"%.*s\");\n",
                k, inner, nm.start + 1, inner, nm.start + 1);
       bemit(&g->out, line);
       k++;

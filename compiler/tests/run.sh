@@ -401,10 +401,10 @@ else
 fi
 # NATIVE aarch64 self-hosted backend (no C emitted): opossum → aarch64 asm → binary
 shcgarm=$(./build/opo test selfhost/codegen_arm.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shcgarm" = "17" ]; then
-  printf "  ok    selfhost/codegen_arm.opo — native aarch64: full surface + multi-file + format() (17)\n"
+if [ "$shcgarm" = "19" ]; then
+  printf "  ok    selfhost/codegen_arm.opo — native aarch64: full surface + List<Struct> + Map (19)\n"
 else
-  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/17 passed\n" "$shcgarm"; status=1
+  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/19 passed\n" "$shcgarm"; status=1
 fi
 if command -v clang >/dev/null 2>&1; then
   cat > /tmp/opo_arm_prog.opo <<'PROG'
@@ -644,6 +644,51 @@ PROG
     printf "  ok    self-hosted aarch64 format() runs natively (interpolation → 'hi world 7 64')\n"
   else
     printf "  FAIL  self-hosted aarch64 format() end-to-end: got '%s'\n" "$fmtout"; status=1
+  fi
+  # native List<Struct> — variable element stride, structs stored inline and read back
+  cat > /tmp/opo_arm_los.opo <<'PROG'
+profile app
+struct Pt { x: i32, y: i32 }
+func run() -> i32 {
+  var ps = List<Pt>{}
+  ps.append(Pt{ x: 3, y: 4 })
+  ps.append(Pt{ x: 10, y: 20 })
+  let a = ps[0]
+  let b = ps[1]
+  var sum = 0
+  for q in ps { sum = sum + q.x + q.y }
+  return a.x + b.y + sum + ps.len
+}
+PROG
+  ./build/opo run selfhost/codegen_arm.opo /tmp/opo_arm_los.opo > /tmp/opo_arm_los.s 2>/dev/null
+  clang /tmp/opo_arm_los.s -o /tmp/opo_arm_losbin 2>/dev/null
+  set +e; /tmp/opo_arm_losbin; losrc=$?; set -e
+  if [ "$losrc" = "62" ]; then
+    printf "  ok    self-hosted aarch64 List<Struct> runs natively (3+20+37+2 = 62)\n"
+  else
+    printf "  FAIL  self-hosted aarch64 List<Struct> end-to-end: exit %s (expected 62)\n" "$losrc"; status=1
+  fi
+  # native Map — string keys, overwrite, has/len
+  cat > /tmp/opo_arm_map.opo <<'PROG'
+profile app
+func run() -> i32 {
+  var m = Map<string, i32>{}
+  m.set("a", 10)
+  m.set("bb", 20)
+  m.set("a", 5)
+  var t = m.get("a") + m.get("bb") + m.len
+  if m.has("bb") { t = t + 100 }
+  if m.has("zz") { t = t + 1000 }
+  return t
+}
+PROG
+  ./build/opo run selfhost/codegen_arm.opo /tmp/opo_arm_map.opo > /tmp/opo_arm_map.s 2>/dev/null
+  clang /tmp/opo_arm_map.s -o /tmp/opo_arm_mapbin 2>/dev/null
+  set +e; /tmp/opo_arm_mapbin; maprc=$?; set -e
+  if [ "$maprc" = "127" ]; then
+    printf "  ok    self-hosted aarch64 Map runs natively (5+20+2+100 = 127)\n"
+  else
+    printf "  FAIL  self-hosted aarch64 Map end-to-end: exit %s (expected 127)\n" "$maprc"; status=1
   fi
 else
   printf "  --    skipped aarch64 end-to-end (no clang)\n"
