@@ -20,10 +20,12 @@ struct Arm {
   cursor: i32                // next free frame offset while laying out a function
   fnNames: List<string>      // function/method(mangled) name → return base type (parallel)
   fnRets: List<string>
+  fnElems: List<string>      // …and the return type's type argument (List<Token> → "Token")
   structNames: List<string>  // declared struct names
   sfStruct: List<string>     // struct-field table: (struct, field, type, index) parallel
   sfField: List<string>
   sfType: List<string>
+  sfElem: List<string>       // a field's type argument (nodes: List<Node> → "Node")
   sfIndex: List<i32>
   enumNames: List<string>    // declared enum names
   evEnum: List<string>       // enum-variant table: (enum, variant, ordinal) parallel
@@ -31,6 +33,8 @@ struct Arm {
   evOrd: List<i32>
   strNodes: List<i32>        // AST indices of string literals → label = position
   lamNodes: List<i32>        // AST indices of lambdas → hoisted _opo_lam<k> (k = position)
+  loopId: i32                // innermost enclosing loop's label id (0 = none)
+  loopKind: i32              // 1 = while, 2 = for — selects the label names
   curStruct: string          // owning struct of the current method ("" for free fns) — stable
   fnName: string             // current function/method name (stable AST text)
   lbl: i32                   // label counter
@@ -58,6 +62,39 @@ struct Arm {
     while i < self.scopeNames.len {
       if self.scopeNames[i] == name { return self.scopeElem[i] }
       i = i + 1
+    }
+    return ""
+  }
+  func fnElem(self: *Arm, name: string) -> string {
+    var i = 0
+    while i < self.fnNames.len {
+      if self.fnNames[i] == name { return self.fnElems[i] }
+      i = i + 1
+    }
+    return ""
+  }
+  func fieldElem(self: *Arm, sn: string, fn: string) -> string {
+    var i = 0
+    while i < self.sfStruct.len {
+      if self.sfStruct[i] == sn && self.sfField[i] == fn { return self.sfElem[i] }
+      i = i + 1
+    }
+    return ""
+  }
+  // the element/value type of ANY container-valued expression: a local, a struct
+  // field (self.nodes), a call result (lex(src)), or a literal (List<T>{}).
+  func elemType(self: *Arm, p: *Parser, i: i32) -> string {
+    let n = p.nodes[i]
+    if n.kind == NK.name { return self.localElem(n.text) }
+    if n.kind == NK.structlit { return n.typ }
+    if n.kind == NK.member {
+      let bt = self.exprType(p, p.kid(i, 0))
+      return self.fieldElem(bt, n.text)
+    }
+    if n.kind == NK.call {
+      if n.text.len > 0 { return self.fnElem(n.text) }
+      let callee = n.first
+      return self.fnElem(p.nodes[callee].text)      // method call
     }
     return ""
   }
@@ -152,6 +189,22 @@ struct Arm {
     }
     return -1
   }
+  // the value a branch produces: a block yields its trailing expression
+  func branchType(self: *Arm, p: *Parser, i: i32) -> string {
+    let n = p.nodes[i]
+    if n.kind == NK.arm { return self.branchType(p, p.kid(i, 0)) }
+    if n.kind != NK.block { return self.exprType(p, i) }
+    var c = n.first
+    var last = 0 - 1
+    while c != -1 {
+      last = c
+      c = p.nodes[c].next
+    }
+    if last < 0 { return "i32" }
+    if p.nodes[last].kind == NK.estmt { return self.exprType(p, p.kid(last, 0)) }
+    if p.nodes[last].kind == NK.ret { return "i32" }
+    return self.exprType(p, last)
+  }
   func exprType(self: *Arm, p: *Parser, i: i32) -> string {
     let n = p.nodes[i]
     if n.kind == NK.str_ { return "string" }
@@ -164,13 +217,21 @@ struct Arm {
     }
     if n.kind == NK.structlit { return n.text }
     if n.kind == NK.lambda { return "fn" }
+    if n.kind == NK.unop {
+      if n.text == "!" { return "bool" }
+      if n.text == "&" { return self.exprType(p, p.kid(i, 0)) }
+      return "i32"
+    }
+    // if/switch used as expressions have the type of a branch's trailing value
+    if n.kind == NK.ifst || n.kind == NK.switchst {
+      let b = p.kid(i, 1)
+      if b >= 0 { return self.branchType(p, b) }
+      return "i32"
+    }
     if n.kind == NK.index {
       if p.nodes[p.kid(i, 1)].kind == NK.range { return "string" }   // substring
-      let b = p.kid(i, 0)                          // list[i] → the list's element type
-      if p.nodes[b].kind == NK.name {
-        let et = self.localElem(p.nodes[b].text)
-        if et != "" { return et }
-      }
+      let et = self.elemType(p, p.kid(i, 0))       // list[i] → the list's element type
+      if et != "" { return et }
       return "i32"                                 // string byte / untyped element
     }
     if n.kind == NK.member {
@@ -192,8 +253,8 @@ struct Arm {
          p.nodes[cbase].text == "args" { return "string" }   // argv[i]
       if mn == "new" && p.nodes[cbase].kind == NK.name && p.nodes[cbase].text == "Box" { return "Box" }
       // xs.get(i) / m.get(k) → the container's element/value type
-      if mn == "get" && p.nodes[cbase].kind == NK.name {
-        let et = self.localElem(p.nodes[cbase].text)
+      if mn == "get" {
+        let et = self.elemType(p, cbase)
         if et != "" { return et }
       }
       if mn == "has" { return "bool" }
@@ -260,31 +321,19 @@ struct Arm {
         var elem = ""
         if n.kind == NK.param {
           ty = if n.typ != "" { n.typ } else { "i32" }
+          elem = n.typ2                            // a List<T> param keeps T
           if self.isStructName(ty) { kind = 2 }   // struct params arrive by pointer
         } else if n.kind == NK.letd {
           let init = p.kid(i, 0)
           ty = self.exprType(p, init)
-          if p.nodes[init].kind == NK.structlit {
-            elem = p.nodes[init].typ              // List<T>{} / Map<K,V>{} → T / V
-          } else if p.nodes[init].kind == NK.name {
-            elem = self.localElem(p.nodes[init].text)   // aliasing another container
-          }
-          if self.isStructName(ty) {
-            if p.nodes[init].kind == NK.structlit {
-              kind = 1  size = self.fieldCount(ty) * 8    // a fresh inline struct value
-            } else {
-              kind = 2                            // an address into a list/another struct
-            }
-          }
+          elem = self.elemType(p, init)           // List<T>{} / another container / a call
+          if self.isStructName(ty) { kind = 2 }   // struct values are held by pointer
         } else {
           // for v in <iterable>: a struct element binds by address
-          let it = p.kid(i, 0)
-          if p.nodes[it].kind == NK.name {
-            let et = self.localElem(p.nodes[it].text)
-            if et != "" {
-              ty = et
-              if self.isStructName(et) { kind = 2 }
-            }
+          let et = self.elemType(p, p.kid(i, 0))
+          if et != "" {
+            ty = et
+            if self.isStructName(et) { kind = 2 }
           }
         }
         self.scopeNames.append(n.text)
@@ -294,12 +343,6 @@ struct Arm {
         self.scopeElem.append(elem)
         self.cursor = self.cursor + size
       }
-    }
-    // every struct literal used as a value gets a frame temp to materialize into
-    if n.kind == NK.structlit && self.isStructName(n.text) && self.tmpOff(i) < 0 {
-      self.tmpNodes.append(i)
-      self.tmpOffs.append(self.cursor)
-      self.cursor = self.cursor + self.fieldCount(n.text) * 8
     }
     var c = n.first
     while c != -1 {
@@ -329,7 +372,11 @@ struct Arm {
   func genExpr(self: *Arm, p: *Parser, i: i32, io: Console) {
     let n = p.nodes[i]
     if n.kind == NK.num {
-      io.println(format("\tmov\tx0, #{}", n.text))
+      if n.text.len > 0 && n.text[0] == '\'' {
+        io.println(format("\tmov\tx0, #{}", charOrd(n.text)))   // 'a' → 97
+      } else {
+        io.println(format("\tmov\tx0, #{}", n.text))
+      }
     } else if n.kind == NK.name {
       if n.text == "true" {
         io.println("\tmov\tx0, #1")
@@ -360,6 +407,10 @@ struct Arm {
       } else if n.text == "len" && self.exprType(p, base) == "string" {
         self.genExpr(p, base, io)                  // char* → x0
         io.println("\tbl\t_strlen")
+      } else if self.exprType(p, base) == "Context" {
+        // ctx.io / ctx.fs / ctx.args are opaque capability handles: they are never
+        // dereferenced (calls on them lower to the runtime), so pass a token value
+        io.println("\tmov\tx0, #0")
       } else {
         let st = self.exprType(p, base)
         let foff = self.fieldIndex(st, n.text) * 8
@@ -373,16 +424,20 @@ struct Arm {
       } else if n.text == "Map" {
         io.println("\tbl\t_opo_map_new")
       } else if self.isStructName(n.text) {
-        // materialize into this literal's frame temp, then yield its address
-        let o = self.tmpOff(i)
+        // heap-allocate and fill, holding the object pointer on the stack: the
+        // value must outlive this frame (a function may `return Struct{…}`)
+        io.println(format("\tmov\tx0, #{}", self.elemSize(n.text)))
+        io.println("\tbl\t_malloc")
+        io.println("\tstr\tx0, [sp, #-16]!")
         var c = n.first
         while c != -1 {
-          let foff = o + self.fieldIndex(n.text, p.nodes[c].text) * 8
+          let foff = self.fieldIndex(n.text, p.nodes[c].text) * 8
           if p.nodes[c].first != -1 { self.genExpr(p, p.nodes[c].first, io) } else { io.println("\tmov\tx0, #0") }
-          io.println(format("\tstr\tx0, [x29, #{}]", foff))
+          io.println("\tldr\tx1, [sp]")
+          io.println(format("\tstr\tx0, [x1, #{}]", foff))
           c = p.nodes[c].next
         }
-        io.println(format("\tadd\tx0, x29, #{}", o))
+        io.println("\tldr\tx0, [sp], #16")
       }
     } else if n.kind == NK.lambda {
       let k = self.lamLabel(i)                     // hoisted function's address
@@ -418,6 +473,22 @@ struct Arm {
         io.println("\tldr\tx0, [sp], #16")
         io.println("\tbl\t_opo_list_get")           // x0 = list[i]
       }
+    } else if n.kind == NK.unop {
+      if n.text == "&" {
+        self.genAddr(p, p.kid(i, 0), io)   // &x — struct values are already by-pointer
+        return
+      }
+      self.genExpr(p, p.kid(i, 0), io)
+      if n.text == "!" {
+        io.println("\tcmp\tx0, #0")                // logical not
+        io.println("\tcset\tx0, eq")
+      } else {
+        io.println("\tneg\tx0, x0")                // arithmetic negate
+      }
+    } else if n.kind == NK.ifst {
+      // `let k = if c { A } else { B }` — the statement form already leaves the
+      // taken branch's trailing expression in x0, so it *is* the value form
+      self.genStmt(p, i, io)
     } else if n.kind == NK.switchst {
       self.genSwitch(p, i, io)                      // switch is also an expression
     } else if n.kind == NK.binop {
@@ -430,6 +501,25 @@ struct Arm {
         io.println("\tbl\t_strcmp")             // x0 = 0 iff equal
         io.println("\tcmp\tx0, #0")
         if n.text == "==" { io.println("\tcset\tx0, eq") } else { io.println("\tcset\tx0, ne") }
+        return
+      }
+      if n.text == "&&" || n.text == "||" {
+        // short-circuit: the right operand must NOT be evaluated when the left
+        // already decides the result (guards like `i < len && xs[i] == …`)
+        let id = self.nextLbl()
+        self.genExpr(p, p.kid(i, 0), io)
+        if n.text == "&&" {
+          io.println(format("\tcbz\tx0, Lsc{}", id))     // false → done
+        } else {
+          io.println(format("\tcbnz\tx0, Lsc{}", id))    // true → done
+        }
+        self.genExpr(p, p.kid(i, 1), io)
+        io.println("\tcmp\tx0, #0")
+        io.println("\tcset\tx0, ne")
+        io.println(format("\tb\tLscend{}", id))
+        io.println(format("Lsc{}:", id))
+        if n.text == "&&" { io.println("\tmov\tx0, #0") } else { io.println("\tmov\tx0, #1") }
+        io.println(format("Lscend{}:", id))
         return
       }
       if n.text == "orelse" || n.text == "catch" {
@@ -601,29 +691,62 @@ struct Arm {
     }
   }
 
+  // the ADDRESS of an assignable location → x0 (locals, fields, list elements)
+  func genAddr(self: *Arm, p: *Parser, i: i32, io: Console) {
+    let n = p.nodes[i]
+    if n.kind == NK.name {
+      let o = self.off(n.text)
+      if o < 0 {
+        io.println("\tmov\tx0, #0")
+      } else if self.localKind(n.text) == 2 {
+        io.println(format("\tldr\tx0, [x29, #{}]", o))   // pointer local: its value IS the address
+      } else {
+        io.println(format("\tadd\tx0, x29, #{}", o))     // scalar/inline struct slot
+      }
+    } else if n.kind == NK.member {
+      let base = p.kid(i, 0)
+      let st = self.exprType(p, base)
+      let foff = self.fieldIndex(st, n.text) * 8
+      self.genExpr(p, base, io)                            // struct address → x0
+      if foff > 0 { io.println(format("\tadd\tx0, x0, #{}", foff)) }
+    } else if n.kind == NK.index {
+      self.genExpr(p, p.kid(i, 0), io)                     // container
+      io.println("\tstr\tx0, [sp, #-16]!")
+      self.genExpr(p, p.kid(i, 1), io)                     // index
+      io.println("\tmov\tx1, x0")
+      io.println("\tldr\tx0, [sp], #16")
+      io.println("\tbl\t_opo_list_addr")                 // data + i*esz
+    }
+  }
+
   // ---- statements ----
   func genStmt(self: *Arm, p: *Parser, i: i32, io: Console) {
     let n = p.nodes[i]
     if n.kind == NK.letd {
       let it = p.kid(i, 0)
       let o = self.off(n.text)
-      if p.nodes[it].kind == NK.structlit && self.isStructName(p.nodes[it].text) {
-        // initialize an inline struct value: store each field at off + index*8
-        let sn = p.nodes[it].text
-        var c = p.nodes[it].first
-        while c != -1 {
-          let foff = o + self.fieldIndex(sn, p.nodes[c].text) * 8
-          if p.nodes[c].first != -1 { self.genExpr(p, p.nodes[c].first, io) } else { io.println("\tmov\tx0, #0") }
-          io.println(format("\tstr\tx0, [x29, #{}]", foff))
-          c = p.nodes[c].next
-        }
-      } else {
-        self.genExpr(p, it, io)
-        io.println(format("\tstr\tx0, [x29, #{}]", o))
-      }
+      self.genExpr(p, it, io)
+      io.println(format("\tstr\tx0, [x29, #{}]", o))
     } else if n.kind == NK.assign {
       let lv = p.kid(i, 0)
-      if p.nodes[lv].kind == NK.name {
+      if p.nodes[lv].kind != NK.name {
+        // a field or element target: compute its address, then store through it
+        self.genAddr(p, lv, io)
+        io.println("\tstr\tx0, [sp, #-16]!")
+        self.genExpr(p, p.kid(i, 1), io)          // rhs → x0
+        io.println("\tldr\tx1, [sp], #16")      // x1 = address
+        if n.text == "=" {
+          io.println("\tstr\tx0, [x1]")
+        } else {
+          io.println("\tldr\tx2, [x1]")         // x2 = current value
+          if n.text == "+=" { io.println("\tadd\tx0, x2, x0") }
+          else if n.text == "-=" { io.println("\tsub\tx0, x2, x0") }
+          else if n.text == "*=" { io.println("\tmul\tx0, x2, x0") }
+          else if n.text == "/=" { io.println("\tsdiv\tx0, x2, x0") }
+          else if n.text == "%=" { io.println("\tsdiv\tx3, x2, x0")  io.println("\tmsub\tx0, x3, x0, x2") }
+          io.println("\tstr\tx0, [x1]")
+        }
+      } else if p.nodes[lv].kind == NK.name {
         let o = self.off(p.nodes[lv].text)
         self.genExpr(p, p.kid(i, 1), io)        // rhs → x0
         if n.text == "=" {
@@ -663,16 +786,28 @@ struct Arm {
       }
     } else if n.kind == NK.whilest {
       let id = self.nextLbl()
+      let sid = self.loopId
+      let sk = self.loopKind
+      self.loopId = id
+      self.loopKind = 1
       io.println(format("Lwhile{}:", id))
       self.genExpr(p, p.kid(i, 0), io)
       io.println(format("\tcbz\tx0, Lwend{}", id))
       self.genBlock(p, p.kid(i, 1), io)
       io.println(format("\tb\tLwhile{}", id))
       io.println(format("Lwend{}:", id))
+      self.loopId = sid
+      self.loopKind = sk
     } else if n.kind == NK.switchst {
       self.genSwitch(p, i, io)                  // switch as a statement
     } else if n.kind == NK.forst {
       self.genFor(p, i, io)
+    } else if n.kind == NK.brk {
+      if self.loopKind == 1 { io.println(format("\tb\tLwend{}", self.loopId)) }
+      else if self.loopKind == 2 { io.println(format("\tb\tLforend{}", self.loopId)) }
+    } else if n.kind == NK.cont {
+      if self.loopKind == 1 { io.println(format("\tb\tLwhile{}", self.loopId)) }
+      else if self.loopKind == 2 { io.println(format("\tb\tLforcont{}", self.loopId)) }
     } else if n.kind == NK.estmt {
       self.genExpr(p, p.kid(i, 0), io)          // evaluate for effect (e.g. a call)
     }
@@ -722,8 +857,12 @@ struct Arm {
     let iter = p.kid(i, 0)
     let body = p.kid(i, 1)
     let xoff = self.off(p.nodes[i].text)        // loop-variable slot
+    let sid = self.loopId                        // break/continue target this loop
+    let sk = self.loopKind
+    self.loopKind = 2
     if p.nodes[iter].kind == NK.range {
       let id = self.nextLbl()
+      self.loopId = id
       self.genExpr(p, p.kid(iter, 0), io)       // x = lo
       io.println(format("\tstr\tx0, [x29, #{}]", xoff))
       self.genExpr(p, p.kid(iter, 1), io)       // hi → temp on the stack
@@ -738,16 +877,20 @@ struct Arm {
         io.println(format("\tb.gt\tLforend{}", id))
       }
       self.genBlock(p, body, io)
+      io.println(format("Lforcont{}:", id))
       io.println(format("\tldr\tx0, [x29, #{}]", xoff))   // x = x + 1
       io.println("\tadd\tx0, x0, #1")
       io.println(format("\tstr\tx0, [x29, #{}]", xoff))
       io.println(format("\tb\tLfor{}", id))
       io.println(format("Lforend{}:", id))
       io.println("\tadd\tsp, sp, #16")          // discard hi
+      self.loopId = sid
+      self.loopKind = sk
     } else if self.exprType(p, iter) == "List" {
       // for v in list { … } — index 0..len, v = list[i]. x19=list, x20=i
       // (callee-saved, so they survive the list-runtime calls and nest correctly)
       let id = self.nextLbl()
+      self.loopId = id
       io.println("\tstp\tx19, x20, [sp, #-16]!")
       self.genExpr(p, iter, io)                 // list ptr
       io.println("\tmov\tx19, x0")
@@ -762,10 +905,13 @@ struct Arm {
       io.println("\tbl\t_opo_list_get")
       io.println(format("\tstr\tx0, [x29, #{}]", xoff))   // loop var = element
       self.genBlock(p, body, io)
+      io.println(format("Lforcont{}:", id))
       io.println("\tadd\tx20, x20, #1")
       io.println(format("\tb\tLfor{}", id))
       io.println(format("Lforend{}:", id))
       io.println("\tldp\tx19, x20, [sp], #16")
+      self.loopId = sid
+      self.loopKind = sk
     }
   }
   func genBlock(self: *Arm, p: *Parser, i: i32, io: Console) {
@@ -1060,6 +1206,12 @@ struct Arm {
     io.println("\tmov\tx0, x3")
     io.println("\tret")
     io.println("\t.p2align 2")
+    io.println("_opo_list_addr:")              // (x0=list, x1=i) -> &data[i]
+    io.println("\tldr\tx2, [x0, #24]")        // esz
+    io.println("\tldr\tx3, [x0]")             // data
+    io.println("\tmadd\tx0, x1, x2, x3")
+    io.println("\tret")
+    io.println("\t.p2align 2")
     io.println("_opo_list_len:")               // (x0=list) -> x0 = len
     io.println("\tldr\tx0, [x0, #8]")
     io.println("\tret")
@@ -1260,6 +1412,7 @@ struct Arm {
       if n.kind == NK.fn {
         self.fnNames.append(n.text)
         self.fnRets.append(n.typ)
+        self.fnElems.append(n.typ2)
       } else if n.kind == NK.structd {
         self.structNames.append(n.text)
         var fidx = 0
@@ -1269,11 +1422,13 @@ struct Arm {
             self.sfStruct.append(n.text)
             self.sfField.append(p.nodes[m].text)
             self.sfType.append(if p.nodes[m].typ != "" { p.nodes[m].typ } else { "i32" })
+            self.sfElem.append(p.nodes[m].typ2)
             self.sfIndex.append(fidx)
             fidx = fidx + 1
           } else if p.nodes[m].kind == NK.fn {
             self.fnNames.append(p.nodes[m].text)   // method name (stable); return type
             self.fnRets.append(p.nodes[m].typ)
+            self.fnElems.append(p.nodes[m].typ2)
           }
           m = p.nodes[m].next
         }
@@ -1422,16 +1577,31 @@ struct Arm {
   }
 }
 
+// the ordinal of a char literal token, including the usual escapes ('\n' → 10)
+func charOrd(lit: string) -> i32 {
+  if lit.len >= 4 && lit[1] == '\\' {
+    let e = lit[2]
+    if e == 'n' { return 10 }
+    if e == 't' { return 9 }
+    if e == 'r' { return 13 }
+    if e == '0' { return 0 }
+    return e                     // '\\', '\'', '"' … are themselves
+  }
+  if lit.len >= 3 { return lit[1] }
+  return 0
+}
+
 func newArm() -> Arm {
   return Arm{
     scopeNames: List<string>{}, scopeOffs: List<i32>{}, scopeTypes: List<string>{},
     scopeKinds: List<i32>{}, scopeElem: List<string>{},
     tmpNodes: List<i32>{}, tmpOffs: List<i32>{}, cursor: 16,
-    fnNames: List<string>{}, fnRets: List<string>{},
+    fnNames: List<string>{}, fnRets: List<string>{}, fnElems: List<string>{},
     structNames: List<string>{}, sfStruct: List<string>{}, sfField: List<string>{},
-    sfType: List<string>{}, sfIndex: List<i32>{},
+    sfType: List<string>{}, sfElem: List<string>{}, sfIndex: List<i32>{},
     enumNames: List<string>{}, evEnum: List<string>{}, evName: List<string>{}, evOrd: List<i32>{},
-    strNodes: List<i32>{}, lamNodes: List<i32>{}, curStruct: "", fnName: "", lbl: 0
+    strNodes: List<i32>{}, lamNodes: List<i32>{},
+    loopId: 0, loopKind: 0, curStruct: "", fnName: "", lbl: 0
   }
 }
 
@@ -1460,17 +1630,108 @@ func emitTwo(modSrc: string, mainSrc: string, io: Console) {
   a.genProgram(&p, root, io)
 }
 
+// ---- real multi-file compilation: resolve `import … from <mod>` ----
+// Now that the backend has format() and string slicing it can build file paths,
+// so imports resolve for real: <dir-of-main>/<mod>.opo, depth-first, deduped.
+
+// the directory prefix of a path ("a/b/c.opo" → "a/b/"), "" if there is none
+func dirOf(path: string) -> string {
+  var i = path.len - 1
+  while i >= 0 {
+    if path[i] == '/' { return path[0..<i + 1] }
+    i = i - 1
+  }
+  return ""
+}
+
+// module names imported by a source file, in order of appearance
+func importsOf(src: string) -> List<string> {
+  let ts = lex(src)
+  var out = List<string>{}
+  var i = 0
+  while i < ts.len {
+    if ts[i].text == "import" {
+      var j = i
+      while j < ts.len && ts[j].text != "from" { j = j + 1 }
+      if j + 1 < ts.len { out.append(ts[j + 1].text) }
+      i = j
+    }
+    i = i + 1
+  }
+  return out
+}
+
+// merges the token streams of a main file and everything it imports
+struct Merger {
+  seen: List<string>     // modules already pulled in (dedup: a diamond loads once)
+  toks: List<Token>      // the merged stream: dependencies first, main last
+  dir: string            // directory the main file lives in
+
+  func loaded(self: *Merger, name: string) -> bool {
+    var i = 0
+    while i < self.seen.len {
+      if self.seen[i] == name { return true }
+      i = i + 1
+    }
+    return false
+  }
+  // append a file's tokens; `strip` drops its `func main` and `test` blocks so
+  // only the root file contributes an entry point
+  func addTokens(self: *Merger, src: string, strip: bool) {
+    let ts = lex(src)
+    var i = 0
+    while i < ts.len {
+      var skip = false
+      if strip && ts[i].text == "func" && i + 1 < ts.len && ts[i + 1].text == "main" { skip = true }
+      if strip && ts[i].text == "test" && i + 1 < ts.len && ts[i + 1].kind == TokKind.strlit { skip = true }
+      if skip {
+        while i < ts.len && ts[i].text != "{" { i = i + 1 }
+        var d = 0
+        var done = false
+        while i < ts.len && !done {
+          if ts[i].text == "{" { d = d + 1 }
+          if ts[i].text == "}" {
+            d = d - 1
+            if d == 0 { i = i + 1  done = true }
+          }
+          if !done { i = i + 1 }
+        }
+      } else {
+        self.toks.append(ts[i])
+        i = i + 1
+      }
+    }
+  }
+  // load a module and (depth-first) everything it imports
+  func addModule(self: *Merger, name: string, ctx: Context) {
+    if self.loaded(name) { return }
+    self.seen.append(name)
+    let path = format("{}{}.opo", self.dir, name)
+    let src = ctx.fs.readAll(path) catch ""
+    if src.len == 0 { return }                  // unresolvable import: skip it
+    for d in importsOf(src) { self.addModule(d, ctx) }
+    self.addTokens(src, true)
+  }
+}
+
 func main(ctx: Context) {
   var src = "func fib(n: i32) -> i32 { if n < 2 { return n }\n return fib(n - 1) + fib(n - 2) }\nfunc run() -> i32 { return fib(10) }"
   let path = ctx.args.get(1) orelse ""
   if path.len > 0 { src = ctx.fs.readAll(path) catch src }
   let path2 = ctx.args.get(2) orelse ""
   if path2.len > 0 {
-    let mod = ctx.fs.readAll(path2) catch ""     // opo codegen_arm main.opo module.opo
+    let mod = ctx.fs.readAll(path2) catch ""     // explicit module: codegen_arm main.opo mod.opo
     emitTwo(mod, src, ctx.io)
-  } else {
-    emitAsm(src, ctx.io)
+    return
   }
+  // resolve this file's imports and compile the whole program together
+  var m = Merger{ seen: List<string>{}, toks: List<Token>{}, dir: dirOf(path) }
+  for d in importsOf(src) { m.addModule(d, ctx) }
+  m.addTokens(src, false)                        // the root keeps its main/tests
+  var p = Parser{ toks: m.toks, pos: 0, nodes: List<Node>{}, nsl: false, lastTypeArg: "" }
+  let root = p.program()
+  var a = newArm()
+  a.genProgram(&p, root, ctx.io)
 }
 
 test "emits an aarch64 function frame and arithmetic" {
@@ -1628,6 +1889,52 @@ test "emits the Map runtime (string keys via strcmp) for set/get/has" {
   assert(io.out.contains("bl\t_opo_map_get"))
   assert(io.out.contains("bl\t_opo_map_has"))
   assert(io.out.contains("_opo_map_find:"))        // linear strcmp scan
+}
+
+test "&& and || short-circuit instead of emitting a bitwise and/orr" {
+  var io = FakeConsole{}
+  emitAsm("func run() -> i32 { let a = 1\n if a < 2 && a > 0 { return 1 }\n return 0 }", io)
+  assert(io.out.contains("Lscend"))          // the join point of the short-circuit
+  assert(!io.out.contains("and\tx0, x0, x1"))  // NOT the eager bitwise form
+}
+
+test "emits break and continue as branches to the enclosing loop's labels" {
+  var io = FakeConsole{}
+  emitAsm("func run() -> i32 { var i = 0\n while true { i = i + 1\n if i > 3 { break }\n continue }\n return i }", io)
+  assert(io.out.contains("Lwend"))
+  assert(io.out.contains("Lwhile"))
+}
+
+test "emits unary !/-/& and char-literal ordinals" {
+  var io = FakeConsole{}
+  emitAsm("func run() -> i32 { let d = '0'\n let n = -d\n if !(d == 0) { return n }\n return 0 }", io)
+  assert(io.out.contains("mov\tx0, #48"))     // '0' → 48
+  assert(io.out.contains("neg\tx0, x0"))
+  assert(io.out.contains("cset\tx0, eq"))
+}
+
+test "assigns through struct fields and list elements (real lvalues)" {
+  var io = FakeConsole{}
+  // a struct element is already addressed by _opo_list_get; the field offset is added to it
+  emitAsm("struct P { x: i32, y: i32 }\nfunc run() -> i32 { var ps = List<P>{}\n ps.append(P{x: 1, y: 2})\n ps[0].y = 9\n return ps[0].y }", io)
+  assert(io.out.contains("bl\t_opo_list_get"))
+  assert(io.out.contains("str\tx0, [x1]"))        // store through the computed address
+  var io2 = FakeConsole{}
+  // a scalar element needs its address computed explicitly
+  emitAsm("func run() -> i32 { var xs = List<i32>{}\n xs.append(1)\n xs[0] = 9\n return xs[0] }", io2)
+  assert(io2.out.contains("bl\t_opo_list_addr"))  // &data[i]
+  var io3 = FakeConsole{}
+  emitAsm("struct S { n: i32 }\nfunc run() -> i32 { var s = S{n: 1}\n s.n = 7\n s.n += 2\n return s.n }", io3)
+  assert(io3.out.contains("str\tx0, [x1]"))       // field store
+  assert(io3.out.contains("ldr\tx2, [x1]"))       // read-modify-write for +=
+}
+
+test "resolves imports: `from lexer` pulls the module in" {
+  let mods = importsOf("import { lex, Token } from lexer\nfunc run() -> i32 { return 1 }")
+  assert(mods.len == 1)
+  assert(mods[0] == "lexer")
+  assert(dirOf("selfhost/codegen_arm.opo") == "selfhost/")
+  assert(dirOf("main.opo") == "")
 }
 
 test "emits format() with %lld/%s substitution via snprintf" {

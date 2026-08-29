@@ -12,7 +12,7 @@ import { lex, Token, TokKind } from lexer   // List comes transitively via the l
 enum NK {
   prog, fn, param, letd, ret, estmt, call, binop, num, name, str_, block,
   ifst, whilest, forst, switchst, arm, structd, field, enumd, variant, brk, cont, assign,
-  member, index, structlit, fieldinit, range, lambda
+  member, index, structlit, fieldinit, range, lambda, unop
 }
 
 // child/sibling arena node: `first` = first child, `next` = next sibling (-1 = none)
@@ -20,6 +20,7 @@ struct Node {
   kind: NK
   text: string
   typ: string       // base type name for params/fields/fn-returns ("" if none)
+  typ2: string      // its first type argument: List<Token> → "Token" ("" if none)
   first: i32
   next: i32
 }
@@ -96,7 +97,7 @@ struct Parser {
 
   // ---- arena + child links ----
   func mk(self: *Parser, k: NK, text: string) -> i32 {
-    self.nodes.append(Node{ kind: k, text: text, typ: "", first: -1, next: -1 })
+    self.nodes.append(Node{ kind: k, text: text, typ: "", typ2: "", first: -1, next: -1 })
     return self.nodes.len - 1
   }
   // consume a type, returning its base name (skips *, [], and <…> generic args)
@@ -106,6 +107,7 @@ struct Parser {
     }
     let base = self.curText()
     self.advance()
+    self.lastTypeArg = ""
     if self.curText() == "<" { let ok = self.skipTypeArgs() }
     if self.curText() == "?" { self.advance() }   // optional type T?
     return base
@@ -145,7 +147,11 @@ struct Parser {
     while self.curText() != ")" && self.curText() != "" {
       let pn = self.mk(NK.param, self.curText())
       self.advance()                       // param name
-      if self.curText() == ":" { self.advance()  self.nodes[pn].typ = self.typeBase() }
+      if self.curText() == ":" {
+        self.advance()
+        self.nodes[pn].typ = self.typeBase()
+        self.nodes[pn].typ2 = self.lastTypeArg
+      }
       self.addKid(lam, pn)
       if self.curText() == "," { self.advance() }
     }
@@ -162,9 +168,9 @@ struct Parser {
     let t = self.curText()
     if t == "if" { return self.ifStmt() }         // if/switch are also expressions
     if t == "switch" { return self.switchStmt() }
-    if k == TokKind.intlit || k == TokKind.floatlit {
+    if k == TokKind.intlit || k == TokKind.floatlit || k == TokKind.charlit {
       self.advance()
-      return self.mk(NK.num, t)
+      return self.mk(NK.num, t)   // a char literal keeps its raw 'x' text; codegen takes its ordinal
     }
     if k == TokKind.strlit {
       self.advance()
@@ -284,8 +290,19 @@ struct Parser {
     }
     return e
   }
+  // unary := ('!' | '-') unary | postfix
+  func unary(self: *Parser) -> i32 {
+    let t = self.curText()
+    if t == "!" || t == "-" || t == "&" {
+      self.advance()
+      let u = self.mk(NK.unop, t)
+      self.addKid(u, self.unary())
+      return u
+    }
+    return self.postfix()
+  }
   func expr(self: *Parser, minPrec: i32) -> i32 {
-    var left = self.postfix()
+    var left = self.unary()
     while true {
       let op = self.curText()
       let p = prec(op)
@@ -446,6 +463,7 @@ struct Parser {
       if self.curText() == ":" {
         self.advance()                     // ':'
         self.nodes[pn].typ = self.typeBase()   // capture the param's base type
+        self.nodes[pn].typ2 = self.lastTypeArg // …and its type argument (List<T> → T)
       }
       self.addKid(f, pn)
       if self.curText() == "," { self.advance() }
@@ -454,6 +472,7 @@ struct Parser {
     if self.curText() == "->" {
       self.advance()
       self.nodes[f].typ = self.typeBase()  // capture the return base type
+      self.nodes[f].typ2 = self.lastTypeArg
     }
     while self.curText() != "{" && self.curText() != "" { self.advance() }
     self.addKid(f, self.block())
@@ -477,6 +496,7 @@ struct Parser {
         if self.curText() == ":" {
           self.advance()                   // ':'
           self.nodes[fn2].typ = self.typeBase()   // capture the field's base type
+          self.nodes[fn2].typ2 = self.lastTypeArg
         }
         self.addKid(s, fn2)
       }

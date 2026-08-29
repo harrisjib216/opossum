@@ -401,10 +401,10 @@ else
 fi
 # NATIVE aarch64 self-hosted backend (no C emitted): opossum → aarch64 asm → binary
 shcgarm=$(./build/opo test selfhost/codegen_arm.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shcgarm" = "19" ]; then
-  printf "  ok    selfhost/codegen_arm.opo — native aarch64: full surface + List<Struct> + Map (19)\n"
+if [ "$shcgarm" = "24" ]; then
+  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (24)\n"
 else
-  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/19 passed\n" "$shcgarm"; status=1
+  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/24 passed\n" "$shcgarm"; status=1
 fi
 if command -v clang >/dev/null 2>&1; then
   cat > /tmp/opo_arm_prog.opo <<'PROG'
@@ -690,8 +690,104 @@ PROG
   else
     printf "  FAIL  self-hosted aarch64 Map end-to-end: exit %s (expected 127)\n" "$maprc"; status=1
   fi
+  # short-circuit && / || — the guard must stop the out-of-bounds read
+  cat > /tmp/opo_arm_sc.opo <<'PROG'
+profile app
+func run() -> i32 {
+  var xs = List<i32>{}
+  xs.append(7)
+  var i = 0
+  var hits = 0
+  while i < 3 {
+    if i < xs.len && xs[i] == 7 { hits = hits + 1 }
+    i = i + 1
+  }
+  var t = 0
+  if hits == 1 || xs.len == 99 { t = 40 }
+  return t + hits
+}
+PROG
+  ./build/opo run selfhost/codegen_arm.opo /tmp/opo_arm_sc.opo > /tmp/opo_arm_sc.s 2>/dev/null
+  clang /tmp/opo_arm_sc.s -o /tmp/opo_arm_scbin 2>/dev/null
+  set +e; /tmp/opo_arm_scbin; screc=$?; set -e
+  if [ "$screc" = "41" ]; then
+    printf "  ok    self-hosted aarch64 && / || short-circuit (guarded index = 41)\n"
+  else
+    printf "  FAIL  self-hosted aarch64 short-circuit: exit %s (expected 41)\n" "$screc"; status=1
+  fi
+  # break / continue
+  cat > /tmp/opo_arm_bc.opo <<'PROG'
+profile app
+func run() -> i32 {
+  var t = 0
+  var i = 0
+  while true {
+    i = i + 1
+    if i > 10 { break }
+    if i % 2 == 0 { continue }
+    t = t + i
+  }
+  for j in 0..<10 {
+    if j == 3 { continue }
+    if j == 6 { break }
+    t = t + 10
+  }
+  return t + i
+}
+PROG
+  ./build/opo run selfhost/codegen_arm.opo /tmp/opo_arm_bc.opo > /tmp/opo_arm_bc.s 2>/dev/null
+  clang /tmp/opo_arm_bc.s -o /tmp/opo_arm_bcbin 2>/dev/null
+  set +e; /tmp/opo_arm_bcbin; bcrc=$?; set -e
+  if [ "$bcrc" = "86" ]; then
+    printf "  ok    self-hosted aarch64 break/continue in while + for (25+50+11 = 86)\n"
+  else
+    printf "  FAIL  self-hosted aarch64 break/continue: exit %s (expected 86)\n" "$bcrc"; status=1
+  fi
+fi
+
+# ── the self-hosting FIXPOINT ──────────────────────────────────────────────
+# The whole self-hosted front end (lexer → parser → sema) and the aarch64
+# backend itself are compiled to native code BY the self-hosted backend, and
+# the result must reproduce its own input exactly: stage2 == stage3.
+echo
+echo "== self-hosting fixpoint (opossum compiling opossum, native aarch64) =="
+if command -v clang >/dev/null 2>&1; then
+  fxs=0
+  # 1. each self-hosted component compiles natively and behaves identically
+  for comp in lexer parser sema; do
+    ./build/opo run selfhost/codegen_arm.opo "selfhost/$comp.opo" > "/tmp/opo_fx_$comp.s" 2>/dev/null
+    clang "/tmp/opo_fx_$comp.s" -o "/tmp/opo_fx_$comp" 2>/dev/null
+    set +e
+    "/tmp/opo_fx_$comp" > "/tmp/opo_fx_$comp.out" 2>&1
+    ./build/opo run "selfhost/$comp.opo" > "/tmp/opo_fx_$comp.want" 2>&1
+    set -e
+    if diff -q "/tmp/opo_fx_$comp.out" "/tmp/opo_fx_$comp.want" >/dev/null 2>&1; then
+      printf "  ok    selfhost/%s.opo runs natively, output identical to the bootstrap\n" "$comp"
+    else
+      printf "  FAIL  selfhost/%s.opo native output differs from the bootstrap\n" "$comp"; status=1; fxs=1
+    fi
+  done
+  # 2. stage2 = the backend compiled by itself; stage3 = what stage2 emits for
+  #    that same source. Byte equality is the fixpoint.
+  ./build/opo run selfhost/codegen_arm.opo selfhost/codegen_arm.opo > /tmp/opo_stage2.s 2>/dev/null
+  clang /tmp/opo_stage2.s -o /tmp/opo_stage2 2>/dev/null
+  set +e; /tmp/opo_stage2 selfhost/codegen_arm.opo > /tmp/opo_stage3.s 2>/dev/null; fxrc=$?; set -e
+  if [ "$fxrc" = "0" ] && [ -s /tmp/opo_stage3.s ] && diff -q /tmp/opo_stage2.s /tmp/opo_stage3.s >/dev/null 2>&1; then
+    printf "  ok    FIXPOINT: stage2 == stage3 (%s lines) — opossum compiles itself\n" "$(wc -l < /tmp/opo_stage3.s | tr -d ' ')"
+  else
+    printf "  FAIL  fixpoint: stage2 != stage3 (rc %s)\n" "$fxrc"; status=1
+  fi
+  # 3. and stage2 reproduces stage1's output for the other components
+  for comp in lexer parser sema; do
+    set +e; /tmp/opo_stage2 "selfhost/$comp.opo" > "/tmp/opo_fx2_$comp.s" 2>/dev/null; set -e
+    if diff -q "/tmp/opo_fx2_$comp.s" "/tmp/opo_fx_$comp.s" >/dev/null 2>&1; then
+      printf "  ok    stage2 emits identical code for selfhost/%s.opo\n" "$comp"
+    else
+      printf "  FAIL  stage2 output differs for selfhost/%s.opo\n" "$comp"; status=1
+    fi
+  done
 else
-  printf "  --    skipped aarch64 end-to-end (no clang)\n"
+  printf "  --    skipped the self-hosting fixpoint (no clang)\n"
 fi
 shfe=$(./build/opo test selfhost/frontend.opo 2>/dev/null | grep -c "^ok  ")
 if [ "$shfe" = "2" ]; then
