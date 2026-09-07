@@ -30,6 +30,7 @@ struct Asm {
   brMn: List<string>
   brTgt: List<string>
   brRt: List<i64>
+  brW: List<i64>           // 1 when cbz/cbnz names a 32-bit W register
   failed: bool
   failLine: string
 
@@ -664,6 +665,7 @@ func newAsm() -> Asm {
     relAddr: List<i64>{}, relSym: List<string>{}, relType: List<i64>{},
     drelAddr: List<i64>{}, drelSym: List<string>{},
     brAddr: List<i64>{}, brMn: List<string>{}, brTgt: List<string>{}, brRt: List<i64>{},
+    brW: List<i64>{},
     failed: false, failLine: ""
   }
 }
@@ -763,8 +765,14 @@ func assemble(src: string) -> Asm {
             a.brMn.append(mn)
             a.brTgt.append(tgt)
             var rt = 0
-            if mn == "cbz" || mn == "cbnz" { rt = regOf(opAt(operands(s), 0)) }
+            var w32 = 0
+            if mn == "cbz" || mn == "cbnz" {
+              let rtok = opAt(operands(s), 0)
+              rt = regOf(rtok)
+              if rtok.len > 0 && rtok[0] == 'w' { w32 = 1 }
+            }
             a.brRt.append(rt)
+            a.brW.append(w32)
           }
         }
         encodeOne(&a, s)
@@ -786,8 +794,13 @@ func assemble(src: string) -> Asm {
       } else if mn == "bl" {
         a.patch(here, 0x94000000 + maskN(rel, 67108864))
       } else if mn == "cbz" || mn == "cbnz" {
+        // the register width selects the opcode: X → 0xB4/0xB5, W → 0x34/0x35
         var base = 0xB4000000
         if mn == "cbnz" { base = 0xB5000000 }
+        if a.brW[i] == 1 {
+          base = 0x34000000
+          if mn == "cbnz" { base = 0x35000000 }
+        }
         a.patch(here, base + maskN(rel, 524288) * 32 + a.brRt[i])
       } else {
         let cc = condOf(mn[2..<mn.len])

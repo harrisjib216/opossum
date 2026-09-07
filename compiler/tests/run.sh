@@ -855,6 +855,38 @@ else
   printf "  --    skipped assembler byte-comparison (no clang/otool)\n"
 fi
 
+# ── the fully C-free toolchain ─────────────────────────────────────────────
+# opossum source → assembly → machine code → bootable ELF, with every stage
+# written in opossum: no clang, no as, no ld anywhere in this chain.
+echo
+echo "== C-free toolchain (opossum codegen + assembler + linker) =="
+elft=$(./build/opo test selfhost/elf.opo 2>/dev/null | grep -c "^ok  ")
+if [ "$elft" = "4" ]; then
+  printf "  ok    selfhost/elf.opo — ELF header, relocation, layout, diagnostics (4)\n"
+else
+  printf "  FAIL  selfhost/elf.opo tests: %s/4 passed\n" "$elft"; status=1
+fi
+./build/opo run selfhost/codegen_arm.opo ../examples/kernel/hello_bare.opo > /tmp/opo_free.s 2>/dev/null
+./build/opo run selfhost/elf.opo /tmp/opo_free.s /tmp/opo_free.elf >/dev/null 2>&1
+if [ -s /tmp/opo_free.elf ] && file /tmp/opo_free.elf | grep -q "ELF 64-bit LSB executable, ARM aarch64"; then
+  printf "  ok    hello_bare.opo → ELF with no C toolchain (our codegen, assembler, linker)\n"
+else
+  printf "  FAIL  the C-free toolchain did not produce a valid aarch64 ELF\n"; status=1
+fi
+if command -v qemu-system-aarch64 >/dev/null 2>&1 && [ -s /tmp/opo_free.elf ]; then
+  qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel /tmp/opo_free.elf >/tmp/opo_free_q.txt 2>&1 &
+  fqpid=$!
+  sleep 3
+  kill "$fqpid" >/dev/null 2>&1; wait "$fqpid" 2>/dev/null
+  if grep -q "hello from bare-metal opossum" /tmp/opo_free_q.txt; then
+    printf "  ok    that ELF boots on QEMU and prints over the UART\n"
+  else
+    printf "  FAIL  C-free ELF QEMU output was: %s\n" "$(tr '\n' ' ' < /tmp/opo_free_q.txt)"; status=1
+  fi
+else
+  printf "  --    skipped the C-free boot (no QEMU)\n"
+fi
+
 # ── the self-hosting FIXPOINT ──────────────────────────────────────────────
 # The whole self-hosted front end (lexer → parser → sema) and the aarch64
 # backend itself are compiled to native code BY the self-hosted backend, and

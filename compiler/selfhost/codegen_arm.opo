@@ -45,6 +45,7 @@ struct Arm {
   fltNodes: List<i32>        // AST indices of float literals → .double label = position
   strNodes: List<i32>        // AST indices of string literals → label = position
   lamNodes: List<i32>        // AST indices of lambdas → hoisted _opo_lam<k> (k = position)
+  freestanding: bool         // `profile core`: no libc, UART output, _start entry
   loopId: i32                // innermost enclosing loop's label id (0 = none)
   loopKind: i32              // 1 = while, 2 = for — selects the label names
   curStruct: string          // owning struct of the current method ("" for free fns) — stable
@@ -804,6 +805,18 @@ struct Arm {
         return
       }
       let pk = self.printKind(p, i)
+      if pk != "" && self.freestanding {
+        // bare metal: write the string straight to the PL011 data register
+        let farg = self.printArg(p, i)
+        self.genExpr(p, farg, io)
+        io.println("\tbl\t_opo_uart_puts")
+        if pk == "println" {
+          io.println("\tmovz\tx1, #0x0900, lsl #16")
+          io.println("\tmovz\tw2, #10")
+          io.println("\tstrb\tw2, [x1]")
+        }
+        return
+      }
       if pk != "" {
         let arg = self.printArg(p, i)
         let at = self.exprType(p, arg)
@@ -2025,8 +2038,30 @@ struct Arm {
       }
       c = p.nodes[c].next
     }
+    // bare metal: our own entry point, then halt; plus the PL011 puts helper
+    if self.freestanding {
+      io.println("\t.p2align 2")
+      io.println("\t.globl\t_start")
+      io.println("_start:")
+      io.println("\tmovz\tx0, #0x4020, lsl #16")   // SP inside QEMU virt RAM
+      io.println("\tmov\tsp, x0")
+      if hasMain { io.println("\tbl\t_opo_usermain") } else { io.println("\tbl\t_run") }
+      io.println("Lopo_halt:")
+      io.println("\tb\tLopo_halt")
+      io.println("\t.p2align 2")
+      io.println("\t.globl\t_opo_uart_puts")
+      io.println("_opo_uart_puts:")
+      io.println("\tmovz\tx1, #0x0900, lsl #16")   // the UART data register
+      io.println("Lopo_puts:")
+      io.println("\tldrb\tw2, [x0], #1")
+      io.println("\tcbz\tw2, Lopo_puts_done")
+      io.println("\tstrb\tw2, [x1]")
+      io.println("\tb\tLopo_puts")
+      io.println("Lopo_puts_done:")
+      io.println("\tret")
+    }
     // C entry: stash argc/argv (capabilities), then call user main(ctx) or run()
-    if hasMain || hasRun {
+    if (hasMain || hasRun) && !self.freestanding {
       io.println("\t.p2align 2")
       io.println("\t.globl\t_main")
       io.println("_main:")
@@ -2054,10 +2089,12 @@ struct Arm {
       self.genLambda(p, self.lamNodes[lk], lk, io)
       lk = lk + 1
     }
-    self.emitListRuntime(io)                    // List runtime helpers (malloc-based)
-    self.emitCapRuntime(io)                     // argv/file capabilities
-    self.emitArcRuntime(io)                     // Box/ARC (thin refcount, leak-based)
-    self.emitFmtRuntime(io)                     // format() ring buffer
+    if !self.freestanding {                     // all of this rests on libc
+      self.emitListRuntime(io)                  // List runtime helpers (malloc-based)
+      self.emitCapRuntime(io)                   // argv/file capabilities
+      self.emitArcRuntime(io)                   // Box/ARC (thin refcount, leak-based)
+      self.emitFmtRuntime(io)                   // format() ring buffer
+    }
   }
 
   // format()'s output buffers: an 8-slot ring of 1024-byte buffers (like the C
@@ -2147,14 +2184,26 @@ func newArm() -> Arm {
     enumNames: List<string>{}, evEnum: List<string>{}, evName: List<string>{}, evOrd: List<i32>{}, evArity: List<i32>{},
     vfVar: List<string>{}, vfIdx: List<i32>{}, vfType: List<string>{},
     fltNodes: List<i32>{}, strNodes: List<i32>{}, lamNodes: List<i32>{},
-    loopId: 0, loopKind: 0, curStruct: "", fnName: "", lbl: 0
+    freestanding: false, loopId: 0, loopKind: 0, curStruct: "", fnName: "", lbl: 0
   }
+}
+
+// does this source declare `profile core` (freestanding, no libc)?
+func isCoreProfile(src: string) -> bool {
+  let ts = lex(src)
+  var i = 0
+  while i + 1 < ts.len {
+    if ts[i].text == "profile" && ts[i + 1].text == "core" { return true }
+    i = i + 1
+  }
+  return false
 }
 
 func emitAsm(src: string, io: Console) {
   var p = newParser(src)
   let root = p.program()
   var a = newArm()
+  a.freestanding = isCoreProfile(src)
   a.genProgram(&p, root, io)
 }
 
@@ -2277,6 +2326,7 @@ func main(ctx: Context) {
   var p = Parser{ toks: m.toks, pos: 0, nodes: List<Node>{}, nsl: false, lastTypeArg: "" }
   let root = p.program()
   var a = newArm()
+  a.freestanding = isCoreProfile(src)
   a.genProgram(&p, root, ctx.io)
 }
 
