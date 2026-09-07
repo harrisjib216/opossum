@@ -35,6 +35,7 @@ struct Arm {
   evEnum: List<string>       // enum-variant table: (enum, variant, ordinal) parallel
   evName: List<string>
   evOrd: List<i32>
+  fltNodes: List<i32>        // AST indices of float literals → .double label = position
   strNodes: List<i32>        // AST indices of string literals → label = position
   lamNodes: List<i32>        // AST indices of lambdas → hoisted _opo_lam<k> (k = position)
   loopId: i32                // innermost enclosing loop's label id (0 = none)
@@ -227,7 +228,10 @@ struct Arm {
   func exprType(self: *Arm, p: *Parser, i: i32) -> string {
     let n = p.nodes[i]
     if n.kind == NK.str_ { return "string" }
-    if n.kind == NK.num { return "i32" }
+    if n.kind == NK.num {
+      if self.isFloatLit(n.text) { return "f64" }
+      return "i32"
+    }
     if n.kind == NK.name {
       if n.text == "true" || n.text == "false" { return "bool" }
       let lt = self.localType(n.text)
@@ -285,9 +289,40 @@ struct Arm {
       if op == "orelse" || op == "catch" { return self.exprType(p, p.kid(i, 0)) }
       if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" ||
          op == ">=" || op == "&&" || op == "||" { return "bool" }
+      if self.isFloat(self.exprType(p, p.kid(i, 0))) ||
+         self.isFloat(self.exprType(p, p.kid(i, 1))) { return "f64" }
       return "i32"
     }
     return "i32"
+  }
+  func isFloat(self: *Arm, t: string) -> bool { return t == "f64" || t == "f32" }
+  // is this numeric literal a float? (it has a decimal point)
+  func isFloatLit(self: *Arm, t: string) -> bool {
+    if t.len == 0 { return false }
+    if t[0] < '0' || t[0] > '9' { return false }   // not a char literal like '.'
+    var i = 0
+    while i < t.len {
+      if t[i] == '.' { return true }
+      i = i + 1
+    }
+    return false
+  }
+  func fltLabel(self: *Arm, node: i32) -> i32 {
+    var i = 0
+    while i < self.fltNodes.len {
+      if self.fltNodes[i] == node { return i }
+      i = i + 1
+    }
+    return 0 - 1
+  }
+  // collect float-literal node indices in traversal order (label = position)
+  func collectFlts(self: *Arm, p: *Parser, i: i32) {
+    if p.nodes[i].kind == NK.num && self.isFloatLit(p.nodes[i].text) { self.fltNodes.append(i) }
+    var c = p.nodes[i].first
+    while c != -1 {
+      self.collectFlts(p, c)
+      c = p.nodes[c].next
+    }
   }
   // collect string-literal node indices in traversal order (label = position)
   func collectStrs(self: *Arm, p: *Parser, i: i32) {
@@ -392,6 +427,25 @@ struct Arm {
     return 0 - 1
   }
 
+  // x0 = x0 <op> x1 on doubles (values travel as bit patterns in x registers)
+  func binOpF(self: *Arm, op: string, io: Console) {
+    io.println("\tfmov\td0, x0")
+    io.println("\tfmov\td1, x1")
+    if op == "+" { io.println("\tfadd\td0, d0, d1")  io.println("\tfmov\tx0, d0") }
+    else if op == "-" { io.println("\tfsub\td0, d0, d1")  io.println("\tfmov\tx0, d0") }
+    else if op == "*" { io.println("\tfmul\td0, d0, d1")  io.println("\tfmov\tx0, d0") }
+    else if op == "/" { io.println("\tfdiv\td0, d0, d1")  io.println("\tfmov\tx0, d0") }
+    else {
+      io.println("\tfcmp\td0, d1")               // comparisons yield an integer 0/1
+      if op == "==" { io.println("\tcset\tx0, eq") }
+      else if op == "!=" { io.println("\tcset\tx0, ne") }
+      else if op == "<"  { io.println("\tcset\tx0, mi") }
+      else if op == "<=" { io.println("\tcset\tx0, ls") }
+      else if op == ">"  { io.println("\tcset\tx0, gt") }
+      else if op == ">=" { io.println("\tcset\tx0, ge") }
+      else { io.println("\tmov\tx0, #0") }
+    }
+  }
   // x0 = x0 <op> x1
   func binOp(self: *Arm, op: string, io: Console) {
     if op == "+" { io.println("\tadd\tx0, x0, x1") }
@@ -412,7 +466,12 @@ struct Arm {
   // evaluate an expression, leaving its result in x0
   func genExpr(self: *Arm, p: *Parser, i: i32, io: Console) {
     let n = p.nodes[i]
-    if n.kind == NK.num {
+    if n.kind == NK.num && self.isFloatLit(n.text) {
+      let k = self.fltLabel(i)                   // load the double's bit pattern
+      io.println(format("\tadrp\tx1, Lflt{}@PAGE", k))
+      io.println(format("\tadd\tx1, x1, Lflt{}@PAGEOFF", k))
+      io.println("\tldr\tx0, [x1]")
+    } else if n.kind == NK.num {
       if n.text.len > 0 && n.text[0] == '\'' {
         io.println(format("\tmov\tx0, #{}", charOrd(n.text)))   // 'a' → 97
       } else {
@@ -605,12 +664,23 @@ struct Arm {
         io.println(format("Lorelse{}:", id))
         return
       }
+      let lt = self.exprType(p, p.kid(i, 0))
+      let rt = self.exprType(p, p.kid(i, 1))
+      let flt = self.isFloat(lt) || self.isFloat(rt)
       self.genExpr(p, p.kid(i, 0), io)
+      if flt && !self.isFloat(lt) {               // an int literal adapts to float
+        io.println("\tscvtf\td0, x0")
+        io.println("\tfmov\tx0, d0")
+      }
       io.println("\tstr\tx0, [sp, #-16]!")     // push left
       self.genExpr(p, p.kid(i, 1), io)
+      if flt && !self.isFloat(rt) {
+        io.println("\tscvtf\td0, x0")
+        io.println("\tfmov\tx0, d0")
+      }
       io.println("\tmov\tx1, x0")
       io.println("\tldr\tx0, [sp], #16")        // pop left
-      self.binOp(n.text, io)
+      if flt { self.binOpF(n.text, io) } else { self.binOp(n.text, io) }
     } else if n.kind == NK.str_ {
       let lb = self.strLabel(i)
       io.println(format("\tadrp\tx0, Lstr{}@PAGE", lb))
@@ -629,6 +699,7 @@ struct Arm {
         io.println("\tstr\tx0, [sp]")
         var fl = "Lfmt_dn"
         if at == "string" { if pk == "println" { fl = "Lfmt_sn" } else { fl = "Lfmt_s" } }
+        else if self.isFloat(at) { if pk == "println" { fl = "Lfmt_gn" } else { fl = "Lfmt_g" } }
         else { if pk == "println" { fl = "Lfmt_dn" } else { fl = "Lfmt_d" } }
         io.println(format("\tadrp\tx0, {}@PAGE", fl))
         io.println(format("\tadd\tx0, x0, {}@PAGEOFF", fl))
@@ -1032,7 +1103,9 @@ struct Arm {
       if lit[j] == '{' && j + 1 < lit.len && lit[j + 1] == '}' {
         var at = ""
         if ai < n { at = self.exprType(p, p.kid(i, ai + 1)) }
-        if at == "string" || at == "error" { io.print("%s") } else { io.print("%lld") }
+        if at == "string" || at == "error" { io.print("%s") }
+        else if self.isFloat(at) { io.print("%g") }
+        else { io.print("%lld") }
         ai = ai + 1
         j = j + 2
       } else {
@@ -1625,7 +1698,10 @@ struct Arm {
     // read-only data: printf formats + every string literal
     self.collectStrs(p, root)
     self.collectLambdas(p, root)
+    self.collectFlts(p, root)
     io.println("\t.section __TEXT,__cstring,cstring_literals")
+    io.println("Lfmt_g:\t.asciz \"%g\"")
+    io.println("Lfmt_gn:\t.asciz \"%g\\n\"")
     io.println("Lfmt_s:\t.asciz \"%s\"")
     io.println("Lfmt_sn:\t.asciz \"%s\\n\"")
     io.println("Lfmt_d:\t.asciz \"%lld\"")
@@ -1634,6 +1710,16 @@ struct Arm {
     while s < self.strNodes.len {
       io.println(format("Lstr{}:\t.asciz {}", s, p.nodes[self.strNodes[s]].text))
       s = s + 1
+    }
+    if self.fltNodes.len > 0 {                   // 8-byte-aligned double constants
+      io.println("\t.section __TEXT,__const")
+      io.println("\t.p2align 3")
+      var f = 0
+      while f < self.fltNodes.len {
+        io.println(format("Lflt{}:", f))
+        io.println(format("\t.double {}", p.nodes[self.fltNodes[f]].text))
+        f = f + 1
+      }
     }
     io.println("\t.text")
     var hasRun = false
@@ -1776,7 +1862,7 @@ func newArm() -> Arm {
     sfType: List<string>{}, sfElem: List<string>{}, sfIndex: List<i32>{},
     errNames: List<string>{}, errCodes: List<i32>{},
     enumNames: List<string>{}, evEnum: List<string>{}, evName: List<string>{}, evOrd: List<i32>{},
-    strNodes: List<i32>{}, lamNodes: List<i32>{},
+    fltNodes: List<i32>{}, strNodes: List<i32>{}, lamNodes: List<i32>{},
     loopId: 0, loopKind: 0, curStruct: "", fnName: "", lbl: 0
   }
 }
@@ -2144,6 +2230,29 @@ test "errdefer runs only when an error is pending" {
   emitAsm("error E { Bad }\nfunc f(n: i32) throws -> i32 { errdefer { let a = 1 }\n defer { let b = 2 }\n if n < 0 { throw error.Bad }\n return n }", io)
   assert(io.out.contains("_opo_err"))
   assert(io.out.contains("Ldef"))               // both cleanups are guarded at the exit
+}
+
+test "floats: .double constants, FP arithmetic, and int-literal promotion" {
+  var io = FakeConsole{}
+  emitAsm("func area(r: f64) -> f64 { return 3.14 * r * r }\nfunc run() -> i32 { let x = 2.5\n let y = x + 1\n if x < 3.0 { return 1 }\n return 0 }", io)
+  assert(io.out.contains(".double 3.14"))      // literals become aligned constants
+  assert(io.out.contains("fmul\td0, d0, d1"))
+  assert(io.out.contains("fcmp\td0, d1"))      // comparisons use the FP unit
+  assert(io.out.contains("scvtf\td0, x0"))     // `x + 1` promotes the int literal
+}
+
+test "a float prints and formats as %g" {
+  var io = FakeConsole{}
+  emitAsm("func main(ctx: Context) { let x = 1.5\n ctx.io.println(x)\n ctx.io.println(format(\"v={}\", x)) }", io)
+  assert(io.out.contains("Lfmt_gn:"))          // println of a float
+  assert(io.out.contains(".asciz \"v=%g\""))   // and inside format()
+}
+
+test "a char literal is never mistaken for a float (its text holds a dot)" {
+  var io = FakeConsole{}
+  emitAsm("func run() -> i32 { let d = '.'\n return d }", io)
+  assert(io.out.contains("mov\tx0, #46"))      // '.' → 46, not a .double
+  assert(!io.out.contains(".double"))
 }
 
 test "emits format() with %lld/%s substitution via snprintf" {

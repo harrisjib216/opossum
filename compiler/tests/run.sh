@@ -401,10 +401,10 @@ else
 fi
 # NATIVE aarch64 self-hosted backend (no C emitted): opossum → aarch64 asm → binary
 shcgarm=$(./build/opo test selfhost/codegen_arm.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shcgarm" = "28" ]; then
-  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (28)\n"
+if [ "$shcgarm" = "31" ]; then
+  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (31)\n"
 else
-  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/28 passed\n" "$shcgarm"; status=1
+  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/31 passed\n" "$shcgarm"; status=1
 fi
 if command -v clang >/dev/null 2>&1; then
   cat > /tmp/opo_arm_prog.opo <<'PROG'
@@ -753,6 +753,26 @@ PROG
       printf "  FAIL  examples/%s.opo native output differs from the C compiler\n" "$ex"; status=1
     fi
   done
+  # floats: literals, FP arithmetic, comparisons, promotion, %g output
+  cat > /tmp/opo_arm_fl.opo <<'PROG'
+profile app
+func area(r: f64) -> f64 { return 3.14159 * r * r }
+func main(ctx: Context) {
+  let x = 2.5
+  ctx.io.println(format("{} {} {}", x * 2.0, area(2.0), x + 1))
+  if x < 3.0 { ctx.io.println("lt") }
+  ctx.io.println(10.0 / 4.0)
+}
+PROG
+  ./build/opo run selfhost/codegen_arm.opo /tmp/opo_arm_fl.opo > /tmp/opo_arm_fl.s 2>/dev/null
+  clang /tmp/opo_arm_fl.s -o /tmp/opo_arm_flbin 2>/dev/null
+  flout=$(/tmp/opo_arm_flbin | tr '\n' ' ')
+  flwant=$(./build/opo run /tmp/opo_arm_fl.opo 2>/dev/null | tr '\n' ' ')
+  if [ "$flout" = "$flwant" ] && [ "$flout" = "5 12.5664 3.5 lt 2.5 " ]; then
+    printf "  ok    self-hosted aarch64 floats match the C compiler (%s)\n" "$flout"
+  else
+    printf "  FAIL  self-hosted aarch64 floats: got '%s' want '%s'\n" "$flout" "$flwant"; status=1
+  fi
   # break / continue
   cat > /tmp/opo_arm_bc.opo <<'PROG'
 profile app
