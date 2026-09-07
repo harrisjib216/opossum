@@ -12,7 +12,7 @@ import { lex, Token, TokKind } from lexer   // List comes transitively via the l
 enum NK {
   prog, fn, param, letd, ret, estmt, call, binop, num, name, str_, block,
   ifst, whilest, forst, switchst, arm, structd, field, enumd, variant, brk, cont, assign,
-  member, index, structlit, fieldinit, range, lambda, unop, defr
+  member, index, structlit, fieldinit, range, lambda, unop, defr, errd, throwst, tryx
 }
 
 // child/sibling arena node: `first` = first child, `next` = next sibling (-1 = none)
@@ -57,6 +57,9 @@ func nkName(k: NK) -> string {
     NK.range    => "range"
     NK.lambda   => "lambda"
     NK.defr     => "defer"
+    NK.errd     => "error"
+    NK.throwst  => "throw"
+    NK.tryx     => "try"
     else        => "fieldinit"
   }
 }
@@ -294,6 +297,12 @@ struct Parser {
   // unary := ('!' | '-') unary | postfix
   func unary(self: *Parser) -> i32 {
     let t = self.curText()
+    if t == "try" {
+      self.advance()
+      let tr = self.mk(NK.tryx, "")
+      self.addKid(tr, self.unary())          // propagate the callee's error
+      return tr
+    }
     if t == "!" || t == "-" || t == "&" {
       self.advance()
       let u = self.mk(NK.unop, t)
@@ -309,11 +318,23 @@ struct Parser {
       let p = prec(op)
       if p == 0 || p < minPrec { break }
       self.advance()
-      let right = self.expr(p + 1)
-      let n = self.mk(NK.binop, op)
-      self.addKid(n, left)
-      self.addKid(n, right)
-      left = n
+      if op == "catch" && self.curText() == "(" {
+        self.advance()                       // '('
+        let bn = self.curText()
+        self.advance()                       // the bound name
+        self.advance()                       // ')'
+        let cb = self.mk(NK.binop, op)
+        self.nodes[cb].typ = bn              // remember what the error binds to
+        self.addKid(cb, left)
+        if self.curText() == "{" { self.addKid(cb, self.block()) } else { self.addKid(cb, self.expr(p + 1)) }
+        left = cb
+      } else {
+        let right = self.expr(p + 1)
+        let n = self.mk(NK.binop, op)
+        self.addKid(n, left)
+        self.addKid(n, right)
+        left = n
+      }
     }
     return left
   }
@@ -332,6 +353,12 @@ struct Parser {
       let d = self.mk(NK.defr, if t == "errdefer" { "err" } else { "" })
       if self.curText() == "{" { self.addKid(d, self.block()) } else { self.addKid(d, self.stmt()) }
       return d
+    }
+    if t == "throw" {
+      self.advance()
+      let th = self.mk(NK.throwst, "")
+      self.addKid(th, self.expr(1))          // `error.Negative` or a bare name
+      return th
     }
     if t == "break" { self.advance()  return self.mk(NK.brk, "") }
     if t == "continue" { self.advance()  return self.mk(NK.cont, "") }
@@ -537,6 +564,20 @@ struct Parser {
     self.advance()                         // '}'
     return e
   }
+  // error Name { A, B } — an error set; variants get codes in codegen
+  func errorDecl(self: *Parser) -> i32 {
+    self.advance()                           // 'error'
+    let e = self.mk(NK.errd, self.curText())
+    self.advance()                           // name
+    self.advance()                           // '{'
+    while self.curText() != "}" && self.curText() != "" {
+      self.addKid(e, self.mk(NK.variant, self.curText()))
+      self.advance()
+      if self.curText() == "," { self.advance() }
+    }
+    self.advance()                           // '}'
+    return e
+  }
   func program(self: *Parser) -> i32 {
     let prog = self.mk(NK.prog, "")
     while self.curText() != "" {
@@ -547,6 +588,8 @@ struct Parser {
         self.addKid(prog, self.structDecl())
       } else if t == "enum" {
         self.addKid(prog, self.enumDecl())
+      } else if t == "error" && self.peekText(2) == "{" {
+        self.addKid(prog, self.errorDecl())
       } else if t == "pub" && (self.peekText(1) == "func" || self.peekText(1) == "struct" || self.peekText(1) == "enum") {
         self.advance()                     // `pub` on a top-level decl
       } else {

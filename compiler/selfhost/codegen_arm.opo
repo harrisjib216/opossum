@@ -29,6 +29,8 @@ struct Arm {
   sfType: List<string>
   sfElem: List<string>       // a field's type argument (nodes: List<Node> → "Node")
   sfIndex: List<i32>
+  errNames: List<string>     // error-set variant name → nonzero code (parallel)
+  errCodes: List<i32>
   enumNames: List<string>    // declared enum names
   evEnum: List<string>       // enum-variant table: (enum, variant, ordinal) parallel
   evName: List<string>
@@ -165,6 +167,21 @@ struct Arm {
       i = i + 1
     }
     return 0
+  }
+  // code of an error variant (never 0 — 0 means "no error")
+  func errCode(self: *Arm, name: string) -> i32 {
+    var i = 0
+    while i < self.errNames.len {
+      if self.errNames[i] == name { return self.errCodes[i] }
+      i = i + 1
+    }
+    return 1                                   // an unknown error is still an error
+  }
+  // load the pending-error flag into x1 (its address ends up in x2)
+  func loadErr(self: *Arm, io: Console) {
+    io.println("\tadrp\tx2, _opo_err@PAGE")
+    io.println("\tadd\tx2, x2, _opo_err@PAGEOFF")
+    io.println("\tldr\tx1, [x2]")
   }
   func isEnumName(self: *Arm, t: string) -> bool {
     var i = 0
@@ -346,6 +363,14 @@ struct Arm {
         self.cursor = self.cursor + size
       }
     }
+    if n.kind == NK.binop && n.text == "catch" && n.typ != "" && self.off(n.typ) < 0 {
+      self.scopeNames.append(n.typ)             // the bound error code
+      self.scopeOffs.append(self.cursor)
+      self.scopeTypes.append("error")
+      self.scopeKinds.append(0)
+      self.scopeElem.append("")
+      self.cursor = self.cursor + 8
+    }
     if n.kind == NK.defr {
       self.defNodes.append(i)
       self.defOffs.append(self.cursor)
@@ -501,6 +526,17 @@ struct Arm {
       } else {
         io.println("\tneg\tx0, x0")                // arithmetic negate
       }
+    } else if n.kind == NK.tryx {
+      self.genExpr(p, p.kid(i, 0), io)          // value in x0, flag maybe set
+      let ok = self.nextLbl()
+      self.loadErr(io)
+      io.println(format("\tcbz\tx1, Ltry{}", ok))
+      if self.curStruct != "" {
+        io.println(format("\tb\tLret_{}_{}", self.curStruct, self.fnName))
+      } else {
+        io.println(format("\tb\tLret_{}", self.fnName))
+      }
+      io.println(format("Ltry{}:", ok))
     } else if n.kind == NK.ifst {
       // `let k = if c { A } else { B }` — the statement form already leaves the
       // taken branch's trailing expression in x0, so it *is* the value form
@@ -538,7 +574,27 @@ struct Arm {
         io.println(format("Lscend{}:", id))
         return
       }
-      if n.text == "orelse" || n.text == "catch" {
+      if n.text == "catch" {
+        // the fallback runs when a throw is pending, or on the 0 sentinel the
+        // capability runtime returns for failure. Handling clears the flag.
+        let id = self.nextLbl()
+        self.genExpr(p, p.kid(i, 0), io)        // a → x0
+        self.loadErr(io)                        // x1 = pending error, x2 = &flag
+        io.println(format("\tcbnz\tx1, Lcatch{}", id))
+        io.println("\tcmp\tx0, #0")
+        io.println(format("\tb.ne\tLorelse{}", id))
+        io.println(format("Lcatch{}:", id))
+        io.println("\tstr\txzr, [x2]")         // the error is handled
+        if n.typ != "" {
+          let bo = self.off(n.typ)              // catch (e) — bind the error code
+          if bo >= 0 { io.println(format("\tstr\tx1, [x29, #{}]", bo)) }
+        }
+        let fb = p.kid(i, 1)                    // fallback: an expression or a block
+        if p.nodes[fb].kind == NK.block { self.genBlock(p, fb, io) } else { self.genExpr(p, fb, io) }
+        io.println(format("Lorelse{}:", id))
+        return
+      }
+      if n.text == "orelse" {
         // optional fallback: a present (non-null/non-0) → a, else the default b.
         // null/absent is the 0 sentinel; short-circuits (b only evaluated if a==0).
         let id = self.nextLbl()
@@ -818,6 +874,20 @@ struct Arm {
       self.genSwitch(p, i, io)                  // switch as a statement
     } else if n.kind == NK.forst {
       self.genFor(p, i, io)
+    } else if n.kind == NK.throwst {
+      let v = p.kid(i, 0)
+      var nm = p.nodes[v].text                  // `error.Negative` or a bare name
+      if p.nodes[v].kind == NK.member { nm = p.nodes[v].text }
+      io.println(format("\tmov\tx0, #{}", self.errCode(nm)))
+      io.println("\tadrp\tx2, _opo_err@PAGE")
+      io.println("\tadd\tx2, x2, _opo_err@PAGEOFF")
+      io.println("\tstr\tx0, [x2]")
+      io.println("\tmov\tx0, #0")             // no value on the error path
+      if self.curStruct != "" {
+        io.println(format("\tb\tLret_{}_{}", self.curStruct, self.fnName))
+      } else {
+        io.println(format("\tb\tLret_{}", self.fnName))
+      }
     } else if n.kind == NK.defr {
       let o = self.defOff(i)                    // reaching it arms the cleanup;
       if o >= 0 {                               // the body runs at function exit
@@ -960,7 +1030,9 @@ struct Arm {
     var ai = 0
     while j < lit.len - 1 {
       if lit[j] == '{' && j + 1 < lit.len && lit[j + 1] == '}' {
-        if ai < n && self.exprType(p, p.kid(i, ai + 1)) == "string" { io.print("%s") } else { io.print("%lld") }
+        var at = ""
+        if ai < n { at = self.exprType(p, p.kid(i, ai + 1)) }
+        if at == "string" || at == "error" { io.print("%s") } else { io.print("%lld") }
         ai = ai + 1
         j = j + 2
       } else {
@@ -980,6 +1052,7 @@ struct Arm {
     var a = 0
     while a < n {
       self.genExpr(p, p.kid(i, a + 1), io)
+      if self.exprType(p, p.kid(i, a + 1)) == "error" { io.println("\tbl\t_opo_errname") }
       io.println(format("\tmov\tx{}, x0", 19 + a))
       a = a + 1
     }
@@ -1009,6 +1082,45 @@ struct Arm {
   // later step. Uses libc malloc/realloc (already linked for printf).
   // Map: string keys, word values, as two parallel arrays {keys, vals, len, cap}.
   // Lookup is a linear strcmp scan — simple and honest; a hash can replace it later.
+  // one pending-error word: `throw` sets it, `try` propagates it, `catch` clears it
+  func emitErrRuntime(self: *Arm, io: Console) {
+    io.println("\t.section __TEXT,__cstring,cstring_literals")
+    io.println("Lerrunk:")
+    io.println("\t.asciz \"error\"")
+    var i = 0
+    while i < self.errNames.len {                // one literal per declared variant
+      io.println(format("Lerrn{}:", i))
+      io.println(format("\t.asciz \"{}\"", self.errNames[i]))
+      i = i + 1
+    }
+    io.println("\t.section __DATA,__data")
+    io.println("\t.p2align 3")
+    io.println("_opo_err:")
+    io.println("\t.quad 0")
+    io.println("_opo_errtab:")
+    i = 0
+    while i < self.errNames.len {
+      io.println(format("\t.quad Lerrn{}", i))
+      i = i + 1
+    }
+    io.println("\t.text")
+    io.println("\t.p2align 2")
+    io.println("_opo_errname:")                  // (x0 = code) -> the variant's name
+    io.println(format("\tmov\tx1, #{}", self.errNames.len))
+    io.println("\tcmp\tx0, #1")
+    io.println("\tb.lt\tLerrbad")
+    io.println("\tcmp\tx0, x1")
+    io.println("\tb.gt\tLerrbad")
+    io.println("\tsub\tx0, x0, #1")
+    io.println("\tadrp\tx1, _opo_errtab@PAGE")
+    io.println("\tadd\tx1, x1, _opo_errtab@PAGEOFF")
+    io.println("\tldr\tx0, [x1, x0, lsl #3]")
+    io.println("\tret")
+    io.println("Lerrbad:")
+    io.println("\tadrp\tx0, Lerrunk@PAGE")
+    io.println("\tadd\tx0, x0, Lerrunk@PAGEOFF")
+    io.println("\tret")
+  }
   func emitMapRuntime(self: *Arm, io: Console) {
     io.println("\t.p2align 2")
     io.println("_opo_map_new:")                 // () -> x0 = new {0,0,0,0}
@@ -1238,6 +1350,7 @@ struct Arm {
     io.println("\tldr\tx0, [x0, #8]")
     io.println("\tret")
     self.emitMapRuntime(io)
+    self.emitErrRuntime(io)
     // substring: (x0=s, x1=lo, x2=hi) -> malloc'd nul-terminated s[lo,hi)
     io.println("\t.p2align 2")
     io.println("_opo_str_slice:")
@@ -1398,16 +1511,18 @@ struct Arm {
       var dj = self.defNodes.len - 1
       while dj >= 0 {
         let dn = self.defNodes[dj]
-        if p.nodes[dn].text != "err" {           // errdefer needs the error path
-          let skip = self.nextLbl()
-          io.println(format("\tldr\tx0, [x29, #{}]", self.defOffs[dj]))
-          io.println(format("\tcbz\tx0, Ldef{}", skip))
-          let db = p.kid(dn, 0)
-          if db >= 0 {
-            if p.nodes[db].kind == NK.block { self.genBlock(p, db, io) } else { self.genStmt(p, db, io) }
-          }
-          io.println(format("Ldef{}:", skip))
+        let skip = self.nextLbl()
+        io.println(format("\tldr\tx0, [x29, #{}]", self.defOffs[dj]))
+        io.println(format("\tcbz\tx0, Ldef{}", skip))
+        if p.nodes[dn].text == "err" {           // errdefer: only on the error path
+          self.loadErr(io)
+          io.println(format("\tcbz\tx1, Ldef{}", skip))
         }
+        let db = p.kid(dn, 0)
+        if db >= 0 {
+          if p.nodes[db].kind == NK.block { self.genBlock(p, db, io) } else { self.genStmt(p, db, io) }
+        }
+        io.println(format("Ldef{}:", skip))
         dj = dj - 1
       }
       io.println("\tldr\tx0, [sp], #16")
@@ -1479,6 +1594,15 @@ struct Arm {
             self.fnNames.append(p.nodes[m].text)   // method name (stable); return type
             self.fnRets.append(p.nodes[m].typ)
             self.fnElems.append(p.nodes[m].typ2)
+          }
+          m = p.nodes[m].next
+        }
+      } else if n.kind == NK.errd {
+        var m = n.first
+        while m != -1 {                        // codes start at 1 so 0 stays "no error"
+          if p.nodes[m].kind == NK.variant {
+            self.errNames.append(p.nodes[m].text)
+            self.errCodes.append(self.errNames.len)
           }
           m = p.nodes[m].next
         }
@@ -1650,6 +1774,7 @@ func newArm() -> Arm {
     fnNames: List<string>{}, fnRets: List<string>{}, fnElems: List<string>{},
     structNames: List<string>{}, sfStruct: List<string>{}, sfField: List<string>{},
     sfType: List<string>{}, sfElem: List<string>{}, sfIndex: List<i32>{},
+    errNames: List<string>{}, errCodes: List<i32>{},
     enumNames: List<string>{}, evEnum: List<string>{}, evName: List<string>{}, evOrd: List<i32>{},
     strNodes: List<i32>{}, lamNodes: List<i32>{},
     loopId: 0, loopKind: 0, curStruct: "", fnName: "", lbl: 0
@@ -1995,6 +2120,30 @@ test "defer runs at every exit, in reverse order, around the return value" {
   assert(io.out.contains("mov\tx0, #1"))         // reaching a defer arms it
   assert(io.out.contains("Ldef"))                 // per-defer skip label at the epilogue
   assert(io.out.contains("str\tx0, [sp, #-16]!"))  // result preserved across the bodies
+}
+
+test "throw / try / catch use the pending-error flag" {
+  var io = FakeConsole{}
+  emitAsm("error E { Bad }\nfunc f(n: i32) throws -> i32 { if n < 0 { throw error.Bad }\n return n }\nfunc run() -> i32 { let a = try f(1)\n return f(0 - 1) catch 7 }", io)
+  assert(io.out.contains("_opo_err:"))          // the pending-error word
+  assert(io.out.contains("Ltry"))               // try propagates to the exit
+  assert(io.out.contains("Lcatch"))             // catch handles it
+  assert(io.out.contains("str\txzr, [x2]"))     // …and clears the flag
+}
+
+test "a caught error binds and formats as its variant name" {
+  var io = FakeConsole{}
+  emitAsm("error E { Negative }\nfunc f() throws -> i32 { throw error.Negative }\nfunc main(ctx: Context) { let v = f() catch (e) { ctx.io.println(format(\"got {}\", e))\n 0 } }", io)
+  assert(io.out.contains(".asciz \"Negative\""))   // the name table
+  assert(io.out.contains("_opo_errname:"))          // code → name lookup
+  assert(io.out.contains(".asciz \"got %s\""))     // an error formats as %s
+}
+
+test "errdefer runs only when an error is pending" {
+  var io = FakeConsole{}
+  emitAsm("error E { Bad }\nfunc f(n: i32) throws -> i32 { errdefer { let a = 1 }\n defer { let b = 2 }\n if n < 0 { throw error.Bad }\n return n }", io)
+  assert(io.out.contains("_opo_err"))
+  assert(io.out.contains("Ldef"))               // both cleanups are guarded at the exit
 }
 
 test "emits format() with %lld/%s substitution via snprintf" {
