@@ -250,6 +250,11 @@ struct Parser {
           self.addKid(c, e)
         }
         while self.curText() != ")" && self.curText() != "" {
+          // a labelled argument — circle(radius: 2) — the label is not a value
+          if self.curKind() == TokKind.ident && self.peekText(1) == ":" {
+            self.advance()
+            self.advance()
+          }
           self.addKid(c, self.expr(1))
           if self.curText() == "," { self.advance() }
         }
@@ -485,7 +490,18 @@ struct Parser {
             v = self.curText()
             self.advance()
           }
-          if self.curText() == "..<" || self.curText() == "..=" {
+          if self.curText() == "(" {
+            // payload binding: circle(r) / rect(w, h)
+            let pv = self.mk(NK.variant, v)
+            self.advance()
+            while self.curText() != ")" && self.curText() != "" {
+              self.addKid(pv, self.mk(NK.param, self.curText()))
+              self.advance()
+              if self.curText() == "," { self.advance() }
+            }
+            self.advance()                 // ')'
+            self.addKid(arm, pv)
+          } else if self.curText() == "..<" || self.curText() == "..=" {
             let r = self.mk(NK.range, self.curText())
             self.advance()
             self.addKid(r, self.mk(NK.num, v))
@@ -585,12 +601,29 @@ struct Parser {
     self.advance()                         // '{'
     while self.curText() != "}" && self.curText() != "" {
       if self.curKind() == TokKind.ident {
-        self.addKid(e, self.mk(NK.variant, self.curText()))
+        let v = self.mk(NK.variant, self.curText())
+        self.addKid(e, v)
         self.advance()                     // variant name
-        // skip any payload/value until the next variant, ',', or '}'
-        while self.curText() != "," && self.curText() != "}" && self.curText() != "" &&
-              self.curKind() != TokKind.ident {
+        if self.curText() == "(" {
+          // an associated payload: circle(radius: f32) — each field is a param kid
           self.advance()
+          while self.curText() != ")" && self.curText() != "" {
+            let fp = self.mk(NK.param, self.curText())
+            self.advance()                 // field name
+            if self.curText() == ":" {
+              self.advance()
+              self.nodes[fp].typ = self.typeBase()
+            }
+            self.addKid(v, fp)
+            if self.curText() == "," { self.advance() }
+          }
+          self.advance()                   // ')'
+        } else {
+          // skip an explicit value (`red = 1`) up to the next variant
+          while self.curText() != "," && self.curText() != "}" && self.curText() != "" &&
+                self.curKind() != TokKind.ident {
+            self.advance()
+          }
         }
         if self.curText() == "," { self.advance() }
       } else {

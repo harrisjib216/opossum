@@ -401,10 +401,10 @@ else
 fi
 # NATIVE aarch64 self-hosted backend (no C emitted): opossum → aarch64 asm → binary
 shcgarm=$(./build/opo test selfhost/codegen_arm.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shcgarm" = "36" ]; then
-  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (36)\n"
+if [ "$shcgarm" = "38" ]; then
+  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (38)\n"
 else
-  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/36 passed\n" "$shcgarm"; status=1
+  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/38 passed\n" "$shcgarm"; status=1
 fi
 if command -v clang >/dev/null 2>&1; then
   cat > /tmp/opo_arm_prog.opo <<'PROG'
@@ -740,7 +740,7 @@ PROG
   fi
   # the canonical error-handling and defer examples, compiled by the SELF-HOSTED
   # backend, must produce exactly what the C compiler produces
-  for ex in hello fib rect colors optionals errors defer; do
+  for ex in hello fib rect colors optionals errors defer geometry; do
     ./build/opo run selfhost/codegen_arm.opo "../examples/$ex.opo" > "/tmp/opo_arm_ex.s" 2>/dev/null
     clang /tmp/opo_arm_ex.s -o /tmp/opo_arm_exbin 2>/dev/null
     set +e

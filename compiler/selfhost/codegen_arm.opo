@@ -38,6 +38,10 @@ struct Arm {
   evEnum: List<string>       // enum-variant table: (enum, variant, ordinal) parallel
   evName: List<string>
   evOrd: List<i32>
+  evArity: List<i32>         // payload field count (0 = a plain variant)
+  vfVar: List<string>        // (variant, field index) → declared payload type
+  vfIdx: List<i32>
+  vfType: List<string>
   fltNodes: List<i32>        // AST indices of float literals → .double label = position
   strNodes: List<i32>        // AST indices of string literals → label = position
   lamNodes: List<i32>        // AST indices of lambdas → hoisted _opo_lam<k> (k = position)
@@ -217,6 +221,51 @@ struct Arm {
     }
     return false
   }
+  func variantFieldType(self: *Arm, variant: string, idx: i32) -> string {
+    var i = 0
+    while i < self.vfVar.len {
+      if self.vfVar[i] == variant && self.vfIdx[i] == idx { return self.vfType[i] }
+      i = i + 1
+    }
+    return ""
+  }
+  // payload field count of a variant (0 = plain)
+  func variantArity(self: *Arm, variant: string) -> i32 {
+    var i = 0
+    while i < self.evName.len {
+      if self.evName[i] == variant { return self.evArity[i] }
+      i = i + 1
+    }
+    return 0
+  }
+  // does this enum carry payloads? (then its values are heap blocks, not ordinals)
+  func enumTagged(self: *Arm, en: string) -> bool {
+    var i = 0
+    while i < self.evEnum.len {
+      if self.evEnum[i] == en && self.evArity[i] > 0 { return true }
+      i = i + 1
+    }
+    return false
+  }
+  // widest payload across an enum's variants, for a uniform block size
+  func enumWidth(self: *Arm, en: string) -> i32 {
+    var w = 0
+    var i = 0
+    while i < self.evEnum.len {
+      if self.evEnum[i] == en && self.evArity[i] > w { w = self.evArity[i] }
+      i = i + 1
+    }
+    return w
+  }
+  // the enum a variant belongs to ("" if unknown)
+  func variantEnum(self: *Arm, variant: string) -> string {
+    var i = 0
+    while i < self.evName.len {
+      if self.evName[i] == variant { return self.evEnum[i] }
+      i = i + 1
+    }
+    return ""
+  }
   // ordinal of a variant (matched by variant name; -1 if unknown)
   func variantOrd(self: *Arm, variant: string) -> i32 {
     var i = 0
@@ -237,7 +286,7 @@ struct Arm {
   // the value a branch produces: a block yields its trailing expression
   func branchType(self: *Arm, p: *Parser, i: i32) -> string {
     let n = p.nodes[i]
-    if n.kind == NK.arm { return self.branchType(p, p.kid(i, 0)) }
+    if n.kind == NK.arm { return self.branchType(p, p.kid(i, p.kidCount(i) - 1)) }
     if n.kind != NK.block { return self.exprType(p, i) }
     var c = n.first
     var last = 0 - 1
@@ -431,6 +480,24 @@ struct Arm {
         self.scopeKinds.append(kind)
         self.scopeElem.append(elem)
         self.cursor = self.cursor + size
+      }
+    }
+    if n.kind == NK.variant && n.first != -1 {
+      var bi = 0                                  // switch payload bindings
+      var bf = n.first
+      while bf != -1 {
+        if p.nodes[bf].kind == NK.param && self.off(p.nodes[bf].text) < 0 {
+          self.scopeNames.append(p.nodes[bf].text)
+          self.scopeOffs.append(self.cursor)
+          var bt = self.variantFieldType(n.text, bi)
+          if bt == "" { bt = "i32" }
+          self.scopeTypes.append(bt)
+          self.scopeKinds.append(0)
+          self.scopeElem.append("")
+          self.cursor = self.cursor + 8
+        }
+        if p.nodes[bf].kind == NK.param { bi = bi + 1 }
+        bf = p.nodes[bf].next
       }
     }
     if n.kind == NK.ifst && n.text != "" && self.off(n.text) < 0 {
@@ -789,6 +856,29 @@ struct Arm {
         let callee = n.first
         let recv = p.kid(callee, 0)
         let mname = p.nodes[callee].text
+        // a tagged-union constructor: Enum.variant(args) → heap [tag, fields…]
+        if p.nodes[recv].kind == NK.name && self.isEnumName(p.nodes[recv].text) &&
+           self.variantArity(mname) > 0 {
+          let en = p.nodes[recv].text
+          io.println(format("\tmov\tx0, #{}", (self.enumWidth(en) + 1) * 8))
+          io.println("\tbl\t_malloc")
+          io.println("\tstr\tx0, [sp, #-16]!")
+          io.println(format("\tmov\tx1, #{}", self.variantOrd(mname)))
+          io.println("\tldr\tx2, [sp]")
+          io.println("\tstr\tx1, [x2]")           // the tag
+          var fa = p.nodes[callee].next
+          var fi = 1
+          while fa != -1 {                          // payload fields follow it
+            self.genExpr(p, fa, io)
+            self.coerce(p, fa, self.variantFieldType(mname, fi - 1), io)
+            io.println("\tldr\tx2, [sp]")
+            io.println(format("\tstr\tx0, [x2, #{}]", fi * 8))
+            fi = fi + 1
+            fa = p.nodes[fa].next
+          }
+          io.println("\tldr\tx0, [sp], #16")
+          return
+        }
         // capability calls: ctx.args.get(i) → argv[i]; ctx.fs.readAll(path) → file
         if mname == "get" && p.nodes[recv].kind == NK.member && p.nodes[recv].text == "args" {
           self.genExpr(p, p.nodes[callee].next, io)   // index → x0
@@ -1068,8 +1158,13 @@ struct Arm {
             io.println(format("Lpat{}:", skip))
           } else {
             let ord = self.variantOrd(p.nodes[pat].text)   // enum variant → ordinal, else literal
-            if ord >= 0 { io.println(format("\tmov\tx1, #{}", ord)) }
-            else { io.println(format("\tmov\tx1, #{}", p.nodes[pat].text)) }
+            if ord >= 0 {
+              // a payload-carrying value is a block: its tag is the first word
+              if self.enumTagged(self.variantEnum(p.nodes[pat].text)) { io.println("\tldr\tx0, [x0]") }
+              io.println(format("\tmov\tx1, #{}", ord))
+            } else {
+              io.println(format("\tmov\tx1, #{}", p.nodes[pat].text))
+            }
             io.println("\tcmp\tx0, x1")
             io.println(format("\tb.eq\tLarm{}_{}", id, a))
           }
@@ -1084,6 +1179,29 @@ struct Arm {
     while a < nk {
       let arm = p.kid(i, a)
       io.println(format("Larm{}_{}:", id, a))
+      // bind this arm's payload names to the block's fields
+      let pn = p.kidCount(arm) - 1
+      var qq = 0
+      while qq < pn {
+        let pat = p.kid(arm, qq)
+        if p.nodes[pat].kind == NK.variant {
+          var bf = p.nodes[pat].first
+          var bi = 1
+          while bf != -1 {
+            if p.nodes[bf].kind == NK.param {
+              let bo = self.off(p.nodes[bf].text)
+              if bo >= 0 {
+                io.println("\tldr\tx0, [sp]")          // the subject block
+                io.println(format("\tldr\tx0, [x0, #{}]", bi * 8))
+                io.println(format("\tstr\tx0, [x29, #{}]", bo))
+              }
+              bi = bi + 1
+            }
+            bf = p.nodes[bf].next
+          }
+        }
+        qq = qq + 1
+      }
       let body = p.kid(arm, p.kidCount(arm) - 1)
       if body >= 0 {
         if p.nodes[body].kind == NK.block { self.genBlock(p, body, io) } else { self.genExpr(p, body, io) }
@@ -1785,6 +1903,18 @@ struct Arm {
             self.evEnum.append(n.text)
             self.evName.append(p.nodes[m].text)
             self.evOrd.append(vi)
+            var ar = 0                             // payload fields, if any
+            var f = p.nodes[m].first
+            while f != -1 {
+              if p.nodes[f].kind == NK.param {
+                self.vfVar.append(p.nodes[m].text)
+                self.vfIdx.append(ar)
+                self.vfType.append(p.nodes[f].typ)
+                ar = ar + 1
+              }
+              f = p.nodes[f].next
+            }
+            self.evArity.append(ar)
             vi = vi + 1
           }
           m = p.nodes[m].next
@@ -1959,7 +2089,8 @@ func newArm() -> Arm {
     sfType: List<string>{}, sfElem: List<string>{}, sfIndex: List<i32>{},
     fpFn: List<string>{}, fpIdx: List<i32>{}, fpType: List<string>{},
     errNames: List<string>{}, errCodes: List<i32>{},
-    enumNames: List<string>{}, evEnum: List<string>{}, evName: List<string>{}, evOrd: List<i32>{},
+    enumNames: List<string>{}, evEnum: List<string>{}, evName: List<string>{}, evOrd: List<i32>{}, evArity: List<i32>{},
+    vfVar: List<string>{}, vfIdx: List<i32>{}, vfType: List<string>{},
     fltNodes: List<i32>{}, strNodes: List<i32>{}, lamNodes: List<i32>{},
     loopId: 0, loopKind: 0, curStruct: "", fnName: "", lbl: 0
   }
@@ -2386,6 +2517,21 @@ test "a bool prints as true/false, not 1/0" {
   assert(io.out.contains("bl\t_opo_boolstr"))
   assert(io.out.contains(".asciz \"true\""))
   assert(io.out.contains(".asciz \"%s\""))
+}
+
+test "tagged unions: construction, tag match, and payload binding" {
+  var io = FakeConsole{}
+  emitAsm("enum G {\n circle(radius: f32)\n rect(width: f32, height: f32)\n}\nfunc areaOf(g: G) -> f32 { return switch g {\n circle(r) => 3.14 * r * r\n rect(w, h) => w * h\n } }\nfunc run() -> i32 { let c = G.circle(radius: 2)\n return 0 }", io)
+  assert(io.out.contains("mov\tx0, #24"))       // (1 tag + widest payload 2) * 8
+  assert(io.out.contains("str\tx1, [x2]"))      // the tag goes first
+  assert(io.out.contains("ldr\tx0, [x0]"))      // matching reads the tag
+  assert(io.out.contains("ldr\tx0, [x0, #8]"))  // payload fields are unpacked
+}
+
+test "labelled call arguments drop the label" {
+  var io = FakeConsole{}
+  emitAsm("enum G { circle(radius: f32) }\nfunc run() -> i32 { let c = G.circle(radius: 2)\n return 0 }", io)
+  assert(io.out.contains("scvtf\td0, x0"))      // the literal 2 reaches the f32 field
 }
 
 test "emits format() with %lld/%s substitution via snprintf" {
