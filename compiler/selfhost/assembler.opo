@@ -1,0 +1,931 @@
+// Self-hosting: an aarch64 ASSEMBLER written IN opossum. It takes the assembly
+// text our native backend emits and produces machine code — sections, labels,
+// relocations and branch fixups — so the toolchain no longer needs `as`.
+//
+// opossum has no bitwise operators, so instruction fields are composed with
+// * and + instead of << and |. The fields of an aarch64 encoding are disjoint,
+// so addition is exactly an OR here. Masking uses a positive modulo, which is
+// two's complement for the negative offsets that appear in pre/post-indexed
+// loads and in branch displacements.
+//   opo run selfhost/assembler.opo <file.s>
+profile app
+
+// section ids
+// 1 = __text, 2 = __cstring, 3 = __data
+
+struct Asm {
+  text: List<i64>          // emitted bytes per section
+  cstr: List<i64>
+  data: List<i64>
+  labName: List<string>    // label → (section, offset) and whether it is global
+  labSect: List<i64>
+  labOff: List<i64>
+  labGlobal: List<i64>
+  relAddr: List<i64>       // __text relocations against symbols
+  relSym: List<string>
+  relType: List<i64>       // 2 = BRANCH26, 3 = ADRP page, 4 = ADD pageoff
+  drelAddr: List<i64>      // __data .quad pointers to labels
+  drelSym: List<string>
+  brAddr: List<i64>        // local branches, patched once every label is known
+  brMn: List<string>
+  brTgt: List<string>
+  brRt: List<i64>
+  failed: bool
+  failLine: string
+
+  func labIndex(self: *Asm, n: string) -> i64 {
+    var i = 0
+    while i < self.labName.len {
+      if self.labName[i] == n { return i }
+      i = i + 1
+    }
+    return 0 - 1
+  }
+  func addLabel(self: *Asm, n: string, sect: i64, off: i64) {
+    if self.labIndex(n) >= 0 { return }
+    self.labName.append(n)
+    self.labSect.append(sect)
+    self.labOff.append(off)
+    self.labGlobal.append(0)
+  }
+  func fail(self: *Asm, line: string) {
+    if !self.failed { self.failLine = line }
+    self.failed = true
+  }
+
+  // ---- byte emission (little endian) ----
+  func put8(self: *Asm, sect: i64, v: i64) {
+    let b = maskN(v, 256)
+    if sect == 1 { self.text.append(b) }
+    else if sect == 2 { self.cstr.append(b) }
+    else { self.data.append(b) }
+  }
+  func put32(self: *Asm, sect: i64, w: i64) {
+    self.put8(sect, w)
+    self.put8(sect, w / 256)
+    self.put8(sect, w / 65536)
+    self.put8(sect, w / 16777216)
+  }
+  func put64(self: *Asm, sect: i64, w: i64) {
+    self.put32(sect, w)
+    self.put32(sect, w / 4294967296)
+  }
+  func emit(self: *Asm, w: i64) { self.put32(1, w) }
+
+  // overwrite a previously emitted word (branch fixups)
+  func patch(self: *Asm, at: i64, w: i64) {
+    self.text[at] = maskN(w, 256)
+    self.text[at + 1] = maskN(w / 256, 256)
+    self.text[at + 2] = maskN(w / 65536, 256)
+    self.text[at + 3] = maskN(w / 16777216, 256)
+  }
+  func addReloc(self: *Asm, sym: string, ty: i64) {
+    self.relAddr.append(self.text.len)
+    self.relSym.append(sym)
+    self.relType.append(ty)
+  }
+}
+
+// ---- small string helpers (no bitwise ops, no stdlib dependency) ----
+
+// v modulo m, always non-negative — two's complement truncation to a field
+func maskN(v: i64, m: i64) -> i64 { return ((v % m) + m) % m }
+
+func isWs(c: i64) -> bool { return c == ' ' || c == '\t' || c == '\r' }
+
+func trim(s: string) -> string {
+  var a = 0
+  var b = s.len
+  while a < b && isWs(s[a]) { a = a + 1 }
+  while b > a && isWs(s[b - 1]) { b = b - 1 }
+  return s[a..<b]
+}
+
+// index of a character, or -1
+func chIndex(s: string, c: i64) -> i64 {
+  var i = 0
+  while i < s.len {
+    if s[i] == c { return i }
+    i = i + 1
+  }
+  return 0 - 1
+}
+
+// index of a substring, or -1
+func subIndex(s: string, sub: string) -> i64 {
+  if sub.len == 0 { return 0 }
+  var i = 0
+  while i + sub.len <= s.len {
+    var j = 0
+    var ok = true
+    while j < sub.len {
+      if s[i + j] != sub[j] { ok = false  j = sub.len } else { j = j + 1 }
+    }
+    if ok { return i }
+    i = i + 1
+  }
+  return 0 - 1
+}
+
+func hasSub(s: string, sub: string) -> bool { return subIndex(s, sub) >= 0 }
+
+func startsWith(s: string, p: string) -> bool {
+  if p.len > s.len { return false }
+  return s[0..<p.len] == p
+}
+
+// the mnemonic: everything up to the first blank
+func mnemonic(s: string) -> string {
+  var i = 0
+  while i < s.len && !isWs(s[i]) { i = i + 1 }
+  return s[0..<i]
+}
+
+// the operand text after the mnemonic
+func operands(s: string) -> string {
+  var i = 0
+  while i < s.len && !isWs(s[i]) { i = i + 1 }
+  return trim(s[i..<s.len])
+}
+
+// the k-th comma-separated operand; commas inside [ ] belong to the memory operand
+func opAt(s: string, k: i64) -> string {
+  var depth = 0
+  var start = 0
+  var idx = 0
+  var i = 0
+  while i < s.len {
+    let c = s[i]
+    if c == '[' { depth = depth + 1 }
+    if c == ']' { depth = depth - 1 }
+    if c == ',' && depth == 0 {
+      if idx == k { return trim(s[start..<i]) }
+      idx = idx + 1
+      start = i + 1
+    }
+    i = i + 1
+  }
+  if idx == k { return trim(s[start..<s.len]) }
+  return ""
+}
+
+// parse an integer at position i: optional '-', 0x hex, else decimal
+func numAt(s: string, start: i64) -> i64 {
+  var i = start
+  var neg = false
+  while i < s.len && isWs(s[i]) { i = i + 1 }
+  if i < s.len && s[i] == '-' { neg = true  i = i + 1 }
+  var v = 0
+  if i + 1 < s.len && s[i] == '0' && (s[i + 1] == 'x' || s[i + 1] == 'X') {
+    i = i + 2
+    while i < s.len {
+      let c = s[i]
+      var d = 0 - 1
+      if c >= '0' && c <= '9' { d = c - '0' }
+      else if c >= 'a' && c <= 'f' { d = c - 'a' + 10 }
+      else if c >= 'A' && c <= 'F' { d = c - 'A' + 10 }
+      if d < 0 { i = s.len } else { v = v * 16 + d  i = i + 1 }
+    }
+  } else {
+    while i < s.len && s[i] >= '0' && s[i] <= '9' {
+      v = v * 10 + (s[i] - '0')
+      i = i + 1
+    }
+  }
+  if neg { return 0 - v }
+  return v
+}
+
+// the immediate written after '#', or 0
+func immOf(s: string) -> i64 {
+  let h = chIndex(s, '#')
+  if h < 0 { return 0 }
+  return numAt(s, h + 1)
+}
+
+// register number: sp/xzr/wzr = 31, xN/wN/dN = N
+func regOf(tok: string) -> i64 {
+  let t = trim(tok)
+  if t.len == 0 { return 0 }
+  if startsWith(t, "sp") { return 31 }
+  if startsWith(t, "xzr") { return 31 }
+  if startsWith(t, "wzr") { return 31 }
+  return numAt(t, 1)
+}
+
+func isSpTok(tok: string) -> bool { return startsWith(trim(tok), "sp") }
+
+// condition codes, in encoding order
+func condOf(c: string) -> i64 {
+  if c == "eq" { return 0 }
+  if c == "ne" { return 1 }
+  if c == "cs" || c == "hs" { return 2 }
+  if c == "cc" || c == "lo" { return 3 }
+  if c == "mi" { return 4 }
+  if c == "pl" { return 5 }
+  if c == "vs" { return 6 }
+  if c == "vc" { return 7 }
+  if c == "hi" { return 8 }
+  if c == "ls" { return 9 }
+  if c == "ge" { return 10 }
+  if c == "lt" { return 11 }
+  if c == "gt" { return 12 }
+  if c == "le" { return 13 }
+  if c == "al" { return 14 }
+  return 0 - 1
+}
+
+// the label in `foo@PAGE` / `foo@PAGEOFF`
+func pageLabel(ops: string) -> string {
+  let at = subIndex(ops, "@PAGE")
+  if at < 0 { return "" }
+  var s = at
+  while s > 0 && ops[s - 1] != ' ' && ops[s - 1] != ',' && ops[s - 1] != '\t' { s = s - 1 }
+  return ops[s..<at]
+}
+
+// text between [ and ]
+func memInside(ops: string) -> string {
+  let lb = chIndex(ops, '[')
+  let rb = chIndex(ops, ']')
+  if lb < 0 || rb < 0 || rb < lb { return "" }
+  return ops[lb + 1..<rb]
+}
+// addressing mode: 0 = offset, 1 = pre-index, 2 = post-index
+func memMode(ops: string) -> i64 {
+  let rb = chIndex(ops, ']')
+  if rb < 0 { return 0 }
+  if rb + 1 < ops.len && ops[rb + 1] == '!' { return 1 }
+  if rb + 1 < ops.len && ops[rb + 1] == ',' { return 2 }
+  return 0
+}
+func memOff(ops: string) -> i64 {
+  let mode = memMode(ops)
+  let rb = chIndex(ops, ']')
+  if mode == 2 { return immOf(ops[rb..<ops.len]) }
+  let inside = memInside(ops)
+  let c = chIndex(inside, ',')
+  if c < 0 { return 0 }
+  return immOf(inside[c..<inside.len])
+}
+func memBase(ops: string) -> i64 { return regOf(opAt(memInside(ops), 0)) }
+
+// a leading `name:` label, else "" — the rest of the line may still hold a
+// directive, as in `Lstr0:\t.asciz "hi"`
+func labelOf(s: string) -> string {
+  var i = 0
+  while i < s.len && !isWs(s[i]) && s[i] != ':' { i = i + 1 }
+  if i >= s.len || s[i] != ':' || i == 0 { return "" }
+  return s[0..<i]
+}
+// whatever follows that label on the same line
+func afterLabel(s: string) -> string {
+  let c = chIndex(s, ':')
+  if c < 0 { return s }
+  return trim(s[c + 1..<s.len])
+}
+// bytes of padding needed to reach a 2^n boundary
+func padTo(n: i64, align: i64) -> i64 {
+  if align <= 1 { return 0 }
+  return maskN(0 - n, align)
+}
+// 2^k for a .p2align argument
+func pow2(k: i64) -> i64 {
+  var v = 1
+  var i = 0
+  while i < k { v = v * 2  i = i + 1 }
+  return v
+}
+
+// is this mnemonic a branch that targets a local label?
+func isLocalBranch(mn: string) -> bool {
+  if mn == "b" || mn == "cbz" || mn == "cbnz" { return true }
+  if mn.len > 2 && mn[0] == 'b' && mn[1] == '.' { return condOf(mn[2..<mn.len]) >= 0 }
+  return false
+}
+
+// ---- the encoder: one instruction line → one 32-bit word ----
+func encodeOne(a: *Asm, s: string) {
+  let mn = mnemonic(s)
+  let ops = operands(s)
+
+  if mn == "ret" { a.emit(0xD65F03C0)  return }
+  if mn == "nop" { a.emit(0xD503201F)  return }
+
+  if mn == "mov" {
+    let d = opAt(ops, 0)
+    let src = opAt(ops, 1)
+    let rd = regOf(d)
+    if src.len > 0 && src[0] == '#' {
+      let v = numAt(src, 1)
+      // a negative or wide immediate needs MOVN / MOVZ+MOVK; the backend only
+      // emits values that fit MOVZ, plus small negatives
+      // a W destination selects the 32-bit form
+      let w32 = d.len > 0 && d[0] == 'w'
+      if v < 0 {
+        var mn0 = 0x92800000
+        if w32 { mn0 = 0x12800000 }
+        a.emit(mn0 + maskN(0 - v - 1, 65536) * 32 + rd)          // MOVN
+      } else {
+        var mz = 0xD2800000
+        if w32 { mz = 0x52800000 }
+        a.emit(mz + maskN(v, 65536) * 32 + rd)                   // MOVZ
+      }
+      return
+    }
+    let rn = regOf(src)
+    if isSpTok(d) || isSpTok(src) {
+      a.emit(0x91000000 + rn * 32 + rd)                          // ADD Rd,Rn,#0
+    } else {
+      a.emit(0xAA0003E0 + rn * 65536 + rd)                       // ORR Rd,XZR,Rn
+    }
+    return
+  }
+
+  if mn == "add" || mn == "sub" {
+    let rd = regOf(opAt(ops, 0))
+    let rn = regOf(opAt(ops, 1))
+    let third = opAt(ops, 2)
+    if hasSub(third, "@PAGEOFF") {
+      a.addReloc(pageLabel(third), 4)
+      a.emit(0x91000000 + rn * 32 + rd)
+      return
+    }
+    if third.len > 0 && third[0] == '#' {
+      let v = numAt(third, 1)
+      var base = 0xD1000000
+      if mn == "add" { base = 0x91000000 }
+      a.emit(base + maskN(v, 4096) * 1024 + rn * 32 + rd)
+      return
+    }
+    let rm = regOf(third)
+    var base2 = 0xCB000000
+    if mn == "add" { base2 = 0x8B000000 }
+    a.emit(base2 + rm * 65536 + rn * 32 + rd)
+    return
+  }
+
+  if mn == "adrp" {
+    let rd = regOf(opAt(ops, 0))
+    let lbl = pageLabel(ops)
+    if lbl == "" { a.fail(s)  return }
+    a.addReloc(lbl, 3)
+    a.emit(0x90000000 + rd)
+    return
+  }
+
+  if mn == "ldrb" || mn == "strb" {
+    let isldr = mn[0] == 'l'
+    let rt = regOf(opAt(ops, 0))
+    let inside = memInside(ops)
+    let second = opAt(inside, 1)
+    if second.len > 0 && (second[0] == 'x' || second[0] == 'w') {
+      // register offset: ldrb Wt,[Xn,Xm]
+      let rn = regOf(opAt(inside, 0))
+      let rm = regOf(second)
+      var b = 0x38206800
+      if isldr { b = 0x38606800 }
+      a.emit(b + rm * 65536 + rn * 32 + rt)
+      return
+    }
+    let rn2 = memBase(ops)
+    let off = memOff(ops)
+    let mode = memMode(ops)
+    var base = 0x39000000
+    if isldr { base = 0x39400000 }
+    if mode == 1 { base = 0x38000C00  if isldr { base = 0x38400C00 } }
+    if mode == 2 { base = 0x38000400  if isldr { base = 0x38400400 } }
+    if mode == 0 { a.emit(base + maskN(off, 4096) * 1024 + rn2 * 32 + rt) }
+    else { a.emit(base + maskN(off, 512) * 4096 + rn2 * 32 + rt) }
+    return
+  }
+
+  if mn == "ldr" || mn == "str" {
+    let isldr = mn[0] == 'l'
+    let rtTok = opAt(ops, 0)
+    let isf = rtTok.len > 0 && rtTok[0] == 'd'
+    let rt = regOf(rtTok)
+    let inside = memInside(ops)
+    let second = opAt(inside, 1)
+    if second.len > 0 && (second[0] == 'x' || second[0] == 'w') {
+      // scaled register offset: [Xn, Xm, lsl #3]
+      let rn = regOf(opAt(inside, 0))
+      let rm = regOf(second)
+      var sbit = 0
+      if hasSub(inside, "lsl") { sbit = 1 }
+      var base = 0xF8207800
+      if isf { base = 0xFC207800 }
+      if isldr { base = 0xF8607800  if isf { base = 0xFC607800 } }
+      // clear bit 12 then set it from S
+      a.emit(base - 4096 + sbit * 4096 + rm * 65536 + rn * 32 + rt)
+      return
+    }
+    let rn2 = memBase(ops)
+    let off = memOff(ops)
+    let mode = memMode(ops)
+    var base2 = 0xF9000000
+    if isldr { base2 = 0xF9400000 }
+    if isf { base2 = 0xFD000000  if isldr { base2 = 0xFD400000 } }
+    if mode == 1 {
+      base2 = 0xF8000C00
+      if isldr { base2 = 0xF8400C00 }
+      if isf { base2 = 0xFC000C00  if isldr { base2 = 0xFC400C00 } }
+    }
+    if mode == 2 {
+      base2 = 0xF8000400
+      if isldr { base2 = 0xF8400400 }
+      if isf { base2 = 0xFC000400  if isldr { base2 = 0xFC400400 } }
+    }
+    if mode == 0 { a.emit(base2 + maskN(off / 8, 4096) * 1024 + rn2 * 32 + rt) }
+    else { a.emit(base2 + maskN(off, 512) * 4096 + rn2 * 32 + rt) }
+    return
+  }
+
+  if mn == "stp" || mn == "ldp" {
+    let isldp = mn[0] == 'l'
+    let rt1 = regOf(opAt(ops, 0))
+    let rt2 = regOf(opAt(ops, 1))
+    let rn = memBase(ops)
+    let off = memOff(ops)
+    let mode = memMode(ops)
+    var base = 0xA9000000
+    if isldp { base = 0xA9400000 }
+    if mode == 1 { base = 0xA9800000  if isldp { base = 0xA8C00000 } }
+    if mode == 2 { base = 0xA8800000  if isldp { base = 0xA8C00000 } }
+    a.emit(base + maskN(off / 8, 128) * 32768 + rt2 * 1024 + rn * 32 + rt1)
+    return
+  }
+
+  if mn == "mul" {                       // MADD Rd,Rn,Rm,XZR
+    a.emit(0x9B007C00 + regOf(opAt(ops, 2)) * 65536 + regOf(opAt(ops, 1)) * 32 + regOf(opAt(ops, 0)))
+    return
+  }
+  if mn == "madd" {
+    a.emit(0x9B000000 + regOf(opAt(ops, 2)) * 65536 + regOf(opAt(ops, 3)) * 1024 +
+           regOf(opAt(ops, 1)) * 32 + regOf(opAt(ops, 0)))
+    return
+  }
+  if mn == "msub" {
+    a.emit(0x9B008000 + regOf(opAt(ops, 2)) * 65536 + regOf(opAt(ops, 3)) * 1024 +
+           regOf(opAt(ops, 1)) * 32 + regOf(opAt(ops, 0)))
+    return
+  }
+  if mn == "sdiv" {
+    a.emit(0x9AC00C00 + regOf(opAt(ops, 2)) * 65536 + regOf(opAt(ops, 1)) * 32 + regOf(opAt(ops, 0)))
+    return
+  }
+  if mn == "and" || mn == "orr" {
+    let third = opAt(ops, 2)
+    if third.len > 0 && third[0] == '#' {
+      // logical immediate (N:immr:imms bitmask). We encode the case our codegen
+      // emits: a contiguous run of low ones, 2^k-1 → N=1, immr=0, imms=k-1.
+      let v = numAt(third, 1)
+      var k = 0
+      var t = v
+      while t % 2 == 1 { t = t / 2  k = k + 1 }
+      if t != 0 || k == 0 || k > 63 { a.fail(s)  return }
+      var ibase = 0xB2000000
+      if mn == "and" { ibase = 0x92000000 }
+      a.emit(ibase + 4194304 + (k - 1) * 1024 + regOf(opAt(ops, 1)) * 32 + regOf(opAt(ops, 0)))
+      return
+    }
+    var base = 0xAA000000
+    if mn == "and" { base = 0x8A000000 }
+    a.emit(base + regOf(third) * 65536 + regOf(opAt(ops, 1)) * 32 + regOf(opAt(ops, 0)))
+    return
+  }
+  if mn == "lsl" {                       // UBFM Rd,Rn,#(-sh mod 64),#(63-sh)
+    let sh = immOf(opAt(ops, 2))
+    a.emit(0xD3400000 + maskN(0 - sh, 64) * 65536 + (63 - sh) * 1024 +
+           regOf(opAt(ops, 1)) * 32 + regOf(opAt(ops, 0)))
+    return
+  }
+  if mn == "neg" {                       // SUB Rd,XZR,Rm
+    a.emit(0xCB0003E0 + regOf(opAt(ops, 1)) * 65536 + regOf(opAt(ops, 0)))
+    return
+  }
+  if mn == "movz" || mn == "movk" {
+    var hw = 0
+    let ls = subIndex(ops, "lsl")
+    if ls >= 0 { hw = immOf(ops[ls..<ops.len]) / 16 }
+    var base = 0xF2800000
+    if mn == "movz" { base = 0xD2800000 }
+    a.emit(base + hw * 2097152 + maskN(immOf(ops), 65536) * 32 + regOf(opAt(ops, 0)))
+    return
+  }
+  if mn == "csel" {
+    let cc = condOf(opAt(ops, 3))
+    if cc < 0 { a.fail(s)  return }
+    a.emit(0x9A800000 + regOf(opAt(ops, 2)) * 65536 + cc * 4096 +
+           regOf(opAt(ops, 1)) * 32 + regOf(opAt(ops, 0)))
+    return
+  }
+
+  // ---- floating point (double precision) ----
+  if mn == "fmov" {
+    let d = opAt(ops, 0)
+    let n = opAt(ops, 1)
+    if d[0] == 'd' && n[0] == 'd' { a.emit(0x1E604000 + numAt(n, 1) * 32 + numAt(d, 1)) }
+    else if d[0] == 'd' { a.emit(0x9E670000 + regOf(n) * 32 + numAt(d, 1)) }   // Xn → Dd
+    else { a.emit(0x9E660000 + numAt(n, 1) * 32 + regOf(d)) }                  // Dn → Xd
+    return
+  }
+  if mn == "fadd" || mn == "fsub" || mn == "fmul" || mn == "fdiv" {
+    var base = 0x1E601800
+    if mn == "fadd" { base = 0x1E602800 }
+    if mn == "fsub" { base = 0x1E603800 }
+    if mn == "fmul" { base = 0x1E600800 }
+    a.emit(base + numAt(opAt(ops, 2), 1) * 65536 + numAt(opAt(ops, 1), 1) * 32 + numAt(opAt(ops, 0), 1))
+    return
+  }
+  if mn == "fneg" {
+    a.emit(0x1E614000 + numAt(opAt(ops, 1), 1) * 32 + numAt(opAt(ops, 0), 1))
+    return
+  }
+  if mn == "fcmp" {
+    a.emit(0x1E602000 + numAt(opAt(ops, 1), 1) * 65536 + numAt(opAt(ops, 0), 1) * 32)
+    return
+  }
+  if mn == "scvtf" {                     // Xn → Dd
+    a.emit(0x9E620000 + regOf(opAt(ops, 1)) * 32 + numAt(opAt(ops, 0), 1))
+    return
+  }
+  if mn == "fcvtzs" {                    // Dn → Xd
+    a.emit(0x9E780000 + numAt(opAt(ops, 1), 1) * 32 + regOf(opAt(ops, 0)))
+    return
+  }
+
+  if mn == "cmp" {
+    let rn = regOf(opAt(ops, 0))
+    let m = opAt(ops, 1)
+    if m.len > 0 && m[0] == '#' {
+      a.emit(0xF100001F + maskN(numAt(m, 1), 4096) * 1024 + rn * 32)
+    } else {
+      a.emit(0xEB00001F + regOf(m) * 65536 + rn * 32)
+    }
+    return
+  }
+  if mn == "cset" {                      // CSINC Rd,XZR,XZR,invert(cond)
+    let cc = condOf(opAt(ops, 1))
+    if cc < 0 { a.fail(s)  return }
+    var inv = cc + 1
+    if cc % 2 == 1 { inv = cc - 1 }      // cond ^ 1, without bitwise ops
+    a.emit(0x9A9F07E0 + inv * 4096 + regOf(opAt(ops, 0)))
+    return
+  }
+  if mn == "blr" {
+    a.emit(0xD63F0000 + regOf(opAt(ops, 0)) * 32)
+    return
+  }
+  if mn == "bl" {
+    // a call to a symbol defined here is resolved in pass 3; anything else
+    // (libc, say) needs a BRANCH26 relocation for the linker
+    if a.labIndex(trim(ops)) < 0 { a.addReloc(trim(ops), 2) }
+    a.emit(0x94000000)
+    return
+  }
+  if isLocalBranch(mn) {
+    a.emit(0)                            // patched once labels are known
+    return
+  }
+  a.fail(s)
+}
+
+// ---- driver: three passes over the assembly text ----
+
+// split into lines, keeping order
+func splitLines(src: string) -> List<string> {
+  var out = List<string>{}
+  var start = 0
+  var i = 0
+  while i < src.len {
+    if src[i] == '\n' {
+      out.append(src[start..<i])
+      start = i + 1
+    }
+    i = i + 1
+  }
+  if start < src.len { out.append(src[start..<src.len]) }
+  return out
+}
+
+// the section a `.section` directive selects
+func sectionOf(s: string, cur: i64) -> i64 {
+  if startsWith(s, ".section") {
+    if hasSub(s, "__cstring") { return 2 }
+    if hasSub(s, "__data") { return 3 }
+    if hasSub(s, "__const") { return 3 }
+    return 1
+  }
+  if startsWith(s, ".text") { return 1 }
+  return cur
+}
+
+// decode one .asciz string body into bytes appended to the given section
+func emitAsciz(a: *Asm, s: string, sect: i64) {
+  let q = chIndex(s, '"')
+  if q < 0 { return }
+  var i = q + 1
+  while i < s.len && s[i] != '"' {
+    var c = s[i]
+    if c == '\\' && i + 1 < s.len {
+      i = i + 1
+      let e = s[i]
+      if e == 'n' { c = 10 }
+      else if e == 't' { c = 9 }
+      else if e == '0' { c = 0 }
+      else if e == 'r' { c = 13 }
+      else { c = e }
+    }
+    a.put8(sect, c)
+    i = i + 1
+  }
+  a.put8(sect, 0)
+}
+
+// the byte length a .asciz directive contributes
+func ascizLen(s: string) -> i64 {
+  let q = chIndex(s, '"')
+  if q < 0 { return 0 }
+  var n = 0
+  var i = q + 1
+  while i < s.len && s[i] != '"' {
+    if s[i] == '\\' && i + 1 < s.len { i = i + 1 }
+    n = n + 1
+    i = i + 1
+  }
+  return n + 1
+}
+
+func newAsm() -> Asm {
+  return Asm{
+    text: List<i64>{}, cstr: List<i64>{}, data: List<i64>{},
+    labName: List<string>{}, labSect: List<i64>{}, labOff: List<i64>{}, labGlobal: List<i64>{},
+    relAddr: List<i64>{}, relSym: List<string>{}, relType: List<i64>{},
+    drelAddr: List<i64>{}, drelSym: List<string>{},
+    brAddr: List<i64>{}, brMn: List<string>{}, brTgt: List<string>{}, brRt: List<i64>{},
+    failed: false, failLine: ""
+  }
+}
+
+// assemble `src` into sections, labels and relocations
+func assemble(src: string) -> Asm {
+  var a = newAsm()
+  let lines = splitLines(src)
+
+  // ---- pass 1: label offsets and section sizes ----
+  var sect = 1
+  var tn = 0
+  var cn = 0
+  var dn = 0
+  var i = 0
+  while i < lines.len {
+    var s = trim(lines[i])
+    if s.len > 0 && s[0] != '.' {
+      let lb = labelOf(s)
+      if lb != "" {
+        var off = dn
+        if sect == 1 { off = tn }
+        if sect == 2 { off = cn }
+        a.addLabel(lb, sect, off)
+        s = afterLabel(s)                  // the line may continue with a directive
+      }
+    }
+    if s.len > 0 {
+      if s[0] == '.' {
+        sect = sectionOf(s, sect)
+        if startsWith(s, ".asciz") { cn = cn + ascizLen(s) }
+        else if startsWith(s, ".space") { dn = dn + numAt(s, 6) }
+        else if startsWith(s, ".quad") { dn = dn + 8 }
+        else if startsWith(s, ".double") { dn = dn + 8 }
+        else if startsWith(s, ".p2align") {
+          let al = pow2(numAt(s, 8))
+          if sect == 1 { tn = tn + padTo(tn, al) }
+          else if sect == 2 { cn = cn + padTo(cn, al) }
+          else { dn = dn + padTo(dn, al) }
+        }
+      } else if sect == 1 {
+        tn = tn + 4
+      }
+    }
+    i = i + 1
+  }
+  // mark exported symbols
+  i = 0
+  while i < lines.len {
+    let s = trim(lines[i])
+    if startsWith(s, ".globl") {
+      let k = a.labIndex(trim(s[6..<s.len]))
+      if k >= 0 { a.labGlobal[k] = 1 }
+    }
+    i = i + 1
+  }
+
+  // ---- pass 2: encode ----
+  sect = 1
+  i = 0
+  while i < lines.len {
+    var s = trim(lines[i])
+    if s.len > 0 && s[0] != '.' && labelOf(s) != "" { s = afterLabel(s) }
+    if s.len > 0 {
+      if s[0] == '.' {
+        sect = sectionOf(s, sect)
+        if startsWith(s, ".p2align") {
+          let al = pow2(numAt(s, 8))
+          var pad = padTo(a.text.len, al)
+          if sect == 2 { pad = padTo(a.cstr.len, al) }
+          if sect == 3 { pad = padTo(a.data.len, al) }
+          var q = 0
+          while q < pad { a.put8(sect, 0)  q = q + 1 }
+        }
+        else if startsWith(s, ".asciz") { emitAsciz(&a, s, 2) }
+        else if startsWith(s, ".space") {
+          var k = 0
+          let n = numAt(s, 6)
+          while k < n { a.put8(3, 0)  k = k + 1 }
+        } else if startsWith(s, ".quad") {
+          a.drelAddr.append(a.data.len)
+          a.drelSym.append(trim(s[5..<s.len]))
+          a.put64(3, 0)
+        } else if startsWith(s, ".double") {
+          // emit the double's bit pattern
+          var k = 0
+          let bits = doubleBits(trim(s[7..<s.len]))
+          while k < 8 { a.put8(3, bits[k])  k = k + 1 }
+        }
+      } else if sect == 1 {
+        let mn = mnemonic(s)
+        if isLocalBranch(mn) || mn == "bl" {
+          var tgt = opAt(operands(s), 0)
+          if mn == "cbz" || mn == "cbnz" { tgt = opAt(operands(s), 1) }
+          if a.labIndex(tgt) >= 0 {
+            a.brAddr.append(a.text.len)
+            a.brMn.append(mn)
+            a.brTgt.append(tgt)
+            var rt = 0
+            if mn == "cbz" || mn == "cbnz" { rt = regOf(opAt(operands(s), 0)) }
+            a.brRt.append(rt)
+          }
+        }
+        encodeOne(&a, s)
+      }
+    }
+    i = i + 1
+  }
+
+  // ---- pass 3: patch local branches now that every label offset is known ----
+  i = 0
+  while i < a.brAddr.len {
+    let k = a.labIndex(a.brTgt[i])
+    if k >= 0 {
+      let here = a.brAddr[i]
+      let rel = (a.labOff[k] - here) / 4
+      let mn = a.brMn[i]
+      if mn == "b" {
+        a.patch(here, 0x14000000 + maskN(rel, 67108864))
+      } else if mn == "bl" {
+        a.patch(here, 0x94000000 + maskN(rel, 67108864))
+      } else if mn == "cbz" || mn == "cbnz" {
+        var base = 0xB4000000
+        if mn == "cbnz" { base = 0xB5000000 }
+        a.patch(here, base + maskN(rel, 524288) * 32 + a.brRt[i])
+      } else {
+        let cc = condOf(mn[2..<mn.len])
+        a.patch(here, 0x54000000 + maskN(rel, 524288) * 32 + cc)
+      }
+    }
+    i = i + 1
+  }
+  return a
+}
+
+// the 8 little-endian bytes of a double literal, parsed from its text
+func doubleBits(lit: string) -> List<i64> {
+  // decompose into sign, exponent and mantissa without any bit operations
+  var out = List<i64>{}
+  var neg = false
+  var i = 0
+  if i < lit.len && lit[i] == '-' { neg = true  i = i + 1 }
+  var ip = 0.0
+  while i < lit.len && lit[i] >= '0' && lit[i] <= '9' {
+    ip = ip * 10.0 + (lit[i] - '0')
+    i = i + 1
+  }
+  var fp = 0.0
+  var scale = 1.0
+  if i < lit.len && lit[i] == '.' {
+    i = i + 1
+    while i < lit.len && lit[i] >= '0' && lit[i] <= '9' {
+      scale = scale * 10.0
+      fp = fp * 10.0 + (lit[i] - '0')
+      i = i + 1
+    }
+  }
+  var v = ip + fp / scale
+  var e = 1023
+  if v == 0.0 {
+    var k = 0
+    while k < 8 { out.append(0)  k = k + 1 }
+    return out
+  }
+  while v >= 2.0 { v = v / 2.0  e = e + 1 }
+  while v < 1.0 { v = v * 2.0  e = e - 1 }
+  // v is now in [1,2): the mantissa is (v-1) * 2^52
+  var frac = v - 1.0
+  var mant = 0
+  var b = 0
+  while b < 52 {
+    frac = frac * 2.0
+    mant = mant * 2
+    if frac >= 1.0 { mant = mant + 1  frac = frac - 1.0 }
+    b = b + 1
+  }
+  // assemble: [sign(1) | exponent(11) | mantissa(52)]
+  var lo = mant % 4294967296
+  var hi = mant / 4294967296            // 20 bits
+  hi = hi + maskN(e, 2048) * 1048576
+  if neg { hi = hi + 2147483648 }
+  out.append(maskN(lo, 256))
+  out.append(maskN(lo / 256, 256))
+  out.append(maskN(lo / 65536, 256))
+  out.append(maskN(lo / 16777216, 256))
+  out.append(maskN(hi, 256))
+  out.append(maskN(hi / 256, 256))
+  out.append(maskN(hi / 65536, 256))
+  out.append(maskN(hi / 16777216, 256))
+  return out
+}
+
+func main(ctx: Context) {
+  let path = ctx.args.get(1) orelse ""
+  if path.len == 0 {
+    ctx.io.println("usage: opo run selfhost/assembler.opo <file.s> [-o out.bin]")
+    return
+  }
+  let src = ctx.fs.readAll(path) catch ""
+  var a = assemble(src)
+  if a.failed {
+    ctx.io.println(format("asm: cannot encode: {}", a.failLine))
+    return
+  }
+  ctx.io.println(format("text {} bytes, cstring {}, data {}, {} labels, {} relocs",
+                        a.text.len, a.cstr.len, a.data.len, a.labName.len, a.relAddr.len))
+  let out = ctx.args.get(2) orelse ""
+  if out.len > 0 { let n = ctx.fs.writeBytes(out, a.text) }
+}
+
+test "encodes ret, mov and arithmetic" {
+  var a = assemble("\tret\n\tmov\tx0, #7\n\tadd\tx0, x0, x1\n")
+  assert(a.text.len == 12)
+  assert(a.text[0] == 0xC0)          // D65F03C0 little endian
+  assert(a.text[3] == 0xD6)
+  assert(a.text[4] == 0xE0)          // mov x0,#7 → D28000E0
+  assert(a.text[7] == 0xD2)
+}
+
+test "encodes a local branch backwards" {
+  var a = assemble("L1:\n\tnop\n\tb\tL1\n")
+  assert(a.text.len == 8)
+  assert(a.text[7] == 0x17)          // B with a negative displacement
+}
+
+test "records labels, globals and external calls" {
+  var a = assemble("\t.globl\t_main\n_main:\n\tbl\t_printf\n\tret\n")
+  assert(a.labIndex("_main") >= 0)
+  assert(a.labGlobal[a.labIndex("_main")] == 1)
+  assert(a.relSym.len == 1)
+  assert(a.relSym[0] == "_printf")
+  assert(a.relType[0] == 2)
+}
+
+test "lays out cstring and data sections" {
+  var a = assemble("\t.section __TEXT,__cstring,cstring_literals\nLs:\t.asciz \"hi\"\n\t.section __DATA,__data\nLd:\t.quad Ls\n")
+  assert(a.cstr.len == 3)            // 'h' 'i' NUL
+  assert(a.cstr[0] == 'h')
+  assert(a.cstr[2] == 0)
+  assert(a.data.len == 8)
+  assert(a.drelSym[0] == "Ls")
+}
+
+test "parses operands, registers and immediates" {
+  assert(regOf("x19") == 19)
+  assert(regOf("sp") == 31)
+  assert(regOf("xzr") == 31)
+  assert(opAt("x0, [x29, #16]", 1) == "[x29, #16]")
+  assert(memBase("x0, [x29, #16]") == 29)
+  assert(memOff("x0, [x29, #16]") == 16)
+  assert(memMode("x0, [sp, #-16]!") == 1)
+  assert(memOff("x0, [sp, #-16]!") == 0 - 16)
+  assert(memMode("x0, [sp], #16") == 2)
+  assert(numAt("0x91000000", 0) == 0x91000000)
+  assert(pageLabel("x0, Lfmt@PAGE") == "Lfmt")
+}
+
+test "encodes a double literal to its IEEE-754 bytes" {
+  var b = doubleBits("2.5")           // 0x4004000000000000
+  assert(b[7] == 0x40)
+  assert(b[6] == 0x04)
+  assert(b[0] == 0)
+  var z = doubleBits("0.0")
+  assert(z[7] == 0)
+}

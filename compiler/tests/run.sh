@@ -825,6 +825,36 @@ PROG
   fi
 fi
 
+# ── our own assembler (no `as`) ────────────────────────────────────────────
+# selfhost/assembler.opo turns the backend's assembly text into machine code.
+# The check is byte identity with clang's assembler over the __text section.
+echo
+echo "== self-hosted aarch64 assembler (opossum, no external assembler) =="
+asmt=$(./build/opo test selfhost/assembler.opo 2>/dev/null | grep -c "^ok  ")
+if [ "$asmt" = "6" ]; then
+  printf "  ok    selfhost/assembler.opo — encoder, operands, sections, IEEE-754 doubles (6)\n"
+else
+  printf "  FAIL  selfhost/assembler.opo tests: %s/6 passed\n" "$asmt"; status=1
+fi
+if command -v clang >/dev/null 2>&1 && command -v otool >/dev/null 2>&1; then
+  for comp in lexer parser sema codegen_arm; do
+    ./build/opo run selfhost/codegen_arm.opo "selfhost/$comp.opo" > /tmp/opo_as.s 2>/dev/null
+    ./build/opo run selfhost/assembler.opo /tmp/opo_as.s /tmp/opo_as.bin >/dev/null 2>&1
+    clang -c /tmp/opo_as.s -o /tmp/opo_as.o 2>/dev/null
+    od -An -tx4 -v /tmp/opo_as.bin | tr -s ' ' '\n' | grep -v '^$' > /tmp/opo_as_ours.txt
+    otool -s __TEXT __text /tmp/opo_as.o | tail -n +3 | awk '{for(i=2;i<=NF;i++) print $i}' > /tmp/opo_as_clang.txt
+    if [ -s /tmp/opo_as_ours.txt ] && diff -q /tmp/opo_as_ours.txt /tmp/opo_as_clang.txt >/dev/null 2>&1; then
+      printf "  ok    our assembler matches clang byte-for-byte on %s.opo (%s words)\n" \
+             "$comp" "$(wc -l < /tmp/opo_as_ours.txt | tr -d ' ')"
+    else
+      printf "  FAIL  our assembler differs from clang on %s.opo (%s words)\n" \
+             "$comp" "$(diff /tmp/opo_as_ours.txt /tmp/opo_as_clang.txt 2>/dev/null | grep -c '^[<>]')"; status=1
+    fi
+  done
+else
+  printf "  --    skipped assembler byte-comparison (no clang/otool)\n"
+fi
+
 # ── the self-hosting FIXPOINT ──────────────────────────────────────────────
 # The whole self-hosted front end (lexer → parser → sema) and the aarch64
 # backend itself are compiled to native code BY the self-hosted backend, and
