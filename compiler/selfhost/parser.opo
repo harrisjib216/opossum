@@ -12,7 +12,7 @@ import { lex, Token, TokKind } from lexer   // List comes transitively via the l
 enum NK {
   prog, fn, param, letd, ret, estmt, call, binop, num, name, str_, block,
   ifst, whilest, forst, switchst, arm, structd, field, enumd, variant, brk, cont, assign,
-  member, index, structlit, fieldinit, range, lambda, unop
+  member, index, structlit, fieldinit, range, lambda, unop, defr
 }
 
 // child/sibling arena node: `first` = first child, `next` = next sibling (-1 = none)
@@ -56,6 +56,7 @@ func nkName(k: NK) -> string {
     NK.structlit => "structlit"
     NK.range    => "range"
     NK.lambda   => "lambda"
+    NK.defr     => "defer"
     else        => "fieldinit"
   }
 }
@@ -324,6 +325,14 @@ struct Parser {
     if t == "while" { return self.whileStmt() }
     if t == "for" { return self.forStmt() }
     if t == "switch" { return self.switchStmt() }
+    // defer <stmt> / errdefer <stmt> — cleanup that runs at function exit.
+    // text marks which: "" = always, "err" = only on the error path.
+    if t == "defer" || t == "errdefer" {
+      self.advance()
+      let d = self.mk(NK.defr, if t == "errdefer" { "err" } else { "" })
+      if self.curText() == "{" { self.addKid(d, self.block()) } else { self.addKid(d, self.stmt()) }
+      return d
+    }
     if t == "break" { self.advance()  return self.mk(NK.brk, "") }
     if t == "continue" { self.advance()  return self.mk(NK.cont, "") }
     if t == "let" || t == "var" {

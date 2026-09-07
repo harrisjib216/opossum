@@ -17,6 +17,8 @@ struct Arm {
   scopeElem: List<string>    // for a List/Map local: its element (or value) type
   tmpNodes: List<i32>        // struct-literal AST index → frame temp offset (parallel)
   tmpOffs: List<i32>
+  defNodes: List<i32>        // defer AST index → its "was registered" flag slot (parallel)
+  defOffs: List<i32>
   cursor: i32                // next free frame offset while laying out a function
   fnNames: List<string>      // function/method(mangled) name → return base type (parallel)
   fnRets: List<string>
@@ -344,11 +346,25 @@ struct Arm {
         self.cursor = self.cursor + size
       }
     }
+    if n.kind == NK.defr {
+      self.defNodes.append(i)
+      self.defOffs.append(self.cursor)
+      self.cursor = self.cursor + 8
+    }
     var c = n.first
     while c != -1 {
       self.collect(p, c)
       c = p.nodes[c].next
     }
+  }
+  // frame slot holding whether a defer statement was reached, -1 if unknown
+  func defOff(self: *Arm, node: i32) -> i32 {
+    var i = 0
+    while i < self.defNodes.len {
+      if self.defNodes[i] == node { return self.defOffs[i] }
+      i = i + 1
+    }
+    return 0 - 1
   }
 
   // x0 = x0 <op> x1
@@ -802,6 +818,12 @@ struct Arm {
       self.genSwitch(p, i, io)                  // switch as a statement
     } else if n.kind == NK.forst {
       self.genFor(p, i, io)
+    } else if n.kind == NK.defr {
+      let o = self.defOff(i)                    // reaching it arms the cleanup;
+      if o >= 0 {                               // the body runs at function exit
+        io.println("\tmov\tx0, #1")
+        io.println(format("\tstr\tx0, [x29, #{}]", o))
+      }
     } else if n.kind == NK.brk {
       if self.loopKind == 1 { io.println(format("\tb\tLwend{}", self.loopId)) }
       else if self.loopKind == 2 { io.println(format("\tb\tLforend{}", self.loopId)) }
@@ -1332,6 +1354,8 @@ struct Arm {
     self.scopeElem = List<string>{}
     self.tmpNodes = List<i32>{}
     self.tmpOffs = List<i32>{}
+    self.defNodes = List<i32>{}
+    self.defOffs = List<i32>{}
     self.cursor = 16
     self.collect(p, i)
     var frame = (self.cursor + 15) / 16 * 16
@@ -1346,6 +1370,11 @@ struct Arm {
     }
     io.println(format("\tstp\tx29, x30, [sp, #-{}]!", frame))
     io.println("\tmov\tx29, sp")
+    var di = 0
+    while di < self.defOffs.len {                // no defer is armed on entry
+      io.println(format("\tstr\txzr, [x29, #{}]", self.defOffs[di]))
+      di = di + 1
+    }
     var pi = 0
     var c = n.first
     while c != -1 {                              // spill incoming register params
@@ -1361,6 +1390,27 @@ struct Arm {
       io.println(format("Lret_{}_{}:", structName, n.text))
     } else {
       io.println(format("Lret_{}:", self.fnName))
+    }
+    // every exit funnels through here, so the armed defers run once, in reverse
+    // (LIFO) order, around the return value
+    if self.defOffs.len > 0 {
+      io.println("\tstr\tx0, [sp, #-16]!")      // preserve the result
+      var dj = self.defNodes.len - 1
+      while dj >= 0 {
+        let dn = self.defNodes[dj]
+        if p.nodes[dn].text != "err" {           // errdefer needs the error path
+          let skip = self.nextLbl()
+          io.println(format("\tldr\tx0, [x29, #{}]", self.defOffs[dj]))
+          io.println(format("\tcbz\tx0, Ldef{}", skip))
+          let db = p.kid(dn, 0)
+          if db >= 0 {
+            if p.nodes[db].kind == NK.block { self.genBlock(p, db, io) } else { self.genStmt(p, db, io) }
+          }
+          io.println(format("Ldef{}:", skip))
+        }
+        dj = dj - 1
+      }
+      io.println("\tldr\tx0, [sp], #16")
     }
     io.println("\tmov\tsp, x29")
     io.println(format("\tldp\tx29, x30, [sp], #{}", frame))
@@ -1595,7 +1645,8 @@ func newArm() -> Arm {
   return Arm{
     scopeNames: List<string>{}, scopeOffs: List<i32>{}, scopeTypes: List<string>{},
     scopeKinds: List<i32>{}, scopeElem: List<string>{},
-    tmpNodes: List<i32>{}, tmpOffs: List<i32>{}, cursor: 16,
+    tmpNodes: List<i32>{}, tmpOffs: List<i32>{},
+    defNodes: List<i32>{}, defOffs: List<i32>{}, cursor: 16,
     fnNames: List<string>{}, fnRets: List<string>{}, fnElems: List<string>{},
     structNames: List<string>{}, sfStruct: List<string>{}, sfField: List<string>{},
     sfType: List<string>{}, sfElem: List<string>{}, sfIndex: List<i32>{},
@@ -1935,6 +1986,15 @@ test "resolves imports: `from lexer` pulls the module in" {
   assert(mods[0] == "lexer")
   assert(dirOf("selfhost/codegen_arm.opo") == "selfhost/")
   assert(dirOf("main.opo") == "")
+}
+
+test "defer runs at every exit, in reverse order, around the return value" {
+  var io = FakeConsole{}
+  emitAsm("func run() -> i32 { defer { let a = 1 }\n defer { let b = 2 }\n return 7 }", io)
+  assert(io.out.contains("str\txzr, [x29,"))    // flags cleared on entry
+  assert(io.out.contains("mov\tx0, #1"))         // reaching a defer arms it
+  assert(io.out.contains("Ldef"))                 // per-defer skip label at the epilogue
+  assert(io.out.contains("str\tx0, [sp, #-16]!"))  // result preserved across the bodies
 }
 
 test "emits format() with %lld/%s substitution via snprintf" {

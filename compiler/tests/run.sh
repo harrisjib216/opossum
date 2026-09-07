@@ -401,10 +401,10 @@ else
 fi
 # NATIVE aarch64 self-hosted backend (no C emitted): opossum → aarch64 asm → binary
 shcgarm=$(./build/opo test selfhost/codegen_arm.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shcgarm" = "24" ]; then
-  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (24)\n"
+if [ "$shcgarm" = "25" ]; then
+  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (25)\n"
 else
-  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/24 passed\n" "$shcgarm"; status=1
+  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/25 passed\n" "$shcgarm"; status=1
 fi
 if command -v clang >/dev/null 2>&1; then
   cat > /tmp/opo_arm_prog.opo <<'PROG'
@@ -714,6 +714,29 @@ PROG
     printf "  ok    self-hosted aarch64 && / || short-circuit (guarded index = 41)\n"
   else
     printf "  FAIL  self-hosted aarch64 short-circuit: exit %s (expected 41)\n" "$screc"; status=1
+  fi
+  # defer: LIFO, on every exit, result preserved
+  cat > /tmp/opo_arm_df.opo <<'PROG'
+profile app
+func work(ctx: Context, n: i32) -> i32 {
+  defer ctx.io.println("A")
+  defer ctx.io.println("B")
+  if n > 5 { return n * 2 }
+  return n
+}
+func main(ctx: Context) {
+  ctx.io.println(format("{}", work(ctx, 10)))
+  defer ctx.io.println("M")
+  ctx.io.println("body")
+}
+PROG
+  ./build/opo run selfhost/codegen_arm.opo /tmp/opo_arm_df.opo > /tmp/opo_arm_df.s 2>/dev/null
+  clang /tmp/opo_arm_df.s -o /tmp/opo_arm_dfbin 2>/dev/null
+  dfout=$(/tmp/opo_arm_dfbin | tr '\n' ' ')
+  if [ "$dfout" = "B A 20 body M " ]; then
+    printf "  ok    self-hosted aarch64 defer runs LIFO on every exit\n"
+  else
+    printf "  FAIL  self-hosted aarch64 defer: got '%s'\n" "$dfout"; status=1
   fi
   # break / continue
   cat > /tmp/opo_arm_bc.opo <<'PROG'
