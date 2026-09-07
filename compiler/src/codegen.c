@@ -554,6 +554,8 @@ static Ty infer(Gen *g, Node *n) {
         return func_ret(g, callee->tok);
       }
       if (callee->kind == ND_MEMBER) {
+        /* fs.writeBytes(path, bytes) → the number of bytes written */
+        if (name_is(callee->tok, "writeBytes")) return TY_INT;
         /* box.get() → the boxed value (int payload in this slice) */
         if (name_is(callee->tok, "get") && is_box_expr(g, callee->kids[0]))
           return TY_INT;
@@ -1273,6 +1275,22 @@ static void gen_call(Gen *g, Node *n) {
     bemit(&g->out, ", ");
     for (int i = 1; i < n->nkids; i++)
       if (n->kids[i]->kind == ND_ARG) { gen_expr(g, arg_value(n->kids[i])); break; }
+    bemit(&g->out, ")");
+    return;
+  }
+
+  /* FileSystem.writeBytes(path, bytes) — emit a binary file; returns the count */
+  if (callee->kind == ND_MEMBER && name_is(callee->tok, "writeBytes") &&
+      is_fs_recv(g, callee->kids[0])) {
+    Node *w0 = NULL, *w1 = NULL;
+    for (int i = 1; i < n->nkids; i++)
+      if (n->kids[i]->kind == ND_ARG) { if (!w0) w0 = arg_value(n->kids[i]); else w1 = arg_value(n->kids[i]); }
+    bemit(&g->out, "opo_fs_write(");
+    gen_expr(g, callee->kids[0]);
+    bemit(&g->out, ", ");
+    if (w0) gen_expr(g, w0);
+    bemit(&g->out, ", ");
+    if (w1) gen_expr(g, w1);
     bemit(&g->out, ")");
     return;
   }
@@ -4430,6 +4448,11 @@ static const char *RUNTIME =
     "  FILE *fp=fopen(path,\"rb\"); if(!fp){r.err=1;return r;}\n"
     "  fseek(fp,0,SEEK_END); long n=ftell(fp); fseek(fp,0,SEEK_SET);\n"
     "  char *b=malloc(n+1); size_t rd=fread(b,1,n,fp); b[rd]=0; fclose(fp); r.value=b; return r; }\n"
+    /* write a List of byte values (0-255) to a file — how a compiler emits a binary */
+    "static long long opo_fs_write(OpoFS f, const char *path, OpoList b){ (void)f;\n"
+    "  FILE *fp=fopen(path,\"wb\"); if(!fp) return 0;\n"
+    "  for (size_t i=0;i<b.len;i++) fputc((int)((unsigned char*)b.p)[i*b.esz],fp);\n"
+    "  fclose(fp); return (long long)b.len; }\n"
     "static int opo_argc; static char **opo_argv;\n"
     "static Opt_string opo_args_get(long long i){ Opt_string r={false,0};\n"
     "  if (i>=0 && i<opo_argc){ r.has=true; r.val=opo_argv[i]; } return r; }\n"

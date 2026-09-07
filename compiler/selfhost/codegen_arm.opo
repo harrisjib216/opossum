@@ -879,6 +879,16 @@ struct Arm {
           io.println("\tldr\tx0, [sp], #16")
           return
         }
+        // ctx.fs.writeBytes(path, bytes) — emit a binary file
+        if (mname == "writeBytes") {
+          self.genExpr(p, p.nodes[callee].next, io)          // path
+          io.println("\tstr\tx0, [sp, #-16]!")
+          self.genExpr(p, p.nodes[p.nodes[callee].next].next, io)   // byte list
+          io.println("\tmov\tx1, x0")
+          io.println("\tldr\tx0, [sp], #16")
+          io.println("\tbl\t_opo_writebytes")
+          return
+        }
         // capability calls: ctx.args.get(i) → argv[i]; ctx.fs.readAll(path) → file
         if mname == "get" && p.nodes[recv].kind == NK.member && p.nodes[recv].text == "args" {
           self.genExpr(p, p.nodes[callee].next, io)   // index → x0
@@ -1407,6 +1417,50 @@ struct Arm {
     io.println("\tadd\tx0, x0, Lerrunk@PAGEOFF")
     io.println("\tret")
   }
+  // (x0 = path, x1 = List of byte values) -> count written
+  func emitWriteRuntime(self: *Arm, io: Console) {
+    io.println("\t.section __TEXT,__cstring,cstring_literals")
+    io.println("Lwbmode:")
+    io.println("\t.asciz \"wb\"")
+    io.println("\t.text")
+    io.println("\t.p2align 2")
+    io.println("_opo_writebytes:")
+    io.println("\tstp\tx29, x30, [sp, #-64]!")
+    io.println("\tmov\tx29, sp")
+    io.println("\tstr\tx1, [x29, #16]")          // list
+    io.println("\tadrp\tx1, Lwbmode@PAGE")
+    io.println("\tadd\tx1, x1, Lwbmode@PAGEOFF")
+    io.println("\tbl\t_fopen")
+    io.println("\tcbz\tx0, Lwbfail")
+    io.println("\tstr\tx0, [x29, #24]")          // FILE*
+    io.println("\tstr\txzr, [x29, #32]")         // i = 0
+    io.println("Lwbloop:")
+    io.println("\tldr\tx0, [x29, #16]")
+    io.println("\tldr\tx1, [x29, #32]")
+    io.println("\tldr\tx2, [x0, #8]")            // len
+    io.println("\tcmp\tx1, x2")
+    io.println("\tb.ge\tLwbdone")
+    io.println("\tldr\tx3, [x0]")                // data
+    io.println("\tldr\tx4, [x0, #24]")           // esz
+    io.println("\tmadd\tx3, x1, x4, x3")
+    io.println("\tldrb\tw0, [x3]")               // the element's low byte
+    io.println("\tldr\tx1, [x29, #24]")
+    io.println("\tbl\t_fputc")
+    io.println("\tldr\tx1, [x29, #32]")
+    io.println("\tadd\tx1, x1, #1")
+    io.println("\tstr\tx1, [x29, #32]")
+    io.println("\tb\tLwbloop")
+    io.println("Lwbdone:")
+    io.println("\tldr\tx0, [x29, #24]")
+    io.println("\tbl\t_fclose")
+    io.println("\tldr\tx0, [x29, #32]")
+    io.println("\tldp\tx29, x30, [sp], #64")
+    io.println("\tret")
+    io.println("Lwbfail:")
+    io.println("\tmov\tx0, #0")
+    io.println("\tldp\tx29, x30, [sp], #64")
+    io.println("\tret")
+  }
   func emitMapRuntime(self: *Arm, io: Console) {
     io.println("\t.p2align 2")
     io.println("_opo_map_new:")                 // () -> x0 = new {0,0,0,0}
@@ -1637,6 +1691,7 @@ struct Arm {
     io.println("\tret")
     self.emitMapRuntime(io)
     self.emitErrRuntime(io)
+    self.emitWriteRuntime(io)
     // substring: (x0=s, x1=lo, x2=hi) -> malloc'd nul-terminated s[lo,hi)
     io.println("\t.p2align 2")
     io.println("_opo_str_slice:")
@@ -2532,6 +2587,15 @@ test "labelled call arguments drop the label" {
   var io = FakeConsole{}
   emitAsm("enum G { circle(radius: f32) }\nfunc run() -> i32 { let c = G.circle(radius: 2)\n return 0 }", io)
   assert(io.out.contains("scvtf\td0, x0"))      // the literal 2 reaches the f32 field
+}
+
+test "fs.writeBytes emits a binary file (the toolchain needs to write bytes)" {
+  var io = FakeConsole{}
+  emitAsm("func main(ctx: Context) { var b = List<i32>{}\n b.append(127)\n let n = ctx.fs.writeBytes(\"/tmp/x.bin\", b) }", io)
+  assert(io.out.contains("bl\t_opo_writebytes"))
+  assert(io.out.contains("_opo_writebytes:"))
+  assert(io.out.contains("bl\t_fputc"))
+  assert(io.out.contains(".asciz \"wb\""))
 }
 
 test "emits format() with %lld/%s substitution via snprintf" {

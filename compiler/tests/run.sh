@@ -401,10 +401,10 @@ else
 fi
 # NATIVE aarch64 self-hosted backend (no C emitted): opossum → aarch64 asm → binary
 shcgarm=$(./build/opo test selfhost/codegen_arm.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shcgarm" = "38" ]; then
-  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (38)\n"
+if [ "$shcgarm" = "39" ]; then
+  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (39)\n"
 else
-  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/38 passed\n" "$shcgarm"; status=1
+  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/39 passed\n" "$shcgarm"; status=1
 fi
 if command -v clang >/dev/null 2>&1; then
   cat > /tmp/opo_arm_prog.opo <<'PROG'
@@ -714,6 +714,28 @@ PROG
     printf "  ok    self-hosted aarch64 && / || short-circuit (guarded index = 41)\n"
   else
     printf "  FAIL  self-hosted aarch64 short-circuit: exit %s (expected 41)\n" "$screc"; status=1
+  fi
+  # fs.writeBytes — byte-exact binary output, the base of a C-free toolchain
+  cat > /tmp/opo_arm_wb.opo <<'PROG'
+profile app
+func main(ctx: Context) {
+  var b = List<i32>{}
+  b.append(127)
+  b.append(69)
+  b.append(76)
+  b.append(70)
+  ctx.io.println(format("{}", ctx.fs.writeBytes("/tmp/opo_wb_test.bin", b)))
+}
+PROG
+  ./build/opo run selfhost/codegen_arm.opo /tmp/opo_arm_wb.opo > /tmp/opo_arm_wb.s 2>/dev/null
+  clang /tmp/opo_arm_wb.s -o /tmp/opo_arm_wbbin 2>/dev/null
+  rm -f /tmp/opo_wb_test.bin
+  wbn=$(/tmp/opo_arm_wbbin)
+  wbhex=$(od -An -tx1 /tmp/opo_wb_test.bin 2>/dev/null | tr -d ' \n')
+  if [ "$wbn" = "4" ] && [ "$wbhex" = "7f454c46" ]; then
+    printf "  ok    self-hosted aarch64 fs.writeBytes emits exact bytes (7f454c46)\n"
+  else
+    printf "  FAIL  fs.writeBytes: n=%s hex=%s\n" "$wbn" "$wbhex"; status=1
   fi
   # defer: LIFO, on every exit, result preserved
   cat > /tmp/opo_arm_df.opo <<'PROG'
