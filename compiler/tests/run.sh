@@ -401,10 +401,10 @@ else
 fi
 # NATIVE aarch64 self-hosted backend (no C emitted): opossum → aarch64 asm → binary
 shcgarm=$(./build/opo test selfhost/codegen_arm.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shcgarm" = "33" ]; then
-  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (33)\n"
+if [ "$shcgarm" = "36" ]; then
+  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (36)\n"
 else
-  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/33 passed\n" "$shcgarm"; status=1
+  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/36 passed\n" "$shcgarm"; status=1
 fi
 if command -v clang >/dev/null 2>&1; then
   cat > /tmp/opo_arm_prog.opo <<'PROG'
@@ -740,7 +740,7 @@ PROG
   fi
   # the canonical error-handling and defer examples, compiled by the SELF-HOSTED
   # backend, must produce exactly what the C compiler produces
-  for ex in errors defer rect hello fib; do
+  for ex in hello fib rect colors optionals errors defer; do
     ./build/opo run selfhost/codegen_arm.opo "../examples/$ex.opo" > "/tmp/opo_arm_ex.s" 2>/dev/null
     clang /tmp/opo_arm_ex.s -o /tmp/opo_arm_exbin 2>/dev/null
     set +e
@@ -748,7 +748,7 @@ PROG
     ./build/opo run "../examples/$ex.opo" > /tmp/opo_arm_ex.want 2>/dev/null
     set -e
     if diff -q /tmp/opo_arm_ex.got /tmp/opo_arm_ex.want >/dev/null 2>&1; then
-      printf "  ok    examples/%s.opo native output matches the C compiler (throw/try/catch/defer)\n" "$ex"
+      printf "  ok    examples/%s.opo native output matches the C compiler\n" "$ex"
     else
       printf "  FAIL  examples/%s.opo native output differs from the C compiler\n" "$ex"; status=1
     fi

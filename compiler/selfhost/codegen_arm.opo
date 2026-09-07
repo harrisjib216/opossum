@@ -414,7 +414,7 @@ struct Arm {
           if self.isStructName(ty) { kind = 2 }   // struct params arrive by pointer
         } else if n.kind == NK.letd {
           let init = p.kid(i, 0)
-          ty = self.exprType(p, init)
+          ty = if n.typ != "" { n.typ } else { self.exprType(p, init) }
           elem = self.elemType(p, init)           // List<T>{} / another container / a call
           if self.isStructName(ty) { kind = 2 }   // struct values are held by pointer
         } else {
@@ -432,6 +432,14 @@ struct Arm {
         self.scopeElem.append(elem)
         self.cursor = self.cursor + size
       }
+    }
+    if n.kind == NK.ifst && n.text != "" && self.off(n.text) < 0 {
+      self.scopeNames.append(n.text)            // if-let binding
+      self.scopeOffs.append(self.cursor)
+      self.scopeTypes.append("i32")
+      self.scopeKinds.append(0)
+      self.scopeElem.append("")
+      self.cursor = self.cursor + 8
     }
     if n.kind == NK.binop && n.text == "catch" && n.typ != "" && self.off(n.typ) < 0 {
       self.scopeNames.append(n.typ)             // the bound error code
@@ -736,7 +744,8 @@ struct Arm {
         io.println("\tsub\tsp, sp, #16")         // variadic arg on the stack (darwin)
         io.println("\tstr\tx0, [sp]")
         var fl = "Lfmt_dn"
-        if at == "string" { if pk == "println" { fl = "Lfmt_sn" } else { fl = "Lfmt_s" } }
+        if at == "bool" { io.println("\tbl\t_opo_boolstr") }
+        if at == "string" || at == "bool" { if pk == "println" { fl = "Lfmt_sn" } else { fl = "Lfmt_s" } }
         else if self.isFloat(at) { if pk == "println" { fl = "Lfmt_gn" } else { fl = "Lfmt_g" } }
         else { if pk == "println" { fl = "Lfmt_dn" } else { fl = "Lfmt_d" } }
         io.println(format("\tadrp\tx0, {}@PAGE", fl))
@@ -958,6 +967,10 @@ struct Arm {
     } else if n.kind == NK.ifst {
       let id = self.nextLbl()
       self.genExpr(p, p.kid(i, 0), io)
+      if n.text != "" {                          // if-let: bind, then test presence
+        let bo = self.off(n.text)
+        if bo >= 0 { io.println(format("\tstr\tx0, [x29, #{}]", bo)) }
+      }
       if p.kidCount(i) >= 3 {
         io.println(format("\tcbz\tx0, Lelse{}", id))
         self.genBlock(p, p.kid(i, 1), io)
@@ -1034,12 +1047,34 @@ struct Arm {
       if p.nodes[arm].text == "else" {
         elseArm = a
       } else {
-        io.println("\tldr\tx0, [sp]")           // peek subject
-        let ord = self.variantOrd(p.nodes[arm].text)   // enum variant → ordinal, else literal
-        if ord >= 0 { io.println(format("\tmov\tx1, #{}", ord)) }
-        else { io.println(format("\tmov\tx1, #{}", p.nodes[arm].text)) }
-        io.println("\tcmp\tx0, x1")
-        io.println(format("\tb.eq\tLarm{}_{}", id, a))
+        // every alternative before the body is a candidate for this arm
+        let pc = p.kidCount(arm) - 1
+        var q = 0
+        while q < pc {
+          let pat = p.kid(arm, q)
+          io.println("\tldr\tx0, [sp]")         // peek subject
+          if p.nodes[pat].kind == NK.range {
+            let skip = self.nextLbl()             // lo <= subject < hi (or <= hi)
+            io.println(format("\tmov\tx1, #{}", p.nodes[p.kid(pat, 0)].text))
+            io.println("\tcmp\tx0, x1")
+            io.println(format("\tb.lt\tLpat{}", skip))
+            io.println(format("\tmov\tx1, #{}", p.nodes[p.kid(pat, 1)].text))
+            io.println("\tcmp\tx0, x1")
+            if p.nodes[pat].text == "..=" {
+              io.println(format("\tb.le\tLarm{}_{}", id, a))
+            } else {
+              io.println(format("\tb.lt\tLarm{}_{}", id, a))
+            }
+            io.println(format("Lpat{}:", skip))
+          } else {
+            let ord = self.variantOrd(p.nodes[pat].text)   // enum variant → ordinal, else literal
+            if ord >= 0 { io.println(format("\tmov\tx1, #{}", ord)) }
+            else { io.println(format("\tmov\tx1, #{}", p.nodes[pat].text)) }
+            io.println("\tcmp\tx0, x1")
+            io.println(format("\tb.eq\tLarm{}_{}", id, a))
+          }
+          q = q + 1
+        }
       }
       a = a + 1
     }
@@ -1049,7 +1084,7 @@ struct Arm {
     while a < nk {
       let arm = p.kid(i, a)
       io.println(format("Larm{}_{}:", id, a))
-      let body = p.kid(arm, 0)
+      let body = p.kid(arm, p.kidCount(arm) - 1)
       if body >= 0 {
         if p.nodes[body].kind == NK.block { self.genBlock(p, body, io) } else { self.genExpr(p, body, io) }
       }
@@ -1147,7 +1182,7 @@ struct Arm {
       if lit[j] == '{' && j + 1 < lit.len && lit[j + 1] == '}' {
         var at = ""
         if ai < n { at = self.exprType(p, p.kid(i, ai + 1)) }
-        if at == "string" || at == "error" { io.print("%s") }
+        if at == "string" || at == "error" || at == "bool" { io.print("%s") }
         else if self.isFloat(at) { io.print("%g") }
         else { io.print("%lld") }
         ai = ai + 1
@@ -1169,7 +1204,9 @@ struct Arm {
     var a = 0
     while a < n {
       self.genExpr(p, p.kid(i, a + 1), io)
-      if self.exprType(p, p.kid(i, a + 1)) == "error" { io.println("\tbl\t_opo_errname") }
+      let aty = self.exprType(p, p.kid(i, a + 1))
+      if aty == "error" { io.println("\tbl\t_opo_errname") }
+      if aty == "bool" { io.println("\tbl\t_opo_boolstr") }
       io.println(format("\tmov\tx{}, x0", 19 + a))
       a = a + 1
     }
@@ -1202,6 +1239,10 @@ struct Arm {
   // one pending-error word: `throw` sets it, `try` propagates it, `catch` clears it
   func emitErrRuntime(self: *Arm, io: Console) {
     io.println("\t.section __TEXT,__cstring,cstring_literals")
+    io.println("Lbooltrue:")
+    io.println("\t.asciz \"true\"")
+    io.println("Lboolfalse:")
+    io.println("\t.asciz \"false\"")
     io.println("Lerrunk:")
     io.println("\t.asciz \"error\"")
     var i = 0
@@ -1221,6 +1262,16 @@ struct Arm {
       i = i + 1
     }
     io.println("\t.text")
+    io.println("\t.p2align 2")
+    io.println("_opo_boolstr:")                  // (x0 = 0/1) -> "false"/"true"
+    io.println("\tcbz\tx0, Lboolf")
+    io.println("\tadrp\tx0, Lbooltrue@PAGE")
+    io.println("\tadd\tx0, x0, Lbooltrue@PAGEOFF")
+    io.println("\tret")
+    io.println("Lboolf:")
+    io.println("\tadrp\tx0, Lboolfalse@PAGE")
+    io.println("\tadd\tx0, x0, Lboolfalse@PAGEOFF")
+    io.println("\tret")
     io.println("\t.p2align 2")
     io.println("_opo_errname:")                  // (x0 = code) -> the variant's name
     io.println(format("\tmov\tx1, #{}", self.errNames.len))
@@ -2313,6 +2364,28 @@ test "an unannotated `self` receiver takes the enclosing struct's type" {
   var io = FakeConsole{}
   emitAsm("struct R { w: i32, h: i32\n func area(self) -> i32 { return self.w * self.h } }\nfunc run() -> i32 { var r = R{ w: 3, h: 4 }\n return r.area() }", io)
   assert(io.out.contains("ldr\tx0, [x0, #8]"))   // .h really is the SECOND field
+}
+
+test "switch arms match multiple values and ranges" {
+  var io = FakeConsole{}
+  emitAsm("func run() -> i32 { let n = 7\n return switch n {\n 0 => 10\n 1, 2, 3 => 20\n 4..<10 => 30\n else => 40\n } }", io)
+  assert(io.out.contains("Lpat"))               // a range test has its own skip label
+  assert(io.out.contains("b.lt"))               // lo <= n < hi
+  assert(io.out.contains("mov\tx1, #2"))        // every alternative is compared
+}
+
+test "if-let binds the value and tests presence; typed lets parse" {
+  var io = FakeConsole{}
+  emitAsm("func run() -> i32 { var m: i32? = null\n m = 7\n if let v = m { return v }\n return 0 }", io)
+  assert(io.out.contains("cbz\tx0, Lend"))      // absent → skip the block
+}
+
+test "a bool prints as true/false, not 1/0" {
+  var io = FakeConsole{}
+  emitAsm("func main(ctx: Context) { ctx.io.println(format(\"{}\", true)) }", io)
+  assert(io.out.contains("bl\t_opo_boolstr"))
+  assert(io.out.contains(".asciz \"true\""))
+  assert(io.out.contains(".asciz \"%s\""))
 }
 
 test "emits format() with %lld/%s substitution via snprintf" {

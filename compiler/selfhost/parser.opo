@@ -366,8 +366,13 @@ struct Parser {
       self.advance()
       let nm = self.curText()
       self.advance()                       // name
-      self.advance()                       // '='
       let n = self.mk(NK.letd, nm)
+      if self.curText() == ":" {           // an explicit type: `var x: i32? = null`
+        self.advance()
+        self.nodes[n].typ = self.typeBase()
+        self.nodes[n].typ2 = self.lastTypeArg
+      }
+      self.advance()                       // '='
       self.addKid(n, self.expr(1))
       return n
     }
@@ -397,10 +402,17 @@ struct Parser {
   // ---- control flow ----
   func ifStmt(self: *Parser) -> i32 {
     self.advance()                         // 'if'
-    let n = self.mk(NK.ifst, "")
+    var bind = ""
+    if self.curText() == "let" {           // if-let: bind when the value is present
+      self.advance()
+      bind = self.curText()
+      self.advance()                       // bound name
+      self.advance()                       // '='
+    }
+    let n = self.mk(NK.ifst, bind)
     let save = self.nsl
     self.nsl = true                        // `if x {` — the `{` is the block, not a literal
-    self.addKid(n, self.expr(1))           // condition
+    self.addKid(n, self.expr(1))           // condition (or the optional value)
     self.nsl = save
     self.addKid(n, self.block())           // then-block
     if self.curText() == "else" {
@@ -454,14 +466,38 @@ struct Parser {
     self.nsl = save
     self.advance()                         // '{'
     while self.curText() != "}" && self.curText() != "" {
-      // pattern label = the LAST token before `=>` (so Kind.add → "add", 1 → "1", else → "else")
-      var label = ""
+      // an arm's patterns are comma-separated alternatives, each a single value
+      // (7, Color.red) or a range (4..<10). They become the arm's leading kids;
+      // the body is always the LAST kid. `else` is marked on the arm itself.
+      let arm = self.mk(NK.arm, "")
       while self.curText() != "=>" && self.curText() != "" {
-        label = self.curText()
-        self.advance()
+        if self.curText() == "," { self.advance() }
+        if self.curText() == "else" {
+          self.nodes[arm].text = "else"
+          self.advance()
+        } else if self.curText() == "=>" {
+          // no more alternatives
+        } else {
+          var v = self.curText()
+          self.advance()
+          if self.curText() == "." {         // Enum.Variant → the variant name
+            self.advance()
+            v = self.curText()
+            self.advance()
+          }
+          if self.curText() == "..<" || self.curText() == "..=" {
+            let r = self.mk(NK.range, self.curText())
+            self.advance()
+            self.addKid(r, self.mk(NK.num, v))
+            self.addKid(r, self.mk(NK.num, self.curText()))
+            self.advance()
+            self.addKid(arm, r)
+          } else {
+            self.addKid(arm, self.mk(NK.variant, v))   // a pattern, not a name reference
+          }
+        }
       }
       self.advance()                       // '=>'
-      let arm = self.mk(NK.arm, label)
       if self.curText() == "{" {
         self.addKid(arm, self.block())
       } else {
