@@ -55,9 +55,18 @@ Blocks: the kernel.
 ### F6. `union` codegen
 Parses and passes sema; no codegen.
 
-### F7. Generic free functions
-`func maxOf<T>(a: T, b: T)` is **not monomorphized** — emits an undefined
-symbol at link time. Generic *structs* already work. Mostly `mono.c`.
+### F7. Generic free functions  *(done)*
+`func maxOf<T>(a: T, b: T) -> T` is monomorphized: `mono.c` infers each type
+variable from the argument types at the call site and emits one concrete copy
+per instantiation (`maxOf_i64`, `firstOf_string`, …), in both backends.
+Inference covers literals, annotated `let`s, parameters, binary/unary
+expressions, struct and array literals, and the return type of a call (including
+a nested call to another generic function). Calls inside struct methods and
+inside other specializations are specialized too. What it still can't infer: a
+type variable that appears *only* in the return type (`func make<T>() -> T`),
+and a type variable reachable only through a struct field or a method-call
+result. Those still emit an undefined symbol at link time.
+See `examples/generics.opo`.
 
 ### F8. `Map<K, V>`
 Currently string→string only; `Map<string, i64>` generates invalid C. Needs a

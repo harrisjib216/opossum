@@ -232,6 +232,10 @@ static void collect_signatures(Ctx *c, Node *root) {
       FnSig *f = &c->t->fns[c->t->nfns++];
       f->name = it->tok;
       f->ret = fn_return_type(it);
+      /* a generic function's return type is a type variable — it only becomes
+       * concrete after monomorphization, so don't type-check against it here */
+      for (int j = 0; j < it->nkids; j++)
+        if (it->kids[j]->kind == ND_GENERICS) { f->ret = t_of(T_UNKNOWN); break; }
       fnsig_of(it, &f->nreq, &f->nparams);
     } else if ((it->kind == ND_STRUCT || it->kind == ND_EXTEND) &&
                c->t->nstructs < 128) {

@@ -74,6 +74,8 @@ typedef struct {
   int nenum;
   GFunc gfuncs[64];
   int ngfunc;
+  Node *fdecls[256];    /* every top-level function, for return-type lookup */
+  int nfdecl;
 } Mono;
 
 static int name_in(Token *arr, int n, Token t) {
@@ -252,11 +254,113 @@ static Node *param_type_node(Node *param) {
   return NULL;
 }
 
+/* a Token naming a built-in type, pointing at a static string */
+static Token tok_type(const char *s) {
+  Token t = (Token){0};
+  t.kind = TOK_IDENT;
+  t.start = s;
+  t.len = (int)strlen(s);
+  return t;
+}
+
+/* the concrete type of a literal, or a zero token if it isn't one */
+static Token literal_type(Node *n) {
+  switch (n->kind) {
+    case ND_INT:       return tok_type("i64");
+    case ND_FLOAT:     return tok_type("f64");
+    case ND_STRING:
+    case ND_RAWSTRING: return tok_type("string");
+    case ND_BOOL:      return tok_type("bool");
+    case ND_CHAR:      return tok_type("char");
+    default:           return (Token){0};
+  }
+}
+
+/* the type a declaration's annotation names, if it's a plain `Name` */
+static Token annot_type(Node *decl) {
+  for (int i = 0; i < decl->nkids; i++)
+    if (decl->kids[i]->kind == ND_TYPE_NAME && !find_child(decl->kids[i], ND_TYPE_ARGS))
+      return decl->kids[i]->tok;
+  return (Token){0};
+}
+
+/* the plain type name a function returns, or a zero token */
+static Token ret_type_name(Node *fn) {
+  Node *ret = find_child(fn, ND_RET);
+  if (ret && ret->nkids > 0 && ret->kids[0]->kind == ND_TYPE_NAME &&
+      !find_child(ret->kids[0], ND_TYPE_ARGS))
+    return ret->kids[0]->tok;
+  return (Token){0};
+}
+
+static Node *find_fdecl(Mono *m, Token name) {
+  for (int i = 0; i < m->nfdecl; i++)
+    if (tok_eq(m->fdecls[i]->tok, name)) return m->fdecls[i];
+  return NULL;
+}
+
+static int gcall_binds(Mono *m, Env *env, Node *call, GFunc *gf, Bind *binds,
+                       int depth);
+
+/* the type a call expression yields, if we can work it out */
+static Token call_result_type(Mono *m, Env *env, Node *call, int depth) {
+  if (depth > 8 || call->nkids == 0 || call->kids[0]->kind != ND_IDENT)
+    return (Token){0};
+  Token callee = call->kids[0]->tok;
+  GFunc *gf = find_gfunc(m, callee);
+  if (gf) {
+    /* generic: bind its type variables here, then read the return type through
+     * those bindings (`func idOf<T>(a: T) -> T` called with an i64 yields i64) */
+    Bind binds[8];
+    int nb = gcall_binds(m, env, call, gf, binds, depth + 1);
+    if (nb != gf->ntv) return (Token){0};
+    Token rt = ret_type_name(gf->decl);
+    for (int i = 0; i < nb; i++)
+      if (tok_eq(rt, binds[i].param)) return binds[i].concrete;
+    return is_param_name(m, rt) ? (Token){0} : rt;
+  }
+  Node *fn = find_fdecl(m, callee);
+  if (!fn) return (Token){0};
+  Token rt = ret_type_name(fn);
+  return is_param_name(m, rt) ? (Token){0} : rt;
+}
+
 /* the concrete type of an initializer/value; fills type, is_slice and elem */
+static void infer_val_at(Mono *m, Env *env, Node *n, Token *type, int *is_slice,
+                         Token *elem, int depth);
+
 static void infer_val(Mono *m, Env *env, Node *n, Token *type, int *is_slice,
                       Token *elem) {
+  infer_val_at(m, env, n, type, is_slice, elem, 0);
+}
+
+static void infer_val_at(Mono *m, Env *env, Node *n, Token *type, int *is_slice,
+                         Token *elem, int depth) {
   *type = (Token){0}; *is_slice = 0; *elem = (Token){0};
-  if (!n) return;
+  if (!n || depth > 8) return;
+  if (n->kind == ND_CALL) { *type = call_result_type(m, env, n, depth); return; }
+  Token lit = literal_type(n);
+  if (lit.len) { *type = lit; return; }
+  /* a binary/unary expression has the type of its operands (comparisons and
+   * logical ops are bool) */
+  if (n->kind == ND_UNARY && n->nkids == 1) {
+    infer_val_at(m, env, n->kids[0], type, is_slice, elem, depth + 1);
+    return;
+  }
+  if (n->kind == ND_BINARY && n->nkids == 2) {
+    switch (n->tok.kind) {
+      case TOK_EQEQ: case TOK_BANGEQ: case TOK_LT: case TOK_LE:
+      case TOK_GT: case TOK_GE: case TOK_AMPAMP: case TOK_PIPEPIPE:
+        *type = tok_type("bool");
+        return;
+      default: break;
+    }
+    Token a, e; int sl;
+    infer_val_at(m, env, n->kids[0], &a, &sl, &e, depth + 1);
+    if (!a.len) infer_val_at(m, env, n->kids[1], &a, &sl, &e, depth + 1);
+    *type = a;
+    return;
+  }
   if (n->kind == ND_IDENT) {
     EnvV *v = env_get(env, n->tok);
     if (v) { *type = v->type; *is_slice = v->is_slice; *elem = v->elem; }
@@ -278,6 +382,50 @@ static void infer_val(Mono *m, Env *env, Node *n, Token *type, int *is_slice,
 }
 
 static void materialize_gfunc(Mono *m, GFunc *gf, Bind *binds, int nb, Token mangled);
+static void walk_body(Mono *m, Node *fn);
+
+/* infer one binding per type variable of `gf` by matching each parameter's type
+ * against the corresponding argument at this call site. Returns the number of
+ * type variables successfully bound (== gf->ntv means the call is resolvable). */
+static int gcall_binds(Mono *m, Env *env, Node *call, GFunc *gf, Bind *binds,
+                       int depth) {
+  Node *params = find_child(gf->decl, ND_PARAMS);
+  Node *args[16]; int na = 0;
+  for (int i = 1; i < call->nkids && na < 16; i++)
+    if (call->kids[i]->kind == ND_ARG)
+      args[na++] = call->kids[i]->kids[call->kids[i]->nkids - 1];
+  int nb = 0;
+  for (int ti = 0; ti < gf->ntv; ti++) {
+    Token tv = gf->tvars[ti];
+    Token concrete = (Token){0};
+    int pi = 0;
+    if (params)
+      for (int j = 0; j < params->nkids && pi < na; j++, pi++) {
+        Node *pt = param_type_node(params->kids[j]);
+        if (!pt) continue;
+        Token at, ae; int asl;
+        infer_val_at(m, env, args[pi], &at, &asl, &ae, depth);
+        if (pt->kind == ND_TYPE_NAME && tok_eq(pt->tok, tv) && at.len)
+          concrete = at;
+        else if ((pt->kind == ND_TYPE_SLICE || pt->kind == ND_TYPE_ARRAY) &&
+                 pt->nkids > 0 && pt->kids[0]->kind == ND_TYPE_NAME &&
+                 tok_eq(pt->kids[0]->tok, tv) && ae.len)
+          concrete = ae;
+      }
+    if (concrete.len) binds[nb++] = (Bind){tv, concrete};
+  }
+  return nb;
+}
+
+/* "maxOf" bound to {T -> i64} becomes "maxOf_i64" */
+static Token mangle_gfunc(GFunc *gf, Bind *binds, int nb) {
+  char buf[256]; int bn = 0;
+  bn += snprintf(buf + bn, sizeof(buf) - bn, "%.*s", gf->name.len, gf->name.start);
+  for (int i = 0; i < nb; i++)
+    bn += snprintf(buf + bn, sizeof(buf) - bn, "_%.*s",
+                   binds[i].concrete.len, binds[i].concrete.start);
+  return tok_owned(buf, bn);
+}
 
 /* walk statements, tracking types, and specialize any generic-function calls */
 static void walk(Mono *m, Env *env, Node *n) {
@@ -293,6 +441,9 @@ static void walk(Mono *m, Env *env, Node *n) {
     }
     Token t, e; int sl;
     infer_val(m, env, init, &t, &sl, &e);
+    /* an explicit annotation wins over whatever the initializer suggests */
+    Token an = annot_type(n);
+    if (an.len && !is_param_name(m, an)) { t = an; sl = 0; e = (Token){0}; }
     env_set(env, n->tok, t, sl, e);
   } else if (n->kind == ND_FOR) {
     Node *pat = n->kids[0], *iter = n->kids[1];
@@ -306,38 +457,10 @@ static void walk(Mono *m, Env *env, Node *n) {
   if (n->kind == ND_CALL && n->kids[0]->kind == ND_IDENT) {
     GFunc *gf = find_gfunc(m, n->kids[0]->tok);
     if (gf) {
-      Node *params = find_child(gf->decl, ND_PARAMS);
-      Node *args[16]; int na = 0;
-      for (int i = 1; i < n->nkids && na < 16; i++)
-        if (n->kids[i]->kind == ND_ARG) args[na++] = n->kids[i]->kids[n->kids[i]->nkids - 1];
-      /* bind each type variable by matching a param type to its argument */
-      Bind binds[8]; int nb = 0;
-      for (int ti = 0; ti < gf->ntv; ti++) {
-        Token tv = gf->tvars[ti];
-        Token concrete = (Token){0};
-        int pi = 0;
-        if (params)
-          for (int j = 0; j < params->nkids && pi < na; j++, pi++) {
-            Node *pt = param_type_node(params->kids[j]);
-            if (!pt) continue;
-            Token at, ae; int asl;
-            infer_val(m, env, args[pi], &at, &asl, &ae);
-            if (pt->kind == ND_TYPE_NAME && tok_eq(pt->tok, tv) && at.len)
-              concrete = at;
-            else if ((pt->kind == ND_TYPE_SLICE || pt->kind == ND_TYPE_ARRAY) &&
-                     pt->nkids > 0 && pt->kids[0]->kind == ND_TYPE_NAME &&
-                     tok_eq(pt->kids[0]->tok, tv) && ae.len)
-              concrete = ae;
-          }
-        if (concrete.len) binds[nb++] = (Bind){tv, concrete};
-      }
+      Bind binds[8];
+      int nb = gcall_binds(m, env, n, gf, binds, 0);
       if (nb == gf->ntv && nb > 0) {
-        /* mangle name from the concrete bindings, in tvar order */
-        char buf[256]; int bn = 0;
-        bn += snprintf(buf + bn, sizeof(buf) - bn, "%.*s", gf->name.len, gf->name.start);
-        for (int i = 0; i < nb; i++)
-          bn += snprintf(buf + bn, sizeof(buf) - bn, "_%.*s", binds[i].concrete.len, binds[i].concrete.start);
-        Token mangled = tok_owned(buf, bn);
+        Token mangled = mangle_gfunc(gf, binds, nb);
         if (!already_done(m, mangled.start))
           materialize_gfunc(m, gf, binds, nb, mangled);
         n->kids[0]->tok = mangled; /* rewrite the call target */
@@ -359,19 +482,41 @@ static void materialize_gfunc(Mono *m, GFunc *gf, Bind *binds, int nb, Token man
   clone->tok = mangled;
   if (m->nmono < 256) m->monos[m->nmono++] = clone;
   /* the specialization's own body: seed a param env and walk for nested calls */
+  walk_body(m, clone);
+}
+
+/* seed an env from a function's parameters, then walk its body for calls */
+static void walk_body(Mono *m, Node *fn) {
   Env env = {0};
-  Node *params = find_child(clone, ND_PARAMS);
+  Node *params = find_child(fn, ND_PARAMS);
   if (params)
     for (int i = 0; i < params->nkids; i++) {
       Node *pt = param_type_node(params->kids[i]);
-      if (pt && pt->kind == ND_TYPE_NAME)
+      if (!pt) continue;
+      if (pt->kind == ND_TYPE_NAME)
         env_set(&env, params->kids[i]->tok, pt->tok, 0, (Token){0});
-      else if (pt && (pt->kind == ND_TYPE_SLICE || pt->kind == ND_TYPE_ARRAY) &&
+      else if ((pt->kind == ND_TYPE_PTR || pt->kind == ND_TYPE_OPTIONAL) &&
+               pt->nkids > 0 && pt->kids[0]->kind == ND_TYPE_NAME)
+        env_set(&env, params->kids[i]->tok, pt->kids[0]->tok, 0, (Token){0});
+      else if ((pt->kind == ND_TYPE_SLICE || pt->kind == ND_TYPE_ARRAY) &&
                pt->nkids > 0 && pt->kids[0]->kind == ND_TYPE_NAME)
         env_set(&env, params->kids[i]->tok, (Token){0}, 1, pt->kids[0]->tok);
     }
-  Node *body = find_child(clone, ND_BLOCK);
+  Node *body = find_child(fn, ND_BLOCK);
   if (body) walk(m, &env, body);
+}
+
+/* specialize generic calls anywhere inside a top-level declaration: plain
+ * functions and tests, plus the methods of a struct/extend block */
+static void walk_decl(Mono *m, Node *it) {
+  if (it->kind == ND_FUNC || it->kind == ND_TEST || it->kind == ND_FUZZ) {
+    if (it->kind == ND_FUNC && find_gfunc(m, it->tok)) return; /* a template */
+    walk_body(m, it);
+    return;
+  }
+  if (it->kind == ND_STRUCT || it->kind == ND_EXTEND)
+    for (int i = 0; i < it->nkids; i++)
+      if (it->kids[i]->kind == ND_FUNC) walk_body(m, it->kids[i]);
 }
 
 /* is this FUNC generic — explicit <T> params, or a param typed by a protocol? */
@@ -483,7 +628,10 @@ void monomorphize(Node *root) {
     else if (it->kind == ND_ENUM && m->nenum < 64) m->enums[m->nenum++] = it->tok;
   }
   for (int i = 0; i < root->nkids; i++)
-    if (root->kids[i]->kind == ND_FUNC) collect_gfunc(m, root->kids[i]);
+    if (root->kids[i]->kind == ND_FUNC) {
+      collect_gfunc(m, root->kids[i]);
+      if (m->nfdecl < 256) m->fdecls[m->nfdecl++] = root->kids[i];
+    }
 
   if (m->ngen == 0 && m->ngfunc == 0) { free(m); return; }
 
@@ -494,26 +642,11 @@ void monomorphize(Node *root) {
   for (int i = 0; i < root->nkids; i++) rewrite(m, root->kids[i]);
   for (int i = 0; i < m->nmono; i++) rewrite(m, m->monos[i]);
 
-  /* 4. specialize generic-function calls (walk every non-generic body) */
-  for (int i = 0; i < root->nkids; i++) {
-    Node *it = root->kids[i];
-    if (find_gfunc(m, it->tok) && it->kind == ND_FUNC) continue; /* skip templates */
-    if (it->kind == ND_FUNC || it->kind == ND_TEST) {
-      Env env = {0};
-      Node *params = find_child(it, ND_PARAMS);
-      if (params)
-        for (int j = 0; j < params->nkids; j++) {
-          Node *pt = param_type_node(params->kids[j]);
-          if (pt && pt->kind == ND_TYPE_NAME)
-            env_set(&env, params->kids[j]->tok, pt->tok, 0, (Token){0});
-          else if (pt && (pt->kind == ND_TYPE_SLICE || pt->kind == ND_TYPE_ARRAY) &&
-                   pt->nkids > 0 && pt->kids[0]->kind == ND_TYPE_NAME)
-            env_set(&env, params->kids[j]->tok, (Token){0}, 1, pt->kids[0]->tok);
-        }
-      Node *body = find_child(it, ND_BLOCK);
-      if (body) walk(m, &env, body);
-    }
-  }
+  /* 4. specialize generic-function calls (walk every non-generic body, including
+   * struct methods and the bodies of already-materialized struct specializations;
+   * materialize_gfunc appends to m->monos as it goes, so re-read nmono) */
+  for (int i = 0; i < root->nkids; i++) walk_decl(m, root->kids[i]);
+  for (int i = 0; i < m->nmono; i++) walk_decl(m, m->monos[i]);
 
   /* 5. drop generic struct decls, generic/protocol function templates, and
    * protocol declarations; keep everything else */

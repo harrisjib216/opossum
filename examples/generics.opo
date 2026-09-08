@@ -1,0 +1,45 @@
+// Generic free functions. `func name<T>(...)` is a template: the compiler
+// infers T from the argument types at each call site and monomorphizes one
+// concrete copy per distinct instantiation (maxOf_i64, maxOf_string, ...).
+// There is no boxing and no runtime dispatch — just ordinary functions.
+
+func maxOf<T>(a: T, b: T) -> T {
+  if a > b { return a }
+  return b
+}
+
+func firstOf<T>(a: T, b: T) -> T {
+  return a
+}
+
+// generic calling generic: the specialization's body is monomorphized too
+func maxOf3<T>(a: T, b: T, c: T) -> T {
+  return maxOf(maxOf(a, b), c)
+}
+
+struct Tagged {
+  n: i64
+  func tag(self: Tagged) -> string {
+    return firstOf("tagged", "untagged")
+  }
+}
+
+func widest(ctx: Context, a: i64, b: i64) {
+  ctx.io.println(format("widest {}", maxOf(a, b)))
+}
+
+// inference sees through calls, so an argument may itself be a call — including
+// a call to another generic function
+func doubled(n: i64) -> i64 { return n * 2 }
+
+func main(ctx: Context) {
+  ctx.io.println(format("i64  {} {}", maxOf(3, 9), maxOf3(4, 41, 17)))
+  ctx.io.println(format("f64  {} {}", maxOf(1.5, 2.25), maxOf3(0.5, 9.25, 3.5)))
+  ctx.io.println(format("str  {} {}", firstOf("apple", "pear"), firstOf("x", "y")))
+  let s: string = firstOf("annotated", "other")
+  ctx.io.println(format("str  {}", s))
+  let t = Tagged{ n: 1 }
+  ctx.io.println(format("meth {}", t.tag()))
+  widest(ctx, 12, 30)
+  ctx.io.println(format("call {}", maxOf(doubled(4), maxOf3(1, 2, 3))))
+}

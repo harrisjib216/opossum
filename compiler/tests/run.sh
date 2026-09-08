@@ -408,6 +408,83 @@ if [ "$rrjn" -ge 1 ] && [ "$nrjn" -ge 1 ]; then
 else
   printf "  FAIL  backends disagreed on the rejection: run='%s' native='%s'\n" "$rrj" "$nrj"; status=1
 fi
+# generic FREE functions: `func maxOf<T>(a: T, b: T) -> T` is a template. T is
+# inferred from the argument types at each call site and one concrete copy is
+# emitted per distinct instantiation (maxOf_i64, firstOf_string, ...).
+cat > /tmp/opo_genfn_test.opo <<'GFEOF'
+func maxOf<T>(a: T, b: T) -> T {
+  if a > b { return a }
+  return b
+}
+func firstOf<T>(a: T, b: T) -> T {
+  return a
+}
+func lastOf<T>(a: T, b: T) -> T {
+  return firstOf(b, a)
+}
+struct Tagged {
+  n: i64
+  func tag(self: Tagged) -> string { return firstOf("tag", "untag") }
+}
+func viaParams(ctx: Context, a: i64, s: string) {
+  ctx.io.println(format("{} {}", maxOf(a, 7), lastOf(s, "zzz")))
+}
+func idOf<T>(a: T) -> T { return a }
+func doubled(n: i64) -> i64 { return n * 2 }
+func main(ctx: Context) {
+  ctx.io.println(format("{} {}", maxOf(3, 9), maxOf(41, 17)))
+  ctx.io.println(format("{} {}", firstOf("apple", "pear"), lastOf("apple", "pear")))
+  let s: string = firstOf("annotated", "other")
+  let n: i64 = lastOf(1, 2)
+  ctx.io.println(format("{} {}", s, n))
+  let t = Tagged{ n: 1 }
+  ctx.io.println(format("{} {}", maxOf(1.5, 2.25), t.tag()))
+  viaParams(ctx, 12, "param")
+  // every argument is itself a call: T is inferred through the return types
+  ctx.io.println(format("{} {}", idOf(idOf(5)), maxOf(doubled(4), idOf(3))))
+}
+GFEOF
+cgf=$(./build/opo run /tmp/opo_genfn_test.opo 2>/dev/null | tr '\n' ' ')
+want_gf="9 41 apple pear annotated 2 2.25 tag 12 zzz 5 8 "
+if [ "$cgf" = "$want_gf" ]; then
+  printf "  ok    C backend monomorphizes generic free functions (i64, f64, string)\n"
+else
+  printf "  FAIL  C backend generic functions: got '%s' want '%s'\n" "$cgf" "$want_gf"; status=1
+fi
+ngf=$(./build/opo native /tmp/opo_genfn_test.opo 2>/dev/null | tr '\n' ' ')
+if [ "$ngf" = "$cgf" ] && [ "$ngf" = "$want_gf" ]; then
+  printf "  ok    native generic free functions match the C backend exactly\n"
+else
+  printf "  FAIL  native generic functions: got '%s' want '%s'\n" "$ngf" "$cgf"; status=1
+fi
+# two distinct instantiations of one template must become two distinct symbols,
+# and no unspecialized `maxOf`/`firstOf` may survive into the emitted C
+./build/opo run /tmp/opo_genfn_test.opo >/dev/null 2>&1
+gfi=$(grep -c "maxOf_i64" /tmp/opo_gen.c 2>/dev/null || true)
+gfs=$(grep -c "firstOf_string" /tmp/opo_gen.c 2>/dev/null || true)
+gff=$(grep -c "maxOf_f64" /tmp/opo_gen.c 2>/dev/null || true)
+gfbare=$(grep -cE '\b(maxOf|firstOf|lastOf)\(' /tmp/opo_gen.c 2>/dev/null || true)
+if [ "$gfi" -ge 2 ] && [ "$gfs" -ge 2 ] && [ "$gff" -ge 2 ] && [ "$gfbare" -eq 0 ]; then
+  printf "  ok    each instantiation is a separate symbol; no generic template is emitted\n"
+else
+  printf "  FAIL  monomorphization symbols: i64=%s string=%s f64=%s bare=%s\n" \
+    "$gfi" "$gfs" "$gff" "$gfbare"; status=1
+fi
+./build/opo native /tmp/opo_genfn_test.opo >/dev/null 2>&1
+ngfsym=$(grep -cE '^_(maxOf_i64|maxOf_f64|firstOf_string|firstOf_i64):' /tmp/opo_gen.s 2>/dev/null || true)
+if [ "$ngfsym" -ge 4 ]; then
+  printf "  ok    native emits one aarch64 function body per instantiation\n"
+else
+  printf "  FAIL  native monomorphized symbol count was %s (want >= 4)\n" "$ngfsym"; status=1
+fi
+cgex=$(./build/opo run ../examples/generics.opo 2>/dev/null | tr '\n' ' ')
+ngex=$(./build/opo native ../examples/generics.opo 2>/dev/null | tr '\n' ' ')
+want_gex="i64  9 41 f64  2.25 9.25 str  apple x str  annotated meth tagged widest 30 call 8 "
+if [ "$cgex" = "$want_gex" ] && [ "$ngex" = "$want_gex" ]; then
+  printf "  ok    generics.opo agrees across both backends (nested + method-body calls)\n"
+else
+  printf "  FAIL  generics.opo: run='%s' native='%s'\n" "$cgex" "$ngex"; status=1
+fi
 nopt=$(./build/opo native ../examples/optionals.opo 2>/dev/null | tr '\n' ' ')
 if [ "$nopt" = "maybe = 7 none = -1 if-let bound 7 half(4) = 2 half(3) = -1 mixed: 42 true hi " ]; then
   printf "  ok    optionals.opo native (T?/null/orelse/if-let + format)\n"
