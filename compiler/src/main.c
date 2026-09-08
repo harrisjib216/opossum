@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <unistd.h>
 
 #include "aarch64.h"
 #include "ast.h"
@@ -20,6 +21,50 @@
 #include "sema.h"
 
 #define OPO_VERSION "0.0.5-fmt"
+
+/* ---- scratch file naming -------------------------------------------------
+ * Every intermediate the driver writes (generated C, generated assembly, our
+ * own object file, the throwaway binary `run`/`native`/`obj`/`test` execute)
+ * used to live at a fixed path, so two compiles running at the same time
+ * silently overwrote each other's files and produced convincing fake
+ * failures. Each process now gets its own set: $TMPDIR/opo_gen_<pid>.<ext>
+ * (TMPDIR defaults to /tmp).
+ *
+ * Setting OPO_TMP_PREFIX pins the scratch names to "<prefix><ext>" and keeps
+ * them after the compile, which is how the test suite inspects what a backend
+ * emitted. Give it a unique value per caller (e.g. /tmp/opo_gen_$$) and
+ * concurrency is preserved. Unset, the scratch files are removed on success
+ * and left behind on failure so the error message can point at them. */
+static const char *tmp_prefix(void) {
+  static char buf[512];
+  if (buf[0]) return buf;
+  const char *p = getenv("OPO_TMP_PREFIX");
+  if (p && *p) { snprintf(buf, sizeof(buf), "%s", p); return buf; }
+  const char *dir = getenv("TMPDIR");
+  if (!dir || !*dir) dir = "/tmp";
+  char d[400];
+  snprintf(d, sizeof(d), "%s", dir);
+  size_t dl = strlen(d);
+  while (dl > 1 && d[dl - 1] == '/') d[--dl] = '\0';
+  snprintf(buf, sizeof(buf), "%s/opo_gen_%ld", d, (long)getpid());
+  return buf;
+}
+
+/* 1 when the caller pinned the scratch names and wants to read them back. */
+static int tmp_keep(void) {
+  const char *p = getenv("OPO_TMP_PREFIX");
+  return p && *p;
+}
+
+/* "<prefix><ext>" into buf, e.g. ext ".c" or "_run". */
+static void tmp_path(char *buf, size_t n, const char *ext) {
+  snprintf(buf, n, "%s%s", tmp_prefix(), ext);
+}
+
+/* Remove a scratch file unless the caller asked to keep it. */
+static void tmp_cleanup(const char *path) {
+  if (!tmp_keep()) unlink(path);
+}
 
 static char *read_file(const char *path) {
   FILE *f = fopen(path, "rb");
@@ -293,7 +338,8 @@ static int compile_file(const char *path, const char *out_bin) {
   node_free(r.root);
   free(src);
 
-  const char *cfile = "/tmp/opo_gen.c";
+  char cfile[512];
+  tmp_path(cfile, sizeof(cfile), ".c");
   FILE *f = fopen(cfile, "wb");
   if (!f) { perror("opo"); free(c); return -1; }
   fwrite(c, 1, strlen(c), f);
@@ -308,6 +354,7 @@ static int compile_file(const char *path, const char *out_bin) {
     fprintf(stderr, "opo: C backend compilation failed (see %s)\n", cfile);
     return -1;
   }
+  tmp_cleanup(cfile);
   return 0;
 }
 
@@ -328,7 +375,8 @@ static int cmd_build(const char *path, const char *out) {
 }
 
 static int cmd_run(const char *path, int nargs, char **args) {
-  const char *bin = "/tmp/opo_run";
+  char bin[512];
+  tmp_path(bin, sizeof(bin), "_run");
   if (compile_file(path, bin) != 0) return 1;
   char cmd[1200];
   int off = snprintf(cmd, sizeof(cmd), "'%s'", bin);
@@ -336,6 +384,7 @@ static int cmd_run(const char *path, int nargs, char **args) {
   for (int i = 0; i < nargs && off < (int)sizeof(cmd) - 4; i++)
     off += snprintf(cmd + off, sizeof(cmd) - (size_t)off, " '%s'", args[i]);
   int status = system(cmd);
+  tmp_cleanup(bin);
   if (status == -1) return 1;
   return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 }
@@ -361,7 +410,8 @@ static int compile_native(const char *path, const char *out_bin) {
   }
   diag_free(&d); node_free(r.root); free(src);
 
-  const char *sfile = "/tmp/opo_gen.s";
+  char sfile[512];
+  tmp_path(sfile, sizeof(sfile), ".s");
   FILE *f = fopen(sfile, "wb");
   if (!f) { perror("opo"); free(asmtext); return -1; }
   fwrite(asmtext, 1, strlen(asmtext), f);
@@ -374,16 +424,19 @@ static int compile_native(const char *path, const char *out_bin) {
     fprintf(stderr, "opo: assembler/linker failed (see %s)\n", sfile);
     return -1;
   }
+  tmp_cleanup(sfile);
   return 0;
 }
 
 /* compile with the native aarch64 backend and run */
 static int cmd_native(const char *path) {
-  const char *bin = "/tmp/opo_native";
+  char bin[512];
+  tmp_path(bin, sizeof(bin), "_native");
   if (compile_native(path, bin) != 0) return 1;
   char cmd[600];
   snprintf(cmd, sizeof(cmd), "'%s'", bin);
   int status = system(cmd);
+  tmp_cleanup(bin);
   if (status == -1) return 1;
   return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 }
@@ -414,7 +467,8 @@ static int compile_obj(const char *path, const char *out_bin) {
   free(asmtext);
   if (!obj) { fprintf(stderr, "opo: object emission failed\n"); return -1; }
 
-  const char *ofile = "/tmp/opo_gen.o";
+  char ofile[512];
+  tmp_path(ofile, sizeof(ofile), ".o");
   FILE *f = fopen(ofile, "wb");
   if (!f) { perror("opo"); free(obj); return -1; }
   fwrite(obj, 1, objlen, f);
@@ -427,6 +481,7 @@ static int compile_obj(const char *path, const char *out_bin) {
     fprintf(stderr, "opo: link of our object failed (see %s)\n", ofile);
     return -1;
   }
+  tmp_cleanup(ofile);
   return 0;
 }
 
@@ -481,23 +536,27 @@ static int cmd_elf(const char *path, const char *out) {
 
 /* compile via our own object emitter (phase C) and run */
 static int cmd_obj(const char *path) {
-  const char *bin = "/tmp/opo_obj";
+  char bin[512];
+  tmp_path(bin, sizeof(bin), "_obj");
   if (compile_obj(path, bin) != 0) return 1;
   char cmd[600];
   snprintf(cmd, sizeof(cmd), "'%s'", bin);
   int status = system(cmd);
+  tmp_cleanup(bin);
   if (status == -1) return 1;
   return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 }
 
 /* compile in test mode (a runner main over the file's `test` blocks) and run */
 static int cmd_test(const char *path) {
-  const char *bin = "/tmp/opo_test";
+  char bin[512];
+  tmp_path(bin, sizeof(bin), "_test");
   codegen_set_test_mode(1);
   if (compile_file(path, bin) != 0) return 1;
   char cmd[600];
   snprintf(cmd, sizeof(cmd), "'%s'", bin);
   int status = system(cmd);
+  tmp_cleanup(bin);
   if (status == -1) return 1;
   return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 }
@@ -516,7 +575,10 @@ static void usage(void) {
           "  opo obj <file>        compile via our own Mach-O object emitter and run\n"
           "  opo elf <file> [-o out]     compile a freestanding program to a bare-metal aarch64 ELF\n"
           "  opo fmt <file> [-w]   canonically format (stdout, or -w in place)\n"
-          "  opo version\n",
+          "  opo version\n\n"
+          "environment:\n"
+          "  OPO_TMP_PREFIX=<p>    write intermediates to <p>.c/.s/.o and keep them\n"
+          "                        (default: $TMPDIR/opo_gen_<pid>.*, removed on success)\n",
           OPO_VERSION);
 }
 

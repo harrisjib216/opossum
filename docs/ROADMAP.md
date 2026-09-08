@@ -11,12 +11,11 @@ reproduced by compiling a probe program; every "works" entry has a check in
 - `assembler.opo` composes instruction fields with `*`/`+` and masks with a
   positive modulo, because it was written before the self-hosted backend had
   bitwise operators. F11 has since landed, so that code *can* now be simplified.
-- **Only one compile may run on the machine at a time.** `src/main.c` writes
-  fixed `/tmp/opo_gen.{c,s,o}` paths, so two concurrent builds or test runs
-  stomp on each other and fabricate convincing failures — every failing example
-  dumps some *other* process's assembly. A `git worktree` does not help; it
-  isolates the source, not `/tmp`. This makes agent pipelines strictly serial
-  until F24 lands.
+- ~~**Only one compile may run on the machine at a time.**~~ *(lifted by F24:
+  the driver's intermediates are `$TMPDIR/opo_gen_<pid>.*` and the test suite
+  works in a per-run `/tmp/opo_test_$$` directory. Two full test runs in
+  parallel both finish green. Use `OPO_TMP_PREFIX` when you need to read back
+  the emitted C/assembly; give it a unique value per caller.)*
 
 ---
 
@@ -179,9 +178,14 @@ range/index handling. The self-hosted compiler is now three features further
 behind the bootstrap than when this roadmap was written — directly widening the
 gap that blocks dropping the C compiler.
 
-### F24. Unique temp paths  *(unlocks parallel agents)*
-See the standing constraint above. `mktemp`-style paths in `src/main.c` would
-make concurrent compiles safe.
+### F24. Unique temp paths — **done**
+Every intermediate `src/main.c` writes (generated C, generated assembly, our own
+object, and the throwaway `run`/`native`/`obj`/`test` binaries) now lives at
+`$TMPDIR/opo_gen_<pid>.<ext>` and is removed once the compile succeeds. Set
+`OPO_TMP_PREFIX=<p>` to pin them to `<p>.c` / `<p>.s` / `<p>.o` and keep them —
+that is how `tests/run.sh` inspects what a backend emitted. The suite also puts
+its own scratch files in a per-run `/tmp/opo_test_$$` directory, so two full
+test runs execute at the same time and both finish green.
 
 ---
 
