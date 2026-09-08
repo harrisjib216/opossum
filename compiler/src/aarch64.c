@@ -309,6 +309,8 @@ static TaggedI *tagged_ctor(Asm *a, Node *call, int *vidx) {
   return t;
 }
 
+static long long int_value(Token t);
+
 /* record a plain enum's variant → integer value mapping */
 static void record_enum(Asm *a, Node *en) {
   if (a->nenum >= 32) return;
@@ -321,7 +323,7 @@ static void record_enum(Asm *a, Node *en) {
     if (v->kind != ND_VARIANT || e->nv >= 64) continue;
     long long val = next;
     for (int j = 0; j < v->nkids; j++) /* explicit `= N` value? */
-      if (v->kids[j]->kind == ND_INT) { val = strtoll(v->kids[j]->tok.start, NULL, 0); break; }
+      if (v->kids[j]->kind == ND_INT) { val = int_value(v->kids[j]->tok); break; }
     e->vars[e->nv] = v->tok;
     e->vals[e->nv] = val;
     e->nv++;
@@ -396,14 +398,22 @@ static void mov_imm(Asm *a, const char *reg, long long v) {
   if ((u >> 48) & 0xffff) bfmt(&a->text, "\tmovk\t%s, #%llu, lsl #48\n", reg, (u >> 48) & 0xffff);
 }
 
-/* parse an opossum integer-literal token to a long long */
+/* parse an opossum integer-literal token to a long long:
+   `_` separators are stripped and 0x / 0o / 0b prefixes select the base.
+   (strtoll's base-0 mode understands 0x but not opossum's 0o and 0b, which it
+   would silently read as plain 0.) */
 static long long int_value(Token t) {
-  char buf[32];
+  char buf[80];
   int j = 0;
-  for (int i = 0; i < t.len && j < 31; i++)
+  for (int i = 0; i < t.len && j < 79; i++)
     if (t.start[i] != '_') buf[j++] = t.start[i];
   buf[j] = '\0';
-  return strtoll(buf, NULL, 0);
+  int base = 10;
+  const char *s = buf;
+  if (buf[0] == '0' && (buf[1] == 'x' || buf[1] == 'X')) { base = 16; s = buf + 2; }
+  else if (buf[0] == '0' && (buf[1] == 'o' || buf[1] == 'O')) { base = 8; s = buf + 2; }
+  else if (buf[0] == '0' && (buf[1] == 'b' || buf[1] == 'B')) { base = 2; s = buf + 2; }
+  return (long long)strtoull(s, NULL, base);
 }
 
 /* emit a string literal into __cstring, return its label number */

@@ -30,7 +30,9 @@ Blocks: F2, F4, F13, F16, the allocator, the kernel.
 Blocks: F4, F13, the kernel.
 
 ### F3. Numeric correctness
-- `1_000_000`, `0o755`, `0b1010` lex but emit **invalid C**.
+- ~~`1_000_000`, `0o755`, `0b1010` lex but emit **invalid C**.~~ *(done: separators
+  are stripped and 0o/0b are rewritten to their value in all four backends —
+  C, native aarch64, and the two self-hosted ones.)*
 - `u8`/`i16`/`u32` are accepted but not enforced — `let c: i16 = 300` compiles.
 - Overflow **wraps silently**; the spec says it traps in debug.
 - `+%` / `-%` / `*%` and `wrapTruncate` do not exist.

@@ -438,6 +438,99 @@ else
 fi
 
 echo
+echo "== numeric literals: separators, octal, binary (both backends agree) =="
+# `1_000_000` used to reach C verbatim ("invalid suffix"); 0o755/0b1010 used to
+# reach the native backend as a silent 0 (strtoll base-0 stops at 'o'/'b').
+cat > /tmp/opo_numlit_test.opo <<'NUMEOF'
+enum Perm { none = 0b001, read = 0o7, write = 1_0 }
+func permVal(p: Perm) -> i64 {
+  return switch p {
+    Perm.none => 1
+    Perm.read => 7
+    Perm.write => 10
+  }
+}
+func main(ctx: Context) {
+  ctx.io.println(1_000_000)
+  ctx.io.println(0o755)
+  ctx.io.println(0b1010)
+  ctx.io.println(0xFF)
+  ctx.io.println(0b1111_0000)
+  ctx.io.println(0xFF_FF)
+  ctx.io.println(0o10 * 0b11)
+  ctx.io.println(1_000.5)
+  ctx.io.println(permVal(Perm.write))
+}
+NUMEOF
+numexp="1000000 493 10 255 240 65535 24 1000.5 10 "
+cnum=$(./build/opo run /tmp/opo_numlit_test.opo 2>/dev/null | tr '\n' ' ')
+if [ "$cnum" = "$numexp" ]; then
+  printf "  ok    numeric literals C backend (1_000_000=1000000, 0o755=493, 0b1010=10)\n"
+else
+  printf "  FAIL  numeric literal C-backend output was: %s\n" "$cnum"
+  status=1
+fi
+nnum=$(./build/opo native /tmp/opo_numlit_test.opo 2>/dev/null | tr '\n' ' ')
+if [ "$nnum" = "$numexp" ]; then
+  printf "  ok    numeric literals native (underscore/octal/binary values match)\n"
+else
+  printf "  FAIL  numeric literal native output was: %s\n" "$nnum"
+  status=1
+fi
+if [ "$cnum" = "$nnum" ]; then
+  printf "  ok    numeric literals: native output is identical to the C backend\n"
+else
+  printf "  FAIL  numeric literal backends disagree: C=%s native=%s\n" "$cnum" "$nnum"
+  status=1
+fi
+# no raw `_`, `0o` or `0b` may survive into the emitted C
+./build/opo build /tmp/opo_numlit_test.opo -o /tmp/opo_numlit_bin >/dev/null 2>&1 || true
+badlit=$(grep -cE "[^0-9A-Za-z_][0-9][0-9_]*_[0-9]|[^0-9A-Za-z_]0[oO][0-7]|[^0-9A-Za-z_]0[bB][01]" /tmp/opo_gen.c 2>/dev/null || true)
+if [ "${badlit:-0}" = "0" ]; then
+  printf "  ok    emitted C carries no raw opossum literal syntax (_ / 0o / 0b)\n"
+else
+  printf "  FAIL  emitted C still contains %s raw opossum numeric literals\n" "$badlit"
+  status=1
+fi
+# the SELF-HOSTED backends must agree with the bootstrap on the same literals.
+# (values stay under 65536: the self-hosted aarch64 backend still emits a single
+#  `mov #imm`, so wider immediates are a separate gap.)
+cat > /tmp/opo_numlit_sh.opo <<'NUMEOF'
+profile app
+func run() -> i32 { return 1_000 + 0o755 + 0b1010 + 0xFF }
+NUMEOF
+cat > /tmp/opo_numlit_shrun.opo <<'NUMEOF'
+func main(ctx: Context) { ctx.io.println(1_000 + 0o755 + 0b1010 + 0xFF) }
+NUMEOF
+shnumwant=$(./build/opo run /tmp/opo_numlit_shrun.opo 2>/dev/null)
+./build/opo run selfhost/codegen.opo /tmp/opo_numlit_sh.opo > /tmp/opo_numlit_sh.c 2>/dev/null
+if cc /tmp/opo_numlit_sh.c -o /tmp/opo_numlit_shbin 2>/dev/null &&
+   [ "$(/tmp/opo_numlit_shbin)" = "$shnumwant" ]; then
+  printf "  ok    self-hosted C backend agrees on 1_000+0o755+0b1010+0xFF (%s)\n" "$shnumwant"
+else
+  printf "  FAIL  self-hosted C backend numeric literals: got %s want %s\n" \
+    "$(/tmp/opo_numlit_shbin 2>/dev/null)" "$shnumwant"
+  status=1
+fi
+if command -v clang >/dev/null 2>&1; then
+  cat > /tmp/opo_numlit_sharm.opo <<'NUMEOF'
+profile app
+func run() { println(1_000 + 0o755 + 0b1010 + 0xFF) }
+NUMEOF
+  ./build/opo run selfhost/codegen_arm.opo /tmp/opo_numlit_sharm.opo > /tmp/opo_numlit_sh.s 2>/dev/null
+  clang /tmp/opo_numlit_sh.s -o /tmp/opo_numlit_shasm 2>/dev/null
+  set +e; shnumgot=$(/tmp/opo_numlit_shasm 2>/dev/null); set -e
+  if [ "$shnumgot" = "$shnumwant" ]; then
+    printf "  ok    self-hosted aarch64 backend agrees on the same literals (%s)\n" "$shnumgot"
+  else
+    printf "  FAIL  self-hosted aarch64 numeric literals: got %s (expected %s)\n" "$shnumgot" "$shnumwant"
+    status=1
+  fi
+else
+  printf "  skip  clang not installed — self-hosted aarch64 literals not exercised\n"
+fi
+
+echo
 echo "== self-hosting: a compiler component written in opossum =="
 shlex=$(./build/opo test selfhost/lexer.opo 2>/dev/null | grep -c "^ok  ")
 if [ "$shlex" = "3" ]; then
@@ -529,10 +622,10 @@ else
 fi
 # NATIVE aarch64 self-hosted backend (no C emitted): opossum → aarch64 asm → binary
 shcgarm=$(./build/opo test selfhost/codegen_arm.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shcgarm" = "39" ]; then
-  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (39)\n"
+if [ "$shcgarm" = "40" ]; then
+  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (40)\n"
 else
-  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/39 passed\n" "$shcgarm"; status=1
+  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/40 passed\n" "$shcgarm"; status=1
 fi
 if command -v clang >/dev/null 2>&1; then
   cat > /tmp/opo_arm_prog.opo <<'PROG'

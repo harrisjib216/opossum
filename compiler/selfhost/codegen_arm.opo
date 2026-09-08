@@ -591,7 +591,7 @@ struct Arm {
       if n.text.len > 0 && n.text[0] == '\'' {
         io.println(format("\tmov\tx0, #{}", charOrd(n.text)))   // 'a' → 97
       } else {
-        io.println(format("\tmov\tx0, #{}", n.text))
+        io.println(format("\tmov\tx0, #{}", intLitVal(n.text)))
       }
     } else if n.kind == NK.name {
       if n.text == "true" {
@@ -2029,7 +2029,7 @@ struct Arm {
       var f = 0
       while f < self.fltNodes.len {
         io.println(format("Lflt{}:", f))
-        io.println(format("\t.double {}", p.nodes[self.fltNodes[f]].text))
+        io.println(format("\t.double {}", stripSeps(p.nodes[self.fltNodes[f]].text)))
         f = f + 1
       }
     }
@@ -2185,6 +2185,42 @@ func charOrd(lit: string) -> i32 {
   }
   if lit.len >= 3 { return lit[1] }
   return 0
+}
+
+// Value of an opossum integer literal: `_` separators are ignored and a
+// 0x / 0o / 0b prefix picks the base. The assembler understands neither `_`
+// nor `0o`, so the literal is always emitted as a plain decimal number.
+func intLitVal(lit: string) -> i64 {
+  var base: i64 = 10
+  var i = 0
+  if lit.len >= 2 && lit[0] == '0' {
+    let p = lit[1]
+    if p == 'x' || p == 'X' { base = 16; i = 2 }
+    else if p == 'o' || p == 'O' { base = 8; i = 2 }
+    else if p == 'b' || p == 'B' { base = 2; i = 2 }
+  }
+  var v: i64 = 0
+  while i < lit.len {
+    let c = lit[i]
+    var d: i64 = 0 - 1
+    if c >= '0' && c <= '9' { d = c - '0' }
+    else if c >= 'a' && c <= 'f' { d = c - 'a' + 10 }
+    else if c >= 'A' && c <= 'F' { d = c - 'A' + 10 }
+    if d >= 0 && d < base { v = v * base + d }
+    i = i + 1
+  }
+  return v
+}
+
+// Strip `_` separators out of a float literal so the assembler accepts it.
+func stripSeps(lit: string) -> string {
+  var out = ""
+  var i = 0
+  while i < lit.len {
+    if lit[i] != '_' { out = format("{}{}", out, lit[i..<(i + 1)]) }
+    i = i + 1
+  }
+  return out
 }
 
 func newArm() -> Arm {
@@ -2597,6 +2633,18 @@ test "a float prints and formats as %g" {
   emitAsm("func main(ctx: Context) { let x = 1.5\n ctx.io.println(x)\n ctx.io.println(format(\"v={}\", x)) }", io)
   assert(io.out.contains("Lfmt_gn:"))          // println of a float
   assert(io.out.contains(".asciz \"v=%g\""))   // and inside format()
+}
+
+test "numeric literals: separators, octal and binary reach the assembler as values" {
+  var io = FakeConsole{}
+  emitAsm("func run() -> i32 { let a = 1_000\n let b = 0o755\n let c = 0b1010\n let d = 0xFF\n let e = 1_000.5\n return a }", io)
+  assert(io.out.contains("mov\tx0, #1000"))    // `_` separators never reach the asm
+  assert(io.out.contains("mov\tx0, #493"))     // 0o755
+  assert(io.out.contains("mov\tx0, #10"))      // 0b1010
+  assert(io.out.contains("mov\tx0, #255"))     // 0xFF, as a decimal immediate
+  assert(io.out.contains(".double 1000.5"))    // float separators stripped too
+  assert(!io.out.contains("0o755"))
+  assert(!io.out.contains("1_000"))
 }
 
 test "a char literal is never mistaken for a float (its text holds a dot)" {

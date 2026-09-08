@@ -85,7 +85,9 @@ struct Codegen {
   // ---- expressions ----
   func genExpr(self: *Codegen, p: *Parser, i: i32, io: Console) {
     let n = p.nodes[i]
-    if n.kind == NK.num || n.kind == NK.name {
+    if n.kind == NK.num {
+      io.print(cNumLit(n.text))
+    } else if n.kind == NK.name {
       io.print(n.text)
     } else if n.kind == NK.str_ {
       io.print(n.text)                                 // includes the quotes
@@ -394,6 +396,48 @@ struct Codegen {
       }
     }
   }
+}
+
+// Value of an opossum integer literal: `_` separators are ignored, a
+// 0x / 0o / 0b prefix picks the base.
+func intLitVal(lit: string) -> i64 {
+  var base: i64 = 10
+  var i = 0
+  if lit.len >= 2 && lit[0] == '0' {
+    let p = lit[1]
+    if p == 'x' || p == 'X' { base = 16; i = 2 }
+    else if p == 'o' || p == 'O' { base = 8; i = 2 }
+    else if p == 'b' || p == 'B' { base = 2; i = 2 }
+  }
+  var v: i64 = 0
+  while i < lit.len {
+    let c = lit[i]
+    var d: i64 = 0 - 1
+    if c >= '0' && c <= '9' { d = c - '0' }
+    else if c >= 'a' && c <= 'f' { d = c - 'a' + 10 }
+    else if c >= 'A' && c <= 'F' { d = c - 'A' + 10 }
+    if d >= 0 && d < base { v = v * base + d }
+    i = i + 1
+  }
+  return v
+}
+
+// Rewrite a numeric literal into text C accepts. C knows neither `_` separators
+// nor the 0o/0b prefixes, so integers become plain decimal; floats only lose
+// their separators; char literals are already valid C and pass through.
+func cNumLit(lit: string) -> string {
+  if lit.len == 0 { return lit }
+  if lit[0] == '\'' { return lit }
+  var isFloat = false
+  var out = ""
+  var i = 0
+  while i < lit.len {
+    if lit[i] == '.' { isFloat = true }
+    if lit[i] != '_' { out = format("{}{}", out, lit[i..<(i + 1)]) }
+    i = i + 1
+  }
+  if isFloat { return out }
+  return format("{}", intLitVal(lit))
 }
 
 func newCodegen() -> Codegen {
