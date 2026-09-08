@@ -489,6 +489,9 @@ static int is_slice_expr(Asm *a, Node *n, int *elemf, int *elems) {
     return 0;
   }
   if (n->kind == ND_ARRAYLIT) return 1; /* element class inferred at use */
+  /* xs[lo..<hi] — a sub-slice of a slice keeps the element class */
+  if (n->kind == ND_INDEX && n->nkids > 1 && n->kids[1]->kind == ND_RANGE)
+    return is_slice_expr(a, n->kids[0], elemf, elems);
   if (n->kind == ND_CALL && n->kids[0]->kind == ND_MEMBER &&
       name_is(n->kids[0]->tok, "split")) { if (elems) *elems = 1; return 1; }
   return 0;
@@ -537,6 +540,7 @@ static Ty expr_type(Asm *a, Node *n) {
     }
     case ND_INDEX: {
       int elemf = 0;
+      if (n->nkids > 1 && n->kids[1]->kind == ND_RANGE) return T_INT; /* sub-slice */
       is_slice_expr(a, n->kids[0], &elemf, NULL);
       return elemf ? T_FLOAT : T_INT;
     }
@@ -555,7 +559,10 @@ static Ty expr_type(Asm *a, Node *n) {
 static int is_str_expr(Asm *a, Node *n) {
   if (n->kind == ND_STRING) return 1;
   if (n->kind == ND_IDENT) return local_str(a, n->tok);
-  if (n->kind == ND_INDEX) { int es = 0; is_slice_expr(a, n->kids[0], NULL, &es); return es; }
+  if (n->kind == ND_INDEX) {
+    if (n->nkids > 1 && n->kids[1]->kind == ND_RANGE) return 0; /* a sub-slice */
+    int es = 0; is_slice_expr(a, n->kids[0], NULL, &es); return es;
+  }
   if (n->kind == ND_MEMBER) {
     Token st = expr_struct(a, n->kids[0]);
     StructI *s = st.len ? struct_find(a, st) : NULL;
@@ -864,6 +871,22 @@ static void gen_slice(Asm *a, Node *n) {
       bfmt(&a->text, "\tldr\tx1, [x29, #%d]\n", a->offs[i] + 8);
       return;
     }
+  }
+  /* xs[lo..<hi] / xs[lo..=hi] — a view into the same backing store */
+  if (n->kind == ND_INDEX && n->nkids > 1 && n->kids[1]->kind == ND_RANGE &&
+      is_slice_expr(a, n->kids[0], NULL, NULL)) {
+    Node *rng = n->kids[1];
+    gen_slice(a, n->kids[0]);              /* x0=ptr, x1=len */
+    bput(&a->text, "\tstr\tx0, [sp, #-16]!\n"); /* save ptr */
+    gen_expr(a, rng->kids[0]);             /* lo → x0 */
+    bput(&a->text, "\tstr\tx0, [sp, #-16]!\n"); /* save lo */
+    gen_expr(a, rng->kids[1]);             /* hi → x0 */
+    if (rng->tok.kind == TOK_RANGE_CLOSED) bput(&a->text, "\tadd\tx0, x0, #1\n");
+    bput(&a->text, "\tldr\tx2, [sp], #16\n");   /* x2 = lo */
+    bput(&a->text, "\tsub\tx1, x0, x2\n");      /* len = hi - lo */
+    bput(&a->text, "\tldr\tx0, [sp], #16\n");   /* x0 = ptr */
+    bput(&a->text, "\tadd\tx0, x0, x2, lsl #3\n"); /* ptr += lo * 8 */
+    return;
   }
   unsupported(a, n->tok, "this slice expression");
 }
@@ -1356,6 +1379,53 @@ static void gen_stmt(Asm *a, Node *n) {
       return;
     }
     case ND_ASSIGN: {
+      /* slice element assignment: xs[i] = v (and the compound forms) */
+      if (n->kids[0]->kind == ND_INDEX && n->kids[0]->nkids > 1 &&
+          n->kids[0]->kids[1]->kind != ND_RANGE) {
+        Node *tgt = n->kids[0];
+        int elemf = 0;
+        if (!is_slice_expr(a, tgt->kids[0], &elemf, NULL)) {
+          unsupported(a, n->tok, "this assignment target");
+          return;
+        }
+        gen_slice(a, tgt->kids[0]);                       /* x0 = ptr */
+        push_x0(a);
+        gen_expr(a, tgt->kids[1]);                        /* x0 = index */
+        bput(&a->text, "\tldr\tx1, [sp], #16\n");
+        bput(&a->text, "\tadd\tx0, x1, x0, lsl #3\n");    /* x0 = &xs[i] */
+        push_x0(a);                                       /* keep the address */
+        if (n->tok.kind == TOK_EQ) {
+          gen_as(a, n->kids[1], elemf ? T_FLOAT : T_INT);
+        } else if (elemf) {
+          gen_as(a, n->kids[1], T_FLOAT);
+          bput(&a->text, "\tfmov\td1, d0\n\tldr\tx2, [sp]\n\tldr\td0, [x2]\n");
+          switch (n->tok.kind) {
+            case TOK_PLUSEQ: bput(&a->text, "\tfadd\td0, d0, d1\n"); break;
+            case TOK_MINUSEQ: bput(&a->text, "\tfsub\td0, d0, d1\n"); break;
+            case TOK_STAREQ: bput(&a->text, "\tfmul\td0, d0, d1\n"); break;
+            case TOK_SLASHEQ: bput(&a->text, "\tfdiv\td0, d0, d1\n"); break;
+            default: unsupported(a, n->tok, "this compound assignment"); return;
+          }
+        } else {
+          gen_expr(a, n->kids[1]);
+          bput(&a->text, "\tmov\tx1, x0\n\tldr\tx2, [sp]\n\tldr\tx0, [x2]\n");
+          switch (n->tok.kind) {
+            case TOK_PLUSEQ: bput(&a->text, "\tadd\tx0, x0, x1\n"); break;
+            case TOK_MINUSEQ: bput(&a->text, "\tsub\tx0, x0, x1\n"); break;
+            case TOK_STAREQ: bput(&a->text, "\tmul\tx0, x0, x1\n"); break;
+            case TOK_SLASHEQ: bput(&a->text, "\tsdiv\tx0, x0, x1\n"); break;
+            case TOK_AMPEQ: bput(&a->text, "\tand\tx0, x0, x1\n"); break;
+            case TOK_PIPEEQ: bput(&a->text, "\torr\tx0, x0, x1\n"); break;
+            case TOK_CARETEQ: bput(&a->text, "\teor\tx0, x0, x1\n"); break;
+            case TOK_SHLEQ: bput(&a->text, "\tlsl\tx0, x0, x1\n"); break;
+            case TOK_SHREQ: bput(&a->text, "\tasr\tx0, x0, x1\n"); break;
+            default: unsupported(a, n->tok, "this compound assignment"); return;
+          }
+        }
+        bput(&a->text, "\tldr\tx2, [sp], #16\n");
+        bput(&a->text, elemf ? "\tstr\td0, [x2]\n" : "\tstr\tx0, [x2]\n");
+        return;
+      }
       /* struct field assignment: self.width = ... (simple `=` only) */
       if (n->kids[0]->kind == ND_MEMBER) {
         Node *mem = n->kids[0];
@@ -1606,6 +1676,14 @@ static void collect_locals(Asm *a, Node *n) {
                        is_str_expr(a, init->kids[0]));
       if (init && init->kind == ND_ARRAYLIT && init->nkids > 0)
         a->lelemf[li] = a->lelemf[li] || expr_type(a, init->kids[0]) == T_FLOAT;
+      /* untyped `let sl = xs[1..<3]` inherits the source slice's element class */
+      if (!et && init && init->kind != ND_ARRAYLIT) {
+        int ef = 0, es = 0;
+        if (is_slice_expr(a, init, &ef, &es)) {
+          a->lelemf[li] = a->lelemf[li] || ef;
+          a->lelems[li] = a->lelems[li] || es;
+        }
+      }
     } else if (type_is_optional(type) || (init && init->kind == ND_NULLLIT)) {
       local_add_full(a, n->tok, 2, (Token){0}, 0); /* {has, val} */
       a->lopt[local_idx(a, n->tok)] = 1;

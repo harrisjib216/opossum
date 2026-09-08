@@ -16,12 +16,17 @@ reproduced by compiling a probe program; every "works" entry has a check in
 
 ## Tier 0 — foundations (unblock the most downstream work)
 
-### F1. Slices & arrays
-`[4]i64` literals, `[]T` slice type, `a[1..<3]` / `a[1..=3]`, `.len`, indexing.
-`arr[1..<3]` is currently a **parse error**. Slices are ptr+len; arrays are
-inline value types.
-Touches: `parser.c`, `sema.c`, `codegen.c`, `selfhost/parser.opo`,
-`selfhost/codegen_arm.opo`.
+### F1. Slices & arrays — **done** (bootstrap compiler)
+`[N]T` value arrays, `[]T` slices (ptr+len), `a[lo..<hi]` / `a[lo..=hi]`
+sub-slices over the same backing store, `.len`, indexing, element writes
+through a slice, and passing a sub-slice as a `[]T` argument. Both the C
+backend and `opo native` implement it and are asserted byte-identical in
+`compiler/tests/run.sh`.
+Still open: the self-hosted backend (`selfhost/codegen_arm.opo`) has no array
+or slice type at all (it only does *string* substrings), `opo native` is the
+mirror image — it cannot slice a string (`s[0..<5]` is C-backend only),
+and native slices are limited to 8-byte scalar/string elements (no slices of
+structs, which the C backend does support).
 Blocks: F2, F4, F13, F16, the allocator, the kernel.
 
 ### F2. Pointers & MMIO

@@ -263,6 +263,111 @@ else
   printf "  FAIL  native slice output was: %s\n" "$nsl"
   status=1
 fi
+# §11d fixed arrays + slicing: `[N]T` value arrays, `a[lo..<hi]` / `a[lo..=hi]`
+# sub-slices (a view over the same backing store), .len, indexing, nested
+# re-slicing, for-over-sub-slice and passing a sub-slice as a []T argument.
+cat > /tmp/opo_arrslice_test.opo <<'ASEOF'
+func sumSlice(xs: []i64) -> i64 {
+  var s = 0
+  for v in xs { s += v }
+  return s
+}
+func main(ctx: Context) {
+  let arr: [6]i64 = [1, 2, 3, 4, 5, 6]
+  ctx.io.println(arr.len)
+  let mid: []i64 = arr[1..<5]
+  ctx.io.println(mid.len)
+  ctx.io.println(mid[0])
+  ctx.io.println(mid[3])
+  let inner = mid[1..<3]
+  ctx.io.println(inner.len)
+  ctx.io.println(inner[0])
+  ctx.io.println(sumSlice(arr[2..=4]))
+  ctx.io.println(sumSlice(arr[0..<arr.len]))
+  for v in arr[3..<6] { ctx.io.println(v) }
+  let names: []string = ["a", "bb", "ccc", "dddd"]
+  let ns = names[1..<3]
+  ctx.io.println(ns.len)
+  ctx.io.println(ns[1])
+  let fs: []f64 = [1.5, 2.5, 3.5, 4.5]
+  let gs = fs[1..=2]
+  ctx.io.println(gs.len)
+  ctx.io.println(gs[1])
+}
+ASEOF
+asexp="6 4 2 5 2 3 12 21 4 5 6 2 ccc 2 3.5 "
+cas=$(./build/opo run /tmp/opo_arrslice_test.opo 2>/dev/null | tr '\n' ' ')
+if [ "$cas" = "$asexp" ]; then
+  printf "  ok    C backend fixed arrays + a[lo..<hi] / a[lo..=hi] sub-slices (§11d)\n"
+else
+  printf "  FAIL  C backend array/slice output was: %s\n" "$cas"; status=1
+fi
+nas=$(./build/opo native /tmp/opo_arrslice_test.opo 2>/dev/null | tr '\n' ' ')
+if [ "$nas" = "$cas" ] && [ "$nas" = "$asexp" ]; then
+  printf "  ok    native fixed arrays + sub-slices match the C backend exactly\n"
+else
+  printf "  FAIL  native array/slice: got '%s' want '%s'\n" "$nas" "$cas"; status=1
+fi
+# a slice is a view: writing through it (or through a []T parameter) is visible
+# in the array it was cut from, for int, float and string elements alike
+cat > /tmp/opo_slicewrite_test.opo <<'SWEOF'
+func scale(xs: []i64) {
+  var i = 0
+  while i < xs.len {
+    xs[i] = xs[i] * 10
+    i += 1
+  }
+}
+func main(ctx: Context) {
+  var arr: [5]i64 = [1, 2, 3, 4, 5]
+  scale(arr)
+  for v in arr { ctx.io.println(v) }
+  var sub = arr[1..<4]
+  sub[0] -= 5
+  sub[1] |= 1
+  ctx.io.println(arr[1])
+  ctx.io.println(arr[2])
+  var fs: []f64 = [1.0, 2.0, 3.0]
+  fs[1] += 0.5
+  fs[2] *= 2.0
+  ctx.io.println(fs[1])
+  ctx.io.println(fs[2])
+  var ns: []string = ["a", "b", "c"]
+  ns[1] = "zz"
+  ctx.io.println(ns[1])
+}
+SWEOF
+swexp="10 20 30 40 50 15 31 2.5 6 zz "
+csw=$(./build/opo run /tmp/opo_slicewrite_test.opo 2>/dev/null | tr '\n' ' ')
+if [ "$csw" = "$swexp" ]; then
+  printf "  ok    C backend slice element writes alias the backing array\n"
+else
+  printf "  FAIL  C backend slice-write output was: %s\n" "$csw"; status=1
+fi
+nsw=$(./build/opo native /tmp/opo_slicewrite_test.opo 2>/dev/null | tr '\n' ' ')
+if [ "$nsw" = "$csw" ] && [ "$nsw" = "$swexp" ]; then
+  printf "  ok    native slice element writes match the C backend exactly\n"
+else
+  printf "  FAIL  native slice-write: got '%s' want '%s'\n" "$nsw" "$csw"; status=1
+fi
+# a sub-slice must not be mistaken for one of its elements: slicing a []string
+# yields a slice (not a string), slicing a slice-of-structs yields a slice
+cat > /tmp/opo_slicekind_test.opo <<'SKEOF'
+struct P { x: i64  y: i64 }
+func main(ctx: Context) {
+  let ps = [P{x:1,y:2}, P{x:3,y:4}, P{x:5,y:6}]
+  let qs = ps[1..=2]
+  ctx.io.println(qs.len)
+  ctx.io.println(qs[0].x)
+  for p in qs { ctx.io.println(p.y) }
+}
+SKEOF
+csk=$(./build/opo run /tmp/opo_slicekind_test.opo 2>/dev/null | tr '\n' ' ')
+if [ "$csk" = "2 3 4 6 " ]; then
+  printf "  ok    C backend sub-slices of a struct slice keep their element type\n"
+else
+  printf "  FAIL  C backend struct sub-slice output was: %s\n" "$csk"; status=1
+fi
 # strings as values: locals, params, struct fields, equality
 cat > /tmp/opo_str_test.opo <<'STEOF'
 struct P { name: string  age: i32 }

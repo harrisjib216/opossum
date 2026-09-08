@@ -626,6 +626,8 @@ static Ty infer(Gen *g, Node *n) {
     case ND_INDEX: {
       if (is_string(g, n->kids[0]))
         return n->kids[1]->kind == ND_RANGE ? TY_STR : TY_INT; /* s[i] = a byte */
+      /* xs[lo..<hi] is a sub-slice, not an element */
+      if (n->kids[1]->kind == ND_RANGE) return TY_UNK;
       Token elem = slice_elem_of(g, n->kids[0]);
       if (!elem.len) elem = coll_elem_of(g, n->kids[0]); /* List/Map element (incl. fields) */
       return elem.len ? ty_from_name(elem) : TY_UNK;
@@ -705,6 +707,10 @@ static Token slice_elem_of(Gen *g, Node *n) {
     if (b && b->slice_elem.len) return b->slice_elem;
   }
   if (n->kind == ND_ARRAYLIT) return arraylit_elem(g, n);
+  /* xs[lo..<hi] on a slice/array yields a slice of the same element type */
+  if (n->kind == ND_INDEX && n->nkids > 1 && n->kids[1]->kind == ND_RANGE &&
+      !is_string(g, n->kids[0]))
+    return slice_elem_of(g, n->kids[0]);
   /* recv.map(lambda) yields a slice of the lambda's result type */
   if (n->kind == ND_CALL && n->kids[0]->kind == ND_MEMBER &&
       name_is(n->kids[0]->tok, "map") && call_lambda(n))
@@ -776,7 +782,8 @@ static Token expr_struct_name(Gen *g, Node *n) {
     Binding *b = var_find(g, n->tok);
     if (b && b->sname.len) return b->sname;
   }
-  if (n->kind == ND_INDEX) { /* List[i] / slice[i] with a struct element */
+  if (n->kind == ND_INDEX && n->nkids > 1 &&
+      n->kids[1]->kind != ND_RANGE) { /* List[i] / slice[i] with a struct element */
     Token e = coll_elem_of(g, n->kids[0]);
     if (!e.len) e = slice_elem_of(g, n->kids[0]);
     if (e.len && (struct_find(g, e) || tagged_find(g, e))) return e;
@@ -2243,6 +2250,29 @@ static void gen_expr(Gen *g, Node *n) {
         bemit(&g->out, ")[");
         gen_expr(g, idx);
         bemit(&g->out, "])");
+        return;
+      }
+      /* slice/array[lo..<hi] -> a sub-slice sharing the same backing store */
+      if (idx->kind == ND_RANGE) {
+        Token selem = slice_elem_of(g, base);
+        if (!selem.len) { unsupported(g, n->tok, "slicing this value"); return; }
+        char sv[24], lo[24], hi[24];
+        int id = g->tmp++;
+        snprintf(sv, sizeof(sv), "__sb%d", id);
+        snprintf(lo, sizeof(lo), "__sl%d", id);
+        snprintf(hi, sizeof(hi), "__sh%d", id);
+        bemit(&g->out, "({ OpoSlice "); bemit(&g->out, sv); bemit(&g->out, " = ");
+        gen_expr(g, base);
+        bemit(&g->out, "; long long "); bemit(&g->out, lo); bemit(&g->out, " = ");
+        gen_expr(g, idx->kids[0]);
+        bemit(&g->out, "; long long "); bemit(&g->out, hi); bemit(&g->out, " = ");
+        gen_expr(g, idx->kids[1]);
+        if (idx->tok.kind == TOK_RANGE_CLOSED) bemit(&g->out, " + 1");
+        bemit(&g->out, "; (OpoSlice){ (void*)((char*)"); bemit(&g->out, sv);
+        bemit(&g->out, ".ptr + (size_t)"); bemit(&g->out, lo);
+        bemit(&g->out, " * sizeof("); emit_elem_ctype(g, selem);
+        bemit(&g->out, ")), (size_t)("); bemit(&g->out, hi);
+        bemit(&g->out, " - "); bemit(&g->out, lo); bemit(&g->out, ") }; })");
         return;
       }
       /* List[i] -> OPO_LIST_AT(elem, list, i) (list local OR struct field) */
