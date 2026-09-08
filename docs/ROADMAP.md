@@ -8,9 +8,15 @@ reproduced by compiling a probe program; every "works" entry has a check in
 - The language is finished first. The real kernel is the **very last** step.
 - The end state is **C-free**: no clang, no `as`, no `ld`, no libc, and
   eventually no `compiler/src/*.c`.
-- opossum has **no bitwise operators in the self-hosted backend** yet (F11);
-  `assembler.opo` composes instruction fields with `*`/`+` and masks with a
-  positive modulo. Closing F11 lets that code simplify.
+- `assembler.opo` composes instruction fields with `*`/`+` and masks with a
+  positive modulo, because it was written before the self-hosted backend had
+  bitwise operators. F11 has since landed, so that code *can* now be simplified.
+- **Only one compile may run on the machine at a time.** `src/main.c` writes
+  fixed `/tmp/opo_gen.{c,s,o}` paths, so two concurrent builds or test runs
+  stomp on each other and fabricate convincing failures — every failing example
+  dumps some *other* process's assembly. A `git worktree` does not help; it
+  isolates the source, not `/tmp`. This makes agent pipelines strictly serial
+  until F24 lands.
 
 ---
 
@@ -91,10 +97,9 @@ equality at all.
 Static protocol calls work. `[]Shape` / `List<Shape>` existentials do not —
 needs a vtable or fat-pointer representation.
 
-### F11. Bitwise operators in the native backend
-`& | ^ << >>` work in the C backend, are in the spec, and are **rejected by
-`selfhost/codegen_arm.opo`**. Small, self-contained, and it lets
-`assembler.opo` drop its modulo arithmetic.
+### ~~F11. Bitwise operators in the native backend~~  *(done — 161e9bc)*
+`& | ^ << >>`, unary `~` and the compound assigns, in both native backends.
+`>>` is arithmetic, matching the C backend's `long long` semantics.
 
 ### F12. Contracts & refinement types  *(needs F3)*
 `type Percent = i64 where 0 <= value && value <= 100` does not parse.
@@ -139,6 +144,47 @@ path has to stand alone first.
 
 ---
 
+## Tier 2b — correctness debt (found by verification, 2026-09-07)
+
+These were surfaced by an adversarial verify pass rather than by a feature
+request. The first two are the project's characteristic failure mode — a wrong
+answer with no diagnostic — so they outrank new features.
+
+### F20. Bounds checking on slice and array indexing
+`var arr: [3]i64 = [1,2,3]` then `arr[1..<99]` yields a slice reporting **len
+98** that runs off the end of the backing store. Identical wrong behaviour in
+both backends: no error, no trap. §11d promises indexing is bounds-checked in
+debug. A live memory-safety hazard, not a missing convenience.
+
+### F21. bool-returning calls print as `1`/`0` natively
+`func eqi(a: i64, b: i64) -> bool { … }` then `format("{}", eqi(4,4))` gives
+`true` under `opo run` and `1` under `opo native`. A bare `4 == 4` formats as
+`true` in both, so it is specifically the call-return path losing the bool type
+in `src/aarch64.c`. Unguarded by the suite.
+
+### F22. C-vs-native surface mismatches
+Both fail loudly, so low severity, but the backends disagree about what the
+language *is*, and nothing pins it down:
+- bare `print(…)` with `func main()` and no `Context` runs under `opo run`,
+  fails at link natively (`Undefined symbols: _print`);
+- re-assigning a struct literal (`var m = P{…}` then `m = P{…}`) works under
+  `opo run`, rejected natively with E9001.
+Decide which form is canonical, make both agree, add checks.
+
+### F23. Port F1/F7/F9 to the self-hosted compiler  *(blocks F19)*
+Slices+arrays, generic free functions and struct equality landed in the **C
+bootstrap only**. `selfhost/codegen_arm.opo` has no array or slice type at all
+(only string substrings via `_opo_str_slice`) and `selfhost/parser.opo` has no
+range/index handling. The self-hosted compiler is now three features further
+behind the bootstrap than when this roadmap was written — directly widening the
+gap that blocks dropping the C compiler.
+
+### F24. Unique temp paths  *(unlocks parallel agents)*
+See the standing constraint above. `mktemp`-style paths in `src/main.c` would
+make concurrent compiles safe.
+
+---
+
 ## Tier 3 — toolchain polish (not on the critical path)
 
 - Fix-its and machine-readable diagnostics (only `E0011`-style codes today).
@@ -171,12 +217,17 @@ mini-language, capability granularity, operator overloading) are not blocking.
 ## Working rules for any agent picking this up
 
 1. One feature per change. Land it green before starting the next.
-2. `sh compiler/build.sh` then `sh compiler/tests/run.sh` — **145 checks** must
-   all pass. Never commit red.
+2. `sh compiler/build.sh` then `sh compiler/tests/run.sh` — **174 checks** as of
+   `ae082ed`. Never commit red. Measure the baseline yourself before starting;
+   this number moves every session and a stale one wastes a whole run.
 3. Add a unit test *and* a native compile-and-run check per capability.
 4. `tests/run.sh` runs under `set -e`: a `$(… | grep -c …)` that matches zero
    times aborts the suite silently. Guard those.
 5. The C backend is the correctness oracle. Nearly every bug in this project
    has been a **silent wrong answer**, not a crash — diff against `opo run`
-   rather than eyeballing output.
-6. Commit messages: no `Co-Authored-By` line.
+   rather than eyeballing output. When you land a feature, also check what the
+   *baseline* did: F9 and F3 were both hiding silent wrong answers (native
+   reported unequal structs as equal; `0o755` and `0b1010` compiled to 0).
+6. Never run a build or the suite while another compile is in flight — see the
+   `/tmp` constraint at the top.
+7. Commit messages: no `Co-Authored-By` line.
