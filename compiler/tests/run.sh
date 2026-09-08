@@ -280,6 +280,43 @@ else
   printf "  FAIL  native string output was: %s\n" "$nst"
   status=1
 fi
+# bitwise: & | ^ << >> ~ and the compound assigns, against the C oracle.
+# `-8 >> 2` is the asr-vs-lsr trap: >> is arithmetic, so it must print -2.
+cat > /tmp/opo_bit_test.opo <<'BWEOF'
+func mix(a: i64, b: i64) -> i64 { return (a & b) | (a ^ b) }
+func main(ctx: Context) {
+  let a = 6
+  let b = 3
+  ctx.io.println(a & b)
+  ctx.io.println(a | b)
+  ctx.io.println(a ^ b)
+  ctx.io.println(a << 2)
+  ctx.io.println(a >> 1)
+  ctx.io.println(~a)
+  ctx.io.println(-8 >> 2)
+  ctx.io.println(mix(a, b))
+  var m = 1
+  m |= 8
+  m &= 12
+  m ^= 5
+  m <<= 3
+  m >>= 1
+  ctx.io.println(m)
+}
+BWEOF
+cbw=$(./build/opo run /tmp/opo_bit_test.opo 2>/dev/null | tr '\n' ' ')
+if [ "$cbw" = "2 7 5 24 3 -7 -2 7 52 " ]; then
+  printf "  ok    C backend bitwise & | ^ << >> ~ + compound assigns\n"
+else
+  printf "  FAIL  C backend bitwise output was: %s\n" "$cbw"; status=1
+fi
+nbw=$(./build/opo native /tmp/opo_bit_test.opo 2>/dev/null | tr '\n' ' ')
+if [ "$nbw" = "$cbw" ] && [ "$nbw" = "2 7 5 24 3 -7 -2 7 52 " ]; then
+  printf "  ok    native bitwise & | ^ << >> ~ + compound assigns match the C compiler\n"
+else
+  printf "  FAIL  native bitwise: got '%s' want '%s'\n" "$nbw" "$cbw"
+  status=1
+fi
 nopt=$(./build/opo native ../examples/optionals.opo 2>/dev/null | tr '\n' ' ')
 if [ "$nopt" = "maybe = 7 none = -1 if-let bound 7 half(4) = 2 half(3) = -1 mixed: 42 true hi " ]; then
   printf "  ok    optionals.opo native (T?/null/orelse/if-let + format)\n"
@@ -823,6 +860,37 @@ PROG
   else
     printf "  FAIL  self-hosted aarch64 break/continue: exit %s (expected 86)\n" "$bcrc"; status=1
   fi
+
+  # bitwise operators end-to-end through the SELF-HOSTED backend, diffed
+  # against the C oracle (this shape used to be a silent wrong answer)
+  cat > /tmp/opo_arm_bw.opo <<'PROG'
+profile app
+func mix(a: i32, b: i32) -> i32 { return (a & b) | (a ^ b) }
+func main(ctx: Context) {
+  let a = 6
+  let b = 3
+  ctx.io.println(format("{} {} {} {} {}", a & b, a | b, a ^ b, a << 2, a >> 1))
+  ctx.io.println(format("{} {} {}", ~a, -8 >> 2, mix(a, b)))
+  var m = 1
+  m |= 8
+  m &= 12
+  m ^= 5
+  m <<= 3
+  m >>= 1
+  ctx.io.println(format("{}", m))
+}
+PROG
+  ./build/opo run selfhost/codegen_arm.opo /tmp/opo_arm_bw.opo > /tmp/opo_arm_bw.s 2>/dev/null
+  clang /tmp/opo_arm_bw.s -o /tmp/opo_arm_bwbin 2>/dev/null
+  set +e; /tmp/opo_arm_bwbin > /tmp/opo_arm_bw.got 2>&1; set -e
+  ./build/opo run /tmp/opo_arm_bw.opo > /tmp/opo_arm_bw.want 2>/dev/null
+  bwout=$(tr '\n' ' ' < /tmp/opo_arm_bw.got)
+  if diff -q /tmp/opo_arm_bw.got /tmp/opo_arm_bw.want >/dev/null 2>&1 && \
+     [ "$bwout" = "2 7 5 24 3 -7 -2 7 52 " ]; then
+    printf "  ok    self-hosted aarch64 bitwise ops match the C compiler (%s)\n" "$bwout"
+  else
+    printf "  FAIL  self-hosted aarch64 bitwise: got '%s'\n" "$bwout"; status=1
+  fi
 fi
 
 # ── our own assembler (no `as`) ────────────────────────────────────────────
@@ -831,10 +899,10 @@ fi
 echo
 echo "== self-hosted aarch64 assembler (opossum, no external assembler) =="
 asmt=$(./build/opo test selfhost/assembler.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$asmt" = "6" ]; then
-  printf "  ok    selfhost/assembler.opo — encoder, operands, sections, IEEE-754 doubles (6)\n"
+if [ "$asmt" = "7" ]; then
+  printf "  ok    selfhost/assembler.opo — encoder, operands, sections, IEEE-754 doubles, bitwise (7)\n"
 else
-  printf "  FAIL  selfhost/assembler.opo tests: %s/6 passed\n" "$asmt"; status=1
+  printf "  FAIL  selfhost/assembler.opo tests: %s/7 passed\n" "$asmt"; status=1
 fi
 if command -v clang >/dev/null 2>&1 && command -v otool >/dev/null 2>&1; then
   for comp in lexer parser sema codegen_arm; do
@@ -985,6 +1053,14 @@ for ex in hello fib colors rect optionals errors geometry; do
     status=1
   fi
 done
+# the bitwise program from the native section, through our own encoder:
+# exercises eor / lslv / asrv / mvn, which have no other coverage here
+objbw=$(./build/opo obj /tmp/opo_bit_test.opo 2>/dev/null | tr '\n' ' ')
+if [ "$objbw" = "2 7 5 24 3 -7 -2 7 52 " ]; then
+  printf "  ok    bitwise ops encode in our own Mach-O object (eor / lslv / asrv / mvn)\n"
+else
+  printf "  FAIL  obj bitwise output was: %s\n" "$objbw"; status=1
+fi
 
 echo
 echo "== phase C: bare-metal ELF (opo elf) — our own emitter + minimal linker =="

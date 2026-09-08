@@ -990,6 +990,7 @@ static void gen_expr(Asm *a, Node *n) {
         gen_expr(a, n->kids[0]);
         if (n->tok.kind == TOK_MINUS) bput(&a->text, "\tneg\tx0, x0\n");
         else if (n->tok.kind == TOK_BANG) bput(&a->text, "\tcmp\tx0, #0\n\tcset\tx0, eq\n");
+        else if (n->tok.kind == TOK_TILDE) bput(&a->text, "\tmvn\tx0, x0\n");
         else unsupported(a, n->tok, "this unary operator");
       }
       return;
@@ -1045,6 +1046,12 @@ static void gen_expr(Asm *a, Node *n) {
           bput(&a->text, "\tsdiv\tx2, x0, x1\n\tmsub\tx0, x2, x1, x0\n"); return;
         case TOK_AMPAMP: bput(&a->text, "\tand\tx0, x0, x1\n"); return;
         case TOK_PIPEPIPE: bput(&a->text, "\torr\tx0, x0, x1\n"); return;
+        case TOK_AMP: bput(&a->text, "\tand\tx0, x0, x1\n"); return;
+        case TOK_PIPE: bput(&a->text, "\torr\tx0, x0, x1\n"); return;
+        case TOK_CARET: bput(&a->text, "\teor\tx0, x0, x1\n"); return;
+        case TOK_SHL: bput(&a->text, "\tlsl\tx0, x0, x1\n"); return;
+        /* the C oracle computes in long long, so >> is arithmetic */
+        case TOK_SHR: bput(&a->text, "\tasr\tx0, x0, x1\n"); return;
         default: unsupported(a, n->tok, "this operator"); return;
       }
     }
@@ -1334,6 +1341,11 @@ static void gen_stmt(Asm *a, Node *n) {
           case TOK_PLUSEQ: bput(&a->text, "\tadd\tx0, x0, x1\n"); break;
           case TOK_MINUSEQ: bput(&a->text, "\tsub\tx0, x0, x1\n"); break;
           case TOK_STAREQ: bput(&a->text, "\tmul\tx0, x0, x1\n"); break;
+          case TOK_AMPEQ: bput(&a->text, "\tand\tx0, x0, x1\n"); break;
+          case TOK_PIPEEQ: bput(&a->text, "\torr\tx0, x0, x1\n"); break;
+          case TOK_CARETEQ: bput(&a->text, "\teor\tx0, x0, x1\n"); break;
+          case TOK_SHLEQ: bput(&a->text, "\tlsl\tx0, x0, x1\n"); break;
+          case TOK_SHREQ: bput(&a->text, "\tasr\tx0, x0, x1\n"); break;
           default: unsupported(a, n->tok, "this compound assignment"); return;
         }
       }

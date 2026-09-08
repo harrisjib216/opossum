@@ -475,9 +475,11 @@ func encodeOne(a: *Asm, s: string) {
     a.emit(0x9AC00C00 + regOf(opAt(ops, 2)) * 65536 + regOf(opAt(ops, 1)) * 32 + regOf(opAt(ops, 0)))
     return
   }
-  if mn == "and" || mn == "orr" {
+  if mn == "and" || mn == "orr" || mn == "eor" {
     let third = opAt(ops, 2)
     if third.len > 0 && third[0] == '#' {
+      // eor-immediate is never emitted by our codegen; refuse it loudly
+      if mn == "eor" { a.fail(s)  return }
       // logical immediate (N:immr:imms bitmask). We encode the case our codegen
       // emits: a contiguous run of low ones, 2^k-1 → N=1, immr=0, imms=k-1.
       let v = numAt(third, 1)
@@ -492,13 +494,28 @@ func encodeOne(a: *Asm, s: string) {
     }
     var base = 0xAA000000
     if mn == "and" { base = 0x8A000000 }
+    if mn == "eor" { base = 0xCA000000 }
     a.emit(base + regOf(third) * 65536 + regOf(opAt(ops, 1)) * 32 + regOf(opAt(ops, 0)))
     return
   }
-  if mn == "lsl" {                       // UBFM Rd,Rn,#(-sh mod 64),#(63-sh)
-    let sh = immOf(opAt(ops, 2))
-    a.emit(0xD3400000 + maskN(0 - sh, 64) * 65536 + (63 - sh) * 1024 +
-           regOf(opAt(ops, 1)) * 32 + regOf(opAt(ops, 0)))
+  if mn == "lsl" || mn == "lsr" || mn == "asr" {
+    let third = opAt(ops, 2)
+    if third.len > 0 && third[0] == '#' {
+      // immediate shift — only `lsl #n` is emitted, as UBFM Rd,Rn,#(-sh mod 64),#(63-sh)
+      if mn != "lsl" { a.fail(s)  return }
+      let sh = immOf(third)
+      a.emit(0xD3400000 + maskN(0 - sh, 64) * 65536 + (63 - sh) * 1024 +
+             regOf(opAt(ops, 1)) * 32 + regOf(opAt(ops, 0)))
+      return
+    }
+    var sbase = 0x9AC02000                    // LSLV
+    if mn == "lsr" { sbase = 0x9AC02400 }     // LSRV
+    if mn == "asr" { sbase = 0x9AC02800 }     // ASRV
+    a.emit(sbase + regOf(third) * 65536 + regOf(opAt(ops, 1)) * 32 + regOf(opAt(ops, 0)))
+    return
+  }
+  if mn == "mvn" {                       // ORN Rd,XZR,Rm
+    a.emit(0xAA2003E0 + regOf(opAt(ops, 1)) * 65536 + regOf(opAt(ops, 0)))
     return
   }
   if mn == "neg" {                       // SUB Rd,XZR,Rm
@@ -941,4 +958,13 @@ test "encodes a double literal to its IEEE-754 bytes" {
   assert(b[0] == 0)
   var z = doubleBits("0.0")
   assert(z[7] == 0)
+}
+
+test "encodes bitwise and shift instructions" {
+  var a = assemble("\teor\tx0, x0, x1\n\tlsl\tx0, x0, x1\n\tasr\tx0, x0, x1\n\tmvn\tx0, x0\n")
+  assert(a.text.len == 16)
+  assert(a.text[3] == 0xCA)                          // eor  x0,x0,x1 -> CA010000
+  assert(a.text[6] == 0xC1 && a.text[7] == 0x9A)     // lslv x0,x0,x1 -> 9AC12000
+  assert(a.text[9] == 0x28)                          // asrv x0,x0,x1 -> 9AC12800
+  assert(a.text[12] == 0xE0 && a.text[15] == 0xAA)   // mvn  x0,x0    -> AA2003E0
 }

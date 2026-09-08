@@ -290,10 +290,29 @@ static void encode(Asm *a, const char *line) {
     w = 0x9AC00C00u | ((uint32_t)reg(m,NULL)<<16) | ((uint32_t)reg(n,NULL)<<5) | (uint32_t)reg(d,NULL);
     b32(&a->text, w); return;
   }
-  if (!strcmp(mn, "and") || !strcmp(mn, "orr")) {
+  if (!strcmp(mn, "and") || !strcmp(mn, "orr") || !strcmp(mn, "eor")) {
     char d[16]={0},n[16]={0},m[16]={0}; sscanf(ops,"%15[^,], %15[^,], %15s",d,n,m);
-    uint32_t base = mn[0]=='a' ? 0x8A000000u : 0xAA000000u;
+    uint32_t base = 0xAA000000u;                      /* orr */
+    if (!strcmp(mn, "and")) base = 0x8A000000u;
+    else if (!strcmp(mn, "eor")) base = 0xCA000000u;
     w = base | ((uint32_t)reg(m,NULL)<<16) | ((uint32_t)reg(n,NULL)<<5) | (uint32_t)reg(d,NULL);
+    b32(&a->text, w); return;
+  }
+  /* register-form variable shifts: LSLV / LSRV / ASRV */
+  if (!strcmp(mn, "lsl") || !strcmp(mn, "lsr") || !strcmp(mn, "asr")) {
+    char d[16]={0},n[16]={0},m[16]={0}; sscanf(ops,"%15[^,], %15[^,], %15s",d,n,m);
+    /* only the register form is emitted today; an immediate would need UBFM
+       and must fail loudly rather than encode reg(-1) garbage */
+    if (m[0] == '#') { fail(a, line); return; }
+    uint32_t base = 0x9AC02000u;                      /* lslv */
+    if (!strcmp(mn, "lsr")) base = 0x9AC02400u;
+    else if (!strcmp(mn, "asr")) base = 0x9AC02800u;
+    w = base | ((uint32_t)reg(m,NULL)<<16) | ((uint32_t)reg(n,NULL)<<5) | (uint32_t)reg(d,NULL);
+    b32(&a->text, w); return;
+  }
+  if (!strcmp(mn, "mvn")) { /* ORN Rd, XZR, Rm */
+    char d[16]={0},m[16]={0}; sscanf(ops,"%15[^,], %15s",d,m);
+    w = 0xAA2003E0u | ((uint32_t)reg(m,NULL)<<16) | (uint32_t)reg(d,NULL);
     b32(&a->text, w); return;
   }
   if (!strcmp(mn, "neg")) { /* SUB Rd, XZR, Rm */

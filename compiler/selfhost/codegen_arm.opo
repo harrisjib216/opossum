@@ -564,6 +564,11 @@ struct Arm {
     else if op == "*" { io.println("\tmul\tx0, x0, x1") }
     else if op == "/" { io.println("\tsdiv\tx0, x0, x1") }
     else if op == "%" { io.println("\tsdiv\tx2, x0, x1")  io.println("\tmsub\tx0, x2, x1, x0") }
+    else if op == "&" { io.println("\tand\tx0, x0, x1") }
+    else if op == "|" { io.println("\torr\tx0, x0, x1") }
+    else if op == "^" { io.println("\teor\tx0, x0, x1") }
+    else if op == "<<" { io.println("\tlsl\tx0, x0, x1") }
+    else if op == ">>" { io.println("\tasr\tx0, x0, x1") }   // >> is arithmetic
     else if op == "&&" { io.println("\tand\tx0, x0, x1") }
     else if op == "||" { io.println("\torr\tx0, x0, x1") }
     else if op == "==" { io.println("\tcmp\tx0, x1")  io.println("\tcset\tx0, eq") }
@@ -696,6 +701,8 @@ struct Arm {
       if n.text == "!" {
         io.println("\tcmp\tx0, #0")                // logical not
         io.println("\tcset\tx0, eq")
+      } else if n.text == "~" {
+        io.println("\tmvn\tx0, x0")                // bitwise complement
       } else {
         io.println("\tneg\tx0, x0")                // arithmetic negate
       }
@@ -1050,6 +1057,11 @@ struct Arm {
           else if n.text == "*=" { io.println("\tmul\tx0, x2, x0") }
           else if n.text == "/=" { io.println("\tsdiv\tx0, x2, x0") }
           else if n.text == "%=" { io.println("\tsdiv\tx3, x2, x0")  io.println("\tmsub\tx0, x3, x0, x2") }
+          else if n.text == "&=" { io.println("\tand\tx0, x2, x0") }
+          else if n.text == "|=" { io.println("\torr\tx0, x2, x0") }
+          else if n.text == "^=" { io.println("\teor\tx0, x2, x0") }
+          else if n.text == "<<=" { io.println("\tlsl\tx0, x2, x0") }
+          else if n.text == ">>=" { io.println("\tasr\tx0, x2, x0") }
           io.println("\tstr\tx0, [x1]")
         }
       } else if p.nodes[lv].kind == NK.name {
@@ -1064,6 +1076,11 @@ struct Arm {
           else if n.text == "*=" { io.println("\tmul\tx0, x1, x0") }
           else if n.text == "/=" { io.println("\tsdiv\tx0, x1, x0") }
           else if n.text == "%=" { io.println("\tsdiv\tx2, x1, x0")  io.println("\tmsub\tx0, x2, x0, x1") }
+          else if n.text == "&=" { io.println("\tand\tx0, x1, x0") }
+          else if n.text == "|=" { io.println("\torr\tx0, x1, x0") }
+          else if n.text == "^=" { io.println("\teor\tx0, x1, x0") }
+          else if n.text == "<<=" { io.println("\tlsl\tx0, x1, x0") }
+          else if n.text == ">>=" { io.println("\tasr\tx0, x1, x0") }
           io.println(format("\tstr\tx0, [x29, #{}]", o))
         }
       }

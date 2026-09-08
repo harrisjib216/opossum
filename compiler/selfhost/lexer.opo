@@ -53,14 +53,16 @@ func isKeyword(w: string) -> bool {
 func opLen(src: string, i: i32) -> i32 {
   if i + 3 <= src.len {
     let three = src[i..<i + 3]
-    if three == "..<" || three == "..=" || three == "..." { return 3 }
+    if three == "..<" || three == "..=" || three == "..." ||
+       three == "<<=" || three == ">>=" { return 3 }
   }
   if i + 2 <= src.len {
     let two = src[i..<i + 2]
     if two == "->" || two == "==" || two == "!=" || two == "<=" || two == ">=" ||
        two == "&&" || two == "||" || two == "+=" || two == "-=" || two == "*=" ||
        two == "/=" || two == "%=" || two == "<<" || two == ">>" || two == "?." ||
-       two == ".." || two == "::" || two == "=>" || two == "<-" { return 2 }
+       two == ".." || two == "::" || two == "=>" || two == "<-" ||
+       two == "&=" || two == "|=" || two == "^=" { return 2 }
   }
   return 1
 }

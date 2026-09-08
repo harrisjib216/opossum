@@ -71,8 +71,18 @@ func prec(op: string) -> i32 {
   if op == "&&" { return 3 }
   if op == "==" || op == "!=" { return 4 }
   if op == "<" || op == "<=" || op == ">" || op == ">=" { return 5 }
-  if op == "+" || op == "-" { return 6 }
-  if op == "*" || op == "/" || op == "%" { return 7 }
+  // level 6 is ranges in the C parser (infix_prec, parser.c) — ranges are
+  // parsed outside prec() here, so the level stays empty to keep the two
+  // tables numerically identical.
+  if op == "|" { return 7 }
+  if op == "^" { return 8 }
+  if op == "&" { return 9 }
+  // NOTE: ">>" now binds as a shift. A nested generic in expression position
+  // (`List<List<i32>>{}`) relies on the generic-instantiation backtrack, not
+  // on prec(), to avoid being read as a shift.
+  if op == "<<" || op == ">>" { return 10 }
+  if op == "+" || op == "-" { return 11 }
+  if op == "*" || op == "/" || op == "%" { return 12 }
   return 0
 }
 
@@ -308,7 +318,7 @@ struct Parser {
       self.addKid(tr, self.unary())          // propagate the callee's error
       return tr
     }
-    if t == "!" || t == "-" || t == "&" {
+    if t == "!" || t == "-" || t == "&" || t == "~" {
       self.advance()
       let u = self.mk(NK.unop, t)
       self.addKid(u, self.unary())
@@ -392,7 +402,8 @@ struct Parser {
     // an expression statement — or an assignment `lvalue = expr` (incl. += …)
     let e = self.expr(1)
     let op = self.curText()
-    if op == "=" || op == "+=" || op == "-=" || op == "*=" || op == "/=" || op == "%=" {
+    if op == "=" || op == "+=" || op == "-=" || op == "*=" || op == "/=" || op == "%=" ||
+       op == "&=" || op == "|=" || op == "^=" || op == "<<=" || op == ">>=" {
       self.advance()
       let n = self.mk(NK.assign, op)
       self.addKid(n, e)                    // lvalue
