@@ -105,7 +105,7 @@ typedef struct {
 
 typedef struct {
   Token name;
-  struct { Token name; Type type; } fields[48];
+  struct { Token name; Type type; Node *tnode; } fields[48];
   int nfields;
   struct { Token name; Type ret; } methods[48];
   int nmethods;
@@ -241,6 +241,7 @@ static void collect_signatures(Ctx *c, Node *root) {
         Node *m = it->kids[j];
         if (m->kind == ND_FIELD && s->nfields < 48) {
           s->fields[s->nfields].name = m->tok;
+          s->fields[s->nfields].tnode = decl_type_node(m);
           s->fields[s->nfields].type = type_of_typenode(decl_type_node(m));
           s->nfields++;
         } else if (m->kind == ND_FUNC && s->nmethods < 48) {
@@ -330,6 +331,52 @@ static int is_arith(TokenKind k) {
   }
 }
 
+/* structural equality (`a == b` on two struct values): every field must have
+ * an equality of its own. Collections, slices, arrays, pointers and function
+ * fields have none — those are rejected rather than silently compared. */
+static int field_eq_ok(Ctx *c, Node *t, int depth, Token *bad, Token owner) {
+  (void)owner;
+  if (!t || depth > 8) return 1; /* unresolved: stay conservative */
+  if (t->kind != ND_TYPE_NAME) return 0;
+  for (int i = 0; i < t->nkids; i++)
+    if (t->kids[i]->kind == ND_TYPE_ARGS) return 0; /* List<T>, Map<K,V>, … */
+  if (name_is(t->tok, "List") || name_is(t->tok, "Map") || name_is(t->tok, "Set"))
+    return 0;
+  StructSig *nested = struct_lookup(c, t->tok);
+  if (nested) {
+    for (int i = 0; i < nested->nfields; i++) {
+      if (bad) *bad = nested->fields[i].name;
+      if (!field_eq_ok(c, nested->fields[i].tnode, depth + 1, bad, nested->name))
+        return 0;
+    }
+  }
+  return 1;
+}
+
+/* check an `==` / `!=` whose operands are nominal (struct) values */
+static void check_struct_eq(Ctx *c, Node *n, Type a, Type b) {
+  if (a.kind != T_NAMED || b.kind != T_NAMED) return;
+  StructSig *sa = struct_lookup(c, a.name), *sb = struct_lookup(c, b.name);
+  if (!sa || !sb) return;
+  if (!same_name(a, b)) {
+    ERR(c, SEMA_E_STRUCT_EQ, n->tok,
+        "cannot compare `%.*s` with `%.*s`", a.name.len, a.name.start,
+        b.name.len, b.name.start);
+    return;
+  }
+  Token bad = (Token){0};
+  for (int i = 0; i < sa->nfields; i++) {
+    bad = sa->fields[i].name;
+    if (!field_eq_ok(c, sa->fields[i].tnode, 0, &bad, sa->name)) {
+      ERR(c, SEMA_E_STRUCT_EQ, n->tok,
+          "`%.*s` has no structural equality: field `%.*s` is a type that "
+          "cannot be compared with `==`",
+          a.name.len, a.name.start, bad.len, bad.start);
+      return;
+    }
+  }
+}
+
 /* infer a type for an expression, checking it (and its children) as we go */
 static Type infer(Ctx *c, Node *n) {
   if (!n) return t_of(T_UNKNOWN);
@@ -356,6 +403,7 @@ static Type infer(Ctx *c, Node *n) {
         return t_of(T_BOOL);
       }
       if (is_compare(op)) {
+        if (op == TOK_EQEQ || op == TOK_BANGEQ) check_struct_eq(c, n, a, b);
         if (t_numeric(a) || t_numeric(b)) unify_numeric(c, n, a, b);
         return t_of(T_BOOL);
       }

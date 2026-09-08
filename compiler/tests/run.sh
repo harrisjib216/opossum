@@ -317,6 +317,97 @@ else
   printf "  FAIL  native bitwise: got '%s' want '%s'\n" "$nbw" "$cbw"
   status=1
 fi
+# struct equality: `a == b` / `a != b` compare field by field. String fields
+# compare by content (each literal has its own address), floats by value.
+cat > /tmp/opo_structeq_test.opo <<'SEEOF'
+struct Item { id: i64  price: f64  name: string  ok: bool }
+func main(ctx: Context) {
+  let a = Item{ id: 1, price: 2.5, name: "widget", ok: true }
+  let b = Item{ id: 1, price: 2.5, name: "widget", ok: true }
+  let c = Item{ id: 1, price: 2.5, name: "widgex", ok: true }
+  let d = Item{ id: 1, price: 9.5, name: "widget", ok: true }
+  let e = Item{ id: 2, price: 2.5, name: "widget", ok: false }
+  ctx.io.println(format("eq {} {} {} {}", a == b, a == c, a == d, a == e))
+  ctx.io.println(format("ne {} {} {} {}", a != b, a != c, a != d, a != e))
+  if a == b { ctx.io.println("same") } else { ctx.io.println("diff") }
+  if a != c { ctx.io.println("differ") } else { ctx.io.println("equal") }
+}
+SEEOF
+cse=$(./build/opo run /tmp/opo_structeq_test.opo 2>/dev/null | tr '\n' ' ')
+if [ "$cse" = "eq true false false false ne false true true true same differ " ]; then
+  printf "  ok    C backend struct equality (== / != field-wise: int, float, string, bool)\n"
+else
+  printf "  FAIL  C backend struct equality output was: %s\n" "$cse"; status=1
+fi
+nse=$(./build/opo native /tmp/opo_structeq_test.opo 2>/dev/null | tr '\n' ' ')
+if [ "$nse" = "$cse" ] && [ "$nse" = "eq true false false false ne false true true true same differ " ]; then
+  printf "  ok    native struct equality matches the C backend exactly\n"
+else
+  printf "  FAIL  native struct equality: got '%s' want '%s'\n" "$nse" "$cse"; status=1
+fi
+# the string field must go through strcmp, not a pointer comparison
+nsecmp=$(grep -c "bl	_strcmp" /tmp/opo_gen.s 2>/dev/null || true)
+if [ "$nsecmp" -ge 1 ]; then
+  printf "  ok    native struct equality compares string fields by content (strcmp)\n"
+else
+  printf "  FAIL  native struct equality did not emit a strcmp for its string field\n"; status=1
+fi
+# nested structs: equality recurses into a struct-typed field
+cat > /tmp/opo_structeq_nested.opo <<'SNEOF'
+struct Name { first: string  last: string }
+struct Person { who: Name  age: i64 }
+func main(ctx: Context) {
+  let a = Person{ who: Name{ first: "Ada", last: "Lovelace" }, age: 36 }
+  let b = Person{ who: Name{ first: "Ada", last: "Lovelace" }, age: 36 }
+  let c = Person{ who: Name{ first: "Ada", last: "Byron" }, age: 36 }
+  let d = Person{ who: Name{ first: "Ada", last: "Lovelace" }, age: 37 }
+  ctx.io.println(format("{} {} {}", a == b, a == c, a == d))
+  ctx.io.println(format("{} {} {}", a != b, a != c, a != d))
+}
+SNEOF
+cns=$(./build/opo run /tmp/opo_structeq_nested.opo 2>/dev/null | tr '\n' ' ')
+if [ "$cns" = "true false false false true true " ]; then
+  printf "  ok    C backend struct equality recurses into nested struct fields\n"
+else
+  printf "  FAIL  C backend nested struct equality output was: %s\n" "$cns"; status=1
+fi
+# the native backend gives one slot per field, so it rejects nested structs
+# outright rather than comparing the wrong words
+nns=$(./build/opo native /tmp/opo_structeq_nested.opo 2>&1 | tr '\n' ' ')
+nnsd=$(printf '%s' "$nns" | grep -c "does not support comparing structs with a non-scalar field" || true)
+case "$nns" in
+  *true*|*false*) nnsd=0 ;;
+esac
+if [ "$nnsd" -ge 1 ]; then
+  printf "  ok    native rejects nested-struct equality with a diagnostic (no wrong answer)\n"
+else
+  printf "  FAIL  native nested struct equality was not cleanly rejected: %s\n" "$nns"; status=1
+fi
+# a struct holding a List has no structural equality — sema says so, clearly
+cat > /tmp/opo_structeq_reject.opo <<'SREOF'
+struct Bag { items: List<i64>  label: string }
+func main(ctx: Context) {
+  var a = Bag{ items: List<i64>{}, label: "x" }
+  var b = Bag{ items: List<i64>{}, label: "x" }
+  if a == b { ctx.io.println("same") }
+}
+SREOF
+crj=$(./build/opo check /tmp/opo_structeq_reject.opo 2>&1 | tr '\n' ' ')
+crjn=$(printf '%s' "$crj" | grep -c "has no structural equality" || true)
+if [ "$crjn" -ge 1 ]; then
+  printf "  ok    sema rejects == on a struct with a List field (clear diagnostic)\n"
+else
+  printf "  FAIL  struct-with-List equality was not rejected: %s\n" "$crj"; status=1
+fi
+rrj=$(./build/opo run /tmp/opo_structeq_reject.opo 2>&1 | tr '\n' ' ')
+nrj=$(./build/opo native /tmp/opo_structeq_reject.opo 2>&1 | tr '\n' ' ')
+rrjn=$(printf '%s' "$rrj" | grep -c "has no structural equality" || true)
+nrjn=$(printf '%s' "$nrj" | grep -c "has no structural equality" || true)
+if [ "$rrjn" -ge 1 ] && [ "$nrjn" -ge 1 ]; then
+  printf "  ok    both backends refuse to compile that comparison (identically)\n"
+else
+  printf "  FAIL  backends disagreed on the rejection: run='%s' native='%s'\n" "$rrj" "$nrj"; status=1
+fi
 nopt=$(./build/opo native ../examples/optionals.opo 2>/dev/null | tr '\n' ' ')
 if [ "$nopt" = "maybe = 7 none = -1 if-let bound 7 half(4) = 2 half(3) = -1 mixed: 42 true hi " ]; then
   printf "  ok    optionals.opo native (T?/null/orelse/if-let + format)\n"

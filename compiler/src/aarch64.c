@@ -69,6 +69,7 @@ typedef struct {
   Token fields[32];
   int ffloat[32]; /* 1 if the field is f32/f64 */
   int fstr[32];   /* 1 if the field is a string */
+  Node *ftype[32]; /* the field's declared type node (NULL if none) */
   int nf;
   Token methods[24];
   int mret_float[24]; /* method returns f32/f64 */
@@ -338,6 +339,7 @@ static void record_struct(Asm *a, Node *st) {
     if (m->kind == ND_FIELD && s->nf < 32) {
       s->ffloat[s->nf] = type_is_float(decl_type(m));
       s->fstr[s->nf] = type_is_string(decl_type(m));
+      s->ftype[s->nf] = decl_type(m);
       s->fields[s->nf++] = m->tok;
     } else if (m->kind == ND_FUNC && s->nm < 24) {
       Node *ret = find_kid(m, ND_RET);
@@ -959,6 +961,60 @@ static void gen_method_call(Asm *a, Node *call) {
   bfmt(&a->text, "\tbl\t_%.*s_%.*s\n", st.len, st.start, callee->tok.len, callee->tok.start);
 }
 
+/* the struct/tagged type name of a struct-valued expression, or {0} */
+static Token struct_value_type(Asm *a, Node *n) {
+  if (n->kind == ND_STRUCTLIT && n->nkids > 0) return n->kids[0]->tok;
+  Token t = expr_struct(a, n);
+  if (t.len && (struct_find(a, t) || tagged_find(a, t))) return t;
+  return (Token){0};
+}
+
+/* `a == b` / `a != b` on two struct values: field-wise structural equality.
+ * Fields are one slot each here, so only scalar/string fields can be compared;
+ * anything else (nested structs, collections, tagged unions) is rejected. */
+static void gen_struct_eq(Asm *a, Node *n, Token sa, Token sb) {
+  Node *l = n->kids[0], *r = n->kids[1];
+  StructI *s = sa.len && sb.len && tok_eq(sa, sb) ? struct_find(a, sa) : NULL;
+  int addressable = (l->kind == ND_IDENT || l->kind == ND_SELF) &&
+                    (r->kind == ND_IDENT || r->kind == ND_SELF);
+  if (!s || !addressable) {
+    unsupported(a, n->tok, "comparing these struct values");
+    return;
+  }
+  for (int i = 0; i < s->nf; i++) {
+    Node *t = s->ftype[i];
+    int simple = t && t->kind == ND_TYPE_NAME && t->nkids == 0 &&
+                 !struct_find(a, t->tok) && !tagged_find(a, t->tok);
+    if (!simple) {
+      unsupported(a, n->tok, "comparing structs with a non-scalar field");
+      return;
+    }
+  }
+  int fal = a->label++, end = a->label++;
+  load_struct_addr(a, l); push_x0(a); /* &lhs at [sp, #16] */
+  load_struct_addr(a, r); push_x0(a); /* &rhs at [sp]     */
+  for (int i = 0; i < s->nf; i++) {
+    bput(&a->text, "\tldr\tx3, [sp, #16]\n");
+    if (s->ffloat[i]) {
+      bfmt(&a->text, "\tldr\td0, [x3, #%d]\n", i * 8);
+      bput(&a->text, "\tldr\tx3, [sp]\n");
+      bfmt(&a->text, "\tldr\td1, [x3, #%d]\n", i * 8);
+      bfmt(&a->text, "\tfcmp\td0, d1\n\tb.ne\tLsq%d\n", fal);
+    } else {
+      bfmt(&a->text, "\tldr\tx0, [x3, #%d]\n", i * 8);
+      bput(&a->text, "\tldr\tx3, [sp]\n");
+      bfmt(&a->text, "\tldr\tx1, [x3, #%d]\n", i * 8);
+      if (s->fstr[i]) bput(&a->text, "\tbl\t_strcmp\n\tcmp\tx0, #0\n");
+      else bput(&a->text, "\tcmp\tx0, x1\n");
+      bfmt(&a->text, "\tb.ne\tLsq%d\n", fal);
+    }
+  }
+  int eq = n->tok.kind == TOK_EQEQ;
+  bfmt(&a->text, "\tmov\tx0, #%d\n\tb\tLsq%d\n", eq ? 1 : 0, end);
+  bfmt(&a->text, "Lsq%d:\n\tmov\tx0, #%d\n", fal, eq ? 0 : 1);
+  bfmt(&a->text, "Lsq%d:\n\tadd\tsp, sp, #32\n", end);
+}
+
 static void gen_expr(Asm *a, Node *n) {
   switch (n->kind) {
     case ND_INT:
@@ -995,6 +1051,12 @@ static void gen_expr(Asm *a, Node *n) {
       }
       return;
     case ND_BINARY: {
+      /* struct equality is structural (never a pointer/word comparison) */
+      if (n->tok.kind == TOK_EQEQ || n->tok.kind == TOK_BANGEQ) {
+        Token sa = struct_value_type(a, n->kids[0]);
+        Token sb = struct_value_type(a, n->kids[1]);
+        if (sa.len || sb.len) { gen_struct_eq(a, n, sa, sb); return; }
+      }
       /* string equality compares contents (strcmp), not pointers */
       if ((n->tok.kind == TOK_EQEQ || n->tok.kind == TOK_BANGEQ) &&
           is_str_expr(a, n->kids[0]) && is_str_expr(a, n->kids[1])) {

@@ -1928,6 +1928,78 @@ static CTVal cteval(Node *root, Node *n) {
   return ct_expr(root, n, NULL, &budget);
 }
 
+/* ------------------------------------------------------------------ */
+/* Structural equality (a == b on two struct values)                   */
+/* ------------------------------------------------------------------ */
+
+/* can values of struct `s` be compared field-wise? scalars, strings and
+ * nested structs can; collections, slices, optionals and pointers cannot.
+ * `bad` receives the offending field name on failure. */
+static int struct_eq_ok(Gen *g, StructInfo *s, int depth, Token *bad) {
+  if (!s || depth > 8) return 0;
+  for (int i = 0; i < s->nfields; i++) {
+    Node *t = s->fields[i].type;
+    if (bad) *bad = s->fields[i].name;
+    if (!t || t->kind != ND_TYPE_NAME) return 0; /* slice / array / ptr / fn */
+    if (t->nkids > 0) return 0;                  /* List<T>, Map<K,V>, … */
+    if (c_prim(t->tok)) continue;                /* i64 / f64 / bool / string */
+    StructInfo *nested = struct_find(g, t->tok);
+    if (nested) {
+      if (!struct_eq_ok(g, nested, depth + 1, bad)) return 0;
+      continue;
+    }
+    if (enum_find(g, t->tok)) continue; /* plain enums are integers */
+    return 0;                          /* anything else: no structural equality */
+  }
+  if (bad) *bad = (Token){0};
+  return 1;
+}
+
+/* the struct type of an `==` operand; *isptr is set when the value is held
+ * through a pointer (a `*T` receiver or parameter) and needs a deref */
+static Token eq_struct_operand(Gen *g, Node *n, int *isptr) {
+  *isptr = 0;
+  if (n->kind == ND_SELF) { *isptr = g->self_ptr; return g->cur_struct; }
+  if (n->kind == ND_IDENT) {
+    Binding *b = var_find(g, n->tok);
+    if (b) *isptr = b->is_ptr;
+  }
+  return expr_struct_name(g, n);
+}
+
+/* emit `pa.f == pb.f && …` for every field of `s`, recursing into nested
+ * structs and comparing string fields by content. */
+static void emit_struct_eq(Gen *g, StructInfo *s, const char *pa, const char *pb,
+                           int depth) {
+  if (s->nfields == 0) { bemit(&g->out, "1"); return; }
+  char la[256], lb[256];
+  for (int i = 0; i < s->nfields; i++) {
+    if (i) bemit(&g->out, " && ");
+    Token f = s->fields[i].name;
+    snprintf(la, sizeof(la), "%s.%.*s", pa, f.len, f.start);
+    snprintf(lb, sizeof(lb), "%s.%.*s", pb, f.len, f.start);
+    Node *t = s->fields[i].type;
+    StructInfo *nested = t && t->kind == ND_TYPE_NAME ? struct_find(g, t->tok) : NULL;
+    if (nested && depth < 8) {
+      bemit(&g->out, "(");
+      emit_struct_eq(g, nested, la, lb, depth + 1);
+      bemit(&g->out, ")");
+    } else if (t && t->kind == ND_TYPE_NAME && name_is(t->tok, "string")) {
+      bemit(&g->out, "opo_streq(");
+      bemit(&g->out, la);
+      bemit(&g->out, ", ");
+      bemit(&g->out, lb);
+      bemit(&g->out, ")");
+    } else {
+      bemit(&g->out, "(");
+      bemit(&g->out, la);
+      bemit(&g->out, " == ");
+      bemit(&g->out, lb);
+      bemit(&g->out, ")");
+    }
+  }
+}
+
 static void gen_expr(Gen *g, Node *n) {
   /* comptime: a `comp <expr>` folds to its constant value */
   if ((n->flags & F_COMP) && n->kind != ND_INT) {
@@ -2037,6 +2109,49 @@ static void gen_expr(Gen *g, Node *n) {
             gen_expr(g, val);
           }
           bemit(&g->out, eq ? "); })" : ")); })");
+          return;
+        }
+      }
+      /* struct equality is structural: compare every field, recursing into
+       * nested structs and comparing string fields by content */
+      if (n->tok.kind == TOK_EQEQ || n->tok.kind == TOK_BANGEQ) {
+        int pa = 0, pb = 0;
+        Token sa = eq_struct_operand(g, n->kids[0], &pa);
+        Token sb = eq_struct_operand(g, n->kids[1], &pb);
+        StructInfo *si = sa.len && sb.len && tok_eq(sa, sb) ? struct_find(g, sa) : NULL;
+        if (si) {
+          Token bad = (Token){0};
+          if (!struct_eq_ok(g, si, 0, &bad)) {
+            char msg[160];
+            snprintf(msg, sizeof(msg),
+                     "comparing `%.*s` values (field `%.*s` has no structural equality)",
+                     sa.len, sa.start, bad.len, bad.start);
+            unsupported(g, n->tok, msg);
+            return;
+          }
+          char va[32], vb[32];
+          snprintf(va, sizeof(va), "__se%d", g->tmp++);
+          snprintf(vb, sizeof(vb), "__se%d", g->tmp++);
+          bemit(&g->out, "({ ");
+          bemit_tok(&g->out, sa);
+          bemit(&g->out, " ");
+          bemit(&g->out, va);
+          bemit(&g->out, " = ");
+          if (pa) bemit(&g->out, "(*");
+          gen_expr(g, n->kids[0]);
+          if (pa) bemit(&g->out, ")");
+          bemit(&g->out, "; ");
+          bemit_tok(&g->out, sa);
+          bemit(&g->out, " ");
+          bemit(&g->out, vb);
+          bemit(&g->out, " = ");
+          if (pb) bemit(&g->out, "(*");
+          gen_expr(g, n->kids[1]);
+          if (pb) bemit(&g->out, ")");
+          bemit(&g->out, "; ");
+          bemit(&g->out, n->tok.kind == TOK_EQEQ ? "(" : "!(");
+          emit_struct_eq(g, si, va, vb, 0);
+          bemit(&g->out, "); })");
           return;
         }
       }

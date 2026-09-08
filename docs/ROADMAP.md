@@ -61,8 +61,15 @@ symbol at link time. Generic *structs* already work. Mostly `mono.c`.
 Currently string→string only; `Map<string, i64>` generates invalid C. Needs a
 real generic map plus `.keys()` and for-in iteration.
 
-### F9. Struct equality
-`a == b` on structs is rejected. Field-wise compare.
+### F9. Struct equality  *(done for value structs)*
+`a == b` / `a != b` on two struct values compare field by field: strings by
+content, floats by value, recursing into nested struct fields (C backend).
+A struct holding a `List`/`Map`/slice/pointer has no structural equality and
+sema rejects the comparison (E0014) rather than guessing.
+Still missing: the native backend gives every field one 8-byte slot, so it
+rejects nested-struct fields and non-local operands (struct literals, call
+results) with a diagnostic; and `selfhost/codegen_arm.opo` has no struct
+equality at all.
 
 ### F10. Dynamic dispatch
 Static protocol calls work. `[]Shape` / `List<Shape>` existentials do not —
