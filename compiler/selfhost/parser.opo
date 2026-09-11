@@ -114,10 +114,18 @@ struct Parser {
     self.nodes.append(Node{ kind: k, text: text, typ: "", typ2: "", first: -1, next: -1 })
     return self.nodes.len - 1
   }
-  // consume a type, returning its base name (skips *, [], and <…> generic args)
+  // consume a type, returning its base name (skips *, and <…> generic args).
+  // `[]T` and `[N]T` return "[]" with the element type in lastTypeArg — the
+  // old code skipped the brackets, so `[3]i64` came back as the type "3".
   func typeBase(self: *Parser) -> string {
-    while self.curText() == "*" || self.curText() == "[" || self.curText() == "]" {
+    while self.curText() == "*" { self.advance() }
+    if self.curText() == "[" {
       self.advance()
+      while self.curText() != "]" && self.curText() != "" { self.advance() }  // [N] length
+      if self.curText() == "]" { self.advance() }
+      let elem = self.typeBase()
+      self.lastTypeArg = elem
+      return "[]"
     }
     let base = self.curText()
     self.advance()
