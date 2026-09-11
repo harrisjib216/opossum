@@ -1710,6 +1710,34 @@ else
 fi
 
 echo
+echo "== self-hosted backend: arrays and slices =="
+cat > $SCRATCH/opo_sharr.opo <<'SAEOF'
+profile app
+func run() -> i32 {
+  var a: [4]i64 = [10, 20, 30, 40]
+  var t = 0
+  for x in a { t += x }
+  var s: []string = ["p", "q"]
+  println(a[2])
+  println(a.len)
+  println(t)
+  println(s[1])
+  return 0
+}
+SAEOF
+./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_sharr.opo > $SCRATCH/opo_sharr.s 2>/dev/null
+if clang $SCRATCH/opo_sharr.s -o $SCRATCH/opo_sharr_bin 2>/dev/null; then
+  shar=$($SCRATCH/opo_sharr_bin | tr '\n' ' ')
+  if [ "$shar" = "30 4 100 q " ]; then
+    printf "  ok    self-hosted aarch64: array literal, index, .len, for-in, []string\n"
+  else
+    printf "  FAIL  self-hosted array output was: %s\n" "$shar"; status=1
+  fi
+else
+  printf "  FAIL  self-hosted array program did not assemble\n"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

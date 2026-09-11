@@ -100,6 +100,10 @@ struct Arm {
     let n = p.nodes[i]
     if n.kind == NK.name { return self.localElem(n.text) }
     if n.kind == NK.structlit { return n.typ }
+    if n.kind == NK.arraylit {
+      if n.first != -1 { return self.exprType(p, n.first) }
+      return ""
+    }
     if n.kind == NK.member {
       let bt = self.exprType(p, p.kid(i, 0))
       return self.fieldElem(bt, n.text)
@@ -314,6 +318,7 @@ struct Arm {
       return "i32"
     }
     if n.kind == NK.structlit { return n.text }
+    if n.kind == NK.arraylit { return "List" }
     if n.kind == NK.lambda { return "fn" }
     if n.kind == NK.unop {
       if n.text == "!" { return "bool" }
@@ -461,11 +466,16 @@ struct Arm {
           // otherwise every field would resolve to offset 0
           if n.text == "self" && self.curStruct != "" { ty = self.curStruct }
           elem = n.typ2                            // a List<T> param keeps T
+          if ty == "[]" { ty = "List" }            // a []T param is a List too
           if self.isStructName(ty) { kind = 2 }   // struct params arrive by pointer
         } else if n.kind == NK.letd {
           let init = p.kid(i, 0)
           ty = if n.typ != "" { n.typ } else { self.exprType(p, init) }
           elem = self.elemType(p, init)           // List<T>{} / another container / a call
+          if ty == "[]" {                         // []T / [N]T reuse the List runtime
+            ty = "List"
+            if n.typ2 != "" { elem = n.typ2 }
+          }
           if self.isStructName(ty) { kind = 2 }   // struct values are held by pointer
         } else {
           // for v in <iterable>: a struct element binds by address
@@ -633,6 +643,25 @@ struct Arm {
         self.genExpr(p, base, io)                  // struct address in x0
         io.println(format("\tldr\tx0, [x0, #{}]", foff))
       }
+    } else if n.kind == NK.arraylit {
+      // [a, b, c] lowers onto the List runtime: same storage, same indexing,
+      // same .len, so arrays and slices reuse machinery that already works
+      var et = ""
+      if n.first != -1 { et = self.exprType(p, n.first) }
+      io.println(format("\tmov\tx0, #{}", self.elemSize(et)))
+      io.println("\tbl\t_opo_list_new")
+      io.println("\tstr\tx0, [sp, #-16]!")
+      var el = n.first
+      while el != -1 {
+        io.println("\tldr\tx0, [sp]")
+        io.println("\tstr\tx0, [sp, #-16]!")
+        self.genExpr(p, el, io)
+        io.println("\tmov\tx1, x0")
+        io.println("\tldr\tx0, [sp], #16")
+        io.println("\tbl\t_opo_list_append")
+        el = p.nodes[el].next
+      }
+      io.println("\tldr\tx0, [sp], #16")
     } else if n.kind == NK.structlit {
       if n.text == "List" {
         io.println(format("\tmov\tx0, #{}", self.elemSize(n.typ)))  // per-element stride
