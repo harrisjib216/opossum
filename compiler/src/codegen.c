@@ -3132,6 +3132,16 @@ static void gen_stmt(Gen *g, Node *n) {
           return;
         }
       }
+      /* pointer-typed local: *T, *const T, *volatile T, [*]T */
+      if (type && (type->kind == ND_TYPE_PTR || type->kind == ND_TYPE_MANYPTR)) {
+        emit_ctype(g, type);
+        bemit(&g->out, " ");
+        bemit_tok(&g->out, n->tok);
+        if (init) { bemit(&g->out, " = "); gen_expr(g, init); }
+        bemit(&g->out, ";\n");
+        var_set(g, n->tok, TY_INT, (Token){0}, 0);
+        return;
+      }
       if (!ct) { unsupported(g, n->tok, "this variable type"); return; }
       bemit(&g->out, ct);
       bemit(&g->out, " ");
