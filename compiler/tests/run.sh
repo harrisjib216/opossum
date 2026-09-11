@@ -1637,6 +1637,36 @@ else
 fi
 
 echo
+echo "== C and native accept the same surface language =="
+cat > $SCRATCH/opo_surf_struct.opo <<'SFEOF'
+profile app
+struct P { x: i64, y: i64 }
+func main(ctx: Context) {
+  var m = P{ x: 1, y: 2 }
+  m = P{ x: 3, y: 4 }
+  ctx.io.println(format("{} {}", m.x, m.y))
+}
+SFEOF
+csf=$(./build/opo run $SCRATCH/opo_surf_struct.opo 2>/dev/null)
+nsf=$(./build/opo native $SCRATCH/opo_surf_struct.opo 2>/dev/null)
+if [ "$csf" = "3 4" ] && [ "$nsf" = "3 4" ]; then
+  printf "  ok    re-assigning a struct literal works in both backends\n"
+else
+  printf "  FAIL  struct re-assign: C=%s native=%s\n" "$csf" "$nsf"; status=1
+fi
+cat > $SCRATCH/opo_surf_print.opo <<'SPEOF'
+profile core
+func main() { println("bare print") }
+SPEOF
+cbp=$(./build/opo run $SCRATCH/opo_surf_print.opo 2>/dev/null)
+nbp=$(./build/opo native $SCRATCH/opo_surf_print.opo 2>/dev/null)
+if [ "$cbp" = "bare print" ] && [ "$nbp" = "bare print" ]; then
+  printf "  ok    bare println() without a Context works in both backends\n"
+else
+  printf "  FAIL  bare println: C=%s native=%s\n" "$cbp" "$nbp"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

@@ -941,7 +941,14 @@ static void gen_optional(Asm *a, Node *n) {
 /* a print/println call on a capability receiver, e.g. ctx.io.println(x) */
 static int gen_print(Asm *a, Node *call) {
   Node *callee = call->kids[0];
-  if (callee->kind != ND_MEMBER) return 0;
+  /* `ctx.io.println(x)`, and also a bare `println(x)` (core profile) — unless
+     the program defines a function of that name, which then wins */
+  if (callee->kind == ND_IDENT) {
+    for (int i = 0; i < a->nfn; i++)
+      if (tok_eq(a->fnames[i], callee->tok)) return 0;
+  } else if (callee->kind != ND_MEMBER) {
+    return 0;
+  }
   int nl, err = 0;
   if (name_is(callee->tok, "println")) nl = 1;
   else if (name_is(callee->tok, "print")) nl = 0;
@@ -1495,6 +1502,25 @@ static void gen_stmt(Asm *a, Node *n) {
           bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off + 8);
         }
         return;
+      }
+      /* re-assigning a struct literal: overwrite the local's inline fields */
+      if (n->tok.kind == TOK_EQ && n->kids[1]->kind == ND_STRUCTLIT) {
+        StructI *s = struct_find(a, n->kids[1]->kids[0]->tok);
+        if (s) {
+          Node *lit = n->kids[1];
+          int pos = 0;
+          for (int i = 1; i < lit->nkids; i++) {
+            Node *f = lit->kids[i];
+            Node *val = f->kind == ND_FIELDINIT ? f->kids[0] : f;
+            int idx = f->kind == ND_FIELDINIT ? field_index(s, f->tok) : pos;
+            int ff = idx >= 0 && s->ffloat[idx];
+            gen_as(a, val, ff ? T_FLOAT : T_INT);
+            if (ff) bfmt(&a->text, "\tstr\td0, [x29, #%d]\n", off + idx * 8);
+            else bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off + idx * 8);
+            pos++;
+          }
+          return;
+        }
       }
       int isf = li >= 0 && a->lfloat[li];
       if (n->tok.kind == TOK_EQ) {
