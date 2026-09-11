@@ -221,9 +221,12 @@ mini-language, capability granularity, operator overloading) are not blocking.
 ## Working rules for any agent picking this up
 
 1. One feature per change. Land it green before starting the next.
-2. `sh compiler/build.sh` then `sh compiler/tests/run.sh` — **174 checks** as of
-   `ae082ed`. Never commit red. Measure the baseline yourself before starting;
+2. `sh compiler/build.sh` then `sh compiler/tests/run.sh` — **181 checks** as of
+   `6498670`. Never commit red. Measure the baseline yourself before starting;
    this number moves every session and a stale one wastes a whole run.
+   The full suite takes about **2.5 minutes**. Run it in the FOREGROUND and wait.
+   Do not background it and poll its output file — two agents have been killed
+   for "no progress" doing exactly that, and neither failure was a real defect.
 3. Add a unit test *and* a native compile-and-run check per capability.
 4. `tests/run.sh` runs under `set -e`: a `$(… | grep -c …)` that matches zero
    times aborts the suite silently. Guard those.
