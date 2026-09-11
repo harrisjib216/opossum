@@ -104,6 +104,10 @@ struct Arm {
       if n.first != -1 { return self.exprType(p, n.first) }
       return ""
     }
+    if n.kind == NK.index {                     // a[lo..<hi] keeps a's element type
+      if p.nodes[p.kid(i, 1)].kind == NK.range { return self.elemType(p, p.kid(i, 0)) }
+      return ""
+    }
     if n.kind == NK.member {
       let bt = self.exprType(p, p.kid(i, 0))
       return self.fieldElem(bt, n.text)
@@ -356,7 +360,10 @@ struct Arm {
       return "i32"
     }
     if n.kind == NK.index {
-      if p.nodes[p.kid(i, 1)].kind == NK.range { return "string" }   // substring
+      if p.nodes[p.kid(i, 1)].kind == NK.range {
+        if self.exprType(p, p.kid(i, 0)) == "string" { return "string" }  // substring
+        return "List"                                // a[lo..<hi] is another list
+      }
       let et = self.elemType(p, p.kid(i, 0))       // list[i] → the list's element type
       if et != "" { return et }
       return "i32"                                 // string byte / untyped element
@@ -718,7 +725,19 @@ struct Arm {
     } else if n.kind == NK.index {
       let base = p.kid(i, 0)
       let idx = p.kid(i, 1)
-      if p.nodes[idx].kind == NK.range {
+      if p.nodes[idx].kind == NK.range && self.exprType(p, base) != "string" {
+        // a[lo..<hi] over a List: copy the elements into a fresh list
+        self.genExpr(p, base, io)
+        io.println("\tstr\tx0, [sp, #-16]!")
+        self.genExpr(p, p.kid(idx, 0), io)         // lo
+        io.println("\tstr\tx0, [sp, #-16]!")
+        self.genExpr(p, p.kid(idx, 1), io)         // hi
+        if p.nodes[idx].text == "..=" { io.println("\tadd\tx0, x0, #1") }
+        io.println("\tmov\tx2, x0")
+        io.println("\tldr\tx1, [sp], #16")
+        io.println("\tldr\tx0, [sp], #16")
+        io.println("\tbl\t_opo_list_slice")
+      } else if p.nodes[idx].kind == NK.range {
         // string substring s[lo..<hi] (..= → hi+1) via _opo_str_slice(s, lo, hi)
         self.genExpr(p, base, io)
         io.println("\tstr\tx0, [sp, #-16]!")
@@ -1773,6 +1792,43 @@ struct Arm {
     io.println("\t.p2align 2")
     io.println("_opo_list_len:")               // (x0=list) -> x0 = len
     io.println("\tldr\tx0, [x0, #8]")
+    io.println("\tret")
+    // (x0=list, x1=lo, x2=hi) -> a NEW list holding elements [lo,hi)
+    io.println("\t.p2align 2")
+    io.println("_opo_list_slice:")
+    io.println("\tstp\tx29, x30, [sp, #-64]!")
+    io.println("\tmov\tx29, sp")
+    io.println("\tldr\tx4, [x0, #8]")           // len
+    io.println("\tcmp\tx1, #0")
+    io.println("\tb.lt\tLidxbad")
+    io.println("\tcmp\tx2, x4")
+    io.println("\tb.gt\tLidxbad")
+    io.println("\tcmp\tx2, x1")
+    io.println("\tb.lt\tLidxbad")
+    io.println("\tstr\tx0, [x29, #16]")         // src
+    io.println("\tstr\tx1, [x29, #24]")         // k = lo
+    io.println("\tstr\tx2, [x29, #32]")         // hi
+    io.println("\tldr\tx0, [x0, #24]")          // esz
+    io.println("\tbl\t_opo_list_new")
+    io.println("\tstr\tx0, [x29, #40]")         // dst
+    io.println("Lslice_cp:")
+    io.println("\tldr\tx5, [x29, #24]")
+    io.println("\tldr\tx6, [x29, #32]")
+    io.println("\tcmp\tx5, x6")
+    io.println("\tb.ge\tLslice_cpd")
+    io.println("\tldr\tx0, [x29, #16]")
+    io.println("\tmov\tx1, x5")
+    io.println("\tbl\t_opo_list_get")
+    io.println("\tmov\tx1, x0")
+    io.println("\tldr\tx0, [x29, #40]")
+    io.println("\tbl\t_opo_list_append")
+    io.println("\tldr\tx5, [x29, #24]")
+    io.println("\tadd\tx5, x5, #1")
+    io.println("\tstr\tx5, [x29, #24]")
+    io.println("\tb\tLslice_cp")
+    io.println("Lslice_cpd:")
+    io.println("\tldr\tx0, [x29, #40]")
+    io.println("\tldp\tx29, x30, [sp], #64")
     io.println("\tret")
     if !self.freestanding {
       io.println("\t.section __TEXT,__cstring,cstring_literals")

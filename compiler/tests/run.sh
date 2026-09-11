@@ -1736,6 +1736,30 @@ if clang $SCRATCH/opo_sharr.s -o $SCRATCH/opo_sharr_bin 2>/dev/null; then
 else
   printf "  FAIL  self-hosted array program did not assemble\n"; status=1
 fi
+# sub-slicing must agree with the C backend
+cat > $SCRATCH/opo_shsl.opo <<'SSEOF'
+profile app
+func run() -> i32 {
+  var a: [5]i64 = [10, 20, 30, 40, 50]
+  let s = a[1..<4]
+  println(s.len)
+  println(s[0])
+  println(s[2])
+  println(a[0..=1].len)
+  return 0
+}
+SSEOF
+./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_shsl.opo > $SCRATCH/opo_shsl.s 2>/dev/null
+if clang $SCRATCH/opo_shsl.s -o $SCRATCH/opo_shsl_bin 2>/dev/null; then
+  shsl=$($SCRATCH/opo_shsl_bin | tr '\n' ' ')
+  if [ "$shsl" = "3 20 40 2 " ]; then
+    printf "  ok    self-hosted aarch64: sub-slicing a[lo..<hi] and a[lo..=hi]\n"
+  else
+    printf "  FAIL  self-hosted sub-slice output was: %s\n" "$shsl"; status=1
+  fi
+else
+  printf "  FAIL  self-hosted sub-slice program did not assemble\n"; status=1
+fi
 # an out-of-range index must trap in the self-hosted backend too
 cat > $SCRATCH/opo_shbad.opo <<'SBEOF'
 profile app
