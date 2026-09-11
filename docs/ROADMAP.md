@@ -193,7 +193,26 @@ language *is*, and nothing pins it down:
   `opo run`, rejected natively with E9001.
 Decide which form is canonical, make both agree, add checks.
 
+### F25. Comma-separated struct fields create a phantom field
+In the self-hosted parser, `struct P { x: i64, y: i64 }` on one line records
+**three** fields: the struct mallocs 24 bytes and puts `y` at offset 16 instead
+of 8. Newline-separated fields are correct. Silent — no diagnostic, just a
+wrong layout. Found while implementing self-hosted struct equality.
+
 ### F23. Port F1/F7/F9 to the self-hosted compiler  *(blocks F19)*
+**Done so far:** arrays and slices (literals, `[]T`/`[N]T` locals and params,
+indexing, `.len`, for-in, sub-slicing `a[lo..<hi]` / `a[lo..=hi]`), bounds
+checks in the List accessors, and field-wise struct equality. Each is asserted
+against the C backend, and the fixpoint holds throughout.
+
+Arrays lower onto the **List runtime** rather than getting a separate
+`{ptr,len}` representation, which reuses machinery that already worked. The
+tradeoff: they are heap-backed, not inline value types as §11d says, and a
+sub-slice **copies** where the C backend shares the backing store — so writes
+through a sub-slice do not propagate back. Reads match.
+
+**Still open:** generic free functions (needs monomorphization on the
+self-hosted path — currently prints garbage), and pointers/MMIO.
 Slices+arrays, generic free functions and struct equality landed in the **C
 bootstrap only**. `selfhost/codegen_arm.opo` has no array or slice type at all
 (only string substrings via `_opo_str_slice`) and `selfhost/parser.opo` has no
