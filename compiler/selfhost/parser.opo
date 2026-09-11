@@ -12,7 +12,8 @@ import { lex, Token, TokKind } from lexer   // List comes transitively via the l
 enum NK {
   prog, fn, param, letd, ret, estmt, call, binop, num, name, str_, block,
   ifst, whilest, forst, switchst, arm, structd, field, enumd, variant, brk, cont, assign,
-  member, index, structlit, fieldinit, range, lambda, unop, defr, errd, throwst, tryx
+  member, index, structlit, fieldinit, range, lambda, unop, defr, errd, throwst, tryx,
+  arraylit
 }
 
 // child/sibling arena node: `first` = first child, `next` = next sibling (-1 = none)
@@ -53,6 +54,7 @@ func nkName(k: NK) -> string {
     NK.assign   => "assign"
     NK.member   => "member"
     NK.index    => "index"
+    NK.arraylit => "arraylit"
     NK.structlit => "structlit"
     NK.range    => "range"
     NK.lambda   => "lambda"
@@ -201,6 +203,16 @@ struct Parser {
     if k == TokKind.strlit {
       self.advance()
       return self.mk(NK.str_, t)
+    }
+    if t == "[" {                          // array literal: [a, b, c]
+      self.advance()
+      let al = self.mk(NK.arraylit, "")
+      while self.curText() != "]" && self.curText() != "" {
+        self.addKid(al, self.expr(1))
+        if self.curText() == "," { self.advance() }
+      }
+      if self.curText() == "]" { self.advance() }
+      return al
     }
     if t == "(" {
       // lambda: (params) => body  — detect `(x:` or `() =>`
