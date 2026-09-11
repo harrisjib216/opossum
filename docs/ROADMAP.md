@@ -34,9 +34,18 @@ and native slices are limited to 8-byte scalar/string elements (no slices of
 structs, which the C backend does support).
 Blocks: F2, F4, F13, F16, the allocator, the kernel.
 
-### F2. Pointers & MMIO
-`*const T`, `*volatile T`, `[*]u8` many-item pointers, deref `*p`,
-`volatileLoad`/`volatileStore`/`fence`, `ptrFromInt`/`intFromPtr`, `bitCast`.
+### F2. Pointers & MMIO  *(done in the C backend)*
+Pointer-typed locals (`*T`, `*const T`, `*volatile T`, `[*]T`), `&x`, deref
+read and write, pointer params, and the intrinsics `ptrFromInt` / `intFromPtr`
+/ `volatileLoad` / `volatileStore` / `fence` / `bitCast`. Volatile accesses go
+through a volatile-qualified lvalue so the optimizer cannot drop them.
+
+Landing this needed a parser fix that changes the whole language: **a newline
+now ends a statement** (§2), which was specified but never implemented. Before,
+an operator starting a line was folded into the previous expression, so
+`*p = 9` parsed as a multiply. Operators at the *end* of a line still continue.
+
+**Still open:** the native backend has none of this, so it is C-backend only.
 Blocks: F4, F13, the kernel.
 
 ### F3. Numeric correctness
