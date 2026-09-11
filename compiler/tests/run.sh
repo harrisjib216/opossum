@@ -1667,6 +1667,49 @@ else
 fi
 
 echo
+echo "== pointers and MMIO (C backend) =="
+cat > $SCRATCH/opo_ptr_test.opo <<'PTEOF'
+profile app
+func bump(p: *i64) { *p = *p + 1 }
+func main(ctx: Context) {
+  var x = 5
+  let p: *i64 = &x
+  ctx.io.println(format("{}", *p))
+  *p = 9
+  ctx.io.println(format("{}", x))
+  let c: *const i64 = &x
+  ctx.io.println(format("{}", *c))
+  var cell = 0
+  volatileStore(&cell, 42)
+  ctx.io.println(format("{} {}", volatileLoad(&cell), cell))
+  let reg = ptrFromInt(4096)
+  ctx.io.println(format("{}", intFromPtr(reg)))
+  ctx.io.println(format("{}", bitCast(1.5, i64)))
+  fence()
+  bump(&x)
+  ctx.io.println(format("{}", x))
+}
+PTEOF
+ptexp="5 9 9 42 42 4096 4609434218613702656 10 "
+cpt=$(./build/opo run $SCRATCH/opo_ptr_test.opo 2>/dev/null | tr '\n' ' ')
+if [ "$cpt" = "$ptexp" ]; then
+  printf "  ok    pointers: deref read/write, *const, ptr params\n"
+  printf "  ok    MMIO: volatileStore/Load, ptrFromInt/intFromPtr, bitCast, fence\n"
+else
+  printf "  FAIL  pointer/MMIO output was: %s\n" "$cpt"
+  printf "  FAIL  expected: %s\n" "$ptexp"
+  status=1
+fi
+# a volatile store must survive the optimizer: it has to appear in the emitted C
+OPO_TMP_PREFIX=$GEN ./build/opo build $SCRATCH/opo_ptr_test.opo -o $SCRATCH/opo_ptr_bin >/dev/null 2>&1 || true
+vol=$(grep -c "volatile" $GEN.c 2>/dev/null || true)
+if [ "${vol:-0}" -ge 2 ]; then
+  printf "  ok    volatile accesses emit volatile-qualified C\n"
+else
+  printf "  FAIL  emitted C has %s volatile qualifiers\n" "$vol"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

@@ -567,6 +567,9 @@ static Ty infer(Gen *g, Node *n) {
         if (name_is(callee->tok, "sizeOf") || name_is(callee->tok, "alignOf") ||
             name_is(callee->tok, "fieldCount"))
           return TY_INT; /* reflection intrinsics */
+        if (name_is(callee->tok, "intFromPtr") || name_is(callee->tok, "volatileLoad") ||
+            name_is(callee->tok, "ptrFromInt") || name_is(callee->tok, "bitCast"))
+          return TY_INT; /* pointer / MMIO intrinsics */
         if (name_is(callee->tok, "arcLive") || name_is(callee->tok, "rcOf") ||
             name_is(callee->tok, "collLive"))
           return TY_INT; /* ARC introspection */
@@ -1146,6 +1149,55 @@ static void gen_call(Gen *g, Node *n) {
     gen_expr(g, arg);
     bemit(&g->out, ")");
     return;
+  }
+
+  /* pointer / MMIO intrinsics (§15). A volatile access must survive the C
+     optimizer, so each goes through a volatile-qualified lvalue. */
+  if (callee->kind == ND_IDENT) {
+    Node *a0 = NULL, *a1 = NULL;
+    int seen = 0;
+    for (int i = 1; i < n->nkids; i++)
+      if (n->kids[i]->kind == ND_ARG) {
+        if (seen == 0) a0 = arg_value(n->kids[i]);
+        else if (seen == 1) a1 = arg_value(n->kids[i]);
+        seen++;
+      }
+    if (name_is(callee->tok, "ptrFromInt") && a0) {
+      bemit(&g->out, "(void*)(uintptr_t)("); gen_expr(g, a0); bemit(&g->out, ")");
+      return;
+    }
+    if (name_is(callee->tok, "intFromPtr") && a0) {
+      bemit(&g->out, "(long long)(uintptr_t)("); gen_expr(g, a0); bemit(&g->out, ")");
+      return;
+    }
+    if (name_is(callee->tok, "volatileLoad") && a0) {
+      bemit(&g->out, "(*(volatile long long*)("); gen_expr(g, a0); bemit(&g->out, "))");
+      return;
+    }
+    if (name_is(callee->tok, "volatileStore") && a0 && a1) {
+      bemit(&g->out, "(*(volatile long long*)("); gen_expr(g, a0);
+      bemit(&g->out, ") = ("); gen_expr(g, a1); bemit(&g->out, "))");
+      return;
+    }
+    if (name_is(callee->tok, "fence") && !a0) {
+      bemit(&g->out, "__sync_synchronize()");
+      return;
+    }
+    if (name_is(callee->tok, "bitCast") && a0 && a1 && a1->kind == ND_IDENT) {
+      /* reinterpret the bits, not a numeric conversion */
+      bemit(&g->out, "({ ");
+      emit_elem_ctype(g, a1->tok);
+      bemit(&g->out, " __bc; __builtin_memcpy(&__bc, &(__typeof__(");
+      gen_expr(g, a0);
+      bemit(&g->out, ")){");
+      gen_expr(g, a0);
+      bemit(&g->out, "}, sizeof(__bc) < sizeof(");
+      gen_expr(g, a0);
+      bemit(&g->out, ") ? sizeof(__bc) : sizeof(");
+      gen_expr(g, a0);
+      bemit(&g->out, ")); __bc; })");
+      return;
+    }
   }
 
   /* comptime reflection intrinsics over a type argument (§13):
@@ -3131,6 +3183,17 @@ static void gen_stmt(Gen *g, Node *n) {
           var_set(g, n->tok, TY_INT, rt->tok, 0);
           return;
         }
+      }
+      /* `let p = ptrFromInt(n)` with no annotation is still a pointer */
+      if (!type && init && init->kind == ND_CALL &&
+          init->kids[0]->kind == ND_IDENT && name_is(init->kids[0]->tok, "ptrFromInt")) {
+        bemit(&g->out, "void *");
+        bemit_tok(&g->out, n->tok);
+        bemit(&g->out, " = ");
+        gen_expr(g, init);
+        bemit(&g->out, ";\n");
+        var_set(g, n->tok, TY_INT, (Token){0}, 0);
+        return;
       }
       /* pointer-typed local: *T, *const T, *volatile T, [*]T */
       if (type && (type->kind == ND_TYPE_PTR || type->kind == ND_TYPE_MANYPTR)) {
