@@ -1736,6 +1736,29 @@ if clang $SCRATCH/opo_sharr.s -o $SCRATCH/opo_sharr_bin 2>/dev/null; then
 else
   printf "  FAIL  self-hosted array program did not assemble\n"; status=1
 fi
+# an out-of-range index must trap in the self-hosted backend too
+cat > $SCRATCH/opo_shbad.opo <<'SBEOF'
+profile app
+func run() -> i32 {
+  var a: [3]i64 = [10, 20, 30]
+  println(a[1])
+  println(a[7])
+  println(999)
+  return 0
+}
+SBEOF
+./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_shbad.opo > $SCRATCH/opo_shbad.s 2>/dev/null
+if clang $SCRATCH/opo_shbad.s -o $SCRATCH/opo_shbad_bin 2>/dev/null; then
+  if $SCRATCH/opo_shbad_bin > $SCRATCH/shbad.txt 2>&1; then
+    printf "  FAIL  self-hosted out-of-range index did NOT trap\n"; status=1
+  elif grep -q "out of bounds" $SCRATCH/shbad.txt && ! grep -q 999 $SCRATCH/shbad.txt; then
+    printf "  ok    self-hosted aarch64: out-of-range index traps and halts\n"
+  else
+    printf "  FAIL  self-hosted bounds trap output: %s\n" "$(tr '\n' ' ' < $SCRATCH/shbad.txt)"; status=1
+  fi
+else
+  printf "  FAIL  self-hosted bounds program did not assemble\n"; status=1
+fi
 
 echo
 if [ "$status" -eq 0 ]; then

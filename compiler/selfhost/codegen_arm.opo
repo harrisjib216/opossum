@@ -125,6 +125,30 @@ struct Arm {
     return -1
   }
   // bytes per element: a struct is stored inline (fieldCount*8), everything else is one word
+  // an out-of-range index must trap, not hand back memory past the end
+  // (SYNTAX.md 11d). Emitted at the top of the List accessors, so every
+  // index, .len-driven loop and sub-slice goes through it.
+  func idxCheck(self: *Arm, io: Console) {
+    io.println("\tcmp\tx1, #0")
+    io.println("\tb.lt\tLidxbad")
+    io.println("\tldr\tx4, [x0, #8]")          // len
+    io.println("\tcmp\tx1, x4")
+    io.println("\tb.ge\tLidxbad")
+  }
+  // the trap target, emitted once alongside the runtime
+  func idxTrap(self: *Arm, io: Console) {
+    io.println("\t.p2align 2")
+    io.println("Lidxbad:")
+    if self.freestanding {
+      io.println("\tb\tLidxbad")               // no libc to report with: halt
+    } else {
+      io.println("\tadrp\tx0, Lidxmsg@PAGE")
+      io.println("\tadd\tx0, x0, Lidxmsg@PAGEOFF")
+      io.println("\tbl\t_printf")
+      io.println("\tmov\tx0, #101")
+      io.println("\tbl\t_exit")
+    }
+  }
   func elemSize(self: *Arm, t: string) -> i32 {
     if self.isStructName(t) {
       let s = self.fieldCount(t) * 8
@@ -1728,6 +1752,7 @@ struct Arm {
     io.println("\t.p2align 2")
     // (x0=list, x1=i) -> the value for scalars, the element's ADDRESS for structs
     io.println("_opo_list_get:")
+    self.idxCheck(io)
     io.println("\tldr\tx2, [x0, #24]")          // esz
     io.println("\tldr\tx3, [x0]")               // data
     io.println("\tmadd\tx3, x1, x2, x3")        // p = data + i*esz
@@ -1740,6 +1765,7 @@ struct Arm {
     io.println("\tret")
     io.println("\t.p2align 2")
     io.println("_opo_list_addr:")              // (x0=list, x1=i) -> &data[i]
+    self.idxCheck(io)
     io.println("\tldr\tx2, [x0, #24]")        // esz
     io.println("\tldr\tx3, [x0]")             // data
     io.println("\tmadd\tx0, x1, x2, x3")
@@ -1748,6 +1774,13 @@ struct Arm {
     io.println("_opo_list_len:")               // (x0=list) -> x0 = len
     io.println("\tldr\tx0, [x0, #8]")
     io.println("\tret")
+    if !self.freestanding {
+      io.println("\t.section __TEXT,__cstring,cstring_literals")
+      io.println("Lidxmsg:")
+      io.println("\t.asciz \"opossum: index out of bounds\\n\"")
+      io.println("\t.text")
+    }
+    self.idxTrap(io)
     self.emitMapRuntime(io)
     self.emitErrRuntime(io)
     self.emitWriteRuntime(io)
