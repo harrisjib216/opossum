@@ -1760,6 +1760,34 @@ if clang $SCRATCH/opo_shsl.s -o $SCRATCH/opo_shsl_bin 2>/dev/null; then
 else
   printf "  FAIL  self-hosted sub-slice program did not assemble\n"; status=1
 fi
+# struct equality and bool printing must agree with the C backend
+cat > $SCRATCH/opo_shse.opo <<'SEEOF'
+profile app
+struct P {
+  x: i64
+  y: i64
+}
+func run() -> i32 {
+  let a = P{ x: 1, y: 2 }
+  let b = P{ x: 1, y: 2 }
+  let c = P{ x: 9, y: 2 }
+  println(a == b)
+  println(a == c)
+  println(a != c)
+  return 0
+}
+SEEOF
+./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_shse.opo > $SCRATCH/opo_shse.s 2>/dev/null
+if clang $SCRATCH/opo_shse.s -o $SCRATCH/opo_shse_bin 2>/dev/null; then
+  shse=$($SCRATCH/opo_shse_bin | tr '\n' ' ')
+  if [ "$shse" = "true false true " ]; then
+    printf "  ok    self-hosted aarch64: field-wise struct equality, bools print by name\n"
+  else
+    printf "  FAIL  self-hosted struct equality output was: %s\n" "$shse"; status=1
+  fi
+else
+  printf "  FAIL  self-hosted struct equality program did not assemble\n"; status=1
+fi
 # an out-of-range index must trap in the self-hosted backend too
 cat > $SCRATCH/opo_shbad.opo <<'SBEOF'
 profile app

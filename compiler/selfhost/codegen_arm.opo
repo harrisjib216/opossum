@@ -193,6 +193,15 @@ struct Arm {
     }
     return 0
   }
+  // the declared type of struct `sn`'s field at ordinal k ("" if none)
+  func fieldTypeAt(self: *Arm, sn: string, k: i32) -> string {
+    var i = 0
+    while i < self.sfStruct.len {
+      if self.sfStruct[i] == sn && self.sfIndex[i] == k { return self.sfType[i] }
+      i = i + 1
+    }
+    return ""
+  }
   func fieldType(self: *Arm, sn: string, fn: string) -> string {
     var i = 0
     while i < self.sfStruct.len {
@@ -796,6 +805,46 @@ struct Arm {
     } else if n.kind == NK.switchst {
       self.genSwitch(p, i, io)                      // switch is also an expression
     } else if n.kind == NK.binop {
+      if (n.text == "==" || n.text == "!=") && self.isStructName(self.exprType(p, p.kid(i, 0))) {
+        // two struct values compare field by field; both operands are
+        // addresses, so a pointer compare would answer the wrong question
+        let sn = self.exprType(p, p.kid(i, 0))
+        let nf = self.fieldCount(sn)
+        let id = self.nextLbl()
+        self.genExpr(p, p.kid(i, 0), io)
+        io.println("\tstr\tx0, [sp, #-16]!")
+        self.genExpr(p, p.kid(i, 1), io)
+        io.println("\tstr\tx0, [sp, #-16]!")
+        var f = 0
+        while f < nf {
+          let ft = self.fieldTypeAt(sn, f)
+          io.println("\tldr\tx9, [sp, #16]")
+          io.println("\tldr\tx10, [sp]")
+          if ft == "string" {
+            io.println(format("\tldr\tx0, [x9, #{}]", f * 8))
+            io.println(format("\tldr\tx1, [x10, #{}]", f * 8))
+            io.println("\tbl\t_strcmp")
+            io.println("\tcmp\tx0, #0")
+          } else {
+            io.println(format("\tldr\tx3, [x9, #{}]", f * 8))
+            io.println(format("\tldr\tx4, [x10, #{}]", f * 8))
+            io.println("\tcmp\tx3, x4")
+          }
+          io.println(format("\tb.ne\tLsne{}", id))
+          f = f + 1
+        }
+        io.println("\tmov\tx0, #1")
+        io.println(format("\tb\tLsed{}", id))
+        io.println(format("Lsne{}:", id))
+        io.println("\tmov\tx0, #0")
+        io.println(format("Lsed{}:", id))
+        io.println("\tadd\tsp, sp, #32")
+        if n.text == "!=" {
+          io.println("\tcmp\tx0, #0")
+          io.println("\tcset\tx0, eq")
+        }
+        return
+      }
       if (n.text == "==" || n.text == "!=") && self.exprType(p, p.kid(i, 0)) == "string" {
         self.genExpr(p, p.kid(i, 0), io)        // s → x0
         io.println("\tstr\tx0, [sp, #-16]!")
@@ -900,10 +949,12 @@ struct Arm {
         let arg = self.printArg(p, i)
         let at = self.exprType(p, arg)
         self.genExpr(p, arg, io)                 // value (int) or char* (string) in x0
+        // a bool must become its name BEFORE it is pushed: pushing first left
+        // printf reading the raw 0/1 as a char* ("(null)", or a crash on 1)
+        if at == "bool" { io.println("\tbl\t_opo_boolstr") }
         io.println("\tsub\tsp, sp, #16")         // variadic arg on the stack (darwin)
         io.println("\tstr\tx0, [sp]")
         var fl = "Lfmt_dn"
-        if at == "bool" { io.println("\tbl\t_opo_boolstr") }
         if at == "string" || at == "bool" { if pk == "println" { fl = "Lfmt_sn" } else { fl = "Lfmt_s" } }
         else if self.isFloat(at) { if pk == "println" { fl = "Lfmt_gn" } else { fl = "Lfmt_g" } }
         else { if pk == "println" { fl = "Lfmt_dn" } else { fl = "Lfmt_d" } }
