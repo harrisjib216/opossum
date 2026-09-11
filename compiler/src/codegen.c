@@ -2268,6 +2268,11 @@ static void gen_expr(Gen *g, Node *n) {
         bemit(&g->out, "; long long "); bemit(&g->out, hi); bemit(&g->out, " = ");
         gen_expr(g, idx->kids[1]);
         if (idx->tok.kind == TOK_RANGE_CLOSED) bemit(&g->out, " + 1");
+        /* a sub-slice may not reach outside its backing store */
+        bemit(&g->out, "; opo_slice_chk("); bemit(&g->out, lo);
+        bemit(&g->out, ", "); bemit(&g->out, hi);
+        bemit(&g->out, ", (long long)"); bemit(&g->out, sv);
+        bemit(&g->out, ".len, __FILE__, __LINE__)");
         bemit(&g->out, "; (OpoSlice){ (void*)((char*)"); bemit(&g->out, sv);
         bemit(&g->out, ".ptr + (size_t)"); bemit(&g->out, lo);
         bemit(&g->out, " * sizeof("); emit_elem_ctype(g, selem);
@@ -4494,7 +4499,7 @@ static const char *RUNTIME =
     "#include <pthread.h>\n"
     "#include <unistd.h>\n\n"
     "typedef struct { void *ptr; size_t len; } OpoSlice;\n"
-    "#define OPO_AT(T, s, i) (((T*)(s).ptr)[(i)])\n\n"
+    "#define OPO_AT(T, s, i) (((T*)(s).ptr)[opo_idx_chk((long long)(i), (long long)(s).len, __FILE__, __LINE__)])\n\n"
     "static const char *opo_format(const char *fmt, ...){\n"
     "  static char pool[8][1024]; static int idx = 0;\n"
     "  char *buf = pool[idx]; idx = (idx + 1) & 7;\n"
@@ -4516,6 +4521,19 @@ static const char *RUNTIME =
     "  abort();\n}\n"
     "#define opo_assert(c) do { if (!(c)) opo_fail(\"assertion failed\", __FILE__, __LINE__); } while (0)\n"
     "#define opo_unreachable() opo_fail(\"reached unreachable code\", __FILE__, __LINE__)\n"
+    /* --- bounds checks: an out-of-range index is a bug, so trap rather than
+       hand back memory outside the backing store (SYNTAX.md 11d) --- */
+    "static long long opo_idx_chk(long long i, long long len, const char *file, int line){\n"
+    "  if (i < 0 || i >= len){\n"
+    "    fprintf(stderr, \"opossum: index %lld out of bounds for length %lld at %s:%d\\n\",\n"
+    "            i, len, file, line);\n"
+    "    abort(); }\n"
+    "  return i;\n}\n"
+    "static void opo_slice_chk(long long lo, long long hi, long long len, const char *file, int line){\n"
+    "  if (lo < 0 || hi > len || hi < lo){\n"
+    "    fprintf(stderr, \"opossum: slice [%lld..%lld] out of bounds for length %lld at %s:%d\\n\",\n"
+    "            lo, hi, len, file, line);\n"
+    "    abort(); }\n}\n"
     /* --- strings (NUL-terminated; methods return fresh heap copies) --- */
     "static bool opo_streq(const char *a, const char *b){ return strcmp(a,b)==0; }\n"
     "static long long opo_strlen(const char *s){ return (long long)strlen(s); }\n"
@@ -4663,7 +4681,7 @@ static const char *RUNTIME =
     "static void *opo_list_slot(OpoList *l){\n"
     "  if (l->len==l->cap){ if(!l->p) opo_coll_born(); l->cap=l->cap?l->cap*2:8; l->p=realloc(l->p,l->cap*l->esz); }\n"
     "  return (char*)l->p + (l->len++)*l->esz; }\n"
-    "#define OPO_LIST_AT(T,l,i) (((T*)(l).p)[(i)])\n"
+    "#define OPO_LIST_AT(T,l,i) (((T*)(l).p)[opo_idx_chk((long long)(i), (long long)(l).len, __FILE__, __LINE__)])\n"
     /* pervasive-ARC (collections): free a non-escaping local's backing at scope
      * exit; a live counter proves the leak is gone. */
     "static long opo_coll_live = 0;\n"

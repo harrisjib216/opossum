@@ -1566,6 +1566,49 @@ else
 fi
 
 echo
+echo "== F20: bounds checks on indexing and sub-slicing =="
+# `arr[1..<99]` on a 3-element array used to hand back a slice claiming len 98,
+# running off the backing store — no error, no trap, in BOTH backends.
+cat > $SCRATCH/opo_bounds_ok.opo <<'BEOF'
+profile app
+func main(ctx: Context) {
+  let arr: [3]i64 = [10, 20, 30]
+  let sub = arr[1..<3]
+  let cl = arr[0..=2]
+  ctx.io.println(format("{} {} {} {} {}", arr[0], arr[2], sub.len, sub[0], cl.len))
+}
+BEOF
+bexp="10 30 2 20 3"
+cb=$(./build/opo run $SCRATCH/opo_bounds_ok.opo 2>/dev/null)
+nb=$(./build/opo native $SCRATCH/opo_bounds_ok.opo 2>/dev/null)
+if [ "$cb" = "$bexp" ]; then
+  printf "  ok    valid indexing and sub-slicing still work (C backend)\n"
+else
+  printf "  FAIL  in-bounds C output was: %s\n" "$cb"; status=1
+fi
+if [ "$nb" = "$cb" ]; then
+  printf "  ok    in-bounds native output is identical to the C backend\n"
+else
+  printf "  FAIL  in-bounds backends disagree: C=%s native=%s\n" "$cb" "$nb"; status=1
+fi
+# each of these must TRAP (non-zero exit), not return usable memory
+bounds_traps() {   # $1 = label, $2 = body line
+  printf 'profile app\nfunc main(ctx: Context) {\n  let arr: [3]i64 = [10, 20, 30]\n  %s\n}\n' "$2" \
+    > $SCRATCH/opo_bounds_bad.opo
+  if ./build/opo run $SCRATCH/opo_bounds_bad.opo >$SCRATCH/bo.txt 2>&1; then
+    printf "  FAIL  %s did NOT trap (printed: %s)\n" "$1" "$(tr '\n' ' ' < $SCRATCH/bo.txt)"; status=1
+  elif grep -q "out of bounds" $SCRATCH/bo.txt; then
+    printf "  ok    %s traps with a bounds diagnostic\n" "$1"
+  else
+    printf "  FAIL  %s failed without a bounds diagnostic: %s\n" "$1" "$(tr '\n' ' ' < $SCRATCH/bo.txt)"; status=1
+  fi
+}
+bounds_traps "arr[1..<99] sub-slice past the end" 'let b = arr[1..<99]  ctx.io.println(format("{}", b.len))'
+bounds_traps "arr[0..=5] closed range past the end" 'let b = arr[0..=5]  ctx.io.println(format("{}", b.len))'
+bounds_traps "arr[5] element index past the end" 'ctx.io.println(format("{}", arr[5]))'
+bounds_traps "arr[-1] negative element index" 'let i = 0 - 1  ctx.io.println(format("{}", arr[i]))'
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

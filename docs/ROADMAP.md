@@ -149,11 +149,25 @@ These were surfaced by an adversarial verify pass rather than by a feature
 request. The first two are the project's characteristic failure mode — a wrong
 answer with no diagnostic — so they outrank new features.
 
-### F20. Bounds checking on slice and array indexing
-`var arr: [3]i64 = [1,2,3]` then `arr[1..<99]` yields a slice reporting **len
-98** that runs off the end of the backing store. Identical wrong behaviour in
-both backends: no error, no trap. §11d promises indexing is bounds-checked in
-debug. A live memory-safety hazard, not a missing convenience.
+### F20. Bounds checking  *(done in the C backend; native still unchecked)*
+`arr[i]`, `list[i]` and sub-slices `arr[lo..<hi]` / `arr[lo..=hi]` are checked
+in the C backend and trap with the index and the length. Runtime helpers
+`opo_idx_chk` / `opo_slice_chk` in `src/codegen.c`, wired into `OPO_AT`,
+`OPO_LIST_AT` and the ND_RANGE sub-slice path.
+
+**Still unchecked: `opo native`.** `arr[1..<99]` on a 3-element array still
+prints `98` there — the native backend computes slice bounds inline in
+`src/aarch64.c` with no length available at the index site. Same for
+`selfhost/codegen_arm.opo`. Until that lands, the memory-safety guarantee holds
+only on the C path.
+
+Turning the check on immediately exposed two latent bugs that had been passing
+on undefined behaviour, which is the whole argument for it:
+- `selfhost/parser.opo`'s `kid()` / `kidCount()` did not guard `i < 0`, while
+  `kid()` *returns* -1 and callers chain it — so `nodes[-1]` was routine.
+- the "if/else, while, for" test called `q.program()` **twice**; the second call
+  re-parses from an exhausted cursor and yields an empty root, so the test was
+  steering off `kidCount(-1)` reading heap metadata. It passed by luck.
 
 ### F21. bool-returning calls print as `1`/`0` natively
 `func eqi(a: i64, b: i64) -> bool { … }` then `format("{}", eqi(4,4))` gives
