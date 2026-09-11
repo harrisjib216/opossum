@@ -1609,6 +1609,34 @@ bounds_traps "arr[5] element index past the end" 'ctx.io.println(format("{}", ar
 bounds_traps "arr[-1] negative element index" 'let i = 0 - 1  ctx.io.println(format("{}", arr[i]))'
 
 echo
+echo "== bool rendering (native matches the C backend) =="
+cat > $SCRATCH/opo_bool_test.opo <<'BLEOF'
+profile app
+struct P { n: i64
+  func big(self: *P) -> bool { return self.n > 10 } }
+func eqi(a: i64, b: i64) -> bool { return a == b }
+func main(ctx: Context) {
+  let p = P{ n: 20 }
+  let loc = eqi(1, 2)
+  ctx.io.println(format("{} {} {} {}", eqi(4, 4), p.big(), 4 == 4, loc))
+  ctx.io.println(eqi(7, 7))
+}
+BLEOF
+blexp="true true true false true "
+cbl=$(./build/opo run $SCRATCH/opo_bool_test.opo 2>/dev/null | tr '\n' ' ')
+nbl=$(./build/opo native $SCRATCH/opo_bool_test.opo 2>/dev/null | tr '\n' ' ')
+if [ "$cbl" = "$blexp" ]; then
+  printf "  ok    bools render as true/false (C backend)\n"
+else
+  printf "  FAIL  bool C-backend output was: %s\n" "$cbl"; status=1
+fi
+if [ "$nbl" = "$blexp" ]; then
+  printf "  ok    bool calls, methods and locals render as true/false natively\n"
+else
+  printf "  FAIL  bool native output was: %s\n" "$nbl"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

@@ -74,6 +74,7 @@ typedef struct {
   Token methods[24];
   int mret_float[24]; /* method returns f32/f64 */
   int mret_str[24];   /* method returns string */
+  int mret_bool[24];  /* method returns bool */
   int mnp[24];              /* param count (incl. self) */
   unsigned char mpf[24][8]; /* per-param: 1 if float */
   int nm;
@@ -92,6 +93,7 @@ typedef struct {
   Token fnames[128]; /* free-function names + whether they return a string/float */
   int fret_str[128];
   int fret_float[128];
+  int fret_bool[128];
   int fret_opt[128]; /* returns an optional T? */
   int fnp[128];              /* param count */
   unsigned char fpf[128][8]; /* per-param: 1 if float */
@@ -103,6 +105,7 @@ typedef struct {
   int defer_err[64]; /* 1 if the corresponding entry is an errdefer */
   int ndefer;
   int used_format;   /* format() used → emit the shared snprintf buffer */
+  int used_bool;     /* a bool was rendered by name outside format() */
   Token errs[64];    /* error variant names; code = index + 1 */
   int nerr;
   int used_errname;  /* an error was rendered → emit the name table */
@@ -113,6 +116,7 @@ typedef struct {
   int lptr[MAXLOCAL];      /* 1 if the slot holds a pointer to the struct */
   int lfloat[MAXLOCAL];    /* 1 if the local is a float scalar */
   int lstr[MAXLOCAL];      /* 1 if the local is a string (const char*) */
+  int lbool[MAXLOCAL];     /* 1 if the local is a bool (renders true/false) */
   int lopt[MAXLOCAL];      /* 1 if the local is an optional (2 slots: has, val) */
   int lerr[MAXLOCAL];      /* 1 if the local is a caught error code */
   int lslice[MAXLOCAL];    /* 1 if the local is a slice ({ptr,len}, 2 slots) */
@@ -173,6 +177,7 @@ static int local_add_full(Asm *a, Token name, int slots, Token stype, int isptr)
   a->lptr[a->nlocals] = isptr;
   a->lfloat[a->nlocals] = 0;
   a->lstr[a->nlocals] = 0;
+  a->lbool[a->nlocals] = 0;
   a->lopt[a->nlocals] = 0;
   a->lerr[a->nlocals] = 0;
   a->lslice[a->nlocals] = 0;
@@ -229,6 +234,9 @@ static int type_is_float(Node *t) {
 }
 static int type_is_string(Node *t) {
   return t && t->kind == ND_TYPE_NAME && name_is(t->tok, "string");
+}
+static int type_is_bool(Node *t) {
+  return t && t->kind == ND_TYPE_NAME && name_is(t->tok, "bool");
 }
 static int type_is_optional(Node *t) { return t && t->kind == ND_TYPE_OPTIONAL; }
 static int type_is_slice(Node *t) {
@@ -347,6 +355,7 @@ static void record_struct(Asm *a, Node *st) {
       Node *ret = find_kid(m, ND_RET);
       s->mret_float[s->nm] = ret && type_is_float(ret->kids[0]);
       s->mret_str[s->nm] = ret && type_is_string(ret->kids[0]);
+      s->mret_bool[s->nm] = ret && type_is_bool(ret->kids[0]);
       Node *ps = find_kid(m, ND_PARAMS);
       int np = ps ? ps->nkids : 0;
       s->mnp[s->nm] = np;
@@ -461,6 +470,11 @@ static int func_returns_float(Asm *a, Token name) {
     if (tok_eq(a->fnames[i], name)) return a->fret_float[i];
   return 0;
 }
+static int func_returns_bool(Asm *a, Token name) {
+  for (int i = 0; i < a->nfn; i++)
+    if (tok_eq(a->fnames[i], name)) return a->fret_bool[i];
+  return 0;
+}
 /* find a method's return flags on struct `st` */
 static void method_ret(Asm *a, Token st, Token m, int *isfloat, int *isstr) {
   *isfloat = *isstr = 0;
@@ -468,6 +482,13 @@ static void method_ret(Asm *a, Token st, Token m, int *isfloat, int *isstr) {
   if (!s) return;
   for (int i = 0; i < s->nm; i++)
     if (tok_eq(s->methods[i], m)) { *isfloat = s->mret_float[i]; *isstr = s->mret_str[i]; return; }
+}
+static int method_returns_bool(Asm *a, Token st, Token m) {
+  StructI *s = struct_find(a, st);
+  if (!s) return 0;
+  for (int i = 0; i < s->nm; i++)
+    if (tok_eq(s->methods[i], m)) return s->mret_bool[i];
+  return 0;
 }
 static int local_float(Asm *a, Token name) {
   int i = local_idx(a, name);
@@ -766,10 +787,17 @@ static void gen_tagged_switch(Asm *a, Node *sw, TaggedI *t) {
 }
 
 /* an expression whose natural rendering is "true"/"false" */
-static int is_bool_expr(Node *n) {
+static int is_bool_expr(Asm *a, Node *n) {
   if (n->kind == ND_BOOL) return 1;
   if (n->kind == ND_UNARY && n->tok.kind == TOK_BANG) return 1;
   if (n->kind == ND_BINARY) return cmp_cond(n->tok.kind) != NULL;
+  /* a call to a bool-returning function renders "true"/"false" too — without
+     this the value falls through to %lld and prints 1/0 */
+  if (n->kind == ND_CALL && n->kids[0]->kind == ND_IDENT)
+    return func_returns_bool(a, n->kids[0]->tok);
+  if (n->kind == ND_CALL && n->kids[0]->kind == ND_MEMBER)
+    return method_returns_bool(a, expr_struct(a, n->kids[0]->kids[0]), n->kids[0]->tok);
+  if (n->kind == ND_IDENT) { int i = local_idx(a, n->tok); return i >= 0 ? a->lbool[i] : 0; }
   return 0;
 }
 
@@ -778,7 +806,7 @@ enum { FK_INT, FK_FLOAT, FK_STR, FK_BOOL, FK_ERR };
 static int format_kind(Asm *a, Node *n) {
   if (n->kind == ND_IDENT) { int i = local_idx(a, n->tok); if (i >= 0 && a->lerr[i]) return FK_ERR; }
   if (is_str_expr(a, n)) return FK_STR;
-  if (is_bool_expr(n)) return FK_BOOL;
+  if (is_bool_expr(a, n)) return FK_BOOL;
   return expr_type(a, n) == T_FLOAT ? FK_FLOAT : FK_INT;
 }
 
@@ -925,8 +953,16 @@ static int gen_print(Asm *a, Node *call) {
   for (int i = 1; i < call->nkids; i++)
     if (call->kids[i]->kind == ND_ARG) { arg = call->kids[i]->kids[call->kids[i]->nkids - 1]; break; }
   int is_str = arg && is_str_expr(a, arg);
-  int is_flt = arg && !is_str && expr_type(a, arg) == T_FLOAT;
+  int is_bool = arg && !is_str && is_bool_expr(a, arg);
+  int is_flt = arg && !is_str && !is_bool && expr_type(a, arg) == T_FLOAT;
   if (arg) gen_expr(a, arg); else { mov_imm(a, "x0", 0); is_str = 0; }
+  if (is_bool) { /* swap the 0/1 for its name, then print it as a string */
+    a->used_bool = 1;
+    bput(&a->text, "\tadrp\tx9, Ltrue@PAGE\n\tadd\tx9, x9, Ltrue@PAGEOFF\n");
+    bput(&a->text, "\tadrp\tx10, Lfalse@PAGE\n\tadd\tx10, x10, Lfalse@PAGEOFF\n");
+    bput(&a->text, "\tcmp\tx0, #0\n\tcsel\tx0, x9, x10, ne\n");
+    is_str = 1;
+  }
   /* format ids: 0 %lld, 1 %lld\n, 2 %s, 3 %s\n, 4 %g, 5 %g\n */
   int fmt = is_flt ? (nl ? 5 : 4) : is_str ? (nl ? 3 : 2) : (nl ? 1 : 0);
   call_printf(a, fmt, is_flt);
@@ -1695,6 +1731,8 @@ static void collect_locals(Asm *a, Node *n) {
       a->lfloat[local_idx(a, n->tok)] = isf;
       int iss = type_is_string(type) || (!type && init && is_str_expr(a, init));
       a->lstr[local_idx(a, n->tok)] = iss;
+      a->lbool[local_idx(a, n->tok)] = type_is_bool(type) ||
+                                       (!type && init && is_bool_expr(a, init));
     }
   }
   if (n->kind == ND_IFLET) local_add(a, n->tok);
@@ -1771,6 +1809,7 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
       local_add(a, p->tok);
       a->lfloat[local_idx(a, p->tok)] = type_is_float(pt);
       a->lstr[local_idx(a, p->tok)] = type_is_string(pt);
+      a->lbool[local_idx(a, p->tok)] = type_is_bool(pt);
     }
   }
   Node *body = find_kid(fn, ND_BLOCK);
@@ -1855,6 +1894,7 @@ char *codegen_asm(Node *root, Diagnostics *out) {
     a->fnames[a->nfn] = it->tok;
     a->fret_str[a->nfn] = ret && type_is_string(ret->kids[0]);
     a->fret_float[a->nfn] = ret && type_is_float(ret->kids[0]);
+    a->fret_bool[a->nfn] = ret && type_is_bool(ret->kids[0]);
     a->fret_opt[a->nfn] = ret && type_is_optional(ret->kids[0]);
     Node *ps = find_kid(it, ND_PARAMS);
     int np = ps ? ps->nkids : 0;
@@ -1911,7 +1951,7 @@ char *codegen_asm(Node *root, Diagnostics *out) {
     bput(&out_buf, "Lfmt4:\n\t.asciz \"%g\"\n");
     bput(&out_buf, "Lfmt5:\n\t.asciz \"%g\\n\"\n");
   }
-  if (a->used_format) {
+  if (a->used_format || a->used_bool) {
     bput(&out_buf, "Ltrue:\n\t.asciz \"true\"\n");
     bput(&out_buf, "Lfalse:\n\t.asciz \"false\"\n");
   }
