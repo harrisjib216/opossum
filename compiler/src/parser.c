@@ -483,6 +483,10 @@ static Node *parse_binary(P *p, int min_prec) {
     Token op = cur(p);
     int prec = infix_prec(op.kind);
     if (prec == 0 || prec < min_prec) break;
+    /* "A newline ends a statement" (SYNTAX.md §2). An operator that starts a
+       new line is not a continuation — it begins the next statement. Without
+       this, `*p = 9` on the line after an expression reads as a multiply. */
+    if (p->pos > 0 && op.line > p->toks.data[p->pos - 1].line) break;
     advance(p);
     Node *right = parse_binary(p, prec + 1);
     NodeKind k = ND_BINARY;
