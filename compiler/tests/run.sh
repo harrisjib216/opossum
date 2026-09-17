@@ -2903,6 +2903,85 @@ uni_rejects "a two-scalar char 'ab'" "'ab'" E0102
 uni_rejects "an empty char ''" "''" E0102
 
 echo
+echo "== F27: for c in string iterates UTF-8 bytes as u8 (both backends) =="
+# `for c in s` used to be E9001 in both backends, so the §19 kernel example
+# (for c in s { *UART0 = c }) could not be compiled.
+cat > $SCRATCH/opo_strfor.opo <<'SFOEOF'
+profile app
+func countA(s: string) -> i64 {
+  var n = 0
+  for c in s {
+    if c == 'a' { n += 1 }
+  }
+  return n
+}
+func sumBytes(s: string) -> i64 {
+  var t = 0
+  for c in s { t += i64(c) }
+  return t
+}
+func main(ctx: Context) {
+  let s = "héllo"
+  var n = 0
+  for c in s {
+    ctx.io.print(format("{} ", c))
+    n += 1
+  }
+  ctx.io.println(format("| {} bytes", n))
+  for c in "" { ctx.io.println("never") }
+  ctx.io.println(format("{} {} {}", countA("banana"), countA(""), sumBytes("\u{1F600}")))
+}
+SFOEOF
+sfoexp='104 195 169 108 108 111 | 6 bytes
+3 0 679'
+csfo=$(./build/opo run $SCRATCH/opo_strfor.opo 2>&1)
+nsfo=$(./build/opo native $SCRATCH/opo_strfor.opo 2>&1)
+if [ "$csfo" = "$sfoexp" ]; then
+  printf "  ok    for c in string yields each byte (non-ASCII, empty, params) (C backend)\n"
+else
+  printf "  FAIL  string for-loop C output was: %s\n" "$(printf '%s' "$csfo" | tr '\n' '|')"; status=1
+fi
+if [ "$nsfo" = "$sfoexp" ]; then
+  printf "  ok    for c in string yields the same bytes natively\n"
+else
+  printf "  FAIL  string for-loop native output was: %s\n" "$(printf '%s' "$nsfo" | tr '\n' '|')"; status=1
+fi
+# the loop variable is a u8: mixing it with an i64 needs a conversion
+printf 'profile app\nfunc main(ctx: Context) {\n  let big: i64 = 5\n  for c in "ab" { ctx.io.println(format("{}", big + c)) }\n}\n' \
+  > $SCRATCH/opo_strfor_mix.opo
+if ./build/opo check $SCRATCH/opo_strfor_mix.opo 2>&1 | grep -q "E0011.*u8"; then
+  printf "  ok    the byte is typed u8 (i64 + byte is E0011)\n"
+else
+  printf "  FAIL  i64 + string byte was not reported as a u8 mix\n"; status=1
+fi
+# bare metal: the loop needs no libc (no strlen), so opo elf can use it
+cat > $SCRATCH/opo_strfor_bare.opo <<'SFBEOF'
+profile core
+func main() {
+  var n = 0
+  for c in "h\u{E9}llo" { n += 1 }
+  if n == 6 { println("six bytes") } else { println("wrong") }
+}
+SFBEOF
+if ./build/opo elf $SCRATCH/opo_strfor_bare.opo -o $SCRATCH/opo_strfor_bare.elf >/dev/null 2>&1; then
+  if command -v qemu-system-aarch64 >/dev/null 2>&1; then
+    qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel $SCRATCH/opo_strfor_bare.elf >$SCRATCH/opo_sfq.txt 2>&1 &
+    qpid=$!
+    sleep 3
+    kill "$qpid" >/dev/null 2>&1; wait "$qpid" 2>/dev/null
+    if grep -q "six bytes" $SCRATCH/opo_sfq.txt; then
+      printf "  ok    for c in string runs bare-metal under QEMU\n"
+    else
+      printf "  FAIL  bare-metal string loop QEMU output was: %s\n" "$(tr '\n' ' ' < $SCRATCH/opo_sfq.txt)"; status=1
+    fi
+  else
+    printf "  ok    for c in string links into a freestanding ELF (QEMU not installed)\n"
+  fi
+else
+  printf "  FAIL  opo elf rejected a string for-loop\n"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

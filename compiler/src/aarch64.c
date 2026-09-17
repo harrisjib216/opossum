@@ -187,6 +187,20 @@ static int local_add_full(Asm *a, Token name, int slots, Token stype, int isptr)
   a->nlocals++;
   return off;
 }
+/* the hidden cursor slot of a `for c in string` loop: a name no identifier can
+ * spell, unique per loop (by source position) */
+static Token str_cursor_name(Node *forn) {
+  char buf[48];
+  snprintf(buf, sizeof(buf), "for#%d:%d", forn->tok.line, forn->tok.col);
+  Token t = forn->tok;
+  size_t len = strlen(buf);
+  char *text = malloc(len + 1); /* compared by text; lives for the compile */
+  memcpy(text, buf, len + 1);
+  t.start = text;
+  t.len = (int)len;
+  return t;
+}
+
 static int local_add(Asm *a, Token name) {
   return local_add_full(a, name, 1, (Token){0}, 0);
 }
@@ -1676,6 +1690,25 @@ static void gen_stmt(Asm *a, Node *n) {
         bfmt(&a->text, "Lfe%d:\n", e);
         return;
       }
+      /* for c in <string>: each byte as a u8, up to the NUL. The element lives
+       * in the loop var's slot; a hidden slot holds the byte cursor. */
+      if (pat->kind == ND_IDENT && iter->kind != ND_RANGE && is_str_expr(a, iter) &&
+          !is_slice_expr(a, iter, NULL, NULL)) {
+        int base = local_off(a, pat->tok);
+        int cur = local_off(a, str_cursor_name(n));
+        int s = a->label++, e = a->label++;
+        gen_expr(a, iter); /* ptr → x0 */
+        bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", cur);
+        bfmt(&a->text, "Lfs%d:\n", s);
+        bfmt(&a->text, "\tldr\tx2, [x29, #%d]\n\tldrb\tw0, [x2]\n", cur);
+        bfmt(&a->text, "\tcbz\tx0, Lfe%d\n", e);
+        bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", base);
+        gen_block(a, body);
+        bfmt(&a->text, "\tldr\tx2, [x29, #%d]\n\tadd\tx2, x2, #1\n\tstr\tx2, [x29, #%d]\n", cur, cur);
+        bfmt(&a->text, "\tb\tLfs%d\n", s);
+        bfmt(&a->text, "Lfe%d:\n", e);
+        return;
+      }
       if (pat->kind != ND_IDENT || iter->kind != ND_RANGE) {
         unsupported(a, n->tok, "for-loops that aren't over an integer range");
         return;
@@ -1792,7 +1825,13 @@ static void collect_locals(Asm *a, Node *n) {
   }
   if (n->kind == ND_FOR && n->kids[0]->kind == ND_IDENT) {
     Node *iter = n->kids[1];
-    if (iter->kind != ND_RANGE && is_slice_expr(a, iter, NULL, NULL)) {
+    if (iter->kind != ND_RANGE && is_str_expr(a, iter) && !is_slice_expr(a, iter, NULL, NULL)) {
+      /* for c in string: the byte (a plain integer) + a hidden cursor slot */
+      local_add(a, n->kids[0]->tok);
+      int li = local_idx(a, n->kids[0]->tok);
+      a->lfloat[li] = a->lstr[li] = a->lbool[li] = 0;
+      local_add(a, str_cursor_name(n));
+    } else if (iter->kind != ND_RANGE && is_slice_expr(a, iter, NULL, NULL)) {
       /* for x in slice: reserve [elem, index, ptr, len] off one base */
       local_add_full(a, n->kids[0]->tok, 4, (Token){0}, 0);
       int li = local_idx(a, n->kids[0]->tok);

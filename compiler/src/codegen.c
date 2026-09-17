@@ -3798,6 +3798,33 @@ emit_coll_frees(g);
         bemit(&g->out, "}\n");
         return;
       }
+      /* for c in <string> — the string's bytes, each a u8 (§5: a string is a
+       * UTF-8 byte view; code point / grapheme iteration is an open question) */
+      if (iter->kind != ND_RANGE && is_string(g, iter)) {
+        char sv[32], nv[32], iv[32];
+        snprintf(sv, sizeof(sv), "__ss%d", g->tmp++);
+        snprintf(nv, sizeof(nv), "__sn%d", g->tmp++);
+        snprintf(iv, sizeof(iv), "__si%d", g->tmp++);
+        bemit(&g->out, "{\nconst char *");
+        bemit(&g->out, sv);
+        bemit(&g->out, " = ");
+        gen_expr(g, iter);
+        bemit(&g->out, ";\nsize_t ");
+        bemit(&g->out, nv); bemit(&g->out, " = strlen("); bemit(&g->out, sv);
+        bemit(&g->out, ");\nfor (size_t ");
+        bemit(&g->out, iv); bemit(&g->out, " = 0; ");
+        bemit(&g->out, iv); bemit(&g->out, " < "); bemit(&g->out, nv); bemit(&g->out, "; ");
+        bemit(&g->out, iv); bemit(&g->out, "++) {\nuint8_t ");
+        bemit_tok(&g->out, pat->tok);
+        bemit(&g->out, " = (uint8_t)"); bemit(&g->out, sv);
+        bemit(&g->out, "["); bemit(&g->out, iv); bemit(&g->out, "];\n");
+        var_set(g, pat->tok, TY_INT, (Token){0}, 0);
+        if (body->kind == ND_BLOCK)
+          for (int i = 0; i < body->nkids; i++) gen_stmt(g, body->kids[i]);
+        else gen_stmt(g, body);
+        bemit(&g->out, "}\n}\n");
+        return;
+      }
       /* for x in <List> — iterate a growable list */
       if (iter->kind != ND_RANGE && name_is(coll_name(g, iter), "List")) {
         Token elem = coll_elem_of(g, iter);

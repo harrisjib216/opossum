@@ -1402,15 +1402,27 @@ static void check(Ctx *c, Node *n) {
       scope_init(&s, c->scope);
       Scope *saved = c->scope;
       c->scope = &s;
-      Node *pat = n->kids[0];
+      Node *pat = n->kids[0], *iter = n->kids[1];
       /* a range iterable (a..<b) yields an integer loop variable */
-      int range = n->kids[1]->kind == ND_RANGE;
+      int range = iter->kind == ND_RANGE;
+      /* a string yields its bytes, each a u8 (§5: a UTF-8 byte view) */
+      int bytes = iter->kind == ND_STRING || iter->kind == ND_RAWSTRING;
+      if (iter->kind == ND_IDENT) {
+        Sym *is = scope_lookup(saved, iter->tok);
+        bytes = is && is->type.kind == T_STRING;
+      }
+      static const char u8name[] = "u8";
+      Token u8tok = iter->tok;
+      u8tok.start = u8name;
+      u8tok.len = 2;
       if (pat->kind == ND_FORPAT) {
         for (int i = 0; i < pat->nkids; i++)
           define(c, pat->kids[i]->tok, F_LET, SEMA_E_DUP);
       } else {
         define_typed(c, pat->tok, F_LET, SEMA_E_DUP,
-                     range ? (Type){T_INT, 1, {0}} : t_of(T_UNKNOWN));
+                     range   ? (Type){T_INT, 1, {0}}
+                     : bytes ? (Type){T_INT, 0, u8tok}
+                             : t_of(T_UNKNOWN));
       }
       check(c, n->kids[1]); /* iterable */
       c->loop_depth++;
