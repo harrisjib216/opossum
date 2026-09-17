@@ -3719,6 +3719,18 @@ static const char *tagged_result_ctype(Gen *g, Node *sw) {
   return any_str ? "const char*" : any_bool ? "bool" : any_int ? "long long" : "long long";
 }
 
+/* the trap a switch expression runs when no arm matched. Sema rejects a
+ * switch expression that can fall through (a non-exhaustive enum switch, or no
+ * `else` over a non-enum), so this is defence in depth: never fall into the
+ * last arm's value. */
+static void emit_switch_fail(Gen *g, Node *sw) {
+  char buf[128];
+  snprintf(buf, sizeof(buf),
+           "opo_fail(\"no switch arm matched (switch at line %d:%d)\", __FILE__, __LINE__)",
+           sw->tok.line, sw->tok.col);
+  bemit(&g->out, buf);
+}
+
 /* tagged switch as a statement-expression `({ ... })` (so arms can bind payloads) */
 static void emit_tagged_switch(Gen *g, Node *sw, TaggedInfo *ti) {
   Node *subj = sw->kids[0];
@@ -3732,10 +3744,9 @@ static void emit_tagged_switch(Gen *g, Node *sw, TaggedInfo *ti) {
   bemit(&g->out, res);
   bemit(&g->out, ";\n");
   for (int k = 0; k < na; k++) {
-    int last_uncond = (k == na - 1 && !else_arm && k > 0);
-    bemit(&g->out, k == 0 ? "if " : last_uncond ? "else " : "else if ");
-    if (!last_uncond) { emit_tagged_cond(g, subj, ti, arms[k]); bemit(&g->out, " "); }
-    bemit(&g->out, "{\n");
+    bemit(&g->out, k == 0 ? "if " : "else if ");
+    emit_tagged_cond(g, subj, ti, arms[k]);
+    bemit(&g->out, " {\n");
     if (arms[k]->nkids - 1 == 1) emit_tagged_bindings(g, subj, ti, arms[k]->kids[0]);
     bemit(&g->out, res);
     bemit(&g->out, " = (");
@@ -3743,11 +3754,15 @@ static void emit_tagged_switch(Gen *g, Node *sw, TaggedInfo *ti) {
     bemit(&g->out, ");\n}\n");
   }
   if (else_arm) {
-    bemit(&g->out, "else {\n");
+    bemit(&g->out, na ? "else {\n" : "{\n");
     bemit(&g->out, res);
     bemit(&g->out, " = (");
     gen_expr(g, else_arm->kids[else_arm->nkids - 1]);
     bemit(&g->out, ");\n}\n");
+  } else {
+    bemit(&g->out, na ? "else { " : "{ ");
+    emit_switch_fail(g, sw);
+    bemit(&g->out, "; }\n");
   }
   bemit(&g->out, res);
   bemit(&g->out, "; })");
@@ -3773,6 +3788,18 @@ static void emit_switch_ternary(Gen *g, Node *sw) {
     bemit(&g->out, " ? (");
     gen_expr(g, arms[k]->kids[arms[k]->nkids - 1]);
     bemit(&g->out, ") : ");
+  }
+  if (!else_arm) {
+    /* no `else`: the last arm still has to match — trap when it doesn't,
+     * rather than handing back its value for a subject no arm names */
+    bemit(&g->out, "((");
+    emit_arm_cond(g, subj, arms[na - 1]);
+    bemit(&g->out, " ? (void)0 : ");
+    emit_switch_fail(g, sw);
+    bemit(&g->out, "), (");
+    gen_expr(g, fallback);
+    bemit(&g->out, "))");
+    return;
   }
   bemit(&g->out, "(");
   gen_expr(g, fallback);

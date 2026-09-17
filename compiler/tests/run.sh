@@ -2031,6 +2031,61 @@ done
 if [ "$exsrc" -eq 0 ]; then
   printf "  ok    every std/ and compiler/selfhost/ source passes opo check\n"
 fi
+# defence in depth: a switch expression with no `else` traps when no arm
+# matched instead of falling into its last arm. Sema cannot pin the subject's
+# enum here (bare patterns both enums declare), so the backend trap must fire.
+OPO_TMP_PREFIX=$GEN ./build/opo run ../examples/colors.opo >/dev/null 2>&1
+OPO_TMP_PREFIX=$GEN ./build/opo native ../examples/colors.opo >/dev/null 2>&1
+if grep -q "no switch arm matched (switch at line 8:10)" $GEN.c && grep -q "no switch arm matched (switch at line 8:10)" $GEN.s; then
+  printf "  ok    an exhaustive switch expression without else still carries a no-match trap (C + native)\n"
+else
+  printf "  FAIL  no no-match trap emitted for colors.opo nameOf\n"; status=1
+fi
+exh_traps() {   # $1 = label, $2 = backend (run|native), $3 = wrong value it used to print, $4 = program
+  printf '%s\n' "$4" > $SCRATCH/opo_exh_trap.opo
+  set +e
+  ./build/opo "$2" $SCRATCH/opo_exh_trap.opo >$SCRATCH/exh_trap.txt 2>&1; rc=$?
+  set -e
+  if [ "$rc" -eq 0 ] || grep -q "^$3\$" $SCRATCH/exh_trap.txt; then
+    printf "  FAIL  %s (%s) did not trap: rc=%s out=%s\n" "$1" "$2" "$rc" "$(tr '\n' ' ' < $SCRATCH/exh_trap.txt)"; status=1
+  elif grep -q "no switch arm matched\|error\[E0015\]" $SCRATCH/exh_trap.txt; then
+    printf "  ok    %s (%s): no arm matched -> trap, not the last arm\n" "$1" "$2"
+  else
+    printf "  FAIL  %s (%s) failed without a switch trap: %s\n" "$1" "$2" "$(tr '\n' ' ' < $SCRATCH/exh_trap.txt)"; status=1
+  fi
+}
+EXH_TAGGED='enum Small { x(i64), y(i64) }
+enum Big { x(i64), y(i64), z(i64) }
+func pick() -> i64 {
+  let v = Big.z(3)
+  return switch v {
+    x(a) => a
+    y(b) => b
+  }
+}
+func main() { println(pick()) }'
+exh_traps "tagged switch expression" run 3 "$EXH_TAGGED"
+exh_traps "tagged switch expression" native 3 "$EXH_TAGGED"
+exh_traps "plain enum switch expression" run y 'enum Small { x, y }
+enum Big { x, y, z }
+func pick() -> string {
+  let v = Big.z
+  return switch v {
+    x => "x"
+    y => "y"
+  }
+}
+func main() { println(pick()) }'
+exh_traps "plain enum switch expression" native 20 'enum Small { x, y }
+enum Big { x, y, z }
+func pick() -> i64 {
+  let v = Big.z
+  return switch v {
+    Small.x => 10
+    Big.y => 20
+  }
+}
+func main() { println(pick()) }'
 
 echo
 if [ "$status" -eq 0 ]; then

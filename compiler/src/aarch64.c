@@ -650,6 +650,27 @@ static void gen_cmp(Asm *a, Node *subj, Node *val) {
   bput(&a->text, "\tmov\tx1, x0\n\tldr\tx0, [sp], #16\n\tcmp\tx0, x1\n");
 }
 
+/* the trap a switch expression runs when no arm matched. Sema rejects a
+ * switch expression that can fall through, so this is defence in depth: never
+ * fall into the last arm. Hosted: report on stderr, then abort. Freestanding:
+ * report over the UART, then halt. */
+static void emit_switch_trap(Asm *a, Node *sw) {
+  char msg[96];
+  int len = snprintf(msg, sizeof(msg), "opossum: no switch arm matched (switch at line %d:%d)",
+                     sw->tok.line, sw->tok.col);
+  int id = a->nstr++;
+  bfmt(&a->cstr, "Lstr%d:\n\t.asciz \"%s\\n\"\n", id, msg);
+  bfmt(&a->text, "\tadrp\tx%d, Lstr%d@PAGE\n\tadd\tx%d, x%d, Lstr%d@PAGEOFF\n",
+       g_freestanding ? 0 : 1, id, g_freestanding ? 0 : 1, g_freestanding ? 0 : 1, id);
+  if (g_freestanding) {
+    bput(&a->text, "\tbl\t_opo_uart_puts\n\tb\tLopo_halt\n");
+  } else {
+    bput(&a->text, "\tmov\tx0, #2\n");
+    mov_imm(a, "x2", len + 1); /* the message and its newline */
+    bput(&a->text, "\tbl\t_write\n\tbl\t_abort\n");
+  }
+}
+
 /* a `switch` used as an expression: result (int or string address) in x0 */
 static void gen_switch_expr(Asm *a, Node *sw) {
   Node *subj = sw->kids[0];
@@ -661,10 +682,11 @@ static void gen_switch_expr(Asm *a, Node *sw) {
     if (arm->flags & F_ELSE) elsearm = arm;
     else if (na < 64) arms[na++] = arm;
   }
+  /* without an `else` every arm is tested and a subject no arm names traps */
   int nconds;
-  Node *fallback;
+  Node *fallback = NULL;
   if (elsearm) { nconds = na; fallback = block_value(elsearm->kids[elsearm->nkids - 1]); }
-  else if (na > 0) { nconds = na - 1; fallback = block_value(arms[na - 1]->kids[arms[na - 1]->nkids - 1]); }
+  else if (na > 0) nconds = na;
   else { unsupported(a, sw->tok, "empty switch"); return; }
 
   int end = a->label++;
@@ -693,7 +715,8 @@ static void gen_switch_expr(Asm *a, Node *sw) {
     bfmt(&a->text, "\tb\tLsw%d\n", end);
     bfmt(&a->text, "Lsw%d:\n", next);
   }
-  gen_expr(a, fallback);
+  if (fallback) gen_expr(a, fallback);
+  else emit_switch_trap(a, sw);
   bfmt(&a->text, "Lsw%d:\n", end);
 }
 
@@ -764,10 +787,9 @@ static void gen_tagged_switch(Asm *a, Node *sw, TaggedI *t) {
     if (arm->flags & F_ELSE) elsearm = arm;
     else if (na < 64) arms[na++] = arm;
   }
-  int nconds;
-  Node *fallback;
-  if (elsearm) { nconds = na; fallback = elsearm; }
-  else { nconds = na - 1; fallback = arms[na - 1]; }
+  /* without an `else` every arm is tested and a subject no arm names traps */
+  int nconds = na;
+  Node *fallback = elsearm;
   int end = a->label++;
   for (int k = 0; k < nconds; k++) {
     Node *pat = arms[k]->kids[0];
@@ -781,8 +803,8 @@ static void gen_tagged_switch(Asm *a, Node *sw, TaggedI *t) {
     bfmt(&a->text, "\tb\tLts%d\n", end);
     bfmt(&a->text, "Lts%d:\n", next);
   }
-  if (elsearm) gen_expr(a, block_value(fallback->kids[fallback->nkids - 1]));
-  else emit_tagged_arm(a, t, subj, fallback);
+  if (fallback) gen_expr(a, block_value(fallback->kids[fallback->nkids - 1]));
+  else emit_switch_trap(a, sw);
   bfmt(&a->text, "Lts%d:\n", end);
 }
 
