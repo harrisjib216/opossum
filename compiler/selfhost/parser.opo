@@ -622,6 +622,9 @@ struct Parser {
           self.nodes[fn2].typ2 = self.lastTypeArg
         }
         self.addKid(s, fn2)
+        // `struct P { x: i64, y: i64 }`: the comma separates fields. Left in
+        // the stream it became a third field named "," (24 bytes, y at 16).
+        if self.curText() == "," { self.advance() }
       }
     }
     self.advance()                         // '}'
@@ -828,6 +831,14 @@ test "parses struct and enum declarations" {
   assert(p.kidCount(st) == 2)                // two fields
   assert(p.nodes[p.kid(st, 0)].kind == NK.field && p.nodes[p.kid(st, 0)].text == "kind")
   assert(p.nodes[p.kid(st, 1)].text == "value")
+}
+
+test "comma-separated struct fields are two fields, not three" {
+  var p = newParser("struct P { x: i64, y: i64 }")
+  let st = p.kid(p.program(), 0)
+  assert(p.kidCount(st) == 2)                // no phantom "," field
+  assert(p.nodes[p.kid(st, 1)].text == "y")
+  assert(p.nodes[p.kid(st, 1)].typ == "i64")
 }
 
 test "parses struct literals and member/index access" {

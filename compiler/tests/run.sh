@@ -983,10 +983,10 @@ else
   printf "  FAIL  lexer on fib.opo produced %s tokens (C lexer: %s)\n" "$filetoks" "$cfib"; status=1
 fi
 shpar=$(./build/opo test selfhost/parser.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shpar" = "8" ]; then
+if [ "$shpar" = "9" ]; then
   printf "  ok    selfhost/parser.opo — real AST: control flow, struct/enum, struct literals, member/index\n"
 else
-  printf "  FAIL  selfhost/parser.opo tests: %s/8 passed\n" "$shpar"; status=1
+  printf "  FAIL  selfhost/parser.opo tests: %s/9 passed\n" "$shpar"; status=1
 fi
 # lexer → parser is a real self-hosted front-end pipeline (imports the lexer)
 ppipe=$(./build/opo run selfhost/parser.opo ../examples/fib.opo 2>/dev/null | grep -c "AST nodes")
@@ -2606,6 +2606,36 @@ else
   printf "  FAIL  C uninitialized List<Rect> printed: %s\n" "$fll"; status=1
 fi
 fdef_native_loud "an uninitialized List<Rect>" "2 3 4 6|" $SCRATCH/opo_fdef_list.opo
+
+echo
+echo "== self-hosted backend: comma-separated struct fields (F25) =="
+# `struct P { x: i64, y: i64 }` on one line used to record a phantom third
+# field named ",": the literal mallocked 24 bytes and stored y at offset 16.
+cat > $SCRATCH/opo_shf25.opo <<'F25EOF'
+profile app
+struct P { x: i64, y: i64 }
+func main(ctx: Context) {
+  let p = P{ x: 3, y: 4 }
+  ctx.io.println(format("{} {}", p.x, p.y))
+}
+F25EOF
+./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_shf25.opo > $SCRATCH/opo_shf25.s 2>/dev/null || true
+# only main's own code: the runtime helpers also malloc 16 bytes and store at #8
+sed -n '/^_opo_usermain:/,/^Lret_opo_usermain:/p' $SCRATCH/opo_shf25.s > $SCRATCH/opo_shf25_main.s
+f25sz=$(grep -A1 "mov	x0, #16" $SCRATCH/opo_shf25_main.s | grep -c "bl	_malloc" || true)
+f25y=$(grep -c "str	x0, \[x1, #8\]" $SCRATCH/opo_shf25_main.s || true)
+f25bad=$(grep -c "str	x0, \[x1, #16\]" $SCRATCH/opo_shf25_main.s || true)
+if [ "$f25sz" = "1" ] && [ "$f25y" = "1" ] && [ "$f25bad" = "0" ]; then
+  printf "  ok    self-hosted aarch64: one-line struct P { x, y } is 16 bytes with y at offset 8\n"
+else
+  printf "  FAIL  self-hosted F25 layout: 16-byte mallocs %s, y@8 %s, y@16 %s\n" "$f25sz" "$f25y" "$f25bad"; status=1
+fi
+if clang $SCRATCH/opo_shf25.s -o $SCRATCH/opo_shf25_bin 2>/dev/null && \
+   [ "$($SCRATCH/opo_shf25_bin)" = "3 4" ] && [ "$(./build/opo run $SCRATCH/opo_shf25.opo 2>/dev/null)" = "3 4" ]; then
+  printf "  ok    self-hosted aarch64: one-line struct fields read back like the C backend (3 4)\n"
+else
+  printf "  FAIL  self-hosted F25 program output differs from the C backend\n"; status=1
+fi
 
 echo
 if [ "$status" -eq 0 ]; then
