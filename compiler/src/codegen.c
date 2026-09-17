@@ -618,6 +618,9 @@ static Token ty_token(Ty t) {
   }
 }
 
+static int is_string_join(Gen *g, Node *call);
+static Token coll_name(Gen *g, Node *n);
+
 static Ty infer(Gen *g, Node *n) {
   switch (n->kind) {
     case ND_INT: case ND_CHAR: return TY_INT;
@@ -672,13 +675,19 @@ static Ty infer(Gen *g, Node *n) {
         /* string builtin methods */
         if (name_is(callee->tok, "fromBytesLossy")) return TY_STR;
         if (is_string(g, callee->kids[0])) {
-          if (name_is(callee->tok, "trim") || name_is(callee->tok, "dropPrefix"))
+          if (name_is(callee->tok, "trim") || name_is(callee->tok, "dropPrefix") ||
+              name_is(callee->tok, "trimStart") || name_is(callee->tok, "trimEnd") ||
+              name_is(callee->tok, "replace") || name_is(callee->tok, "toUpper") ||
+              name_is(callee->tok, "toLower") || name_is(callee->tok, "repeat"))
             return TY_STR;
-          if (name_is(callee->tok, "startsWith") ||
+          if (name_is(callee->tok, "startsWith") || name_is(callee->tok, "endsWith") ||
               name_is(callee->tok, "contains"))
             return TY_BOOL;
           if (name_is(callee->tok, "toInt")) return TY_INT;
+          if (name_is(callee->tok, "toFloat")) return TY_FLOAT;
         }
+        /* xs.join(sep) on []string / List<string> */
+        if (is_string_join(g, n)) return TY_STR;
         StructInfo *s = recv_struct(g, callee->kids[0]);
         if (s) { MethodInfo *m = method_find(s, callee->tok); if (m) return m->ret; }
       }
@@ -802,9 +811,10 @@ static Token slice_elem_of(Gen *g, Node *n) {
   if (n->kind == ND_CALL && n->kids[0]->kind == ND_MEMBER &&
       name_is(n->kids[0]->tok, "map") && call_lambda(n))
     return map_result_elem(g, n);
-  /* string.split(sep) yields []string */
+  /* string.split(sep) and string.splitLines() yield []string */
   if (n->kind == ND_CALL && n->kids[0]->kind == ND_MEMBER &&
-      name_is(n->kids[0]->tok, "split") && is_string(g, n->kids[0]->kids[0]))
+      (name_is(n->kids[0]->tok, "split") || name_is(n->kids[0]->tok, "splitLines")) &&
+      is_string(g, n->kids[0]->kids[0]))
     return mk_tok("string");
   /* a slice-typed struct field (e.g. self.buf : []T) */
   if (n->kind == ND_MEMBER) {
@@ -814,6 +824,16 @@ static Token slice_elem_of(Gen *g, Node *n) {
       return ft->kids[0]->tok;
   }
   return (Token){0};
+}
+
+/* is this call `xs.join(sep)` with xs a []string / [N]string / List<string>? */
+static int is_string_join(Gen *g, Node *call) {
+  if (call->kind != ND_CALL || call->kids[0]->kind != ND_MEMBER ||
+      !name_is(call->kids[0]->tok, "join"))
+    return 0;
+  Node *recv = call->kids[0]->kids[0];
+  if (name_is(slice_elem_of(g, recv), "string")) return 1;
+  return name_is(coll_name(g, recv), "List") && name_is(coll_elem_of(g, recv), "string");
 }
 
 /* the optional element type token of an expression that yields an optional
@@ -849,8 +869,9 @@ static Token opt_elem_of(Gen *g, Node *n) {
     if (name_is(callee->tok, "get") && callee->kids[0]->kind == ND_MEMBER &&
         name_is(callee->kids[0]->tok, "args"))
       return mk_tok("string");
-    /* string.indexOf yields usize? */
-    if (name_is(callee->tok, "indexOf") && is_string(g, callee->kids[0]))
+    /* string.indexOf / lastIndexOf yield usize? */
+    if ((name_is(callee->tok, "indexOf") || name_is(callee->tok, "lastIndexOf")) &&
+        is_string(g, callee->kids[0]))
       return mk_tok("usize");
     StructInfo *s = recv_struct(g, callee->kids[0]);
     MethodInfo *m = s ? method_find(s, callee->tok) : NULL;
@@ -1429,22 +1450,38 @@ static void gen_call(Gen *g, Node *n) {
   /* string builtin methods: recv.method(args) where recv is a string */
   if (callee->kind == ND_MEMBER && is_string(g, callee->kids[0])) {
     Node *recv = callee->kids[0];
-    struct { const char *m, *fn; } smap[] = {
-        {"trim", "opo_str_trim"},         {"startsWith", "opo_str_starts"},
-        {"contains", "opo_str_contains"}, {"dropPrefix", "opo_str_drop_prefix"},
-        {"indexOf", "opo_str_index"},     {"toInt", "opo_str_toInt"},
-        {"split", "opo_str_split"},
+    struct { const char *m, *fn; int argc; } smap[] = {
+        {"trim", "opo_str_trim", 0},          {"startsWith", "opo_str_starts", 1},
+        {"contains", "opo_str_contains", 1},  {"dropPrefix", "opo_str_drop_prefix", 1},
+        {"indexOf", "opo_str_index", 1},      {"toInt", "opo_str_toInt", 0},
+        {"split", "opo_str_split", 1},        {"endsWith", "opo_str_ends", 1},
+        {"lastIndexOf", "opo_str_last_index", 1}, {"replace", "opo_str_replace", 2},
+        {"toUpper", "opo_str_upper", 0},      {"toLower", "opo_str_lower", 0},
+        {"repeat", "opo_str_repeat", 1},      {"trimStart", "opo_str_trim_start", 0},
+        {"trimEnd", "opo_str_trim_end", 0},   {"splitLines", "opo_str_split_lines", 0},
+        {"toFloat", "opo_str_toFloat", 0},
     };
     for (size_t i = 0; i < sizeof(smap) / sizeof(smap[0]); i++) {
       if (name_is(callee->tok, smap[i].m)) {
+        if (call_argc(n) != smap[i].argc) {
+          char msg[96];
+          snprintf(msg, sizeof(msg), "string.%s with %d argument(s) (it takes %d)",
+                   smap[i].m, call_argc(n), smap[i].argc);
+          unsupported(g, n->tok, msg);
+          return;
+        }
         bemit(&g->out, smap[i].fn);
         bemit(&g->out, "(");
         gen_expr(g, recv);
         for (int k = 1; k < n->nkids; k++) {
           if (n->kids[k]->kind != ND_ARG) continue;
           bemit(&g->out, ", ");
+          if (name_is(callee->tok, "repeat")) bemit(&g->out, "(long long)(");
           gen_expr(g, arg_value(n->kids[k]));
+          if (name_is(callee->tok, "repeat")) bemit(&g->out, ")");
         }
+        /* a trap names where it fired, like the bounds checks */
+        if (name_is(callee->tok, "repeat")) bemit(&g->out, ", __FILE__, __LINE__");
         bemit(&g->out, ")");
         return;
       }
@@ -1763,6 +1800,19 @@ static void gen_call(Gen *g, Node *n) {
     bemit(&g->out, "opo_free(");
     for (int i = 1; i < n->nkids; i++)
       if (n->kids[i]->kind == ND_ARG) { gen_expr(g, arg_value(n->kids[i])); break; }
+    bemit(&g->out, ")");
+    return;
+  }
+
+  /* xs.join(sep) on []string / [N]string / List<string> */
+  if (is_string_join(g, n)) {
+    Node *recv = callee->kids[0];
+    int list = name_is(coll_name(g, recv), "List");
+    if (call_argc(n) != 1) { unsupported(g, n->tok, "join without exactly one separator"); return; }
+    bemit(&g->out, list ? "opo_str_join_list(" : "opo_str_join_slice(");
+    gen_expr(g, recv);
+    for (int k = 1; k < n->nkids; k++)
+      if (n->kids[k]->kind == ND_ARG) { bemit(&g->out, ", "); gen_expr(g, arg_value(n->kids[k])); }
     bemit(&g->out, ")");
     return;
   }
@@ -2859,6 +2909,12 @@ static int is_str_toInt(Gen *g, Node *call) {
          name_is(call->kids[0]->tok, "toInt") &&
          is_string(g, call->kids[0]->kids[0]);
 }
+/* `<string>.toFloat()` — the throwing string→f64 builtin */
+static int is_str_toFloat(Gen *g, Node *call) {
+  return call->kind == ND_CALL && call->kids[0]->kind == ND_MEMBER &&
+         name_is(call->kids[0]->tok, "toFloat") &&
+         is_string(g, call->kids[0]->kids[0]);
+}
 
 /* `fs.readAll(path)` — a throwing FileSystem builtin returning a string */
 static int is_fs_read(Gen *g, Node *call) {
@@ -2932,6 +2988,21 @@ static FuncInfo *toInt_funcinfo(void) {
   return &fi;
 }
 
+/* a synthetic FuncInfo describing the throwing `toFloat` builtin (Res_toFloat). */
+static FuncInfo *toFloat_funcinfo(void) {
+  static char nm[] = "toFloat";
+  static char f64[] = "f64";
+  static Token rtok, restok;
+  static Node rtype;
+  static FuncInfo fi;
+  rtok.kind = TOK_IDENT; rtok.start = f64; rtok.len = 3;
+  rtype.kind = ND_TYPE_NAME; rtype.tok = rtok; rtype.kids = NULL; rtype.nkids = 0;
+  restok.kind = TOK_IDENT; restok.start = nm; restok.len = 7;
+  fi.name = restok; fi.ret = TY_FLOAT; fi.throws = 1;
+  fi.res_type = &rtype; fi.res_name = restok; fi.res_void = 0;
+  return &fi;
+}
+
 /* emit the integer error code of a throw operand (`error.X` → OpoErr_X) */
 static void emit_err_code(Gen *g, Node *v) {
   if (v->kind == ND_MEMBER && v->kids[0]->kind == ND_IDENT &&
@@ -2945,8 +3016,9 @@ static void emit_err_code(Gen *g, Node *v) {
 
 /* declare a guard temp holding a throwing call's result; name → `tmp` */
 static FuncInfo *emit_guard(Gen *g, Node *call, char *tmp) {
-  FuncInfo *fi = is_str_toInt(g, call) ? toInt_funcinfo()
-               : is_alloc_call(call)   ? alloc_funcinfo()
+  FuncInfo *fi = is_str_toInt(g, call)   ? toInt_funcinfo()
+               : is_str_toFloat(g, call) ? toFloat_funcinfo()
+               : is_alloc_call(call)     ? alloc_funcinfo()
                : is_fs_read(g, call)   ? fs_read_funcinfo()
                : is_net_fetch(call)    ? net_funcinfo()
                                        : call_target(g, call);
@@ -5209,7 +5281,79 @@ static const char *RUNTIME =
     "static Res_toInt opo_str_toInt(const char *s){\n"
     "  Res_toInt r = {0,0}; if (!*s) { r.err=1; return r; }\n"
     "  char *end; long long v = strtoll(s,&end,10);\n"
-    "  if (*end) { r.err=1; return r; } r.value=v; return r; }\n\n";
+    "  if (*end) { r.err=1; return r; } r.value=v; return r; }\n"
+    /* --- string library (byte-oriented; case mapping is ASCII only) --- */
+    "static bool opo_str_ends(const char *s, const char *p){\n"
+    "  size_t n=strlen(s), m=strlen(p); return m<=n && memcmp(s+n-m,p,m)==0; }\n"
+    "static Opt_usize opo_str_last_index(const char *s, const char *p){\n"
+    "  Opt_usize r={false,0}; size_t n=strlen(s), m=strlen(p);\n"
+    "  if (m>n) return r;\n"
+    "  for (size_t i=n-m+1; i-- > 0;) if (memcmp(s+i,p,m)==0){ r.has=true; r.val=i; return r; }\n"
+    "  return r; }\n"
+    "static bool opo_is_ws(char c){ return c==' '||c=='\\t'||c=='\\n'||c=='\\r'; }\n"
+    "static const char *opo_str_trim_start(const char *s){\n"
+    "  while (opo_is_ws(*s)) s++; return opo_str_dup_n(s, strlen(s)); }\n"
+    "static const char *opo_str_trim_end(const char *s){\n"
+    "  size_t n=strlen(s); while (n && opo_is_ws(s[n-1])) n--; return opo_str_dup_n(s, n); }\n"
+    "static const char *opo_str_replace(const char *s, const char *from, const char *to){\n"
+    "  size_t fl=strlen(from), tl=strlen(to), n=strlen(s), cnt=0;\n"
+    "  if (!fl) return opo_str_dup_n(s, n);\n"
+    "  for (const char *p=s; (p=strstr(p,from)); p+=fl) cnt++;\n"
+    "  char *r=(char*)malloc(n - cnt*fl + cnt*tl + 1), *w=r; const char *p=s, *at;\n"
+    "  while ((at=strstr(p,from))){ memcpy(w,p,(size_t)(at-p)); w+=at-p; memcpy(w,to,tl); w+=tl; p=at+fl; }\n"
+    "  size_t rest=strlen(p); memcpy(w,p,rest); w[rest]=0; return r; }\n"
+    "static const char *opo_str_upper(const char *s){\n"
+    "  size_t n=strlen(s); char *r=opo_str_dup_n(s,n);\n"
+    "  for (size_t i=0;i<n;i++) if (r[i]>='a'&&r[i]<='z') r[i]=(char)(r[i]-'a'+'A'); return r; }\n"
+    "static const char *opo_str_lower(const char *s){\n"
+    "  size_t n=strlen(s); char *r=opo_str_dup_n(s,n);\n"
+    "  for (size_t i=0;i<n;i++) if (r[i]>='A'&&r[i]<='Z') r[i]=(char)(r[i]-'A'+'a'); return r; }\n"
+    "static const char *opo_str_repeat(const char *s, long long k, const char *file, int line){\n"
+    "  size_t n=strlen(s);\n"
+    "  if (k<0 || (n && (unsigned long long)k > (SIZE_MAX-1)/n)){\n"
+    "    fprintf(stderr, \"opossum: repeat count %lld is out of range at %s:%d\\n\", k, file, line);\n"
+    "    abort(); }\n"
+    "  size_t tot=n*(size_t)k; char *r=(char*)malloc(tot+1);\n"
+    "  for (size_t i=0;i<tot;i+=n) memcpy(r+i,s,n);\n"
+    "  r[tot]=0; return r; }\n"
+    "static const char *opo_str_join_n(const char **v, size_t cnt, const char *sep){\n"
+    "  size_t sl=strlen(sep), tot=0;\n"
+    "  for (size_t i=0;i<cnt;i++) tot+=strlen(v[i]);\n"
+    "  if (cnt) tot+=sl*(cnt-1);\n"
+    "  char *r=(char*)malloc(tot+1), *w=r;\n"
+    "  for (size_t i=0;i<cnt;i++){ if (i){ memcpy(w,sep,sl); w+=sl; }\n"
+    "    size_t l=strlen(v[i]); memcpy(w,v[i],l); w+=l; }\n"
+    "  *w=0; return r; }\n"
+    "static const char *opo_str_join_slice(OpoSlice xs, const char *sep){\n"
+    "  return opo_str_join_n((const char**)xs.ptr, xs.len, sep); }\n"
+    "static const char *opo_str_join_list(OpoList xs, const char *sep){\n"
+    "  return opo_str_join_n((const char**)xs.p, xs.len, sep); }\n"
+    "static OpoSlice opo_str_split_lines(const char *s){\n"
+    "  size_t cap=8, n=0; const char **v=(const char**)malloc(cap*sizeof(*v));\n"
+    "  const char *p=s;\n"
+    "  while (*p){\n"
+    "    const char *nl=strchr(p,'\\n');\n"
+    "    size_t seg = nl ? (size_t)(nl-p) : strlen(p);\n"
+    "    size_t keep = (seg && p[seg-1]=='\\r') ? seg-1 : seg;\n"
+    "    if (n==cap){ cap*=2; v=(const char**)realloc(v,cap*sizeof(*v)); }\n"
+    "    v[n++]=opo_str_dup_n(p,keep);\n"
+    "    if (!nl) break; p=nl+1;\n"
+    "  }\n"
+    "  OpoSlice r; r.ptr=v; r.len=n; return r; }\n"
+    "typedef struct { int err; double value; } Res_toFloat;\n"
+    "static Res_toFloat opo_str_toFloat(const char *s){\n"
+    "  Res_toFloat r={1,0}; const char *p=s; int digits=0;\n"
+    "  if (*p=='+'||*p=='-') p++;\n"
+    "  while (*p>='0'&&*p<='9'){ p++; digits++; }\n"
+    "  if (*p=='.'){ p++; while (*p>='0'&&*p<='9'){ p++; digits++; } }\n"
+    "  if (!digits) return r;\n"
+    "  if (*p=='e'||*p=='E'){ p++; if (*p=='+'||*p=='-') p++;\n"
+    "    if (!(*p>='0'&&*p<='9')) return r; while (*p>='0'&&*p<='9') p++; }\n"
+    "  if (*p) return r;\n"
+    "  double v=strtod(s,NULL);\n"
+    "  if (v>1.7976931348623157e308 || v< -1.7976931348623157e308) return r;\n"
+    "  r.err=0; r.value=v; return r; }\n"
+    "\n";
 
 /* comptime conditional compilation: replace each top-level `comp if` with the
  * items of the branch its (compile-time) condition selects. */

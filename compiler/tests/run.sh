@@ -2868,8 +2868,8 @@ café 😀! "q" \ 100%
 22 6 true
 xé5%
 raw \u{41} "q"'
-cun=$(./build/opo run $SCRATCH/opo_uni.opo 2>&1)
-nun=$(./build/opo native $SCRATCH/opo_uni.opo 2>&1)
+cun=$(./build/opo run $SCRATCH/opo_uni.opo 2>&1) || true
+nun=$(./build/opo native $SCRATCH/opo_uni.opo 2>&1) || true
 if [ "$cun" = "$uexp" ]; then
   printf "  ok    \\\\u{X} and non-ASCII char literals are scalar values; strings get UTF-8 (C backend)\n"
 else
@@ -2934,8 +2934,8 @@ func main(ctx: Context) {
 SFOEOF
 sfoexp='104 195 169 108 108 111 | 6 bytes
 3 0 679'
-csfo=$(./build/opo run $SCRATCH/opo_strfor.opo 2>&1)
-nsfo=$(./build/opo native $SCRATCH/opo_strfor.opo 2>&1)
+csfo=$(./build/opo run $SCRATCH/opo_strfor.opo 2>&1) || true
+nsfo=$(./build/opo native $SCRATCH/opo_strfor.opo 2>&1) || true
 if [ "$csfo" = "$sfoexp" ]; then
   printf "  ok    for c in string yields each byte (non-ASCII, empty, params) (C backend)\n"
 else
@@ -3001,8 +3001,8 @@ soexp='false true true true
 true false true true
 true true true
 true true false'
-cso=$(./build/opo run $SCRATCH/opo_strord.opo 2>&1)
-nso=$(./build/opo native $SCRATCH/opo_strord.opo 2>&1)
+cso=$(./build/opo run $SCRATCH/opo_strord.opo 2>&1) || true
+nso=$(./build/opo native $SCRATCH/opo_strord.opo 2>&1) || true
 if [ "$cso" = "$soexp" ]; then
   printf "  ok    string ordering is bytewise by content, empty and UTF-8 included (C backend)\n"
 else
@@ -3019,6 +3019,156 @@ if ./build/opo run $SCRATCH/opo_strord.opo 2>&1 | grep -q "error"; then
   printf "  FAIL  a comparison list printed a spurious parse error\n"; status=1
 else
   printf "  ok    a < b, c <= d in an argument list prints no spurious type-argument error\n"
+fi
+
+echo
+echo "== F27: string library (C backend; native rejects with E9001) =="
+# endsWith lastIndexOf replace toUpper toLower repeat join trimStart trimEnd
+# splitLines toFloat were all E9001 "this method call". Every case includes an
+# empty string and non-ASCII input; show() brackets results so "" is visible.
+cat > $SCRATCH/opo_strlib.opo <<'SLEOF'
+profile app
+func show(label: string, s: string) -> string { return format("{}=[{}]", label, s) }
+func twice(s: string) throws -> f64 {
+  let v = try s.toFloat()
+  return v * 2.0
+}
+struct Names {
+  items: []string
+  func csv(self) -> string { return self.items.join(",") }
+}
+func main(ctx: Context) {
+  let s = "Hello, Wörld"
+  let e = ""
+  ctx.io.println(format("ends {} {} {} {} {}", s.endsWith("ld"), s.endsWith("Wörld"), s.endsWith(""), e.endsWith(""), e.endsWith("x")))
+  let li = "abcabc".lastIndexOf("bc") orelse 99
+  let ln = "abc".lastIndexOf("z") orelse 99
+  let le = "abc".lastIndexOf("") orelse 99
+  let lu = "é-é".lastIndexOf("é") orelse 99
+  let lz = e.lastIndexOf("a") orelse 99
+  ctx.io.println(format("last {} {} {} {} {}", li, ln, le, lu, lz))
+  ctx.io.println(show("r1", "a-b-c".replace("-", "+")))
+  ctx.io.println(show("r2", "aaa".replace("aa", "b")))
+  ctx.io.println(show("r3", "abc".replace("", "x")))
+  ctx.io.println(show("r4", e.replace("a", "b")))
+  ctx.io.println(show("r5", "héllo héllo".replace("é", "e")))
+  ctx.io.println(show("r6", "xyx".replace("x", "")))
+  ctx.io.println(show("up", s.toUpper()))
+  ctx.io.println(show("lo", "ÀBC déf".toLower()))
+  ctx.io.println(show("upe", e.toUpper()))
+  ctx.io.println(show("rep", "ab".repeat(3)))
+  ctx.io.println(show("rep0", "ab".repeat(0)))
+  ctx.io.println(show("repe", e.repeat(5)))
+  ctx.io.println(show("repu", "é".repeat(2)))
+  ctx.io.println(show("ts", "  \t hi  ".trimStart()))
+  ctx.io.println(show("te", "  hi \n\r".trimEnd()))
+  ctx.io.println(show("tse", "   ".trimStart()))
+  ctx.io.println(show("teu", " ü ".trimEnd()))
+  let parts: []string = ["a", "b", "c"]
+  ctx.io.println(show("j1", parts.join(", ")))
+  var lst = List<string>{}
+  lst.append("x")
+  lst.append("ü")
+  ctx.io.println(show("j2", lst.join("")))
+  ctx.io.println(show("j3", "1,2,3".split(",").join("+")))
+  var none = List<string>{}
+  ctx.io.println(show("j4", none.join("-")))
+  let arr: [2]string = ["p", "q"]
+  ctx.io.println(show("j5", arr.join("/")))
+  let names = Names{ items: ["x", "y"] }
+  ctx.io.println(show("j6", names.csv()))
+  let lines = "one\r\ntwo\n\nfür\n".splitLines()
+  ctx.io.println(format("lines {} [{}] [{}] [{}] [{}]", lines.len, lines[0], lines[1], lines[2], lines[3]))
+  ctx.io.println(format("lines {} {} {}", e.splitLines().len, "\n".splitLines().len, "no newline".splitLines().len))
+  let f1 = "3.25".toFloat() catch -1.0
+  let f2 = "-1e3".toFloat() catch -1.0
+  let f3 = "abc".toFloat() catch -1.0
+  let f4 = e.toFloat() catch -1.0
+  let f5 = " 1.5".toFloat() catch -1.0
+  let f6 = "1e999".toFloat() catch -1.0
+  let f7 = ".5".toFloat() catch -1.0
+  let f8 = "inf".toFloat() catch -1.0
+  let f9 = "½".toFloat() catch -1.0
+  ctx.io.println(format("float {} {} {} {} {} {} {} {} {}", f1, f2, f3, f4, f5, f6, f7, f8, f9))
+  let t1 = twice("1.25") catch -1.0
+  let t2 = twice("x") catch -1.0
+  ctx.io.println(format("try {} {}", t1, t2))
+  ctx.io.println("b a c".split(" ").join("|").toUpper())
+}
+SLEOF
+slexp='ends true true true true false
+last 4 99 3 3 99
+r1=[a+b+c]
+r2=[ba]
+r3=[abc]
+r4=[]
+r5=[hello hello]
+r6=[y]
+up=[HELLO, WöRLD]
+lo=[Àbc déf]
+upe=[]
+rep=[ababab]
+rep0=[]
+repe=[]
+repu=[éé]
+ts=[hi  ]
+te=[  hi]
+tse=[]
+teu=[ ü]
+j1=[a, b, c]
+j2=[xü]
+j3=[1+2+3]
+j4=[]
+j5=[p/q]
+j6=[x,y]
+lines 4 [one] [two] [] [für]
+lines 0 1 1
+float 3.25 -1000 -1 -1 -1 -1 0.5 -1 -1
+try 2.5 -1
+B|A|C'
+csl=$(./build/opo run $SCRATCH/opo_strlib.opo 2>&1) || true
+if [ "$csl" = "$slexp" ]; then
+  printf "  ok    endsWith lastIndexOf replace toUpper/toLower repeat trimStart/trimEnd (empty + non-ASCII)\n"
+  printf "  ok    join on []string, [N]string, List<string> and a field; splitLines (CRLF, blank, trailing)\n"
+  printf "  ok    toFloat throws on empty, spaces, inf, overflow and non-numeric input; try propagates\n"
+else
+  printf '%s\n' "$slexp" > $SCRATCH/opo_strlib.exp
+  printf "  FAIL  string library output differs:\n%s\n" "$(printf '%s\n' "$csl" | diff $SCRATCH/opo_strlib.exp - || true)"; status=1
+fi
+# repeat with a negative count traps instead of allocating garbage
+printf 'profile app\nfunc main(ctx: Context) {\n  let n = 0 - 2\n  ctx.io.println("x".repeat(n))\n  ctx.io.println("after")\n}\n' \
+  > $SCRATCH/opo_strrep.opo
+if ./build/opo run $SCRATCH/opo_strrep.opo >$SCRATCH/strrep.txt 2>&1; then
+  printf "  FAIL  a negative repeat count did not trap\n"; status=1
+elif grep -q "repeat count -2 is out of range" $SCRATCH/strrep.txt && ! grep -q after $SCRATCH/strrep.txt; then
+  printf "  ok    repeat(-2) traps with a diagnostic\n"
+else
+  printf "  FAIL  negative repeat output: %s\n" "$(tr '\n' ' ' < $SCRATCH/strrep.txt)"; status=1
+fi
+# a wrong argument count is reported, not lowered to a C call that clang rejects
+printf 'profile app\nfunc main(ctx: Context) {\n  ctx.io.println("abc".replace("a"))\n}\n' > $SCRATCH/opo_strar.opo
+if ./build/opo run $SCRATCH/opo_strar.opo 2>&1 | grep -q "opo_strar.opo:3:.*E9001.*string.replace with 1 argument"; then
+  printf "  ok    string.replace with one argument is E9001 with its location\n"
+else
+  printf "  FAIL  string.replace arity was not reported\n"; status=1
+fi
+# the native backend has none of these yet: it must say so, never emit a program
+slnat=0
+for m in 'endsWith("a")' 'lastIndexOf("a") orelse 0' 'replace("a", "b")' 'toUpper()' 'toLower()' \
+         'repeat(2)' 'trimStart()' 'trimEnd()' 'splitLines().len'; do
+  printf 'profile app\nfunc main(ctx: Context) {\n  let s = "abc"\n  let r = s.%s\n  ctx.io.println(format("{}", r))\n}\n' "$m" \
+    > $SCRATCH/opo_strnat.opo
+  if ./build/opo native $SCRATCH/opo_strnat.opo 2>&1 | grep -q "opo_strnat.opo:4:[0-9]*: error\[E9001\]"; then
+    slnat=$((slnat + 1))
+  else
+    printf "  FAIL  native s.%s did not report E9001\n" "$m"; status=1
+  fi
+done
+printf 'profile app\nfunc main(ctx: Context) {\n  let xs: []string = ["a", "b"]\n  ctx.io.println(xs.join("-"))\n}\n' > $SCRATCH/opo_strnat.opo
+if ./build/opo native $SCRATCH/opo_strnat.opo 2>&1 | grep -q "error\[E9001\]"; then slnat=$((slnat + 1)); else
+  printf "  FAIL  native xs.join did not report E9001\n"; status=1; fi
+if [ "$slnat" = "10" ]; then
+  printf "  ok    native reports E9001 for all 10 string library calls it cannot lower\n"
 fi
 
 echo
