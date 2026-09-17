@@ -27,11 +27,10 @@ sub-slices over the same backing store, `.len`, indexing, element writes
 through a slice, and passing a sub-slice as a `[]T` argument. Both the C
 backend and `opo native` implement it and are asserted byte-identical in
 `compiler/tests/run.sh`.
-Still open: the self-hosted backend (`selfhost/codegen_arm.opo`) has no array
-or slice type at all (it only does *string* substrings), `opo native` is the
-mirror image — it cannot slice a string (`s[0..<5]` is C-backend only),
+Still open: `opo native` cannot slice a string (`s[0..<5]` is C-backend only),
 and native slices are limited to 8-byte scalar/string elements (no slices of
-structs, which the C backend does support).
+structs, which the C backend does support). The self-hosted backend got arrays
+and slices in `cd6d32f` (see F23).
 Blocks: F2, F4, F13, F16, the allocator, the kernel.
 
 ### F2. Pointers & MMIO  *(done in the C backend)*
@@ -110,8 +109,12 @@ needs a vtable or fat-pointer representation.
 `>>` is arithmetic, matching the C backend's `long long` semantics.
 
 ### F12. Contracts & refinement types  *(needs F3)*
-`type Percent = i64 where 0 <= value && value <= 100` does not parse.
-`ensures` is parsed and dropped. (`requires` **does** trap — verified.)
+`ensures` is parsed and dropped: `half(7)` with `ensures result * 2 == a`
+returns 3 and does not trap. (`requires` **does** trap — verified.)
+Refinement types in SYNTAX.md §17 are the `NonZero` pattern — a struct whose
+only constructor is a `pub func from(...) -> T?` — which needs module-private
+fields to forbid a struct literal from outside the module. There is no
+`type X = T where …` syntax in the spec; do not add one.
 
 ---
 
@@ -178,20 +181,11 @@ on undefined behaviour, which is the whole argument for it:
   re-parses from an exhausted cursor and yields an empty root, so the test was
   steering off `kidCount(-1)` reading heap metadata. It passed by luck.
 
-### F21. bool-returning calls print as `1`/`0` natively
-`func eqi(a: i64, b: i64) -> bool { … }` then `format("{}", eqi(4,4))` gives
-`true` under `opo run` and `1` under `opo native`. A bare `4 == 4` formats as
-`true` in both, so it is specifically the call-return path losing the bool type
-in `src/aarch64.c`. Unguarded by the suite.
+### ~~F21. bool-returning calls print as `1`/`0` natively~~  *(done — e611814)*
 
-### F22. C-vs-native surface mismatches
-Both fail loudly, so low severity, but the backends disagree about what the
-language *is*, and nothing pins it down:
-- bare `print(…)` with `func main()` and no `Context` runs under `opo run`,
-  fails at link natively (`Undefined symbols: _print`);
-- re-assigning a struct literal (`var m = P{…}` then `m = P{…}`) works under
-  `opo run`, rejected natively with E9001.
-Decide which form is canonical, make both agree, add checks.
+### ~~F22. C-vs-native surface mismatches~~  *(done — 42e1077)*
+Bare `print`/`println` without a `Context` and struct-literal re-assignment
+now work in both backends.
 
 ### F25. Comma-separated struct fields create a phantom field
 In the self-hosted parser, `struct P { x: i64, y: i64 }` on one line records
@@ -212,13 +206,8 @@ sub-slice **copies** where the C backend shares the backing store — so writes
 through a sub-slice do not propagate back. Reads match.
 
 **Still open:** generic free functions (needs monomorphization on the
-self-hosted path — currently prints garbage), and pointers/MMIO.
-Slices+arrays, generic free functions and struct equality landed in the **C
-bootstrap only**. `selfhost/codegen_arm.opo` has no array or slice type at all
-(only string substrings via `_opo_str_slice`) and `selfhost/parser.opo` has no
-range/index handling. The self-hosted compiler is now three features further
-behind the bootstrap than when this roadmap was written — directly widening the
-gap that blocks dropping the C compiler.
+self-hosted path — `maxOf(3, 9)` prints `1024`), and pointers/MMIO
+(`bump(&x)` silently leaves `x` unchanged).
 
 ### F24. Unique temp paths — **done**
 Every intermediate `src/main.c` writes (generated C, generated assembly, our own
@@ -228,6 +217,56 @@ object, and the throwaway `run`/`native`/`obj`/`test` binaries) now lives at
 that is how `tests/run.sh` inspects what a backend emitted. The suite also puts
 its own scratch files in a per-run `/tmp/opo_test_$$` directory, so two full
 test runs execute at the same time and both finish green.
+
+---
+
+## Tier 2c — audit of 2026-09-16
+
+Every entry was reproduced with a probe program under `opo run` (C), `opo
+native` and the self-hosted backend. Suite baseline at the time: 198 checks.
+
+### F26. Silent wrong answers
+| Program | Result |
+|---|---|
+| enum `switch` missing an arm, no `else`, called with the missing variant | C and native run the wrong arm (`blue` → `"green"`); self-hosted prints nothing. No exhaustiveness error |
+| field default `height: f64 = 2.0`, then `Rect{ width: 3.0 }` | default ignored: area `0` (C, self-hosted), `9.0359e-314` (native) |
+| `'\u{1F600}'` | evaluates to `117` (`u`) in C and self-hosted |
+| `let a: u64 = 0`, `a - 1`, `a - 1 > 5` | prints `-1`; comparison `false` |
+| `10 / d` with `d == 0` | no trap: C `-1`, native `0` |
+| `i32` max `+ 1` | C wraps to -2147483648, native 2147483648; no trap |
+| `i32(5000000000)` | `705032704`, no trap (spec: checked narrowing) |
+| `let c: i16 = 300`; `u8` 255 + 1 | accepted; 300 and 256 |
+| `+%` | accepted, behaves like `+`; `wrapTruncate` unsupported |
+| `packed struct` of 64 bits | `sizeOf` 24; `@export`/`@inline`/`@noreturn` accepted and ignored |
+| import of a non-`pub` function | allowed |
+| `self: *T` method called on a `let` | mutates it; spec says compile error |
+| top-level `var` mutated by a function | self-hosted prints 0 after two increments; C emits `static const` (clang error) |
+| `arr[1..<99]` on 3 elements | native still yields len 98 (F20) |
+| `struct P { x: i64, y: i64 }` | self-hosted mallocs 24 bytes (F25) |
+
+### F27. Spec surface missing (C backend)
+Parse errors: labeled `break :outer` / `continue :outer`; `loop` as an
+expression with `break value`; `List<List<i64>>` (`>>` not split).
+Rejected or broken: default and named arguments (invalid C); `func(A) -> R`
+parameter/return/let types; brace-body lambdas (sema E0006); `for c in string`;
+`import std.math` and `import … as m`; `*Node?` assigned `null`; indexing a
+top-level `const` array; `var buf: [8]u8` without initializer then indexed;
+method calls on a `<T: Protocol>` value; `ctx.clock`, `ctx.rand`, `fs.create`,
+`File.writeAll`/`close`, `Context.forTest`; `let r = <- ch` without annotation;
+property tests `test … forall (xs: []T)` (invalid C). Tooling:
+`--diagnostics=json`, fix-its, `opo query`, `opo fuzz` do not exist. Memory:
+strings are never freed — 2M iterations of `split`/`trim` peak at 387 MB.
+`opo native` does not resolve imports (`stdlib.opo` → `_clampI` undefined).
+
+### F28. Self-hosted backend parity and diagnostics  *(blocks F19)*
+Output matches `opo run` on only 8 of 21 examples (hello fib rect colors
+optionals errors defer geometry). `generics.opo` segfaults; `typesvalues.opo`
+prints nothing and exits 0; the other 11 fail to assemble or link (duplicate
+`_area` for `extend`, undefined `_assert`, `_Channel`, `_FileSystem_readAll`,
+`_Allocator_alloc`, `_string_toInt`, `_sizeOf`, no `_main` for test-only files).
+Worse, it **never reports an unsupported construct**: pointers, unions and
+generic functions over a generic struct compile to empty or wrong programs with
+exit 0. `opo native` at least reports E9001.
 
 ---
 
@@ -263,8 +302,8 @@ mini-language, capability granularity, operator overloading) are not blocking.
 ## Working rules for any agent picking this up
 
 1. One feature per change. Land it green before starting the next.
-2. `sh compiler/build.sh` then `sh compiler/tests/run.sh` — **181 checks** as of
-   `6498670`. Never commit red. Measure the baseline yourself before starting;
+2. `sh compiler/build.sh` then `sh compiler/tests/run.sh` — **198 checks** as of
+   `33674cc`. Never commit red. Measure the baseline yourself before starting;
    this number moves every session and a stale one wastes a whole run.
    The full suite takes about **2.5 minutes**. Run it in the FOREGROUND and wait.
    Do not background it and poll its output file — two agents have been killed
@@ -277,6 +316,6 @@ mini-language, capability granularity, operator overloading) are not blocking.
    rather than eyeballing output. When you land a feature, also check what the
    *baseline* did: F9 and F3 were both hiding silent wrong answers (native
    reported unequal structs as equal; `0o755` and `0b1010` compiled to 0).
-6. Never run a build or the suite while another compile is in flight — see the
-   `/tmp` constraint at the top.
+6. Concurrent compiles and suite runs are safe (F24), but never build or test a
+   working tree another agent is editing — use your own `git worktree`.
 7. Commit messages: no `Co-Authored-By` line.
