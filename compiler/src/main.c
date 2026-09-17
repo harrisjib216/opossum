@@ -346,9 +346,12 @@ static int compile_file(const char *path, const char *out_bin) {
   fclose(f);
   free(c);
 
+  /* -fwrapv: untyped integer arithmetic (plain `long long` in the C) wraps
+   * instead of being undefined; sized integers are lowered width-correct in
+   * codegen and never overflow a C signed type. */
   char cmd[1024];
   snprintf(cmd, sizeof(cmd),
-           "clang -std=c11 -O2 -Wno-parentheses-equality -o '%s' '%s'", out_bin,
+           "clang -std=c11 -O2 -fwrapv -Wno-parentheses-equality -o '%s' '%s'", out_bin,
            cfile);
   if (system(cmd) != 0) {
     fprintf(stderr, "opo: C backend compilation failed (see %s)\n", cfile);

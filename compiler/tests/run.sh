@@ -724,6 +724,247 @@ else
 fi
 
 echo
+echo "== F3: sized and unsigned integers keep their width and signedness =="
+# Every integer used to be a signed 64-bit value in the operators and printing:
+# `let a: u64 = 0; a - 1` printed -1, `u8` 255 + 1 printed 256, and a `[]u8`
+# array literal was laid out as 8-byte words while being read back as bytes.
+# One probe per type, each at its minimum and maximum; the expected values
+# were computed independently (two's-complement wraparound at the type width,
+# truncating division, arithmetic >> for signed, logical >> for unsigned).
+sized_prog=$SCRATCH/opo_sized.opo
+printf 'profile app\n\n' > $sized_prog
+while read -r st slo shi; do
+  sed -e "s/@T@/$st/g" -e "s/@LO@/$slo/g" -e "s/@HI@/$shi/g" >> $sized_prog <<'SZEOF'
+func t_@T@(ctx: Context) {
+  let lo: @T@ = @LO@
+  let hi: @T@ = @HI@
+  let one: @T@ = 1
+  let three: @T@ = 3
+  ctx.io.println(lo)
+  ctx.io.println(hi)
+  ctx.io.println(format("@T@ {} {} {} {} {} {} {} {}", lo, hi, hi + one, lo - one, hi * 2, hi / three, hi % 7, lo % three))
+  ctx.io.println(format("{} {} {} {} {} {} {} {}", hi >> 1, lo >> 1, hi << 1, one << 3, ~lo, ~hi, -one, hi & 0x5A))
+  ctx.io.println(format("{} {} {} {} {} {} {} {} {} {}", lo < hi, hi > lo, hi - one > 5, lo - one > 5, hi == lo - one, lo <= one, ~one < one, ~one >> 1 > one, lo / three < one, hi / three >= hi))
+  let d = lo - one
+  ctx.io.println(d)
+  var x: @T@ = hi
+  x += one
+  ctx.io.println(x)
+  x -= 1
+  x >>= 1
+  ctx.io.println(x)
+  ctx.io.println(add_@T@(hi, one))
+}
+func add_@T@(a: @T@, b: @T@) -> @T@ { return a + b }
+
+SZEOF
+done <<'TYEOF'
+i8 -128 127
+i16 -32768 32767
+i32 -2147483648 2147483647
+i64 -9223372036854775808 9223372036854775807
+isize -9223372036854775808 9223372036854775807
+u8 0 255
+u16 0 65535
+u32 0 4294967295
+u64 0 18446744073709551615
+usize 0 18446744073709551615
+byte 0 255
+TYEOF
+printf 'func main(ctx: Context) {\n' >> $sized_prog
+for st in i8 i16 i32 i64 isize u8 u16 u32 u64 usize byte; do
+  printf '  t_%s(ctx)\n' "$st" >> $sized_prog
+done
+printf '}\n' >> $sized_prog
+cat > $SCRATCH/opo_sized.exp <<'SZEXP'
+-128
+127
+i8 -128 127 -128 127 -2 42 1 -2
+63 -64 -2 8 127 -128 -1 90
+true true true true true true true false true false
+127
+-128
+63
+-128
+-32768
+32767
+i16 -32768 32767 -32768 32767 -2 10922 0 -2
+16383 -16384 -2 8 32767 -32768 -1 90
+true true true true true true true false true false
+32767
+-32768
+16383
+-32768
+-2147483648
+2147483647
+i32 -2147483648 2147483647 -2147483648 2147483647 -2 715827882 1 -2
+1073741823 -1073741824 -2 8 2147483647 -2147483648 -1 90
+true true true true true true true false true false
+2147483647
+-2147483648
+1073741823
+-2147483648
+-9223372036854775808
+9223372036854775807
+i64 -9223372036854775808 9223372036854775807 -9223372036854775808 9223372036854775807 -2 3074457345618258602 0 -2
+4611686018427387903 -4611686018427387904 -2 8 9223372036854775807 -9223372036854775808 -1 90
+true true true true true true true false true false
+9223372036854775807
+-9223372036854775808
+4611686018427387903
+-9223372036854775808
+-9223372036854775808
+9223372036854775807
+isize -9223372036854775808 9223372036854775807 -9223372036854775808 9223372036854775807 -2 3074457345618258602 0 -2
+4611686018427387903 -4611686018427387904 -2 8 9223372036854775807 -9223372036854775808 -1 90
+true true true true true true true false true false
+9223372036854775807
+-9223372036854775808
+4611686018427387903
+-9223372036854775808
+0
+255
+u8 0 255 0 255 254 85 3 0
+127 0 254 8 255 0 255 90
+true true true true true true false true true false
+255
+0
+127
+0
+0
+65535
+u16 0 65535 0 65535 65534 21845 1 0
+32767 0 65534 8 65535 0 65535 90
+true true true true true true false true true false
+65535
+0
+32767
+0
+0
+4294967295
+u32 0 4294967295 0 4294967295 4294967294 1431655765 3 0
+2147483647 0 4294967294 8 4294967295 0 4294967295 90
+true true true true true true false true true false
+4294967295
+0
+2147483647
+0
+0
+18446744073709551615
+u64 0 18446744073709551615 0 18446744073709551615 18446744073709551614 6148914691236517205 1 0
+9223372036854775807 0 18446744073709551614 8 18446744073709551615 0 18446744073709551615 90
+true true true true true true false true true false
+18446744073709551615
+0
+9223372036854775807
+0
+0
+18446744073709551615
+usize 0 18446744073709551615 0 18446744073709551615 18446744073709551614 6148914691236517205 1 0
+9223372036854775807 0 18446744073709551614 8 18446744073709551615 0 18446744073709551615 90
+true true true true true true false true true false
+18446744073709551615
+0
+9223372036854775807
+0
+0
+255
+byte 0 255 0 255 254 85 3 0
+127 0 254 8 255 0 255 90
+true true true true true true false true true false
+255
+0
+127
+0
+SZEXP
+if ./build/opo run $sized_prog > $SCRATCH/opo_sized.c.out 2>$SCRATCH/opo_sized.c.err &&
+   diff $SCRATCH/opo_sized.exp $SCRATCH/opo_sized.c.out > $SCRATCH/opo_sized.c.diff; then
+  printf "  ok    i8..i64, isize, u8..u64, usize, byte at min/max: every operator matches (C backend)\n"
+else
+  printf "  FAIL  sized integers (C backend) differ from the expected values:\n"
+  head -8 $SCRATCH/opo_sized.c.diff; status=1
+fi
+# the audit's exact reproductions (F26): each printed a wrong answer before
+cat > $SCRATCH/opo_sized_audit.opo <<'SAEOF'
+profile app
+func main(ctx: Context) {
+  let a: u64 = 0
+  ctx.io.println(a - 1)
+  ctx.io.println(a - 1 > 5)
+  let m: i32 = 2147483647
+  ctx.io.println(m + 1)
+  let b: u8 = 255
+  ctx.io.println(b + 1)
+  let f: u64 = 18446744073709551615
+  ctx.io.println(format("{} {} {}", f, f >> 60, f / 3))
+}
+SAEOF
+saexp="18446744073709551615 true -2147483648 0 18446744073709551615 15 6148914691236517205 "
+sac=$(./build/opo run $SCRATCH/opo_sized_audit.opo 2>$SCRATCH/opo_sized_audit.err | tr '\n' ' ')
+if [ "$sac" = "$saexp" ]; then
+  printf "  ok    u64 0 - 1 is 18446744073709551615 (was -1) and > 5; i32 max + 1 wraps; u8 255 + 1 is 0 (C)\n"
+else
+  printf "  FAIL  audit reproductions (C backend) printed: %s\n" "$sac"; status=1
+fi
+if grep -q "warning" $SCRATCH/opo_sized_audit.err; then
+  printf "  FAIL  a u64 literal above INT64_MAX still draws a C warning: %s\n" "$(head -1 $SCRATCH/opo_sized_audit.err)"; status=1
+else
+  printf "  ok    18446744073709551615 reaches C as an unsigned literal (no warning)\n"
+fi
+# sized values inside aggregates: struct fields, method returns, typed array
+# literals, compound assignment through an index, and explicit conversions
+cat > $SCRATCH/opo_sized_agg.opo <<'SGEOF'
+profile app
+
+struct Px {
+  r: u8
+  g: u8
+  count: u32
+  off: i16
+
+  func bump(self: *Px) -> u8 { return self.r + 1 }
+}
+
+func mk() -> u64 { return 18446744073709551615 }
+
+func main(ctx: Context) {
+  var p = Px{ r: 255, g: 16, count: 4294967295, off: -32768 }
+  ctx.io.println(format("{} {} {} {}", p.r + 1, p.count + 1, p.off - 1, p.g << 4))
+  p.count = p.count + 2
+  ctx.io.println(p.count)
+  ctx.io.println(p.bump())
+  let big = mk()
+  ctx.io.println(big)
+  ctx.io.println(big / 2)
+  ctx.io.println(big > 1)
+  let xs: []u8 = [250, 5, 128]
+  ctx.io.println(xs[0] + xs[1] + 1)
+  var ys: []i8 = [127, -128]
+  ys[0] += 1
+  ctx.io.println(ys[0])
+  ys[1] -= 1
+  ctx.io.println(ys[1])
+  let w: i64 = -1
+  ctx.io.println(u64(w))
+  ctx.io.println(u32(w))
+  ctx.io.println(i8(u8(200)))
+  let q: u16 = 65535
+  ctx.io.println(i32(q) + 1)
+  ctx.io.println(u16(i32(q) + 1))
+  for x in xs {
+    ctx.io.println(x >> 1)
+  }
+}
+SGEOF
+sgexp="0 0 32767 0 1 0 18446744073709551615 9223372036854775807 true 0 -128 127 18446744073709551615 4294967295 -56 65536 0 125 2 64 "
+sgc=$(./build/opo run $SCRATCH/opo_sized_agg.opo 2>/dev/null | tr '\n' ' ')
+if [ "$sgc" = "$sgexp" ]; then
+  printf "  ok    sized fields, method returns, []u8 / []i8 literals and conversions keep their width (C)\n"
+else
+  printf "  FAIL  sized aggregates (C backend) printed: %s\n" "$sgc"; status=1
+fi
+
+echo
 echo "== self-hosting: a compiler component written in opossum =="
 shlex=$(./build/opo test selfhost/lexer.opo 2>/dev/null | grep -c "^ok  ")
 if [ "$shlex" = "3" ]; then

@@ -58,6 +58,15 @@ static void norm_num_lit(Token t, char *out, size_t cap) {
     snprintf(out, cap, "0%s", buf + 2); /* C spells octal with a bare leading 0 */
     return;
   }
+  /* a decimal literal above INT64_MAX (a u64 such as 18446744073709551615) is
+     spelled unsigned so C neither warns nor guesses its type */
+  if (buf[0] >= '1' && buf[0] <= '9' && !strpbrk(buf, ".eExX")) {
+    size_t n = strlen(buf);
+    if (n > 19 || (n == 19 && strcmp(buf, "9223372036854775807") > 0)) {
+      snprintf(out, cap, "%sULL", buf);
+      return;
+    }
+  }
   snprintf(out, cap, "%s", buf);
 }
 static void bemit_num(Buf *b, Token t) {
@@ -80,6 +89,7 @@ typedef struct {
   Token opt_elem; /* element type name (len 0 if not an optional) */
   Token slice_elem; /* element type name (len 0 if not a slice/array of T) */
   int is_err;       /* 1 if this binds an error code (a `catch (e)` capture) */
+  Token nty;        /* sized numeric type (i8..u64, f32, f64; byte → u8), len 0 if untyped */
 } Binding;
 
 typedef struct {
@@ -187,8 +197,11 @@ typedef struct {
   int nclos;
   Token gconst[64];     /* top-level const names + their scalar type */
   Ty gconst_ty[64];
+  Token gconst_nty[64]; /* ...and their sized numeric type (len 0 if untyped) */
   int ngconst;
   Node *root;           /* the program root — for comptime const/func lookup */
+  Token lit_elem;       /* declared element type for the array literal about to be
+                         * emitted (`let xs: []u8 = [..]`), consumed by it */
 } Gen;
 
 static Token mk_tok(const char *lit); /* an identifier token for a literal name */
@@ -246,30 +259,38 @@ static Ty var_ty(Gen *g, Token name) {
 static void var_set(Gen *g, Token name, Ty ty, Token sname, int is_ptr) {
   if (g->nvars >= 256) return;
   g->vars[g->nvars++] =
-      (Binding){name, ty, sname, is_ptr, (Token){0}, (Token){0}, 0};
+      (Binding){name, ty, sname, is_ptr, (Token){0}, (Token){0}, 0, (Token){0}};
+}
+static Token num_canon(Token t); /* fwd */
+/* a scalar binding whose declared type is the type name `tname` (a sized
+ * numeric type is remembered so operators and printing honour its width) */
+static void var_set_n(Gen *g, Token name, Ty ty, Token sname, int is_ptr, Token tname) {
+  var_set(g, name, ty, sname, is_ptr);
+  if (g->nvars > 0 && tok_eq(g->vars[g->nvars - 1].name, name))
+    g->vars[g->nvars - 1].nty = num_canon(tname);
 }
 static void var_set_opt(Gen *g, Token name, Ty elem_ty, Token elem) {
   if (g->nvars >= 256) return;
   g->vars[g->nvars++] =
-      (Binding){name, elem_ty, (Token){0}, 0, elem, (Token){0}, 0};
+      (Binding){name, elem_ty, (Token){0}, 0, elem, (Token){0}, 0, (Token){0}};
 }
 /* a slice/array binding: `elem` is the element type name (len 0 = unknown). */
 static void var_set_slice(Gen *g, Token name, Token elem) {
   if (g->nvars >= 256) return;
   g->vars[g->nvars++] =
-      (Binding){name, TY_UNK, (Token){0}, 0, (Token){0}, elem, 0};
+      (Binding){name, TY_UNK, (Token){0}, 0, (Token){0}, elem, 0, (Token){0}};
 }
 /* an error-code binding (a `catch (e)` capture). */
 static void var_set_err(Gen *g, Token name) {
   if (g->nvars >= 256) return;
   g->vars[g->nvars++] =
-      (Binding){name, TY_INT, (Token){0}, 0, (Token){0}, (Token){0}, 1};
+      (Binding){name, TY_INT, (Token){0}, 0, (Token){0}, (Token){0}, 1, (Token){0}};
 }
 /* a Channel<T> binding: sname marks it a channel, slice_elem is T. */
 static void var_set_chan(Gen *g, Token name, Token elem) {
   if (g->nvars >= 256) return;
   g->vars[g->nvars++] =
-      (Binding){name, TY_UNK, mk_tok("Channel"), 0, (Token){0}, elem, 0};
+      (Binding){name, TY_UNK, mk_tok("Channel"), 0, (Token){0}, elem, 0, (Token){0}};
 }
 static FuncInfo *func_info(Gen *g, Token name) {
   for (int i = 0; i < g->nfuncs; i++)
@@ -379,6 +400,41 @@ static const char *c_prim(Token t) {
     if (name_is(t, map[i].opo)) return map[i].c;
   return NULL;
 }
+/* ------------------------------------------------------------------ */
+/* Sized numeric types (F3): width and signedness of i8..u64, f32/f64  */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+  const char *name; /* canonical opossum spelling */
+  int bits;
+  int is_signed;
+  int is_float;
+  const char *c; /* the C storage type */
+} NumInfo;
+
+static const NumInfo NUM_TYPES[] = {
+    {"i8", 8, 1, 0, "int8_t"},      {"i16", 16, 1, 0, "int16_t"},
+    {"i32", 32, 1, 0, "int32_t"},   {"i64", 64, 1, 0, "int64_t"},
+    {"isize", 64, 1, 0, "ptrdiff_t"},
+    {"u8", 8, 0, 0, "uint8_t"},     {"u16", 16, 0, 0, "uint16_t"},
+    {"u32", 32, 0, 0, "uint32_t"},  {"u64", 64, 0, 0, "uint64_t"},
+    {"usize", 64, 0, 0, "size_t"},  {"char", 32, 0, 0, "uint32_t"},
+    {"f32", 32, 1, 1, "float"},     {"f64", 64, 1, 1, "double"},
+};
+
+/* the NumInfo for a numeric type name (`byte` is `u8`), or NULL */
+static const NumInfo *num_info(Token t) {
+  if (name_is(t, "byte")) return &NUM_TYPES[5];
+  for (size_t i = 0; i < sizeof(NUM_TYPES) / sizeof(NUM_TYPES[0]); i++)
+    if (name_is(t, NUM_TYPES[i].name)) return &NUM_TYPES[i];
+  return NULL;
+}
+/* the canonical token for a numeric type name, or len 0 if `t` isn't one */
+static Token num_canon(Token t) {
+  const NumInfo *k = t.len ? num_info(t) : NULL;
+  return k ? mk_tok(k->name) : (Token){0};
+}
+
 static const char *c_from_ty(Ty t) {
   switch (t) {
     case TY_INT: return "long long";
@@ -676,6 +732,7 @@ static Token mk_tok(const char *lit) {
 
 static Token tagged_ctor_enum(Gen *g, Node *init);
 static Token expr_struct_name(Gen *g, Node *n);
+static Token num_ty(Gen *g, Node *n);
 
 /* the element type token of an array literal, inferred from its first element */
 static Token arraylit_elem(Gen *g, Node *lit) {
@@ -684,6 +741,8 @@ static Token arraylit_elem(Gen *g, Node *lit) {
   Token s = tagged_ctor_enum(g, first);
   if (s.len) return s;
   s = expr_struct_name(g, first);
+  if (s.len) return s;
+  s = num_ty(g, first); /* `[a, b]` of sized values keeps their type */
   if (s.len) return s;
   switch (infer(g, first)) {
     case TY_STR: return mk_tok("string");
@@ -926,12 +985,97 @@ static Token map_result_elem(Gen *g, Node *call) {
   int save = g->nvars;
   if (params && params->nkids > 0) {
     Token esn = (struct_find(g, src) || tagged_find(g, src)) ? src : (Token){0};
-    var_set(g, params->kids[0]->tok, ty_from_name(src), esn, 0);
+    var_set_n(g, params->kids[0]->tok, ty_from_name(src), esn, 0, src);
   }
   Token res = expr_struct_name(g, body);
   if (!res.len) res = ty_token(infer(g, body));
   g->nvars = save;
   return res;
+}
+
+/* the sized numeric type (canonical i8..u64 / isize / usize / char / f32 / f64
+ * token) an expression evaluates to, or len 0 when it is untyped (an integer
+ * literal, `.len`, a string byte …), which keeps the historical i64 / f64
+ * behaviour. Operators, printing and untyped `let`s consult this so a `u64`
+ * compares unsigned, an `i8` wraps at 8 bits, and so on. */
+static int call_argc(Node *n);
+static Token num_ty(Gen *g, Node *n) {
+  if (!n) return (Token){0};
+  switch (n->kind) {
+    case ND_IDENT: {
+      Binding *b = var_find(g, n->tok);
+      if (b) return b->nty;
+      for (int i = 0; i < g->ngconst; i++)
+        if (tok_eq(g->gconst[i], n->tok)) return g->gconst_nty[i];
+      return (Token){0};
+    }
+    case ND_BINARY:
+      switch (n->tok.kind) {
+        case TOK_SHL: case TOK_SHR: /* a shift has the type of what is shifted */
+          return num_ty(g, n->kids[0]);
+        case TOK_PLUS: case TOK_MINUS: case TOK_STAR: case TOK_SLASH:
+        case TOK_PERCENT: case TOK_PLUSPCT: case TOK_MINUSPCT: case TOK_STARPCT:
+        case TOK_AMP: case TOK_PIPE: case TOK_CARET: {
+          Token a = num_ty(g, n->kids[0]);
+          return a.len ? a : num_ty(g, n->kids[1]);
+        }
+        default: return (Token){0};
+      }
+    case ND_UNARY:
+      if (n->tok.kind == TOK_MINUS || n->tok.kind == TOK_TILDE)
+        return num_ty(g, n->kids[0]);
+      return (Token){0};
+    case ND_CALL: {
+      Node *callee = n->kids[0];
+      /* an explicit conversion T(x) has type T */
+      if (callee->kind == ND_IDENT && call_argc(n) == 1 && num_info(callee->tok))
+        return num_canon(callee->tok);
+      Node *rt = call_ret_type_node(g, n);
+      if (rt && rt->kind == ND_TYPE_NAME) return num_canon(rt->tok);
+      return (Token){0};
+    }
+    case ND_TRY: case ND_CATCH: {
+      Node *rt = call_ret_type_node(g, n->kids[0]);
+      if (rt && rt->kind == ND_TYPE_NAME) return num_canon(rt->tok);
+      return (Token){0};
+    }
+    case ND_MEMBER: { /* a struct field's declared type (`.len` of a slice/string is untyped) */
+      Node *base = n->kids[0];
+      Token sn = (Token){0};
+      if (base->kind == ND_SELF) sn = g->cur_struct;
+      else if (base->kind == ND_INDEX) {
+        Token e = slice_elem_of(g, base->kids[0]);
+        if (!e.len) e = coll_elem_of(g, base->kids[0]);
+        if (e.len && struct_find(g, e)) sn = e;
+      } else sn = expr_struct_name(g, base);
+      StructInfo *s = sn.len ? struct_find(g, sn) : recv_struct(g, base);
+      if (s)
+        for (int i = 0; i < s->nfields; i++)
+          if (tok_eq(s->fields[i].name, n->tok) && s->fields[i].type &&
+              s->fields[i].type->kind == ND_TYPE_NAME)
+            return num_canon(s->fields[i].type->tok);
+      return (Token){0};
+    }
+    case ND_INDEX: {
+      if (n->kids[1]->kind == ND_RANGE || is_string(g, n->kids[0])) return (Token){0};
+      Token e = slice_elem_of(g, n->kids[0]);
+      if (!e.len && name_is(coll_name(g, n->kids[0]), "List")) e = coll_elem_of(g, n->kids[0]);
+      return num_canon(e);
+    }
+    case ND_IF:
+      return n->nkids > 1 ? num_ty(g, block_value(n->kids[1])) : (Token){0};
+    case ND_ORELSE: {
+      Token e = opt_elem_of(g, n->kids[0]);
+      return e.len ? num_canon(e) : num_ty(g, n->kids[1]);
+    }
+    default:
+      return (Token){0};
+  }
+}
+/* the NumInfo of an expression's sized numeric type, or NULL if untyped */
+static const NumInfo *num_of(Gen *g, Node *n) {
+  Token t = num_ty(g, n);
+  return t.len ? num_info(t) : NULL;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1024,6 +1168,12 @@ static int is_err_arg(Gen *g, Node *n) {
   return b && b->is_err;
 }
 
+/* is `n` an unsigned sized integer (printed with %llu, not %lld)? */
+static int is_unsigned_arg(Gen *g, Node *n) {
+  const NumInfo *k = num_of(g, n);
+  return k && !k->is_float && !k->is_signed;
+}
+
 /* format("..{}..", a, b) -> opo_format("..%lld..", (long long)a, ...) */
 static void gen_format(Gen *g, Node *n) {
   Node *args[64];
@@ -1047,7 +1197,8 @@ static void gen_format(Gen *g, Node *n) {
       if (nused < 64) used[nused++] = t;
       ai++;
       i++; /* consume '}' */
-      bemit(&g->out, t == TY_INT ? "%lld" : t == TY_FLOAT ? "%g" : "%s");
+      bemit(&g->out, t == TY_INT ? (ai - 1 < na && is_unsigned_arg(g, args[ai - 1]) ? "%llu" : "%lld")
+                     : t == TY_FLOAT ? "%g" : "%s");
     } else if (c == '%') {
       bemit(&g->out, "%%");
     } else {
@@ -1060,6 +1211,7 @@ static void gen_format(Gen *g, Node *n) {
     Node *a = args[k + 1];
     bemit(&g->out, ", ");
     if (is_err_arg(g, a)) { bemit(&g->out, "opo_err_name("); gen_expr(g, a); bemit(&g->out, ")"); }
+    else if (used[k] == TY_INT && is_unsigned_arg(g, a)) { bemit(&g->out, "(unsigned long long)("); gen_expr(g, a); bemit(&g->out, ")"); }
     else if (used[k] == TY_INT) { bemit(&g->out, "(long long)("); gen_expr(g, a); bemit(&g->out, ")"); }
     else if (used[k] == TY_FLOAT) { bemit(&g->out, "(double)("); gen_expr(g, a); bemit(&g->out, ")"); }
     else if (used[k] == TY_BOOL) { bemit(&g->out, "(("); gen_expr(g, a); bemit(&g->out, ") ? \"true\" : \"false\")"); }
@@ -1312,6 +1464,7 @@ static void gen_call(Gen *g, Node *n) {
     bemit(&g->out, ", ");
     Ty t = arg ? infer(g, arg) : TY_STR;
     if (!arg) bemit(&g->out, "\"\"");
+    else if (t == TY_INT && is_unsigned_arg(g, arg)) { bemit(&g->out, "opo_format(\"%llu\", (unsigned long long)("); gen_expr(g, arg); bemit(&g->out, "))"); }
     else if (t == TY_INT) { bemit(&g->out, "opo_format(\"%lld\", (long long)("); gen_expr(g, arg); bemit(&g->out, "))"); }
     else if (t == TY_FLOAT) { bemit(&g->out, "opo_format(\"%g\", (double)("); gen_expr(g, arg); bemit(&g->out, "))"); }
     else if (t == TY_BOOL) { bemit(&g->out, "(("); gen_expr(g, arg); bemit(&g->out, ") ? \"true\" : \"false\")"); }
@@ -1404,9 +1557,11 @@ static void gen_call(Gen *g, Node *n) {
       for (int i = 1; i < n->nkids; i++)
         if (n->kids[i]->kind == ND_ARG) { arg = arg_value(n->kids[i]); break; }
       Ty t = arg ? infer(g, arg) : TY_STR;
+      const NumInfo *nk = arg ? num_of(g, arg) : NULL;
       const char *suffix = "";
       if (base[3] != 'e') /* numeric variants are stdout-only */
-        suffix = (t == TY_INT) ? "_int" : (t == TY_FLOAT) ? "_f64"
+        suffix = (t == TY_INT) ? (nk && !nk->is_float && !nk->is_signed ? "_u64" : "_int")
+               : (t == TY_FLOAT) ? "_f64"
                : (t == TY_BOOL) ? "_bool" : "";
       bemit(&g->out, base);
       bemit(&g->out, suffix);
@@ -1444,7 +1599,7 @@ static void gen_call(Gen *g, Node *n) {
       bemit(&g->out, " = OPO_AT("); emit_elem_ctype(g, src); bemit(&g->out, ", ");
       bemit(&g->out, s); bemit(&g->out, ", "); bemit(&g->out, i); bemit(&g->out, "); ");
       Token esn = (struct_find(g, src) || tagged_find(g, src)) ? src : (Token){0};
-      var_set(g, params->kids[0]->tok, ty_from_name(src), esn, 0);
+      var_set_n(g, params->kids[0]->tok, ty_from_name(src), esn, 0, src);
     }
     bemit(&g->out, b); bemit(&g->out, "["); bemit(&g->out, i); bemit(&g->out, "] = (");
     gen_expr(g, body);
@@ -1666,8 +1821,14 @@ static void gen_call(Gen *g, Node *n) {
       if (pt && pt->kind == ND_TYPE_OPTIONAL && pt->kids[0]->kind == ND_TYPE_NAME &&
           !opt_elem_of(g, arg).len && arg->kind != ND_NULLLIT)
         gen_opt_rhs(g, pt->kids[0]->tok, arg);
-      else
+      else {
+        /* an array literal passed to a `[]T` parameter is built with element T */
+        if (arg->kind == ND_ARRAYLIT && pt && (pt->kind == ND_TYPE_SLICE || pt->kind == ND_TYPE_ARRAY) &&
+            pt->nkids > 0 && pt->kids[0]->kind == ND_TYPE_NAME)
+          g->lit_elem = pt->kids[0]->tok;
         gen_expr(g, arg);
+        g->lit_elem = (Token){0};
+      }
       pi++;
     }
     bemit(&g->out, ")");
@@ -2085,6 +2246,112 @@ static void emit_struct_eq(Gen *g, StructInfo *s, const char *pa, const char *pb
   }
 }
 
+/* --- sized integer operators (F3) ------------------------------------
+ * Every operator on a sized integer computes in 64 bits and converts back to
+ * the operand type, so a value never leaves its width: `u8` 255 + 1 is 0,
+ * `i32` max + 1 is min, a `u64` compares and divides unsigned and shifts right
+ * logically. The helpers keep C's undefined cases (INT64_MIN / -1, a shift by
+ * 64 or more) defined: a shift past the width yields 0 (or the sign fill for
+ * `>>` on a signed value), as in Go. Overflow traps are a separate step; for
+ * now arithmetic wraps. */
+
+static int is_cmp_op(TokenKind k) {
+  return k == TOK_EQEQ || k == TOK_BANGEQ || k == TOK_LT || k == TOK_LE ||
+         k == TOK_GT || k == TOK_GE;
+}
+/* the binary operator a compound assignment applies (`+=` → `+`), or 0 */
+static TokenKind compound_base(TokenKind k) {
+  switch (k) {
+    case TOK_PLUSEQ: return TOK_PLUS;
+    case TOK_MINUSEQ: return TOK_MINUS;
+    case TOK_STAREQ: return TOK_STAR;
+    case TOK_SLASHEQ: return TOK_SLASH;
+    case TOK_PERCENTEQ: return TOK_PERCENT;
+    case TOK_AMPEQ: return TOK_AMP;
+    case TOK_PIPEEQ: return TOK_PIPE;
+    case TOK_CARETEQ: return TOK_CARET;
+    case TOK_SHLEQ: return TOK_SHL;
+    case TOK_SHREQ: return TOK_SHR;
+    default: return (TokenKind)0;
+  }
+}
+/* the numeric type an operator works in: a shift follows its left operand,
+ * anything else whichever operand is typed. Untyped integer division and
+ * shifts are i64 (so they get the same defined edge cases); NULL = plain C. */
+static const NumInfo *binop_num(Gen *g, TokenKind op, Node *l, Node *r) {
+  const NumInfo *k;
+  if (op == TOK_SHL || op == TOK_SHR) k = num_of(g, l);
+  else {
+    k = num_of(g, l);
+    if (!k) k = num_of(g, r);
+  }
+  if (!k && (op == TOK_SLASH || op == TOK_PERCENT || op == TOK_SHL || op == TOK_SHR) &&
+      infer(g, l) == TY_INT && infer(g, r) == TY_INT)
+    k = num_info(mk_tok("i64"));
+  return k;
+}
+/* does `op` on type `k` have a sized lowering? */
+static int sized_binop_ok(const NumInfo *k, TokenKind op) {
+  if (!k || k->is_float) return 0;
+  switch (op) {
+    case TOK_PLUS: case TOK_MINUS: case TOK_STAR: case TOK_PLUSPCT:
+    case TOK_MINUSPCT: case TOK_STARPCT: case TOK_SLASH: case TOK_PERCENT:
+    case TOK_AMP: case TOK_PIPE: case TOK_CARET: case TOK_SHL: case TOK_SHR:
+      return 1;
+    default:
+      return is_cmp_op(op);
+  }
+}
+/* an operand: a node, or raw C text (the target of a compound assignment) */
+static void emit_operand(Gen *g, Node *x, const char *raw) {
+  if (raw) bemit(&g->out, raw);
+  else gen_expr(g, x);
+}
+static void emit_cast_operand(Gen *g, const char *ct, Node *x, const char *raw) {
+  bemit(&g->out, "("); bemit(&g->out, ct); bemit(&g->out, ")(");
+  emit_operand(g, x, raw);
+  bemit(&g->out, ")");
+}
+/* emit `l op r` in type `k` (sized_binop_ok must hold) */
+static void emit_sized_binop(Gen *g, TokenKind op, const NumInfo *k, Node *l,
+                             const char *lraw, Node *r) {
+  const char *o = binop_c(op);
+  const char *ct = k->c;
+  if (is_cmp_op(op)) { /* both sides in the operand type: unsigned stays unsigned */
+    bemit(&g->out, "(");
+    emit_cast_operand(g, ct, l, lraw);
+    bemit(&g->out, " "); bemit(&g->out, o); bemit(&g->out, " ");
+    emit_cast_operand(g, ct, r, NULL);
+    bemit(&g->out, ")");
+    return;
+  }
+  bemit(&g->out, "(("); bemit(&g->out, ct); bemit(&g->out, ")");
+  switch (op) {
+    case TOK_SLASH: case TOK_PERCENT: /* operands in range, then divide in 64 bits */
+      bemit(&g->out, k->is_signed ? (op == TOK_SLASH ? "opo_sdiv(" : "opo_srem(")
+                                  : (op == TOK_SLASH ? "opo_udiv(" : "opo_urem("));
+      emit_cast_operand(g, ct, l, lraw);
+      bemit(&g->out, ", ");
+      emit_cast_operand(g, ct, r, NULL);
+      bemit(&g->out, "))");
+      return;
+    case TOK_SHL: case TOK_SHR:
+      bemit(&g->out, op == TOK_SHL ? "opo_shl(" : k->is_signed ? "opo_sar(" : "opo_shr(");
+      emit_cast_operand(g, op == TOK_SHL ? "uint64_t" : ct, l, lraw);
+      bemit(&g->out, ", ");
+      emit_cast_operand(g, "uint64_t", r, NULL);
+      bemit(&g->out, "))");
+      return;
+    default: /* + - * & | ^ — the low bits are the same in any width */
+      bemit(&g->out, "(");
+      emit_cast_operand(g, "uint64_t", l, lraw);
+      bemit(&g->out, " "); bemit(&g->out, o); bemit(&g->out, " ");
+      emit_cast_operand(g, "uint64_t", r, NULL);
+      bemit(&g->out, "))");
+      return;
+  }
+}
+
 static void gen_expr(Gen *g, Node *n) {
   /* comptime: a `comp <expr>` folds to its constant value */
   if ((n->flags & F_COMP) && n->kind != ND_INT) {
@@ -2255,6 +2522,14 @@ static void gen_expr(Gen *g, Node *n) {
         if (n->tok.kind == TOK_BANGEQ) bemit(&g->out, ")");
         return;
       }
+      /* sized integers keep their width and signedness */
+      {
+        const NumInfo *k = binop_num(g, n->tok.kind, n->kids[0], n->kids[1]);
+        if (sized_binop_ok(k, n->tok.kind)) {
+          emit_sized_binop(g, n->tok.kind, k, n->kids[0], NULL, n->kids[1]);
+          return;
+        }
+      }
       const char *op = binop_c(n->tok.kind);
       if (!op) { unsupported(g, n->tok, "this operator"); return; }
       bemit(&g->out, "(");
@@ -2274,6 +2549,17 @@ static void gen_expr(Gen *g, Node *n) {
         gen_expr(g, n->kids[0]);
         bemit(&g->out, ", &__rv); __rv; })");
         return;
+      }
+      /* negating / complementing a sized integer stays in its width */
+      if (n->tok.kind == TOK_MINUS || n->tok.kind == TOK_TILDE) {
+        const NumInfo *k = num_of(g, n->kids[0]);
+        if (k && !k->is_float) {
+          bemit(&g->out, "(("); bemit(&g->out, k->c);
+          bemit(&g->out, n->tok.kind == TOK_MINUS ? ")(0 - (uint64_t)(" : ")~((uint64_t)(");
+          gen_expr(g, n->kids[0]);
+          bemit(&g->out, ")))");
+          return;
+        }
       }
       const char *op = unop_c(n->tok.kind);
       if (!op) { unsupported(g, n->tok, "this operator"); return; }
@@ -2385,7 +2671,10 @@ static void gen_expr(Gen *g, Node *n) {
     case ND_MEMBER: gen_member(g, n); return;
     case ND_CALL: gen_call(g, n); return;
     case ND_ARRAYLIT: { /* [a,b,c] -> (OpoSlice){ (Elem[]){a,b,c}, N } */
-      Token elem = arraylit_elem(g, n);
+      /* the backing array has the declared element type when there is one, so
+       * a `[]u8` literal is stored as bytes, not as 8-byte words */
+      Token elem = g->lit_elem.len ? g->lit_elem : arraylit_elem(g, n);
+      g->lit_elem = (Token){0};
       int cnt = 0;
       bemit(&g->out, "(OpoSlice){ (");
       emit_elem_ctype(g, elem);
@@ -2683,7 +2972,7 @@ static void gen_try(Gen *g, Node *tryNode, Node *bind) {
     bemit(&g->out, tmp);
     bemit(&g->out, ".value;\n");
     Token bsn = fi->res_name.len && struct_find(g, fi->res_name) ? fi->res_name : (Token){0};
-    var_set(g, bind->tok, fi->ret, bsn, 0);
+    var_set_n(g, bind->tok, fi->ret, bsn, 0, fi->res_name);
   }
 }
 
@@ -2731,7 +3020,7 @@ static void gen_catch(Gen *g, Node *catchNode, Node *bind) {
     bemit(&g->out, " = ");
     bemit(&g->out, tmp);
     bemit(&g->out, ".value; }");
-    var_set(g, bind->tok, fi->ret, (Token){0}, 0);
+    var_set_n(g, bind->tok, fi->ret, (Token){0}, 0, fi->res_name);
   }
   bemit(&g->out, "\n");
 }
@@ -2926,7 +3215,9 @@ static void gen_stmt(Gen *g, Node *n) {
         int save = g->nvars;
         if (params)
           for (int p = 0; p < params->nkids; p++)
-            var_set(g, params->kids[p]->tok, ty_from_typename(param_type(params->kids[p])), (Token){0}, 0);
+            var_set_n(g, params->kids[p]->tok, ty_from_typename(param_type(params->kids[p])), (Token){0}, 0,
+                      param_type(params->kids[p]) && param_type(params->kids[p])->kind == ND_TYPE_NAME
+                          ? param_type(params->kids[p])->tok : (Token){0});
         for (int c = 0; c < ncap; c++) var_set(g, g->lamcap[li][c], TY_INT, (Token){0}, 0);
         Ty rt = infer(g, bodyexpr);
         g->nvars = save;
@@ -3095,7 +3386,7 @@ static void gen_stmt(Gen *g, Node *n) {
           /* record it: sname marks the collection kind, slice_elem its element */
           if (g->nvars < 256)
             g->vars[g->nvars++] =
-                (Binding){n->tok, TY_UNK, coll, 0, (Token){0}, elem, 0};
+                (Binding){n->tok, TY_UNK, coll, 0, (Token){0}, elem, 0, (Token){0}};
           return;
         }
       }
@@ -3149,7 +3440,9 @@ static void gen_stmt(Gen *g, Node *n) {
                          : (init ? slice_elem_of(g, init) : (Token){0});
         bemit(&g->out, "OpoSlice ");
         bemit_tok(&g->out, n->tok);
+        if (init && init->kind == ND_ARRAYLIT && type && elem.len) g->lit_elem = elem;
         if (init) { bemit(&g->out, " = "); gen_expr(g, init); }
+        g->lit_elem = (Token){0};
         bemit(&g->out, ";\n");
         var_set_slice(g, n->tok, elem);
         return;
@@ -3166,6 +3459,12 @@ static void gen_stmt(Gen *g, Node *n) {
       }
       Ty ty = type ? ty_from_typename(type) : (init ? infer(g, init) : TY_UNK);
       const char *ct = (type && type->kind == ND_TYPE_NAME) ? c_prim(type->tok) : NULL;
+      /* an untyped `let` takes the sized type of its initializer (`let d = a - 1`
+       * with `a: u64` is a u64, not a long long) */
+      Token nty = (type && type->kind == ND_TYPE_NAME) ? type->tok
+                : (!type && init && ty == TY_INT) ? num_ty(g, init)
+                : (Token){0};
+      if (!ct && nty.len && num_info(nty)) ct = num_info(nty)->c;
       if (!ct) ct = c_from_ty(ty);
       /* local bound to a call returning an enum/tagged type → emit that C type
        * (structs are handled by the sname path above; this covers `let k =
@@ -3211,7 +3510,7 @@ static void gen_stmt(Gen *g, Node *n) {
       bemit_tok(&g->out, n->tok);
       if (init) { bemit(&g->out, " = "); gen_expr(g, init); }
       bemit(&g->out, ";\n");
-      var_set(g, n->tok, ty, (Token){0}, 0);
+      var_set_n(g, n->tok, ty, (Token){0}, 0, nty);
       return;
     }
     case ND_ASSIGN: {
@@ -3231,6 +3530,32 @@ static void gen_stmt(Gen *g, Node *n) {
           bemit(&g->out, " = ");
           gen_opt_rhs(g, b->opt_elem, n->kids[1]);
           bemit(&g->out, ";\n");
+          return;
+        }
+      }
+      /* compound assignment to a sized integer: `x op= y` stores the
+       * width-correct `x op y` (the target is evaluated once, by address) */
+      {
+        TokenKind bop = compound_base(n->tok.kind);
+        const NumInfo *k = bop ? binop_num(g, bop, n->kids[0], n->kids[1]) : NULL;
+        if (bop && sized_binop_ok(k, bop)) {
+          if (n->kids[0]->kind == ND_IDENT) {
+            gen_expr(g, n->kids[0]);
+            bemit(&g->out, " = ");
+            emit_sized_binop(g, bop, k, n->kids[0], NULL, n->kids[1]);
+            bemit(&g->out, ";\n");
+            return;
+          }
+          char p[32], dp[40];
+          snprintf(p, sizeof(p), "__cp%d", g->tmp++);
+          snprintf(dp, sizeof(dp), "(*%s)", p);
+          bemit(&g->out, "{ __typeof__(");
+          gen_expr(g, n->kids[0]);
+          bemit(&g->out, ") *"); bemit(&g->out, p); bemit(&g->out, " = &(");
+          gen_expr(g, n->kids[0]);
+          bemit(&g->out, "); "); bemit(&g->out, dp); bemit(&g->out, " = ");
+          emit_sized_binop(g, bop, k, NULL, dp, n->kids[1]);
+          bemit(&g->out, "; }\n");
           return;
         }
       }
@@ -3360,7 +3685,7 @@ emit_coll_frees(g);
       bemit(&g->out, " = ");
       bemit(&g->out, tmp);
       bemit(&g->out, ".val;\n");
-      var_set(g, n->tok, ty_from_name(elem), elem_struct ? elem : (Token){0}, 0);
+      var_set_n(g, n->tok, ty_from_name(elem), elem_struct ? elem : (Token){0}, 0, elem);
       for (int i = 0; i < body->nkids; i++) gen_stmt(g, body->kids[i]);
       bemit(&g->out, "}\n");
       if (n->nkids > 2) { bemit(&g->out, "else "); gen_stmt(g, n->kids[2]); }
@@ -3424,7 +3749,7 @@ emit_coll_frees(g);
         bemit(&g->out, iv);
         bemit(&g->out, ");\n");
         Token esn = (struct_find(g, elem) || tagged_find(g, elem)) ? elem : (Token){0};
-        var_set(g, ename->tok, ty_from_name(elem), esn, 0);
+        var_set_n(g, ename->tok, ty_from_name(elem), esn, 0, elem);
         if (body->kind == ND_BLOCK)
           for (int i = 0; i < body->nkids; i++) gen_stmt(g, body->kids[i]);
         else gen_stmt(g, body);
@@ -3445,7 +3770,7 @@ emit_coll_frees(g);
         bemit_tok(&g->out, pat->tok);
         bemit(&g->out, ")) ");
         Token esn = (struct_find(g, elem) || tagged_find(g, elem)) ? elem : (Token){0};
-        var_set(g, pat->tok, ty_from_name(elem), esn, 0);
+        var_set_n(g, pat->tok, ty_from_name(elem), esn, 0, elem);
         gen_stmt(g, body);
         bemit(&g->out, "}\n");
         return;
@@ -3473,7 +3798,7 @@ emit_coll_frees(g);
         bemit(&g->out, ", "); bemit(&g->out, lv); bemit(&g->out, ", "); bemit(&g->out, iv);
         bemit(&g->out, ");\n");
         Token esn = (struct_find(g, elem) || tagged_find(g, elem)) ? elem : (Token){0};
-        var_set(g, pat->tok, ty_from_name(elem), esn, 0);
+        var_set_n(g, pat->tok, ty_from_name(elem), esn, 0, elem);
         if (body->kind == ND_BLOCK)
           for (int i = 0; i < body->nkids; i++) gen_stmt(g, body->kids[i]);
         else gen_stmt(g, body);
@@ -3511,7 +3836,7 @@ emit_coll_frees(g);
         bemit(&g->out, iv);
         bemit(&g->out, ");\n");
         Token esn = (struct_find(g, elem) || tagged_find(g, elem)) ? elem : (Token){0};
-        var_set(g, pat->tok, ty_from_name(elem), esn, 0);
+        var_set_n(g, pat->tok, ty_from_name(elem), esn, 0, elem);
         if (body->kind == ND_BLOCK)
           for (int i = 0; i < body->nkids; i++) gen_stmt(g, body->kids[i]);
         else gen_stmt(g, body);
@@ -3681,8 +4006,9 @@ static void emit_tagged_bindings(Gen *g, Node *subj, TaggedInfo *ti, Node *pat) 
     snprintf(fb, sizeof(fb), ".f%d", f);
     bemit(&g->out, fb);
     bemit(&g->out, ";\n");
-    var_set(g, name->tok, f < ti->arity[vi] ? ty_from_typename(ti->ftype[vi][f]) : TY_UNK,
-            (Token){0}, 0);
+    Node *pft = f < ti->arity[vi] ? ti->ftype[vi][f] : NULL;
+    var_set_n(g, name->tok, pft ? ty_from_typename(pft) : TY_UNK, (Token){0}, 0,
+              (pft && pft->kind == ND_TYPE_NAME) ? pft->tok : (Token){0});
     f++;
   }
 }
@@ -3867,7 +4193,7 @@ static void gen_select(Gen *g, Node *sel) {
       bemit(&g->out, sr);
       bemit(&g->out, ";\n");
       Token esn = (struct_find(g, elem) || tagged_find(g, elem)) ? elem : (Token){0};
-      var_set(g, arm->tok, ty_from_name(elem), esn, 0);
+      var_set_n(g, arm->tok, ty_from_name(elem), esn, 0, elem);
     }
     if (body->kind == ND_BLOCK)
       for (int j = 0; j < body->nkids; j++) gen_stmt(g, body->kids[j]);
@@ -4009,7 +4335,7 @@ static void seed_body(Gen *g, Node *fn, Token sname, int self_is_ptr) {
                        ? args->kids[args->nkids - 1]->tok : (Token){0};
       if (g->nvars < 256)
         g->vars[g->nvars++] =
-            (Binding){p->tok, TY_UNK, pt->tok, 0, (Token){0}, elem, 0};
+            (Binding){p->tok, TY_UNK, pt->tok, 0, (Token){0}, elem, 0, (Token){0}};
       continue;
     }
     if (pt && pt->kind == ND_TYPE_NAME && name_is(pt->tok, "Channel")) {
@@ -4032,7 +4358,8 @@ static void seed_body(Gen *g, Node *fn, Token sname, int self_is_ptr) {
              (name_is(named->tok, "FileSystem") || name_is(named->tok, "FakeFileSystem")))
       ps = mk_tok("FileSystem");
     if (name_is(p->tok, "self") && sname.len) { ps = sname; }
-    var_set(g, p->tok, ty_from_typename(pt), ps, ptr);
+    var_set_n(g, p->tok, ty_from_typename(pt), ps, ptr,
+              (pt && pt->kind == ND_TYPE_NAME) ? pt->tok : (Token){0});
   }
 }
 
@@ -4152,7 +4479,8 @@ static void gen_lambda_defs(Gen *g) {
     if (params)
       for (int p = 0; p < params->nkids; p++) {
         Node *pt = param_type(params->kids[p]);
-        var_set(g, params->kids[p]->tok, ty_from_typename(pt), (Token){0}, 0);
+        var_set_n(g, params->kids[p]->tok, ty_from_typename(pt), (Token){0}, 0,
+                  (pt && pt->kind == ND_TYPE_NAME) ? pt->tok : (Token){0});
       }
     for (int c = 0; c < ncap; c++) var_set(g, g->lamcap[i][c], TY_INT, (Token){0}, 0);
 
@@ -4611,6 +4939,16 @@ static const char *RUNTIME =
     "static void opo_eprint(const char *s){ fputs(s, stderr); }\n"
     "static void opo_println_int(long long v){ printf(\"%lld\\n\", v); }\n"
     "static void opo_print_int(long long v){ printf(\"%lld\", v); }\n"
+    "static void opo_println_u64(unsigned long long v){ printf(\"%llu\\n\", v); }\n"
+    "static void opo_print_u64(unsigned long long v){ printf(\"%llu\", v); }\n"
+    /* --- sized integer operators: 64-bit helpers with no undefined cases --- */
+    "static int64_t opo_sdiv(int64_t a, int64_t b){ return b == -1 ? (int64_t)(0 - (uint64_t)a) : a / b; }\n"
+    "static int64_t opo_srem(int64_t a, int64_t b){ return b == -1 ? 0 : a % b; }\n"
+    "static uint64_t opo_udiv(uint64_t a, uint64_t b){ return a / b; }\n"
+    "static uint64_t opo_urem(uint64_t a, uint64_t b){ return a % b; }\n"
+    "static uint64_t opo_shl(uint64_t a, uint64_t n){ return n >= 64 ? 0 : a << n; }\n"
+    "static uint64_t opo_shr(uint64_t a, uint64_t n){ return n >= 64 ? 0 : a >> n; }\n"
+    "static int64_t opo_sar(int64_t a, uint64_t n){ return n >= 64 ? (a < 0 ? -1 : 0) : a >> n; }\n"
     "static void opo_println_f64(double v){ printf(\"%g\\n\", v); }\n"
     "static void opo_print_f64(double v){ printf(\"%g\", v); }\n"
     "static void opo_println_bool(bool v){ printf(\"%s\\n\", v?\"true\":\"false\"); }\n"
@@ -4921,6 +5259,7 @@ char *codegen_c(Node *root, Diagnostics *out) {
       Ty cty = type ? ty_from_typename(type) : (init ? infer(g, init) : TY_INT);
       if (cty == TY_UNK) cty = TY_INT;
       g->gconst[g->ngconst] = it->tok;
+      g->gconst_nty[g->ngconst] = (type && type->kind == ND_TYPE_NAME) ? num_canon(type->tok) : (Token){0};
       g->gconst_ty[g->ngconst++] = cty;
     }
   }
