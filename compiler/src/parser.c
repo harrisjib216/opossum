@@ -15,6 +15,7 @@ typedef struct {
   int error_count;
   int no_struct_lit; /* when set, `{` after a primary is NOT a struct literal */
   int lex_echo;      /* parse errors at a lexer-error token (already reported) */
+  int quiet;         /* > 0 while parsing speculatively: count errors, print none */
 } P;
 
 static Token cur(P *p) { return p->toks.data[p->pos]; }
@@ -51,6 +52,10 @@ static int match_word(P *p, const char *word) {
 }
 
 static void error_at(P *p, Token t, const char *msg) {
+  if (p->quiet) { /* a speculative parse that will backtrack */
+    p->error_count++;
+    return;
+  }
   if (t.kind == TOK_ERROR) { /* the lexer error was reported up front */
     p->error_count++;
     p->lex_echo++;
@@ -229,7 +234,9 @@ static Node *try_generic(P *p) {
       return NULL;
     }
     int before = p->error_count;
+    p->quiet++; /* `a < b, c <= d` is not a type list: fail silently */
     parse_type(p);
+    p->quiet--;
     if (p->error_count != before) { p->pos = save; p->error_count = before; return NULL; }
     if (match(p, TOK_COMMA)) continue;
     break;

@@ -1163,14 +1163,16 @@ static void gen_expr(Asm *a, Node *n) {
         Token sb = struct_value_type(a, n->kids[1]);
         if (sa.len || sb.len) { gen_struct_eq(a, n, sa, sb); return; }
       }
-      /* string equality compares contents (strcmp), not pointers */
-      if ((n->tok.kind == TOK_EQEQ || n->tok.kind == TOK_BANGEQ) &&
-          is_str_expr(a, n->kids[0]) && is_str_expr(a, n->kids[1])) {
+      /* string equality and ordering compare contents (strcmp: bytewise, so
+       * UTF-8 orders by code point), never pointers */
+      if (cmp_cond(n->tok.kind) && is_str_expr(a, n->kids[0]) && is_str_expr(a, n->kids[1])) {
         gen_expr(a, n->kids[0]); push_x0(a);
         gen_expr(a, n->kids[1]);
         bput(&a->text, "\tmov\tx1, x0\n\tldr\tx0, [sp], #16\n\tbl\t_strcmp\n");
-        bput(&a->text, "\tcmp\tx0, #0\n");
-        bfmt(&a->text, "\tcset\tx0, %s\n", n->tok.kind == TOK_EQEQ ? "eq" : "ne");
+        /* strcmp returns a 32-bit int: shift its sign bit up to bit 63 (the
+         * upper half of x0 is unspecified), then compare the whole word */
+        bput(&a->text, "\tmov\tx1, #32\n\tlsl\tx0, x0, x1\n\tcmp\tx0, #0\n");
+        bfmt(&a->text, "\tcset\tx0, %s\n", cmp_cond(n->tok.kind));
         return;
       }
       const char *cc = cmp_cond(n->tok.kind);

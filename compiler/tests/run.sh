@@ -2982,6 +2982,46 @@ else
 fi
 
 echo
+echo "== F26: string < <= > >= compare contents, not pointers (both backends) =="
+# "banana" < "apple" answered true: both backends compared the two addresses.
+cat > $SCRATCH/opo_strord.opo <<'SOEOF'
+profile app
+func less(a: string, b: string) -> bool { return a < b }
+func main(ctx: Context) {
+  let a = "banana"
+  let b = "apple"
+  let e = ""
+  ctx.io.println(format("{} {} {} {}", a < b, a > b, a <= a, a >= b))
+  ctx.io.println(format("{} {} {} {}", e < a, a < e, e <= e, e >= e))
+  ctx.io.println(format("{} {} {}", "abc" < "abd", "ab" < "abc", "Z" < "a"))
+  ctx.io.println(format("{} {} {}", "z" < "é", "é" < "😀", less("b", "a")))
+}
+SOEOF
+soexp='false true true true
+true false true true
+true true true
+true true false'
+cso=$(./build/opo run $SCRATCH/opo_strord.opo 2>&1)
+nso=$(./build/opo native $SCRATCH/opo_strord.opo 2>&1)
+if [ "$cso" = "$soexp" ]; then
+  printf "  ok    string ordering is bytewise by content, empty and UTF-8 included (C backend)\n"
+else
+  printf "  FAIL  string ordering C output was: %s\n" "$(printf '%s' "$cso" | tr '\n' '|')"; status=1
+fi
+if [ "$nso" = "$soexp" ]; then
+  printf "  ok    string ordering matches natively (strcmp, sign taken from the 32-bit result)\n"
+else
+  printf "  FAIL  string ordering native output was: %s\n" "$(printf '%s' "$nso" | tr '\n' '|')"; status=1
+fi
+# `e < a, a < e` inside call args is tried as a generic type list first; that
+# speculative parse used to print a bogus "expected '>'" error
+if ./build/opo run $SCRATCH/opo_strord.opo 2>&1 | grep -q "error"; then
+  printf "  FAIL  a comparison list printed a spurious parse error\n"; status=1
+else
+  printf "  ok    a < b, c <= d in an argument list prints no spurious type-argument error\n"
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

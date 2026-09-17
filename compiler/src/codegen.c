@@ -2529,6 +2529,19 @@ static void gen_expr(Gen *g, Node *n) {
           return;
         }
       }
+      /* string ordering compares contents bytewise (UTF-8 → code point order) */
+      if ((n->tok.kind == TOK_LT || n->tok.kind == TOK_LE || n->tok.kind == TOK_GT ||
+           n->tok.kind == TOK_GE) &&
+          is_string(g, n->kids[0]) && is_string(g, n->kids[1])) {
+        bemit(&g->out, "(strcmp(");
+        gen_expr(g, n->kids[0]);
+        bemit(&g->out, ", ");
+        gen_expr(g, n->kids[1]);
+        bemit(&g->out, ") ");
+        bemit(&g->out, binop_c(n->tok.kind));
+        bemit(&g->out, " 0)");
+        return;
+      }
       /* string equality compares contents, not pointers */
       if ((n->tok.kind == TOK_EQEQ || n->tok.kind == TOK_BANGEQ) &&
           is_string(g, n->kids[0]) && is_string(g, n->kids[1])) {
