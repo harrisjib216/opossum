@@ -1,5 +1,6 @@
 #include "sema.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -111,11 +112,19 @@ typedef struct {
   int nmethods;
 } StructSig;
 
+/* an enum (plain or tagged union); its variants are the decl's ND_VARIANT kids */
+typedef struct {
+  Token name;
+  Node *decl;
+} EnumSig;
+
 typedef struct {
   FnSig fns[256];
   int nfns;
   StructSig structs[128];
   int nstructs;
+  EnumSig enums[128];
+  int nenums;
 } SemaTables;
 
 typedef struct {
@@ -126,6 +135,7 @@ typedef struct {
   int fn_throws;  /* may the current function emit errors? */
   int fn_has_ret; /* does it declare a `-> T` return type? */
   int in_lambda;  /* inside a lambda body (relax throw/try checks) */
+  Token self_type; /* the struct/enum whose members are being checked (for `self`) */
 } Ctx;
 
 #define ERR(c, code, tok, ...)                                                  \
@@ -223,6 +233,17 @@ static StructSig *struct_lookup(Ctx *c, Token name) {
     if (tok_eq(c->t->structs[i].name, name)) return &c->t->structs[i];
   return NULL;
 }
+static EnumSig *enum_lookup(Ctx *c, Token name) {
+  for (int i = 0; i < c->t->nenums; i++)
+    if (tok_eq(c->t->enums[i].name, name)) return &c->t->enums[i];
+  return NULL;
+}
+static int enum_has_variant(EnumSig *e, Token v) {
+  for (int i = 0; i < e->decl->nkids; i++)
+    if (e->decl->kids[i]->kind == ND_VARIANT && tok_eq(e->decl->kids[i]->tok, v))
+      return 1;
+  return 0;
+}
 
 /* collect every top-level function and struct signature */
 static void collect_signatures(Ctx *c, Node *root) {
@@ -237,6 +258,10 @@ static void collect_signatures(Ctx *c, Node *root) {
       for (int j = 0; j < it->nkids; j++)
         if (it->kids[j]->kind == ND_GENERICS) { f->ret = t_of(T_UNKNOWN); break; }
       fnsig_of(it, &f->nreq, &f->nparams);
+    } else if (it->kind == ND_ENUM && c->t->nenums < 128) {
+      c->t->enums[c->t->nenums].name = it->tok;
+      c->t->enums[c->t->nenums].decl = it;
+      c->t->nenums++;
     } else if ((it->kind == ND_STRUCT || it->kind == ND_EXTEND) &&
                c->t->nstructs < 128) {
       StructSig *s = struct_lookup(c, it->tok);
@@ -512,6 +537,220 @@ static void define_params(Ctx *c, Node *params) {
   }
 }
 
+/* ------------------------------------------------------------------ */
+/* switch exhaustiveness                                               */
+/* ------------------------------------------------------------------ */
+
+/* the variant a pattern names — `red`, `.red`, `Color.red`, `circle(r)` or
+ * `Shape.circle(r)` — with its qualifier (`Color`, or empty when bare).
+ * Returns 0 for patterns of any other shape (literals, ranges, …). */
+static int pattern_variant(Node *pat, Token *variant, Token *qual) {
+  Node *p = pat->kind == ND_CALL ? pat->kids[0] : pat;
+  if (p->kind == ND_IDENT) {
+    *variant = p->tok;
+    *qual = (Token){0};
+    return 1;
+  }
+  if (p->kind == ND_MEMBER && p->nkids > 0 && p->kids[0]->kind == ND_IDENT) {
+    *variant = p->tok;
+    *qual = p->kids[0]->tok;
+    return 1;
+  }
+  return 0;
+}
+
+/* the type of a switch subject, without reporting anything: the subject's own
+ * expression is checked by the normal walk, this only needs a type */
+static Type subject_type(Ctx *c, Node *subj) {
+  if (subj->kind == ND_SELF)
+    return c->self_type.len ? (Type){T_NAMED, 0, c->self_type} : t_of(T_UNKNOWN);
+  if (subj->kind == ND_MEMBER && subj->nkids > 0 && subj->kids[0]->kind == ND_SELF) {
+    StructSig *s = c->self_type.len ? struct_lookup(c, c->self_type) : NULL;
+    if (s)
+      for (int f = 0; f < s->nfields; f++)
+        if (tok_eq(s->fields[f].name, subj->tok)) return s->fields[f].type;
+    return t_of(T_UNKNOWN);
+  }
+  Diagnostics quiet;
+  diag_init(&quiet, c->d->path);
+  Diagnostics *saved = c->d;
+  c->d = &quiet;
+  Type t = infer(c, subj);
+  c->d = saved;
+  diag_free(&quiet);
+  return t;
+}
+
+/* does some arm pattern of `sw` name variant `v`? */
+static int switch_covers(Node *sw, Token v) {
+  for (int i = 1; i < sw->nkids; i++) {
+    Node *arm = sw->kids[i];
+    if (arm->kind != ND_ARM || (arm->flags & F_ELSE)) continue;
+    for (int p = 0; p + 1 < arm->nkids; p++) {
+      Token name, qual;
+      if (pattern_variant(arm->kids[p], &name, &qual) && tok_eq(name, v)) return 1;
+    }
+  }
+  return 0;
+}
+
+/* list the variants of `e` no arm covers into buf ("`a`, `b`"); returns the count */
+static int missing_variants(Node *sw, EnumSig *e, char *buf, size_t cap) {
+  int n = 0, listed = 0;
+  size_t used = 0;
+  buf[0] = '\0';
+  for (int i = 0; i < e->decl->nkids; i++) {
+    Node *v = e->decl->kids[i];
+    if (v->kind != ND_VARIANT || switch_covers(sw, v->tok)) continue;
+    /* keep room for the " and N more" tail */
+    if (listed == n && used + (size_t)v->tok.len + 20 < cap) {
+      used += (size_t)snprintf(buf + used, cap - used, "%s`%.*s`", n ? ", " : "",
+                               v->tok.len, v->tok.start);
+      listed++;
+    }
+    n++;
+  }
+  if (listed < n) snprintf(buf + used, cap - used, " and %d more", n - listed);
+  return n;
+}
+
+/* A switch over an enum (plain or tagged union) must cover every variant or
+ * have an `else` arm. A switch *expression* must always produce a value, so
+ * over anything that is not an enum it needs an `else` too (a `bool` subject
+ * is exhaustive with both `true` and `false`). The subject's type comes from
+ * inference when it is known; otherwise from the arms: a qualified pattern
+ * (`Color.red`) names the enum, and bare patterns (`red`, `circle(r)`) are
+ * resolved against every enum that declares all of them. */
+static void check_switch_exhaustive(Ctx *c, Node *sw, int is_expr) {
+  enum { SK_UNKNOWN, SK_ENUM, SK_BOOL, SK_OTHER } kind = SK_UNKNOWN;
+  int has_else = 0, npats = 0;
+  for (int i = 1; i < sw->nkids; i++) {
+    Node *arm = sw->kids[i];
+    if (arm->kind != ND_ARM) continue;
+    if (arm->flags & F_ELSE) has_else = 1;
+    else npats += arm->nkids - 1;
+  }
+  if (has_else) return;
+
+  EnumSig *cands[128];
+  int ncand = 0;
+  Type t = subject_type(c, sw->kids[0]);
+  EnumSig *known = t.kind == T_NAMED ? enum_lookup(c, t.name) : NULL;
+  if (known) {
+    cands[ncand++] = known;
+    kind = SK_ENUM;
+  } else if (t.kind == T_BOOL) {
+    kind = SK_BOOL;
+  } else if (t.kind == T_INT || t.kind == T_FLOAT || t.kind == T_STRING ||
+             t.kind == T_OPT || (t.kind == T_NAMED && struct_lookup(c, t.name))) {
+    kind = SK_OTHER;
+  } else {
+    /* unknown subject type: let the patterns say what it is */
+    Token qual_enum = {0};
+    int all_bare = 1, all_bool = npats > 0, not_enum = npats == 0;
+    for (int i = 1; i < sw->nkids; i++) {
+      Node *arm = sw->kids[i];
+      if (arm->kind != ND_ARM) continue;
+      for (int p = 0; p + 1 < arm->nkids; p++) {
+        Node *pat = arm->kids[p];
+        Token name, qual;
+        if (pat->kind != ND_BOOL) all_bool = 0;
+        if (!pattern_variant(pat, &name, &qual)) { not_enum = 1; continue; } /* a literal, range, … */
+        if (!qual.len) continue;
+        all_bare = 0;
+        if (name_is(qual, "error")) { not_enum = 1; continue; } /* an error value */
+        if (!enum_lookup(c, qual)) continue; /* qualified by something sema can't see */
+        if (qual_enum.len && !tok_eq(qual_enum, qual)) return; /* two enums: unclear */
+        qual_enum = qual;
+      }
+    }
+    if (qual_enum.len) {
+      cands[ncand++] = enum_lookup(c, qual_enum);
+      kind = SK_ENUM;
+    } else if (all_bool) {
+      kind = SK_BOOL;
+    } else if (not_enum) {
+      kind = SK_OTHER;
+    } else if (all_bare) {
+      for (int e = 0; e < c->t->nenums && ncand < 128; e++) {
+        int all_in = 1;
+        for (int i = 1; i < sw->nkids && all_in; i++) {
+          Node *arm = sw->kids[i];
+          if (arm->kind != ND_ARM) continue;
+          for (int p = 0; p + 1 < arm->nkids && all_in; p++) {
+            Token name, qual;
+            pattern_variant(arm->kids[p], &name, &qual);
+            if (!enum_has_variant(&c->t->enums[e], name)) all_in = 0;
+          }
+        }
+        if (all_in) cands[ncand++] = &c->t->enums[e];
+      }
+      /* bare names no declared enum has all of: constants, or an enum sema
+       * can't see — leave it to the backend's no-match trap */
+      kind = ncand ? SK_ENUM : SK_UNKNOWN;
+    }
+  }
+
+  switch (kind) {
+    case SK_ENUM: {
+      char first[140];
+      int nmissing = 0;
+      for (int i = 0; i < ncand; i++) {
+        char buf[140];
+        int m = missing_variants(sw, cands[i], buf, sizeof buf);
+        if (m == 0) return; /* exhaustive for this enum */
+        if (i == 0) { nmissing = m; memcpy(first, buf, sizeof first); }
+      }
+      ERR(c, SEMA_E_NONEXHAUSTIVE, sw->tok,
+          "`switch` on `%.*s` is not exhaustive: missing %s (add %s or an `else` arm)",
+          cands[0]->name.len, cands[0]->name.start, first,
+          nmissing == 1 ? "an arm for it" : "arms for them");
+      return;
+    }
+    case SK_BOOL: {
+      if (!is_expr) return;
+      Token tt = {.start = "true", .len = 4}, ff = {.start = "false", .len = 5};
+      int has_t = 0, has_f = 0;
+      for (int i = 1; i < sw->nkids; i++) {
+        Node *arm = sw->kids[i];
+        if (arm->kind != ND_ARM) continue;
+        for (int p = 0; p + 1 < arm->nkids; p++) {
+          if (arm->kids[p]->kind != ND_BOOL) continue;
+          if (tok_eq(arm->kids[p]->tok, tt)) has_t = 1;
+          if (tok_eq(arm->kids[p]->tok, ff)) has_f = 1;
+        }
+      }
+      if (has_t && has_f) return;
+      ERR(c, SEMA_E_NONEXHAUSTIVE, sw->tok,
+          "`switch` expression on a `bool` is not exhaustive: missing %s (add %s or an `else` arm)",
+          !has_t && !has_f ? "`true`, `false`" : has_t ? "`false`" : "`true`",
+          !has_t && !has_f ? "arms for them" : "an arm for it");
+      return;
+    }
+    case SK_OTHER:
+      if (!is_expr) return;
+      ERR(c, SEMA_E_NONEXHAUSTIVE, sw->tok,
+          "`switch` expression needs an `else` arm: its subject is not an enum, "
+          "so when no arm matches there is no value to produce");
+      return;
+    default:
+      return;
+  }
+}
+
+/* a switch: its exhaustiveness, then its subject, patterns and arm bodies.
+ * `is_expr` is 0 for a switch in statement position (a block's direct child). */
+static void check_switch(Ctx *c, Node *sw, int is_expr) {
+  check_switch_exhaustive(c, sw, is_expr);
+  check_kids(c, sw);
+}
+
+/* a node in statement position: a `switch` there produces no value */
+static void check_stmt(Ctx *c, Node *n) {
+  if (n && n->kind == ND_SWITCH) check_switch(c, n, 0);
+  else check(c, n);
+}
+
 static void check(Ctx *c, Node *n) {
   if (!n) return;
   switch (n->kind) {
@@ -523,7 +762,7 @@ static void check(Ctx *c, Node *n) {
       /* a `comp { … }` execution block is its own value-returning scope */
       int saved_ret = c->fn_has_ret;
       if (n->flags & F_COMP) c->fn_has_ret = 1;
-      check_kids(c, n);
+      for (int i = 0; i < n->nkids; i++) check_stmt(c, n->kids[i]);
       c->fn_has_ret = saved_ret;
       c->scope = saved;
       scope_free(&s);
@@ -699,6 +938,13 @@ static void check(Ctx *c, Node *n) {
     case ND_FUNC:
       check_func(c, n);
       return;
+    case ND_SWITCH: /* in value position (statement switches go through check_stmt) */
+      check_switch(c, n, 1);
+      return;
+    case ND_DEFER:
+    case ND_ERRDEFER:
+      for (int i = 0; i < n->nkids; i++) check_stmt(c, n->kids[i]);
+      return;
 
     /* type nodes carry no value-expressions to analyze (array sizes excepted) */
     case ND_TYPE_NAME:
@@ -810,7 +1056,13 @@ static void check_item(Ctx *c, Node *item) {
     case ND_FUNC: check_func(c, item); break;
     case ND_STRUCT:
     case ND_EXTEND:
-    case ND_PROTOCOL: check_type_members(c, item); break;
+    case ND_PROTOCOL: {
+      Token saved = c->self_type;
+      c->self_type = item->tok;
+      check_type_members(c, item);
+      c->self_type = saved;
+      break;
+    }
     case ND_VARDECL: check_kids(c, item); break; /* init only; already registered */
     case ND_TEST:
     case ND_FUZZ: check_test(c, item); break;

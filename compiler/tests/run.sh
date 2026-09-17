@@ -1813,6 +1813,226 @@ else
 fi
 
 echo
+echo "== F26: switch exhaustiveness (enum switches cover every variant) =="
+# A switch over an enum with no `else` that missed a variant used to compile, and
+# a switch expression fell into its LAST arm for the missing variant: this probe
+# printed "green" for Color.blue under both backends. It is now error[E0015],
+# naming the missing variants; a switch expression over a non-enum needs `else`.
+cat > $SCRATCH/opo_exh_probe.opo <<'EXEOF'
+enum Color { red, green, blue }
+func name(c: Color) -> string {
+  return switch c {
+    Color.red => "red"
+    Color.green => "green"
+  }
+}
+func main(ctx: Context) { ctx.io.println(name(Color.blue)) }
+EXEOF
+set +e
+./build/opo check $SCRATCH/opo_exh_probe.opo >$SCRATCH/exh_check.txt 2>&1; exck=$?
+./build/opo run $SCRATCH/opo_exh_probe.opo >$SCRATCH/exh_run.txt 2>&1; exrun=$?
+./build/opo native $SCRATCH/opo_exh_probe.opo >$SCRATCH/exh_native.txt 2>&1; exnat=$?
+set -e
+if [ "$exck" -ne 0 ] && grep -q "opo_exh_probe.opo:3:10: error\[E0015\]: \`switch\` on \`Color\` is not exhaustive: missing \`blue\`" $SCRATCH/exh_check.txt; then
+  printf "  ok    non-exhaustive enum switch expression is error[E0015] naming \`blue\`\n"
+else
+  printf "  FAIL  enum switch missing \`blue\` was not rejected: %s\n" "$(tr '\n' ' ' < $SCRATCH/exh_check.txt)"; status=1
+fi
+if [ "$exrun" -ne 0 ] && [ "$exnat" -ne 0 ] && ! grep -q "^green" $SCRATCH/exh_run.txt $SCRATCH/exh_native.txt \
+   && grep -q "E0015" $SCRATCH/exh_run.txt && grep -q "E0015" $SCRATCH/exh_native.txt; then
+  printf "  ok    opo run and opo native refuse it too (no silent \"green\")\n"
+else
+  printf "  FAIL  run/native still built it: run=%s native=%s\n" "$(tr '\n' ' ' < $SCRATCH/exh_run.txt)" "$(tr '\n' ' ' < $SCRATCH/exh_native.txt)"; status=1
+fi
+# each of these must be rejected with E0015 and the given message fragment
+exh_rejects() {   # $1 = label, $2 = expected message fragment, $3 = program
+  printf '%s\n' "$3" > $SCRATCH/opo_exh_bad.opo
+  if ./build/opo check $SCRATCH/opo_exh_bad.opo >$SCRATCH/exh_bad.txt 2>&1; then
+    printf "  FAIL  %s was accepted\n" "$1"; status=1
+  elif grep "error\[E0015\]" $SCRATCH/exh_bad.txt | grep -qF "$2"; then
+    printf "  ok    %s: E0015 (%s)\n" "$1" "$2"
+  else
+    printf "  FAIL  %s: expected E0015 with '%s', got: %s\n" "$1" "$2" "$(tr '\n' ' ' < $SCRATCH/exh_bad.txt)"; status=1
+  fi
+}
+exh_rejects "bare patterns" 'missing `blue`' 'enum Color { red, green, blue }
+func f(c: Color) -> i64 {
+  return switch c {
+    red => 1
+    green => 2
+  }
+}
+func main() { println(f(Color.red)) }'
+exh_rejects "multi-pattern arm" 'missing `blue`, `cyan`, `magenta` (add arms for them' 'enum Color { red, green, blue, cyan, magenta }
+func f(c: Color) -> i64 {
+  return switch c {
+    Color.red, Color.green => 1
+  }
+}
+func main() { println(f(Color.red)) }'
+exh_rejects "payload-binding arms (tagged union)" '`switch` on `Shape` is not exhaustive: missing `point`' 'enum Shape {
+  circle(f64)
+  rect(f64, f64)
+  point
+}
+func area(s: Shape) -> f64 {
+  return switch s {
+    circle(r) => 3.0 * r * r
+    rect(w, h) => w * h
+  }
+}
+func main() { println(area(Shape.point)) }'
+exh_rejects "switch statement" 'missing `green`, `blue`' 'enum Color { red, green, blue }
+func main() {
+  let c = Color.blue
+  switch c {
+    Color.red => println("red")
+  }
+}'
+exh_rejects "subject is a struct field" '`switch` on `Kind` is not exhaustive: missing `sub`' 'enum Kind { num, add, sub }
+struct Node { kind: Kind, v: i64 }
+func f(n: Node) -> i64 {
+  return switch n.kind {
+    Kind.num => 1
+    Kind.add => 2
+  }
+}
+func main() { println(f(Node{ kind: Kind.sub, v: 1 })) }'
+exh_rejects "subject is self" 'missing `square`' 'enum Shape { circle(f64), square(f64) }
+extend Shape {
+  func name(self) -> string {
+    return switch self {
+      circle => "circle"
+    }
+  }
+}
+func main() { println(Shape.square(2.0).name()) }'
+exh_rejects "integer switch expression without else" 'needs an `else` arm' 'func f(n: i64) -> string {
+  return switch n {
+    1 => "one"
+    2 => "two"
+  }
+}
+func main() { println(f(3)) }'
+exh_rejects "string switch expression without else" 'needs an `else` arm' 'func f(s: string) -> i64 {
+  return switch s {
+    "a" => 1
+  }
+}
+func main() { println(f("b")) }'
+# exhaustive switches, `else` arms, a bool with both arms and a non-enum switch
+# STATEMENT without `else` are all still fine, with exact output
+cat > $SCRATCH/opo_exh_ok.opo <<'EXEOF'
+profile app
+enum Color { red, green, blue }
+enum Shape {
+  circle(f64)
+  rect(f64, f64)
+  point
+}
+func q(c: Color) -> string {
+  return switch c {
+    Color.red => "red"
+    Color.green, Color.blue => "cool"
+  }
+}
+func bare(c: Color) -> string {
+  return switch c {
+    red => "r"
+    green => "g"
+    blue => "b"
+  }
+}
+func area(s: Shape) -> f64 {
+  return switch s {
+    circle(r) => 3.0 * r * r
+    rect(w, h) => w * h
+    point => 0.0
+  }
+}
+func d(c: Color) -> string { return switch c { Color.red => "red"  else => "not red" } }
+func e(n: i64) -> string { return switch n { 1 => "one"  else => "many" } }
+func yn(b: bool) -> string { return switch b { true => "yes"  false => "no" } }
+func main(ctx: Context) {
+  ctx.io.println(q(Color.blue))
+  ctx.io.println(bare(Color.blue))
+  let s = Shape.rect(2.0, 3.0)
+  let p = Shape.point
+  ctx.io.println(format("{} {}", area(s), area(p)))
+  ctx.io.println(d(Color.green))
+  ctx.io.println(e(5))
+  ctx.io.println(yn(false))
+  let n = 3
+  switch n {
+    1 => ctx.io.println("stmt one")
+    2 => ctx.io.println("stmt two")
+  }
+  let c = Color.green
+  switch c {
+    Color.red => ctx.io.println("stmt red")
+    Color.green => ctx.io.println("stmt green")
+    Color.blue => ctx.io.println("stmt blue")
+  }
+  ctx.io.println("end")
+}
+EXEOF
+exok=$(./build/opo run $SCRATCH/opo_exh_ok.opo 2>&1 | tr '\n' ' ')
+if [ "$exok" = "cool b 6 0 not red many no stmt green end " ]; then
+  printf "  ok    exhaustive / else / bool / statement switches compile and run (C backend)\n"
+else
+  printf "  FAIL  valid switches output was: %s\n" "$exok"; status=1
+fi
+cat > $SCRATCH/opo_exh_okn.opo <<'EXEOF'
+profile app
+enum Color { red, green, blue }
+enum Shape {
+  circle(f64)
+  rect(f64, f64)
+  point
+}
+func q(c: Color) -> i64 {
+  return switch c {
+    Color.red => 1
+    Color.green, Color.blue => 2
+  }
+}
+func area(s: Shape) -> f64 {
+  return switch s {
+    circle(r) => 3.0 * r * r
+    rect(w, h) => w * h
+    point => 0.5
+  }
+}
+func d(c: Color) -> i64 { return switch c { Color.red => 10  else => 20 } }
+func e(n: i64) -> i64 { return switch n { 1 => 100  else => 200 } }
+func main() {
+  let s = Shape.rect(2.0, 3.0)
+  let p = Shape.circle(1.0)
+  let blue = Color.blue
+  let red = Color.red
+  let green = Color.green
+  println(format("{} {} {} {} {} {}", q(blue), q(red), area(s), area(p), d(green), e(5)))
+}
+EXEOF
+exokc=$(./build/opo run $SCRATCH/opo_exh_okn.opo 2>&1 | tr '\n' ' ')
+exokn=$(./build/opo native $SCRATCH/opo_exh_okn.opo 2>&1 | tr '\n' ' ')
+if [ "$exokc" = "2 1 6 3 20 200 " ] && [ "$exokn" = "$exokc" ]; then
+  printf "  ok    exhaustive enum and tagged switches: native output identical to C\n"
+else
+  printf "  FAIL  exhaustive switches: C=%s native=%s\n" "$exokc" "$exokn"; status=1
+fi
+# every opossum source in the repo still passes opo check
+exsrc=0
+for f in $(find ../std selfhost -name '*.opo' | sort); do
+  if ! ./build/opo check "$f" >/dev/null 2>&1; then
+    printf "  FAIL  opo check %s\n" "$f"; status=1; exsrc=1
+  fi
+done
+if [ "$exsrc" -eq 0 ]; then
+  printf "  ok    every std/ and compiler/selfhost/ source passes opo check\n"
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

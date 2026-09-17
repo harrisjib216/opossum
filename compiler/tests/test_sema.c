@@ -127,6 +127,70 @@ int main(void) {
          "struct P { x: i32\n y: i32 }\n"
          "func f(p: P) { let c = p.x + p.y }", 0);
 
+  /* F26: switch exhaustiveness */
+  expect("enum switch expr missing a variant",
+         "enum Color { red, green, blue }\n"
+         "func f(c: Color) -> i32 { return switch c { Color.red => 1  Color.green => 2 } }",
+         SEMA_E_NONEXHAUSTIVE);
+  expect("enum switch bare patterns missing a variant",
+         "enum Color { red, green, blue }\n"
+         "func f(c: Color) -> i32 { return switch c { red => 1  green => 2 } }",
+         SEMA_E_NONEXHAUSTIVE);
+  expect("enum switch statement missing variants",
+         "enum Color { red, green, blue }\n"
+         "func f(c: Color) { switch c { Color.red => g() } }",
+         SEMA_E_NONEXHAUSTIVE);
+  expect("tagged switch payload arms missing a variant",
+         "enum Shape { circle(f64)\n rect(f64, f64)\n point }\n"
+         "func f(s: Shape) -> f64 { return switch s { circle(r) => r  rect(w, h) => w } }",
+         SEMA_E_NONEXHAUSTIVE);
+  expect("enum switch on a field missing a variant",
+         "enum Kind { num, add }\nstruct N { kind: Kind }\n"
+         "func f(n: N) -> i32 { return switch n.kind { Kind.num => 1 } }",
+         SEMA_E_NONEXHAUSTIVE);
+  expect("enum switch on self missing a variant",
+         "enum Kind { num, add }\n"
+         "extend Kind { func name(self) -> i32 { return switch self { num => 1 } } }",
+         SEMA_E_NONEXHAUSTIVE);
+  expect("unknown subject, qualified patterns name the enum",
+         "enum Color { red, green, blue }\n"
+         "func f() -> i32 { let c = Color.blue\n return switch c { Color.red => 1 } }",
+         SEMA_E_NONEXHAUSTIVE);
+  expect("enum switch multi-pattern arms cover all ok",
+         "enum Color { red, green, blue }\n"
+         "func f(c: Color) -> i32 { return switch c { Color.red => 1  Color.green, blue => 2 } }",
+         0);
+  expect("tagged switch covering every variant ok",
+         "enum Shape { circle(f64)\n rect(f64, f64)\n point }\n"
+         "func f(s: Shape) -> f64 { return switch s { circle(r) => r  Shape.rect(w, h) => w  point => 0.0 } }",
+         0);
+  expect("enum switch with else ok",
+         "enum Color { red, green, blue }\n"
+         "func f(c: Color) -> i32 { return switch c { Color.red => 1  else => 2 } }",
+         0);
+  expect("int switch expression without else",
+         "func f(n: i64) -> i32 { return switch n { 1 => 1  2 => 2 } }",
+         SEMA_E_NONEXHAUSTIVE);
+  expect("string switch expression without else",
+         "func f(s: string) -> i32 { return switch s { \"a\" => 1 } }",
+         SEMA_E_NONEXHAUSTIVE);
+  expect("int switch statement without else ok",
+         "func f(n: i64) { switch n { 1 => g()  2 => h() } }", 0);
+  expect("int switch expression with else ok",
+         "func f(n: i64) -> i32 { return switch n { 1 => 1  else => 2 } }", 0);
+  expect("bool switch expression with true and false ok",
+         "func f(b: bool) -> i32 { return switch b { true => 1  false => 0 } }", 0);
+  expect("enum sema cannot see stays quiet (backend traps instead)",
+         "func f(a: Arch) -> i32 { return switch a { Arch.arm => 1 } }", 0);
+  expect("bare names no enum declares stay quiet",
+         "func f() -> i32 { return switch g() { alpha => 1  beta => 2 } }", 0);
+  expect("error-value switch expression without else",
+         "func f() -> i32 { return switch g() { error.A => 1 } }",
+         SEMA_E_NONEXHAUSTIVE);
+  expect("bool switch expression missing false",
+         "func f(b: bool) -> i32 { return switch b { true => 1 } }",
+         SEMA_E_NONEXHAUSTIVE);
+
   /* a fuller valid program stays clean */
   expect("valid program",
          "pub struct Counter {\n"
