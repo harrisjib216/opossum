@@ -17,7 +17,8 @@ void monomorphize(Node *root);
 
 /* Complete every literal of a declared struct in place (run after
  * monomorphize): an omitted field takes its declared default, or its type's
- * zero value where zero bits are not a valid value (string, List/Map, struct). */
+ * zero value where zero bits are not a valid value (string, List/Map, struct).
+ * A local declared without a value is given that zero value too. */
 void fill_field_defaults(Node *root);
 
 #endif /* OPO_MONO_H */

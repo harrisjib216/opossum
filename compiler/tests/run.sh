@@ -2543,6 +2543,69 @@ else
   printf "  FAIL  C optional fields printed: %s\n" "$fdo"; status=1
 fi
 fdef_native_loud "optional fields with defaults" "4 0 2.5 hi none|0 6 0.5 none set|1 8|" $SCRATCH/opo_fdef_opt.opo
+# §3: a local declared without a value is zero-initialized. C emitted
+# `Rect r;` / `double f;` / `const char* s;` uninitialized (garbage, or a crash
+# on the NULL string), ignored field defaults, and `var xs: List<Rect>` got an
+# 8-byte element size, so appended structs read back as garbage.
+cat > $SCRATCH/opo_fdef_local.opo <<'FDEOF'
+profile app
+enum Color { red, green, blue }
+struct Rect {
+  width: f64
+  height: f64 = 2.0
+  name: string
+}
+func dirty() -> i64 {
+  let a = 111111
+  let b = 222222
+  let c = 333333
+  return a + b + c
+}
+func probe(ctx: Context) {
+  var r: Rect
+  var n: i64
+  var f: f64
+  var b: bool
+  var c: Color
+  var s: string
+  ctx.io.println(format("{} {} [{}] {} {} {} {} [{}] {}", r.width, r.height, r.name, n, f, b, c == Color.red, s, s.len))
+  r.width = 3.0
+  ctx.io.println(r.width * r.height)
+}
+func main(ctx: Context) {
+  let t = dirty()
+  probe(ctx)
+}
+FDEOF
+flexp="0 2 [] 0 0 false true [] 0|6|"
+flc=$(./build/opo run $SCRATCH/opo_fdef_local.opo 2>&1 | tr '\n' '|' || true)
+fln=$(./build/opo native $SCRATCH/opo_fdef_local.opo 2>&1 | tr '\n' '|' || true)
+if [ "$flc" = "$flexp" ] && [ "$fln" = "$flexp" ]; then
+  printf "  ok    locals declared without a value are zero / take field defaults (C and native agree)\n"
+else
+  printf "  FAIL  uninitialized locals: C=%s native=%s\n" "$flc" "$fln"; status=1
+fi
+cat > $SCRATCH/opo_fdef_list.opo <<'FDEOF'
+profile app
+struct Rect {
+  width: f64
+  height: f64
+  tag: i64
+}
+func main(ctx: Context) {
+  var xs: List<Rect>
+  xs.append(Rect{ width: 1.0, height: 2.0, tag: 3 })
+  xs.append(Rect{ width: 4.0, height: 5.0, tag: 6 })
+  ctx.io.println(format("{} {} {} {}", xs.len, xs[0].tag, xs[1].width, xs[1].tag))
+}
+FDEOF
+fll=$(./build/opo run $SCRATCH/opo_fdef_list.opo 2>&1 | tr '\n' '|' || true)
+if [ "$fll" = "2 3 4 6|" ]; then
+  printf "  ok    C: \`var xs: List<Rect>\` without a value stores whole structs\n"
+else
+  printf "  FAIL  C uninitialized List<Rect> printed: %s\n" "$fll"; status=1
+fi
+fdef_native_loud "an uninitialized List<Rect>" "2 3 4 6|" $SCRATCH/opo_fdef_list.opo
 
 echo
 if [ "$status" -eq 0 ]; then

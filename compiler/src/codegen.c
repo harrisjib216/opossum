@@ -3427,6 +3427,7 @@ static void gen_stmt(Gen *g, Node *n) {
         bemit(&g->out, " ");
         bemit_tok(&g->out, n->tok);
         if (init) { bemit(&g->out, " = "); gen_expr(g, init); }
+        else bemit(&g->out, enum_find(g, sname) ? " = 0" : " = {0}"); /* zero-init (§3) */
         bemit(&g->out, ";\n");
         var_set(g, n->tok, TY_UNK, sname, 0);
         /* ARC: a struct local co-owns its strong Box fields — retain them now,
@@ -3459,6 +3460,7 @@ static void gen_stmt(Gen *g, Node *n) {
         bemit_tok(&g->out, n->tok);
         if (init && init->kind == ND_ARRAYLIT && type && elem.len) g->lit_elem = elem;
         if (init) { bemit(&g->out, " = "); gen_expr(g, init); }
+        else bemit(&g->out, " = {0}"); /* zero-init (§3): an empty slice */
         g->lit_elem = (Token){0};
         bemit(&g->out, ";\n");
         var_set_slice(g, n->tok, elem);
@@ -3517,6 +3519,7 @@ static void gen_stmt(Gen *g, Node *n) {
         bemit(&g->out, " ");
         bemit_tok(&g->out, n->tok);
         if (init) { bemit(&g->out, " = "); gen_expr(g, init); }
+        else bemit(&g->out, " = 0"); /* zero-init (§3) */
         bemit(&g->out, ";\n");
         var_set(g, n->tok, TY_INT, (Token){0}, 0);
         return;
@@ -3526,6 +3529,7 @@ static void gen_stmt(Gen *g, Node *n) {
       bemit(&g->out, " ");
       bemit_tok(&g->out, n->tok);
       if (init) { bemit(&g->out, " = "); gen_expr(g, init); }
+      else bemit(&g->out, " = 0"); /* zero-init (§3) */
       bemit(&g->out, ";\n");
       var_set_n(g, n->tok, ty, (Token){0}, 0, nty);
       return;

@@ -675,7 +675,8 @@ void monomorphize(Node *root) {
  * its declared default, and an omitted field without one takes its type's
  * zero value where zero bits would not be a valid value (`""` for a string,
  * an empty List/Map, `T{}` for a struct field — which in turn applies T's own
- * defaults). Any other omitted field is left to the backend's zeroing.
+ * defaults). Any other omitted field is left to the backend's zeroing. A local
+ * declared without a value gets the same zero value as its initializer.
  *
  * sema guarantees a default is a constant expression, so copying it into the
  * literal cannot change its meaning — except that a top-level `const` it names
@@ -814,6 +815,15 @@ static void fill_literal(Fill *f, Node *lit, Node *st, Node **stack, int depth) 
 
 static void fill_walk(Fill *f, Node *n, Node **stack, int depth) {
   if (!n) return;
+  /* a local declared without a value (`var r: Rect`) is zero-initialized
+   * (§3): give it the same zero value an omitted field would get */
+  if (n->kind == ND_BLOCK)
+    for (int i = 0; i < n->nkids; i++) {
+      Node *vd = n->kids[i];
+      if (vd->kind != ND_VARDECL || fill_value_kid(vd)) continue;
+      Node *zero = zero_value(f, fill_type_kid(vd), vd->tok);
+      if (zero) node_add(vd, zero);
+    }
   int nk = n->nkids; /* values fill_literal appends are walked there */
   for (int i = 0; i < nk; i++) fill_walk(f, n->kids[i], stack, depth);
   if (n->kind == ND_STRUCTLIT && n->nkids > 0 &&
