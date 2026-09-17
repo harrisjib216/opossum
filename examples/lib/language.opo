@@ -23,6 +23,12 @@ test "language surface: discard, multi-line, optional chaining, compound assign"
   let ml = firstLine()
   assert(ml == "first\nsecond\n")
 
+  // unicode escapes (§5): a char is its scalar value; a string holds UTF-8
+  assert('\u{1F600}' == 128512)
+  assert('é' == 233)
+  assert("caf\u{E9}" == "café")
+  assert("caf\u{E9}".len == 5)
+
   var c: Cfg? = Cfg{ port: 8080, name: "opo" }
   assert(portOr(c, 0) == 8080)    // present
   var none: Cfg? = null

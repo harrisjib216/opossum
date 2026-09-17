@@ -1,5 +1,6 @@
 /* Unit tests for the lexer. Built and run by tests/run.sh. */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "../src/lexer.h"
@@ -82,12 +83,42 @@ static void test_line_col(void) {
   token_list_free(&t);
 }
 
+static void test_unicode_escapes(void) {
+  /* valid: each literal is one token with the decoded value */
+  TokenList t = lex("'\\u{1F600}' '\xC3\xA9' 'a' '\\n' '\\'' '\\u{0}' \"caf\\u{E9}\\t\\\\\"");
+  CHECK(t.error_count == 0, "uni: no errors");
+  CHECK(t.data[0].kind == TOK_CHAR && lex_char_value(t.data[0]) == 0x1F600, "uni: \\u{1F600}");
+  CHECK(t.data[1].kind == TOK_CHAR && lex_char_value(t.data[1]) == 233, "uni: raw e-acute");
+  CHECK(lex_char_value(t.data[2]) == 97, "uni: 'a'");
+  CHECK(lex_char_value(t.data[3]) == 10, "uni: '\\n'");
+  CHECK(lex_char_value(t.data[4]) == 39, "uni: '\\''");
+  CHECK(lex_char_value(t.data[5]) == 0, "uni: '\\u{0}'");
+  int n;
+  char *b = lex_string_bytes(t.data[6], &n);
+  CHECK(n == 7 && memcmp(b, "caf\xC3\xA9\t\\", 7) == 0, "uni: string bytes decoded");
+  free(b);
+  token_list_free(&t);
+  /* invalid: every one of these is a lexer error */
+  const char *bad[] = {"'\\u{D800}'", "'\\u{110000}'", "'\\u{}'", "'\\u{1234567}'",
+                       "'\\q'", "'ab'", "''", "\"a\\xb\"", "\"\\u{41\"", "\"\\u41\"",
+                       "'\xC3'", "\"unterminated"};
+  for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+    TokenList e = lex(bad[i]);
+    CHECK(e.error_count == 1 && e.data[0].kind == TOK_ERROR, bad[i]);
+    int col, code;
+    const char *msg = lex_error_message(e.data[0], &col, &code);
+    CHECK(msg && *msg && code >= LEX_E_ESCAPE && code <= LEX_E_UNEXPECTED, bad[i]);
+    token_list_free(&e);
+  }
+}
+
 int main(void) {
   test_function_signature();
   test_tricky_operators();
   test_literals();
   test_keywords_vs_idents();
   test_line_col();
+  test_unicode_escapes();
 
   if (failures == 0) {
     printf("  all lexer unit tests passed\n");

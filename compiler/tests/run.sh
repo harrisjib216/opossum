@@ -2842,6 +2842,67 @@ else
 fi
 
 echo
+echo "== F26: unicode escapes in char and string literals (both backends) =="
+# '\u{1F600}' used to evaluate to 117 (the letter u); 'é' to 195 (its first
+# byte); native rejected every char literal; and a """ block natively kept its
+# quotes and cooked its escapes.
+cat > $SCRATCH/opo_uni.opo <<'UNEOF'
+profile app
+func main(ctx: Context) {
+  let a = '\u{1F600}'
+  let b = 'é'
+  let big: char = '\u{10FFFF}'
+  ctx.io.println(format("{} {} {} {} {} {} {} {}", a, b, '😀', 'a', '\n', '\'', '\\', big))
+  let s = "caf\u{E9} \u{1F600}! \"q\" \\ 100%"
+  ctx.io.println(s)
+  ctx.io.println(format("{} {} {}", s.len, "\u{41}\u{7FF}\u{FFFF}".len, "\u{41}" == "A"))
+  ctx.io.println(format("x\u{E9}{}%", 5))
+  let m = """
+raw \u{41} "q"
+"""
+  ctx.io.print(m)
+}
+UNEOF
+uexp='128512 233 128512 97 10 39 92 1114111
+café 😀! "q" \ 100%
+22 6 true
+xé5%
+raw \u{41} "q"'
+cun=$(./build/opo run $SCRATCH/opo_uni.opo 2>&1)
+nun=$(./build/opo native $SCRATCH/opo_uni.opo 2>&1)
+if [ "$cun" = "$uexp" ]; then
+  printf "  ok    \\\\u{X} and non-ASCII char literals are scalar values; strings get UTF-8 (C backend)\n"
+else
+  printf "  FAIL  unicode literal C output was: %s\n" "$(printf '%s' "$cun" | tr '\n' '|')"; status=1
+fi
+if [ "$nun" = "$uexp" ]; then
+  printf "  ok    native backend decodes the same char/string literals, and keeps \"\"\" blocks raw\n"
+else
+  printf "  FAIL  unicode literal native output was: %s\n" "$(printf '%s' "$nun" | tr '\n' '|')"; status=1
+fi
+# invalid escapes / malformed char literals are lexer errors in every command
+uni_rejects() {   # $1 = label, $2 = literal, $3 = code
+  printf 'profile app\nfunc main(ctx: Context) {\n  let x = %s\n  ctx.io.println("ran")\n}\n' "$2" \
+    > $SCRATCH/opo_unibad.opo
+  cr=0; ./build/opo run $SCRATCH/opo_unibad.opo >$SCRATCH/unib_c.txt 2>&1 || cr=$?
+  nr=0; ./build/opo native $SCRATCH/opo_unibad.opo >$SCRATCH/unib_n.txt 2>&1 || nr=$?
+  if [ "$cr" -ne 0 ] && [ "$nr" -ne 0 ] && grep -q "opo_unibad.opo:3:[0-9]*: error\[$3\]" $SCRATCH/unib_c.txt \
+     && grep -q "error\[$3\]" $SCRATCH/unib_n.txt && ! grep -q ran $SCRATCH/unib_c.txt $SCRATCH/unib_n.txt; then
+    printf "  ok    %s is rejected with %s\n" "$1" "$3"
+  else
+    printf "  FAIL  %s: C rc=%s (%s) native rc=%s\n" "$1" "$cr" "$(tr '\n' ' ' < $SCRATCH/unib_c.txt)" "$nr"; status=1
+  fi
+}
+uni_rejects "a surrogate '\\u{D800}'" "'\\u{D800}'" E0101
+uni_rejects "an out-of-range '\\u{110000}'" "'\\u{110000}'" E0101
+uni_rejects "an empty '\\u{}'" "'\\u{}'" E0101
+uni_rejects "a 7-digit '\\u{1234567}'" "'\\u{1234567}'" E0101
+uni_rejects "an unknown escape \"a\\xb\"" '"a\xb"' E0101
+uni_rejects "an unclosed \"\\u{41\"" '"\u{41"' E0101
+uni_rejects "a two-scalar char 'ab'" "'ab'" E0102
+uni_rejects "an empty char ''" "''" E0102
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

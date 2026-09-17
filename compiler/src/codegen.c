@@ -1,4 +1,5 @@
 #include "codegen.h"
+#include "lexer.h"
 #include "mono.h"
 
 #include <stdarg.h>
@@ -68,6 +69,30 @@ static void norm_num_lit(Token t, char *out, size_t cap) {
     }
   }
   snprintf(out, cap, "%s", buf);
+}
+/* emit bytes as the inside of a C string literal (no quotes): everything that
+ * is not plain printable ASCII becomes a 3-digit octal escape, so the C
+ * compiler sees exactly these bytes whatever follows */
+static void bemit_cbytes(Buf *b, const char *s, int n) {
+  char esc[8];
+  for (int i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)s[i];
+    if (c == '"' || c == '\\') { esc[0] = '\\'; esc[1] = (char)c; esc[2] = 0; }
+    else if (c == '\n') { esc[0] = '\\'; esc[1] = 'n'; esc[2] = 0; }
+    else if (c < 0x20 || c >= 0x7F || c == '?') snprintf(esc, sizeof(esc), "\\%03o", c);
+    else { esc[0] = (char)c; esc[1] = 0; }
+    bemit(b, esc);
+  }
+}
+/* a string literal token as a C string literal: opossum escapes (\u{X} ...)
+ * decoded to UTF-8, then re-escaped for C */
+static void bemit_strlit(Buf *b, Token t) {
+  int n;
+  char *bytes = lex_string_bytes(t, &n);
+  bemit(b, "\"");
+  bemit_cbytes(b, bytes, n);
+  bemit(b, "\"");
+  free(bytes);
 }
 static void bemit_num(Buf *b, Token t) {
   char nb[96];
@@ -1184,14 +1209,15 @@ static void gen_format(Gen *g, Node *n) {
     unsupported(g, n->tok, "format() with a non-literal format string");
     return;
   }
-  Token f = args[0]->tok; /* includes surrounding quotes */
+  int flen;
+  char *fb = lex_string_bytes(args[0]->tok, &flen); /* escapes decoded */
   bemit(&g->out, "opo_format(\"");
   int ai = 1; /* next value arg */
   Ty used[64];
   int nused = 0;
-  for (int i = 1; i + 1 < f.len; i++) { /* skip the quotes */
-    char c = f.start[i];
-    if (c == '{' && i + 1 < f.len && f.start[i + 1] == '}') {
+  for (int i = 0; i < flen; i++) {
+    char c = fb[i];
+    if (c == '{' && i + 1 < flen && fb[i + 1] == '}') {
       Ty t = (ai < na) ? (is_err_arg(g, args[ai]) ? TY_STR : infer(g, args[ai]))
                        : TY_STR;
       if (nused < 64) used[nused++] = t;
@@ -1202,10 +1228,10 @@ static void gen_format(Gen *g, Node *n) {
     } else if (c == '%') {
       bemit(&g->out, "%%");
     } else {
-      char s[2] = {c, 0};
-      bemit(&g->out, s);
+      bemit_cbytes(&g->out, &fb[i], 1);
     }
   }
+  free(fb);
   bemit(&g->out, "\"");
   for (int k = 0; k < nused; k++) {
     Node *a = args[k + 1];
@@ -2092,7 +2118,7 @@ static CTVal ct_expr(Node *root, Node *n, CTEnv *env, int *budget) {
   if (!n || (*budget)-- <= 0) return bad;
   switch (n->kind) {
     case ND_INT: return (CTVal){1, ct_int(n->tok)};
-    case ND_CHAR: return (CTVal){1, n->tok.len >= 3 ? (unsigned char)n->tok.start[1] : 0};
+    case ND_CHAR: return (CTVal){1, (long long)lex_char_value(n->tok)};
     case ND_BOOL: return (CTVal){1, name_is(n->tok, "true") ? 1 : 0};
     case ND_IDENT: {
       long long v;
@@ -2391,39 +2417,15 @@ static void gen_expr(Gen *g, Node *n) {
     case ND_BOOL:
       bemit_tok(&g->out, n->tok);
       return;
-    case ND_CHAR: { /* 'a' / '\n' → its integer byte value */
-      Token t = n->tok; /* includes the surrounding quotes */
-      int v = 0;
-      if (t.len >= 3 && t.start[1] == '\\') {
-        char e = t.start[2];
-        v = e=='n'?'\n':e=='t'?'\t':e=='r'?'\r':e=='0'?'\0':e=='\\'?'\\':e=='\''?'\'':e;
-      } else if (t.len >= 3) {
-        v = (unsigned char)t.start[1];
-      }
-      char b[16]; snprintf(b, sizeof(b), "%d", v); bemit(&g->out, b);
+    case ND_CHAR: { /* 'a' / '\n' / '\u{1F600}' / 'é' → its Unicode scalar value */
+      char b[16];
+      snprintf(b, sizeof(b), "%u", (unsigned)lex_char_value(n->tok));
+      bemit(&g->out, b);
       return;
     }
     case ND_SELF: bemit(&g->out, "self"); return;
-    case ND_STRING:
-      /* multi-line string """...""" → an escaped C string literal */
-      if (n->tok.len >= 6 && n->tok.start[0] == '"' && n->tok.start[1] == '"' &&
-          n->tok.start[2] == '"') {
-        const char *s = n->tok.start + 3;
-        int len = n->tok.len - 6; /* strip both triple-quote delimiters */
-        if (len > 0 && *s == '\n') { s++; len--; } /* drop the leading newline */
-        bemit(&g->out, "\"");
-        for (int i = 0; i < len; i++) {
-          char c = s[i];
-          if (c == '\n') bemit(&g->out, "\\n");
-          else if (c == '"') bemit(&g->out, "\\\"");
-          else if (c == '\\') bemit(&g->out, "\\\\");
-          else if (c == '\t') bemit(&g->out, "\\t");
-          else { char b[2] = {c, 0}; bemit(&g->out, b); }
-        }
-        bemit(&g->out, "\"");
-        return;
-      }
-      bemit_tok(&g->out, n->tok);
+    case ND_STRING: /* escapes decoded; a """ block is raw */
+      bemit_strlit(&g->out, n->tok);
       return;
     case ND_BINARY: {
       /* channel send: `ch <- value` */
@@ -5354,16 +5356,17 @@ char *codegen_c(Node *root, Diagnostics *out) {
     int k = 0;
     for (int i = 0; i < root->nkids; i++) {
       if (root->kids[i]->kind != ND_TEST) continue;
-      char line[512];
+      char line[128];
       Token nm = root->kids[i]->tok; /* the quoted test name */
-      int inner = nm.len >= 2 ? nm.len - 2 : 0;
       /* the name is passed as an ARGUMENT, never as the format string — a test
          named "…%s…" would otherwise read garbage off the varargs list */
       snprintf(line, sizeof(line),
-               "  if (opo_test_%d()) { fprintf(stderr, \"FAIL %%s\\n\", \"%.*s\"); __fail++; }\n"
-               "  else printf(\"ok   %%s\\n\", \"%.*s\");\n",
-               k, inner, nm.start + 1, inner, nm.start + 1);
+               "  if (opo_test_%d()) { fprintf(stderr, \"FAIL %%s\\n\", ", k);
       bemit(&g->out, line);
+      bemit_strlit(&g->out, nm);
+      bemit(&g->out, "); __fail++; }\n  else printf(\"ok   %s\\n\", ");
+      bemit_strlit(&g->out, nm);
+      bemit(&g->out, ");\n");
       k++;
     }
     bemit(&g->out,

@@ -1,6 +1,8 @@
 #include "lexer.h"
 
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 /* ------------------------------------------------------------------ */
 /* Character classes (ASCII only; we never hand >127 bytes to these,   */
@@ -14,6 +16,213 @@ static int is_digit(char c) { return c >= '0' && c <= '9'; }
 static int is_alnum(char c) { return is_alpha(c) || is_digit(c); }
 static int is_hex(char c) {
   return is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+/* ------------------------------------------------------------------ */
+/* Escapes and UTF-8 (shared by both backends via lexer.h)             */
+/* ------------------------------------------------------------------ */
+
+static int hex_val(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+static int is_scalar(uint32_t cp) {
+  return cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF);
+}
+
+/* bytes available from s: up to `end`, or up to the NUL when end is NULL */
+static int in_bounds(const char *s, const char *end, int i) {
+  if (end) return s + i < end;
+  for (int k = 0; k <= i; k++)
+    if (s[k] == '\0') return 0;
+  return 1;
+}
+
+int lex_escape(const char *s, const char *end, uint32_t *cp) {
+  if (!in_bounds(s, end, 1) || s[0] != '\\') return 0;
+  switch (s[1]) {
+    case 'n': *cp = '\n'; return 2;
+    case 't': *cp = '\t'; return 2;
+    case 'r': *cp = '\r'; return 2;
+    case '0': *cp = 0; return 2;
+    case '\\': *cp = '\\'; return 2;
+    case '"': *cp = '"'; return 2;
+    case '\'': *cp = '\''; return 2;
+    case 'u': {
+      if (!in_bounds(s, end, 2) || s[2] != '{') return 0;
+      uint32_t v = 0;
+      int i = 3, digits = 0;
+      while (in_bounds(s, end, i) && hex_val(s[i]) >= 0) {
+        if (++digits > 6) return 0;
+        v = v * 16 + (uint32_t)hex_val(s[i]);
+        i++;
+      }
+      if (digits == 0 || !in_bounds(s, end, i) || s[i] != '}') return 0;
+      if (!is_scalar(v)) return 0;
+      *cp = v;
+      return i + 1;
+    }
+    default: return 0;
+  }
+}
+
+int lex_utf8_decode(const char *s, const char *end, uint32_t *cp) {
+  if (!in_bounds(s, end, 0)) return 0;
+  unsigned char b0 = (unsigned char)s[0];
+  int n;
+  uint32_t v, min;
+  if (b0 < 0x80) { *cp = b0; return 1; }
+  if ((b0 & 0xE0) == 0xC0) { n = 2; v = b0 & 0x1F; min = 0x80; }
+  else if ((b0 & 0xF0) == 0xE0) { n = 3; v = b0 & 0x0F; min = 0x800; }
+  else if ((b0 & 0xF8) == 0xF0) { n = 4; v = b0 & 0x07; min = 0x10000; }
+  else return 0;
+  for (int i = 1; i < n; i++) {
+    if (!in_bounds(s, end, i)) return 0;
+    unsigned char b = (unsigned char)s[i];
+    if ((b & 0xC0) != 0x80) return 0;
+    v = (v << 6) | (b & 0x3F);
+  }
+  if (v < min || !is_scalar(v)) return 0; /* overlong, surrogate, > U+10FFFF */
+  *cp = v;
+  return n;
+}
+
+int lex_utf8_encode(uint32_t cp, char *out) {
+  if (cp < 0x80) { out[0] = (char)cp; return 1; }
+  if (cp < 0x800) {
+    out[0] = (char)(0xC0 | (cp >> 6));
+    out[1] = (char)(0x80 | (cp & 0x3F));
+    return 2;
+  }
+  if (cp < 0x10000) {
+    out[0] = (char)(0xE0 | (cp >> 12));
+    out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    out[2] = (char)(0x80 | (cp & 0x3F));
+    return 3;
+  }
+  out[0] = (char)(0xF0 | (cp >> 18));
+  out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+  out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+  out[3] = (char)(0x80 | (cp & 0x3F));
+  return 4;
+}
+
+uint32_t lex_char_value(Token t) {
+  uint32_t cp = 0;
+  if (t.len < 3) return 0;
+  const char *end = t.start + t.len - 1; /* the closing apostrophe */
+  if (t.start[1] == '\\') lex_escape(t.start + 1, end, &cp);
+  else lex_utf8_decode(t.start + 1, end, &cp);
+  return cp;
+}
+
+char *lex_string_bytes(Token t, int *out_len) {
+  char *buf = malloc((size_t)t.len + 1);
+  int n = 0;
+  if (t.len >= 6 && t.start[0] == '"' && t.start[1] == '"' && t.start[2] == '"') {
+    /* multi-line """...""": raw, minus the newline right after the opener */
+    const char *s = t.start + 3;
+    int len = t.len - 6;
+    if (len > 0 && *s == '\n') { s++; len--; }
+    memcpy(buf, s, (size_t)len);
+    n = len;
+  } else if (t.len >= 2) {
+    const char *end = t.start + t.len - 1; /* the closing quote */
+    for (const char *p = t.start + 1; p < end;) {
+      uint32_t cp;
+      int k = *p == '\\' ? lex_escape(p, end, &cp) : 0;
+      if (k > 0) {
+        n += lex_utf8_encode(cp, buf + n); /* an escape is never shorter than its UTF-8 */
+        p += k;
+      } else {
+        buf[n++] = *p++;
+      }
+    }
+  }
+  buf[n] = '\0';
+  if (out_len) *out_len = n;
+  return buf;
+}
+
+const char *lex_error_message(Token t, int *col, int *code) {
+  static char msg[200];
+  *col = t.col;
+  *code = LEX_E_CHAR;
+  const char *s = t.start;
+  unsigned char c0 = t.len ? (unsigned char)s[0] : 0;
+  if (c0 == '"' || c0 == '\'') {
+    const char *what = c0 == '"' ? "string" : "char";
+    if (c0 == '"' && t.len >= 3 && s[1] == '"' && s[2] == '"') {
+      *code = LEX_E_UNTERMINATED;
+      snprintf(msg, sizeof(msg), "unterminated multi-line string literal");
+      return msg;
+    }
+    int closed = t.len >= 2 && (unsigned char)s[t.len - 1] == c0;
+    const char *end = s + t.len - (closed ? 1 : 0);
+    for (const char *p = s + 1; p < end; p++) {
+      if (*p != '\\') continue;
+      uint32_t cp;
+      int k = lex_escape(p, end, &cp);
+      if (k > 0) { p += k - 1; continue; }
+      *col = t.col + (int)(p - s);
+      *code = LEX_E_ESCAPE;
+      if (p + 1 < end && p[1] == 'u') {
+        int i = 2, digits = 0;
+        uint32_t v = 0;
+        if (p + i < end && p[i] == '{') {
+          for (i = 3; p + i < end && hex_val(p[i]) >= 0; i++, digits++)
+            if (digits < 8) v = v * 16 + (uint32_t)hex_val(p[i]);
+          if (digits >= 1 && digits <= 6 && p + i < end && p[i] == '}')
+            snprintf(msg, sizeof(msg),
+                     "`\\u{%.*s}` is not a Unicode scalar value (surrogates and values above 10FFFF are invalid)",
+                     digits, p + 3);
+          else
+            snprintf(msg, sizeof(msg),
+                     "invalid unicode escape: write `\\u{X}` with 1 to 6 hex digits");
+        } else {
+          snprintf(msg, sizeof(msg),
+                   "invalid unicode escape: write `\\u{X}` with 1 to 6 hex digits");
+        }
+        return msg;
+      }
+      if (p + 1 < end)
+        snprintf(msg, sizeof(msg),
+                 "invalid escape sequence `\\%c` in %s literal (valid: \\n \\t \\r \\0 \\\\ \\\" \\' \\u{X})",
+                 p[1], what);
+      else
+        snprintf(msg, sizeof(msg), "invalid escape sequence `\\` in %s literal", what);
+      return msg;
+    }
+    if (!closed || t.len < 2) {
+      *code = LEX_E_UNTERMINATED;
+      snprintf(msg, sizeof(msg), "unterminated %s literal", what);
+      return msg;
+    }
+    if (c0 == '\'') {
+      uint32_t cp;
+      if (t.len == 2) {
+        snprintf(msg, sizeof(msg), "empty char literal");
+      } else if (s[1] != '\\' && lex_utf8_decode(s + 1, end, &cp) == 0) {
+        snprintf(msg, sizeof(msg), "char literal is not valid UTF-8");
+      } else {
+        snprintf(msg, sizeof(msg),
+                 "char literal must hold exactly one Unicode scalar (use a string for more)");
+      }
+      return msg;
+    }
+    *code = LEX_E_UNTERMINATED;
+    snprintf(msg, sizeof(msg), "malformed %s literal", what);
+    return msg;
+  }
+  *code = LEX_E_UNEXPECTED;
+  if (c0 >= 0x80)
+    snprintf(msg, sizeof(msg), "unexpected character `%.*s` outside a literal", t.len, s);
+  else
+    snprintf(msg, sizeof(msg), "unexpected character `%c`", c0 ? (char)c0 : '?');
+  return msg;
 }
 
 /* ------------------------------------------------------------------ */
@@ -145,7 +354,7 @@ static Token scan_number(Lexer *L, const char *start, int line, int col) {
 
 /* Opening quote already consumed by the caller. */
 static Token scan_string(Lexer *L, const char *start, int line, int col) {
-  /* triple-quoted multi-line string? */
+  /* triple-quoted multi-line string? (raw: no escape processing) */
   if (peek(L) == '"' && peek2(L) == '"') {
     advance(L);
     advance(L);
@@ -160,24 +369,48 @@ static Token scan_string(Lexer *L, const char *start, int line, int col) {
     return make(L, TOK_STRING, start, line, col);
   }
 
+  int bad = 0;
   while (!at_end(L) && peek(L) != '"' && peek(L) != '\n') {
-    if (peek(L) == '\\') advance(L); /* skip the escaped char next */
+    if (peek(L) == '\\') {
+      uint32_t cp;
+      int n = lex_escape(L->cur, NULL, &cp);
+      if (n > 0) {
+        L->cur += n; /* an escape never spans a newline */
+        continue;
+      }
+      bad = 1; /* keep scanning to the closing quote so recovery stays sane */
+      advance(L);
+      if (at_end(L) || peek(L) == '\n') break;
+    }
     advance(L);
   }
   if (peek(L) != '"') return make(L, TOK_ERROR, start, line, col);
   advance(L); /* closing quote */
-  return make(L, TOK_STRING, start, line, col);
+  return make(L, bad ? TOK_ERROR : TOK_STRING, start, line, col);
 }
 
-/* Opening apostrophe already consumed. */
+/* Opening apostrophe already consumed. A char literal holds exactly one
+ * Unicode scalar: one escape, or one UTF-8 encoded character. */
 static Token scan_char(Lexer *L, const char *start, int line, int col) {
+  int bad = 0;
+  uint32_t cp;
+  if (peek(L) == '\'' || peek(L) == '\n' || at_end(L)) {
+    bad = 1; /* empty */
+  } else {
+    int n = peek(L) == '\\' ? lex_escape(L->cur, NULL, &cp)
+                             : lex_utf8_decode(L->cur, NULL, &cp);
+    if (n > 0) L->cur += n;
+    else bad = 1;
+    if (peek(L) != '\'') bad = 1; /* more than one scalar */
+  }
   while (!at_end(L) && peek(L) != '\'' && peek(L) != '\n') {
     if (peek(L) == '\\') advance(L);
+    if (at_end(L) || peek(L) == '\n') break;
     advance(L);
   }
   if (peek(L) != '\'') return make(L, TOK_ERROR, start, line, col);
   advance(L);
-  return make(L, TOK_CHAR, start, line, col);
+  return make(L, bad ? TOK_ERROR : TOK_CHAR, start, line, col);
 }
 
 /* ------------------------------------------------------------------ */
@@ -281,7 +514,11 @@ static Token scan_token(Lexer *L) {
 
     case '?': kind = match(L, '.') ? TOK_QUESTIONDOT : TOK_QUESTION; break;
 
-    default: kind = TOK_ERROR; break;
+    default:
+      if ((unsigned char)c >= 0x80) /* one error token per UTF-8 sequence */
+        while (((unsigned char)peek(L) & 0xC0) == 0x80) advance(L);
+      kind = TOK_ERROR;
+      break;
   }
 
   return make(L, kind, start, line, col);

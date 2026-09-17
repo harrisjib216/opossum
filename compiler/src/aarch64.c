@@ -1,4 +1,5 @@
 #include "aarch64.h"
+#include "lexer.h"
 #include "mono.h"
 
 /* freestanding (bare-metal) mode: emit a _start entry + UART output instead of
@@ -427,26 +428,14 @@ static long long int_value(Token t) {
 
 /* emit a string literal into __cstring, return its label number */
 static int emit_string(Asm *a, Token t) {
-  /* t includes the surrounding quotes; decode simple escapes */
+  /* escapes decoded (\u{X} → UTF-8) by the shared lexer helper */
   int id = a->nstr++;
+  int n;
+  char *bytes = lex_string_bytes(t, &n);
   bfmt(&a->cstr, "Lstr%d:\n\t.byte ", id);
-  int first = 1;
-  for (int i = 1; i + 1 < t.len; i++) {
-    unsigned char c = (unsigned char)t.start[i];
-    if (c == '\\' && i + 2 < t.len) {
-      char e = t.start[i + 1];
-      if (e == 'n') { c = '\n'; i++; }
-      else if (e == 't') { c = '\t'; i++; }
-      else if (e == '\\') { c = '\\'; i++; }
-      else if (e == '"') { c = '"'; i++; }
-      else if (e == '0') { c = '\0'; i++; }
-    }
-    if (!first) bput(&a->cstr, ", ");
-    bfmt(&a->cstr, "%u", c);
-    first = 0;
-  }
-  if (!first) bput(&a->cstr, ", ");
+  for (int i = 0; i < n; i++) bfmt(&a->cstr, "%u, ", (unsigned char)bytes[i]);
   bput(&a->cstr, "0\n");
+  free(bytes);
   return id;
 }
 
@@ -842,32 +831,28 @@ static int format_kind(Asm *a, Node *n) {
  * replacing each `{}` with the right conversion; returns its label id */
 static int emit_format_string(Asm *a, Token f, int *kinds, int na) {
   int id = a->nstr++;
+  int flen;
+  char *fb = lex_string_bytes(f, &flen); /* escapes decoded */
   bfmt(&a->cstr, "Lstr%d:\n\t.byte ", id);
-  int first = 1, ai = 0;
-  for (int i = 1; i + 1 < f.len; i++) {
-    unsigned char c = (unsigned char)f.start[i];
+  int ai = 0;
+  for (int i = 0; i < flen; i++) {
+    unsigned char c = (unsigned char)fb[i];
     const char *conv = NULL;
-    if (c == '{' && f.start[i + 1] == '}') {
+    if (c == '{' && i + 1 < flen && fb[i + 1] == '}') {
       int k = ai < na ? kinds[ai] : FK_INT;
       conv = k == FK_FLOAT ? "%g" : (k == FK_STR || k == FK_BOOL || k == FK_ERR) ? "%s" : "%lld";
       ai++; i++;
-    } else if (c == '\\' && i + 2 < f.len) {
-      char e = f.start[i + 1];
-      if (e == 'n') { c = '\n'; i++; }
-      else if (e == 't') { c = '\t'; i++; }
-      else if (e == '\\') { c = '\\'; i++; }
-      else if (e == '"') { c = '"'; i++; }
+    } else if (c == '%') {
+      conv = "%%"; /* a literal percent sign, not a snprintf conversion */
     }
     if (conv) {
-      for (const char *p = conv; *p; p++) { if (!first) bput(&a->cstr, ", "); bfmt(&a->cstr, "%u", (unsigned char)*p); first = 0; }
+      for (const char *p = conv; *p; p++) bfmt(&a->cstr, "%u, ", (unsigned char)*p);
     } else {
-      if (!first) bput(&a->cstr, ", ");
-      bfmt(&a->cstr, "%u", c);
-      first = 0;
+      bfmt(&a->cstr, "%u, ", c);
     }
   }
-  if (!first) bput(&a->cstr, ", ");
   bput(&a->cstr, "0\n");
+  free(fb);
   return id;
 }
 
@@ -1135,6 +1120,9 @@ static void gen_expr(Asm *a, Node *n) {
       load_str_addr(a, id);
       return;
     }
+    case ND_CHAR: /* 'a' / '\n' / '\u{1F600}' / 'é' → the Unicode scalar value */
+      mov_imm(a, "x0", (long long)lex_char_value(n->tok));
+      return;
     case ND_IDENT: {
       int off = local_off(a, n->tok);
       if (off < 0) { unsupported(a, n->tok, "this variable"); return; }

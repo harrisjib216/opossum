@@ -14,6 +14,7 @@ typedef struct {
   const char *path;
   int error_count;
   int no_struct_lit; /* when set, `{` after a primary is NOT a struct literal */
+  int lex_echo;      /* parse errors at a lexer-error token (already reported) */
 } P;
 
 static Token cur(P *p) { return p->toks.data[p->pos]; }
@@ -50,6 +51,11 @@ static int match_word(P *p, const char *word) {
 }
 
 static void error_at(P *p, Token t, const char *msg) {
+  if (t.kind == TOK_ERROR) { /* the lexer error was reported up front */
+    p->error_count++;
+    p->lex_echo++;
+    return;
+  }
   fprintf(stderr, "%s:%d:%d: error: %s (near '%.*s')\n", p->path, t.line, t.col,
           msg, t.len ? t.len : 1, t.len ? t.start : "?");
   p->error_count++;
@@ -1132,6 +1138,16 @@ ParseResult parse(const char *path, const char *src) {
   P p = {0};
   p.toks = lex(src);
   p.path = path;
+  /* lexer errors (bad escapes, malformed literals, stray characters) first,
+   * each with its own code and the column of the offending part */
+  for (int i = 0; i < p.toks.count; i++) {
+    Token t = p.toks.data[i];
+    if (t.kind != TOK_ERROR) continue;
+    int col, code;
+    const char *msg = lex_error_message(t, &col, &code);
+    fprintf(stderr, "%s:%d:%d: error[E%04d]: %s\n", path, t.line, col, code, msg);
+    p.error_count++;
+  }
 
   Node *root = node_new(ND_SOURCE, p.toks.data[0]);
   while (!at_end(&p)) {
@@ -1143,7 +1159,7 @@ ParseResult parse(const char *path, const char *src) {
     if (p.pos == pos_before) advance(&p); /* guarantee progress on stray tokens */
   }
 
-  ParseResult r = {.root = root, .error_count = p.error_count};
+  ParseResult r = {.root = root, .error_count = p.error_count - p.lex_echo};
   token_list_free(&p.toks);
   return r;
 }
