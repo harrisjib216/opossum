@@ -2499,6 +2499,50 @@ fdef_rejects "too many positional values" E0040 8:27 '  height: f64 = 2.0' 'let 
 fdef_rejects "a positional value after a named one" E0042 8:30 '  height: f64 = 2.0' 'let r = Rect{ height: 1.0, 3.0 }'
 fdef_rejects "a call as a field default" E0043 5:17 '  height: f64 = seed()' 'let r = Rect{ width: 3.0 }'
 fdef_rejects "a default of the wrong type" E0012 5:14 '  tag: i64 = 2.5' 'let r = Rect{ width: 3.0 }'
+# a `T?` field is an Opt_T in C: `Holder{ n: 4 }` (or the default `n: i64? = 4`)
+# used to put 4 in `.has` and leave `.val` 0, so `h.n orelse 0` printed 0; and a
+# `null` value was rejected. Native has no optional fields and must say so.
+cat > $SCRATCH/opo_fdef_opt.opo <<'FDEOF'
+profile app
+struct Holder {
+  n: i64? = 4
+  m: i64?
+  f: f64? = 2.5
+  s: string? = "hi"
+  t: string? = null
+}
+func pick(n: i64) -> i64? {
+  if n > 0 { return n }
+  return null
+}
+func main(ctx: Context) {
+  let h = Holder{}
+  let n = h.n orelse 0
+  let m = h.m orelse 0
+  let f = h.f orelse 0.5
+  let s = h.s orelse "none"
+  let t = h.t orelse "none"
+  ctx.io.println(format("{} {} {} {} {}", n, m, f, s, t))
+  let g = Holder{ n: null, m: 6, f: null, s: null, t: "set" }
+  let n2 = g.n orelse 0
+  let m2 = g.m orelse 0
+  let f2 = g.f orelse 0.5
+  let s2 = g.s orelse "none"
+  let t2 = g.t orelse "none"
+  ctx.io.println(format("{} {} {} {} {}", n2, m2, f2, s2, t2))
+  let k = Holder{ n: pick(0), m: pick(8) }
+  let n3 = k.n orelse 1
+  let m3 = k.m orelse 1
+  ctx.io.println(format("{} {}", n3, m3))
+}
+FDEOF
+fdo=$(./build/opo run $SCRATCH/opo_fdef_opt.opo 2>&1 | tr '\n' '|' || true)
+if [ "$fdo" = "4 0 2.5 hi none|0 6 0.5 none set|1 8|" ]; then
+  printf "  ok    C: optional fields hold their default, an explicit value, null, or a T? call result\n"
+else
+  printf "  FAIL  C optional fields printed: %s\n" "$fdo"; status=1
+fi
+fdef_native_loud "optional fields with defaults" "4 0 2.5 hi none|0 6 0.5 none set|1 8|" $SCRATCH/opo_fdef_opt.opo
 
 echo
 if [ "$status" -eq 0 ]; then

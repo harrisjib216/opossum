@@ -1238,18 +1238,35 @@ static void gen_structlit(Gen *g, Node *n) {
   bemit(&g->out, "(");
   bemit_tok(&g->out, n->kids[0]->tok); /* the type name */
   bemit(&g->out, "){");
-  int printed = 0;
+  StructInfo *si = struct_find(g, n->kids[0]->tok);
+  int printed = 0, pos = 0;
   for (int i = 1; i < n->nkids; i++) {
     Node *f = n->kids[i];
     if (printed++) bemit(&g->out, ", ");
+    Node *val = f;
+    FieldInfo *fd = NULL;
     if (f->kind == ND_FIELDINIT) {
       bemit(&g->out, ".");
       bemit_tok(&g->out, f->tok);
       bemit(&g->out, " = ");
-      gen_expr(g, f->kids[0]);
-    } else {
-      gen_expr(g, f); /* positional */
+      val = f->kids[0];
+      for (int k = 0; si && k < si->nfields && !fd; k++)
+        if (tok_eq(si->fields[k].name, f->tok)) fd = &si->fields[k];
+    } else if (si && pos < si->nfields) {
+      fd = &si->fields[pos++]; /* positional */
     }
+    /* a `T?` field holds an Opt_T: wrap null or a value known to be a plain
+     * T (C brace elision would otherwise put the value in `.has` and leave
+     * `.val` 0). Anything of unknown type is passed through as before. */
+    Node *ft = fd ? fd->type : NULL;
+    if (ft && ft->kind == ND_TYPE_OPTIONAL && ft->nkids > 0 &&
+        ft->kids[0]->kind == ND_TYPE_NAME &&
+        (val->kind == ND_NULLLIT ||
+         (!opt_elem_of(g, val).len && val->kind != ND_CATCH &&
+          (infer(g, val) != TY_UNK || val->kind == ND_STRUCTLIT))))
+      gen_opt_rhs(g, ft->kids[0]->tok, val);
+    else
+      gen_expr(g, val);
   }
   bemit(&g->out, "}");
 }
