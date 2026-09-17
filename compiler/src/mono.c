@@ -665,3 +665,174 @@ void monomorphize(Node *root) {
 
   free(m);
 }
+
+/* ================================================================== */
+/* struct field defaults (F26)                                         */
+/* ================================================================== */
+
+/* After specialization, every literal of a declared struct is completed so
+ * both backends see each field spelled out: an omitted field takes a copy of
+ * its declared default, and an omitted field without one takes its type's
+ * zero value where zero bits would not be a valid value (`""` for a string,
+ * an empty List/Map, `T{}` for a struct field — which in turn applies T's own
+ * defaults). Any other omitted field is left to the backend's zeroing.
+ *
+ * sema guarantees a default is a constant expression, so copying it into the
+ * literal cannot change its meaning — except that a top-level `const` it names
+ * could be shadowed by a local at the literal, so those are inlined here. */
+
+typedef struct {
+  Node *structs[512];
+  int ns;
+  Node *consts[512];
+  int nc;
+} Fill;
+
+static int fill_is_type(NodeKind k) {
+  return k == ND_TYPE_NAME || k == ND_TYPE_OPTIONAL || k == ND_TYPE_PTR ||
+         k == ND_TYPE_MANYPTR || k == ND_TYPE_SLICE || k == ND_TYPE_ARRAY ||
+         k == ND_TYPE_FUNC || k == ND_TYPE_MEMBER;
+}
+static Node *fill_type_kid(Node *n) {
+  for (int i = 0; i < n->nkids; i++)
+    if (fill_is_type(n->kids[i]->kind)) return n->kids[i];
+  return NULL;
+}
+static Node *fill_value_kid(Node *n) {
+  for (int i = 0; i < n->nkids; i++)
+    if (!fill_is_type(n->kids[i]->kind)) return n->kids[i];
+  return NULL;
+}
+static Node *fill_find(Node **arr, int n, Token name) {
+  for (int i = 0; i < n; i++)
+    if (tok_eq(arr[i]->tok, name)) return arr[i];
+  return NULL;
+}
+static int fill_num_type(Token t) {
+  const char *names[] = {"i8",  "i16", "i32",   "i64",   "u8",   "u16", "u32",
+                         "u64", "usize", "isize", "byte", "f32", "f64"};
+  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+    if (tok_is(t, names[i])) return 1;
+  return 0;
+}
+
+/* deep copy of a default expression with top-level consts inlined; a const
+ * with a numeric type keeps it as a conversion, so `SCALE / 4` stays a float
+ * division when `const SCALE: f64 = 2` */
+static Node *clone_default(Fill *f, Node *n, int depth) {
+  if (n->kind == ND_IDENT && depth < 16) {
+    Node *d = fill_find(f->consts, f->nc, n->tok);
+    Node *init = d ? fill_value_kid(d) : NULL;
+    if (init) {
+      Node *v = clone_default(f, init, depth + 1);
+      Node *ty = fill_type_kid(d);
+      if (!ty || ty->kind != ND_TYPE_NAME || !fill_num_type(ty->tok)) return v;
+      Node *call = node_new(ND_CALL, n->tok);
+      Node *arg = node_new(ND_ARG, n->tok);
+      node_add(call, node_new(ND_IDENT, ty->tok));
+      node_add(arg, v);
+      node_add(call, arg);
+      return call;
+    }
+  }
+  Node *c = node_new(n->kind, n->tok);
+  c->flags = n->flags;
+  for (int i = 0; i < n->nkids; i++) node_add(c, clone_default(f, n->kids[i], depth));
+  return c;
+}
+
+/* the zero value of a field type, when zero bits would not be a valid value */
+static Node *zero_value(Fill *f, Node *t, Token at) {
+  if (!t || t->kind != ND_TYPE_NAME) return NULL;
+  Node *targs = find_child(t, ND_TYPE_ARGS);
+  if (!targs && tok_is(t->tok, "string")) {
+    Token s = at;
+    s.kind = TOK_STRING;
+    s.start = "\"\"";
+    s.len = 2;
+    return node_new(ND_STRING, s);
+  }
+  if (targs && (tok_is(t->tok, "List") || tok_is(t->tok, "Map"))) {
+    Node *lit = node_new(ND_STRUCTLIT, at);
+    Node *head = node_new(ND_GENERIC, t->tok);
+    node_add(head, node_clone(targs));
+    node_add(lit, head);
+    return lit;
+  }
+  if (!targs && fill_find(f->structs, f->ns, t->tok)) {
+    Node *lit = node_new(ND_STRUCTLIT, at);
+    node_add(lit, node_new(ND_IDENT, t->tok));
+    return lit;
+  }
+  return NULL;
+}
+
+#define FILL_MAX_NEST 64
+
+static void fill_walk(Fill *f, Node *n, Node **stack, int depth);
+
+/* complete one literal of struct `st`. `stack` holds the structs whose
+ * generated values enclose this literal: meeting one again is a by-value
+ * cycle (an invalid, infinitely large type) — leave it for the backend. */
+static void fill_literal(Fill *f, Node *lit, Node *st, Node **stack, int depth) {
+  for (int i = 0; i < depth; i++)
+    if (stack[i] == st) return;
+  if (depth >= FILL_MAX_NEST) return;
+  Node *fields[256];
+  int nf = 0;
+  for (int i = 0; i < st->nkids; i++)
+    if (st->kids[i]->kind == ND_FIELD) {
+      if (nf == 256) return;
+      fields[nf++] = st->kids[i];
+    }
+  char set[256] = {0};
+  int pos = 0;
+  for (int i = 1; i < lit->nkids; i++) {
+    Node *k = lit->kids[i];
+    if (k->kind != ND_FIELDINIT) {
+      if (pos < nf) set[pos] = 1;
+      pos++;
+      continue;
+    }
+    for (int j = 0; j < nf; j++)
+      if (tok_eq(fields[j]->tok, k->tok)) { set[j] = 1; break; }
+  }
+  int first_new = lit->nkids;
+  for (int j = 0; j < nf; j++) {
+    if (set[j]) continue;
+    Node *def = fill_value_kid(fields[j]);
+    Node *val = def ? clone_default(f, def, 0)
+                    : zero_value(f, fill_type_kid(fields[j]), fields[j]->tok);
+    if (!val) continue;
+    Node *fi = node_new(ND_FIELDINIT, fields[j]->tok);
+    node_add(fi, val);
+    node_add(lit, fi);
+  }
+  stack[depth] = st;
+  for (int i = first_new; i < lit->nkids; i++) fill_walk(f, lit->kids[i], stack, depth + 1);
+}
+
+static void fill_walk(Fill *f, Node *n, Node **stack, int depth) {
+  if (!n) return;
+  int nk = n->nkids; /* values fill_literal appends are walked there */
+  for (int i = 0; i < nk; i++) fill_walk(f, n->kids[i], stack, depth);
+  if (n->kind == ND_STRUCTLIT && n->nkids > 0 &&
+      (n->kids[0]->kind == ND_IDENT || n->kids[0]->kind == ND_MEMBER)) {
+    Node *st = fill_find(f->structs, f->ns, n->kids[0]->tok);
+    if (st) fill_literal(f, n, st, stack, depth);
+  }
+}
+
+void fill_field_defaults(Node *root) {
+  Fill *f = calloc(1, sizeof(Fill));
+  for (int i = 0; i < root->nkids; i++) {
+    Node *it = root->kids[i];
+    if (it->kind == ND_STRUCT && !find_child(it, ND_GENERICS) && f->ns < 512)
+      f->structs[f->ns++] = it;
+    else if (it->kind == ND_VARDECL && (it->flags & F_CONST) && f->nc < 512)
+      f->consts[f->nc++] = it;
+  }
+  Node *stack[FILL_MAX_NEST];
+  for (int i = 0; i < root->nkids; i++) fill_walk(f, root->kids[i], stack, 0);
+  free(f);
+}

@@ -125,6 +125,7 @@ typedef struct {
   int nstructs;
   EnumSig enums[128];
   int nenums;
+  Node *root; /* the program, for looking up top-level declarations */
 } SemaTables;
 
 typedef struct {
@@ -751,9 +752,184 @@ static void check_stmt(Ctx *c, Node *n) {
   else check(c, n);
 }
 
+/* ------------------------------------------------------------------ */
+/* Struct literals and field defaults (F26)                            */
+/* ------------------------------------------------------------------ */
+
+static int is_type_kind(NodeKind k) {
+  return k == ND_TYPE_NAME || k == ND_TYPE_OPTIONAL || k == ND_TYPE_PTR ||
+         k == ND_TYPE_MANYPTR || k == ND_TYPE_SLICE || k == ND_TYPE_ARRAY ||
+         k == ND_TYPE_FUNC || k == ND_TYPE_MEMBER;
+}
+
+/* the value child of a field (`name: T = expr`) or a vardecl, or NULL */
+static Node *value_kid(Node *n) {
+  for (int i = 0; i < n->nkids; i++)
+    if (!is_type_kind(n->kids[i]->kind)) return n->kids[i];
+  return NULL;
+}
+
+/* the top-level declaration of `kind` named `name`, or NULL */
+static Node *top_decl(Ctx *c, NodeKind kind, Token name) {
+  Node *root = c->t->root;
+  if (!root) return NULL;
+  for (int i = 0; i < root->nkids; i++)
+    if (root->kids[i]->kind == kind && tok_eq(root->kids[i]->tok, name))
+      return root->kids[i];
+  return NULL;
+}
+
+/* May `n` be a field default? A default is copied into every literal that
+ * omits the field, so it must mean the same thing wherever it lands: a
+ * literal, an operator over constants, a numeric conversion `T(const)`, an
+ * enum case, a top-level `const`, or an array/struct literal (or an empty
+ * `List<T>{}` / `Map<K, V>{}`) built from those. No locals, calls or `self`. */
+static int is_const_expr(Ctx *c, Node *n, int depth) {
+  if (!n || depth > 16) return 0;
+  switch (n->kind) {
+    case ND_INT: case ND_FLOAT: case ND_STRING: case ND_RAWSTRING:
+    case ND_CHAR: case ND_BOOL: case ND_NULLLIT:
+      return 1;
+    case ND_UNARY:
+      return n->nkids == 1 &&
+             (n->tok.kind == TOK_MINUS || n->tok.kind == TOK_BANG ||
+              n->tok.kind == TOK_TILDE) &&
+             is_const_expr(c, n->kids[0], depth + 1);
+    case ND_BINARY:
+      return n->nkids == 2 && is_const_expr(c, n->kids[0], depth + 1) &&
+             is_const_expr(c, n->kids[1], depth + 1);
+    case ND_IDENT: {
+      Node *d = top_decl(c, ND_VARDECL, n->tok);
+      return d && (d->flags & F_CONST) && is_const_expr(c, value_kid(d), depth + 1);
+    }
+    case ND_MEMBER: { /* `Enum.case` (a case without a payload) */
+      if (n->nkids != 1 || n->kids[0]->kind != ND_IDENT) return 0;
+      Node *e = top_decl(c, ND_ENUM, n->kids[0]->tok);
+      if (!e) return 0;
+      for (int i = 0; i < e->nkids; i++) {
+        Node *v = e->kids[i];
+        if (v->kind != ND_VARIANT || !tok_eq(v->tok, n->tok)) continue;
+        for (int j = 0; j < v->nkids; j++)
+          if (is_type_kind(v->kids[j]->kind)) return 0; /* payload case */
+        return 1;
+      }
+      return 0;
+    }
+    case ND_CALL: { /* numeric conversion of a constant: `f32(1)` */
+      Node *callee = n->kids[0];
+      if (n->nkids != 2 || callee->kind != ND_IDENT || n->kids[1]->kind != ND_ARG ||
+          (!is_int_name(callee->tok) && !is_float_name(callee->tok)))
+        return 0;
+      return is_const_expr(c, arg_value(n->kids[1]), depth + 1);
+    }
+    case ND_ARRAYLIT:
+      for (int i = 0; i < n->nkids; i++)
+        if (!is_const_expr(c, n->kids[i], depth + 1)) return 0;
+      return 1;
+    case ND_STRUCTLIT: {
+      Node *head = n->kids[0];
+      if (head->kind == ND_GENERIC &&
+          (name_is(head->tok, "List") || name_is(head->tok, "Map")))
+        return n->nkids == 1; /* a fresh, empty collection */
+      if (head->kind != ND_IDENT || !top_decl(c, ND_STRUCT, head->tok)) return 0;
+      for (int i = 1; i < n->nkids; i++) {
+        Node *f = n->kids[i];
+        if (!is_const_expr(c, f->kind == ND_FIELDINIT ? f->kids[0] : f, depth + 1))
+          return 0;
+      }
+      return 1;
+    }
+    default:
+      return 0;
+  }
+}
+
+/* the leftmost token of an expression (a call's callee, a binary's lhs) */
+static Token first_tok(Node *n) {
+  while ((n->kind == ND_CALL || n->kind == ND_BINARY || n->kind == ND_MEMBER ||
+          n->kind == ND_INDEX || n->kind == ND_ORELSE || n->kind == ND_STRUCTLIT) &&
+         n->nkids > 0)
+    n = n->kids[0];
+  return n->tok;
+}
+
+/* `field: T = default` inside `struct st`: constant, and of the field's type */
+static void check_field_default(Ctx *c, Node *st, Node *field) {
+  Node *def = value_kid(field);
+  if (!def) return;
+  if (!is_const_expr(c, def, 0)) {
+    ERR(c, SEMA_E_FIELD_DEFAULT, first_tok(def),
+        "the default value of field `%.*s` must be a constant expression "
+        "(literals, operators over them, enum cases, top-level `const`s)",
+        field->tok.len, field->tok.start);
+    return;
+  }
+  for (int i = 0; i < st->nkids; i++)
+    if (st->kids[i]->kind == ND_GENERICS) return; /* field types name type vars */
+  if (!assignable(type_of_typenode(decl_type_node(field)), infer(c, def)))
+    ERR(c, SEMA_E_ASSIGN_TYPE, first_tok(def),
+        "the default value of field `%.*s` does not have the field's type",
+        field->tok.len, field->tok.start);
+}
+
+/* `Type{ … }` of a declared struct: every named field exists and is set at
+ * most once; positional values come first and do not outnumber the fields.
+ * (Omitted fields take their default, or zero — see fill_field_defaults.) */
+static void check_structlit(Ctx *c, Node *n) {
+  Node *head = n->kids[0];
+  if (head->kind != ND_IDENT && head->kind != ND_GENERIC && head->kind != ND_MEMBER)
+    return;
+  Node *st = top_decl(c, ND_STRUCT, head->tok);
+  if (!st) return; /* collections, capabilities, unions, … */
+  Node *fields[256];
+  int nf = 0;
+  for (int i = 0; i < st->nkids; i++)
+    if (st->kids[i]->kind == ND_FIELD) {
+      if (nf == 256) return; /* too large to track: stay conservative */
+      fields[nf++] = st->kids[i];
+    }
+  char set[256] = {0};
+  int pos = 0, named = 0;
+  Token tn = head->tok;
+  for (int i = 1; i < n->nkids; i++) {
+    Node *f = n->kids[i];
+    if (f->kind != ND_FIELDINIT) {
+      if (named)
+        ERR(c, SEMA_E_FIELD_ORDER, f->tok,
+            "a positional value cannot follow a named field in a `%.*s` literal",
+            tn.len, tn.start);
+      else if (pos >= nf)
+        ERR(c, SEMA_E_NO_FIELD, f->tok,
+            "too many values in a `%.*s` literal (it has %d field%s)", tn.len,
+            tn.start, nf, nf == 1 ? "" : "s");
+      else
+        set[pos] = 1;
+      pos++;
+      continue;
+    }
+    named = 1;
+    int idx = -1;
+    for (int j = 0; j < nf && idx < 0; j++)
+      if (tok_eq(fields[j]->tok, f->tok)) idx = j;
+    if (idx < 0)
+      ERR(c, SEMA_E_NO_FIELD, f->tok, "struct `%.*s` has no field `%.*s`",
+          tn.len, tn.start, f->tok.len, f->tok.start);
+    else if (set[idx])
+      ERR(c, SEMA_E_DUP_FIELD, f->tok,
+          "field `%.*s` is initialized more than once in a `%.*s` literal",
+          f->tok.len, f->tok.start, tn.len, tn.start);
+    else
+      set[idx] = 1;
+  }
+}
+
 static void check(Ctx *c, Node *n) {
   if (!n) return;
   switch (n->kind) {
+    case ND_STRUCTLIT:
+      if (n->nkids > 0) check_structlit(c, n);
+      check_kids(c, n);
+      return;
     case ND_BLOCK: {
       Scope s;
       scope_init(&s, c->scope);
@@ -1032,6 +1208,7 @@ static void check_type_members(Ctx *c, Node *type) {
     Node *m = type->kids[i];
     if (m->kind == ND_FUNC) check_func(c, m);
     else if (m->kind == ND_VARDECL || m->kind == ND_FIELD) check_kids(c, m);
+    if (m->kind == ND_FIELD && type->kind == ND_STRUCT) check_field_default(c, type, m);
   }
 }
 
@@ -1074,6 +1251,7 @@ int sema_analyze(const char *path, Node *root, Diagnostics *out) {
   Scope module;
   scope_init(&module, NULL);
   SemaTables tables = {0};
+  tables.root = root;
   Ctx c = {.d = out, .scope = &module, .t = &tables};
   (void)path;
 

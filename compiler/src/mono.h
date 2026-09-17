@@ -15,4 +15,9 @@
 /* Transform `root` in place: expand generic structs, drop generic decls. */
 void monomorphize(Node *root);
 
+/* Complete every literal of a declared struct in place (run after
+ * monomorphize): an omitted field takes its declared default, or its type's
+ * zero value where zero bits are not a valid value (string, List/Map, struct). */
+void fill_field_defaults(Node *root);
+
 #endif /* OPO_MONO_H */

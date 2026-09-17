@@ -42,6 +42,11 @@ enum {
   SEMA_E_ARITY = 13,      /* wrong number of arguments in a call */
   SEMA_E_STRUCT_EQ = 14,  /* `==` on struct values that have no structural equality */
   SEMA_E_NONEXHAUSTIVE = 15, /* enum switch missing variants / switch expression without else */
+  /* struct literals and field defaults (F26) */
+  SEMA_E_NO_FIELD = 40,      /* literal names a field the struct lacks / too many values */
+  SEMA_E_DUP_FIELD = 41,     /* literal initializes the same field twice */
+  SEMA_E_FIELD_ORDER = 42,   /* positional value after a named field */
+  SEMA_E_FIELD_DEFAULT = 43, /* field default is not a constant expression */
 };
 
 #endif /* OPO_SEMA_H */

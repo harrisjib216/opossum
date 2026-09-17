@@ -203,6 +203,39 @@ int main(void) {
          "}\n",
          0);
 
+  /* F26: struct literals name real fields, once; defaults are constant */
+  expect("literal omits a defaulted field ok",
+         "struct R { w: f64\n h: f64 = 2.0 }\n"
+         "func f() { let r = R{ w: 3.0 } }", 0);
+  expect("literal names an unknown field",
+         "struct R { w: f64\n h: f64 = 2.0 }\n"
+         "func f() { let r = R{ w: 3.0, hh: 1.0 } }", SEMA_E_NO_FIELD);
+  expect("literal sets a field twice",
+         "struct R { w: f64\n h: f64 = 2.0 }\n"
+         "func f() { let r = R{ w: 3.0, w: 1.0 } }", SEMA_E_DUP_FIELD);
+  expect("unknown field in a nested literal",
+         "struct R { w: f64 }\nstruct F { r: R }\n"
+         "func f() { let x = F{ r: R{ q: 1.0 } } }", SEMA_E_NO_FIELD);
+  expect("too many positional values",
+         "struct R { w: f64 }\nfunc f() { let r = R{ 1.0, 2.0 } }", SEMA_E_NO_FIELD);
+  expect("positional after named",
+         "struct R { w: f64\n h: f64 }\nfunc f() { let r = R{ h: 1.0, 2.0 } }",
+         SEMA_E_FIELD_ORDER);
+  expect("positional then named ok",
+         "struct R { w: f64\n h: f64 }\nfunc f() { let r = R{ 1.0, h: 2.0 } }", 0);
+  expect("constant defaults ok",
+         "enum C { red, blue }\nconst K: i64 = 4\n"
+         "struct P { x: i64 = 1 }\n"
+         "struct R { a: i64 = K * 2 + 1\n b: C = C.blue\n c: f32 = f32(1)\n"
+         " d: string = \"s\"\n e: bool = !false\n p: P = P{ x: 2 }\n"
+         " l: List<i64> = List<i64>{}\n o: i64? = null }", 0);
+  expect("call as a default",
+         "func g() -> i64 { return 1 }\nstruct R { a: i64 = g() }", SEMA_E_FIELD_DEFAULT);
+  expect("non-const top-level let as a default",
+         "let k = 1\nstruct R { a: i64 = k }", SEMA_E_FIELD_DEFAULT);
+  expect("default of the wrong type",
+         "struct R { a: i64 = 2.5 }", SEMA_E_ASSIGN_TYPE);
+
   if (failures == 0) {
     printf("  all sema unit tests passed\n");
     return 0;

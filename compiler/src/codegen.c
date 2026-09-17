@@ -5187,6 +5187,7 @@ char *codegen_c(Node *root, Diagnostics *out) {
   /* comptime conditional compilation, then generic specialization */
   lower_comptime(root);
   monomorphize(root);
+  fill_field_defaults(root); /* omitted struct fields → default / zero (F26) */
 
   /* profile: `profile app` turns ARC on (§11a); default to app if unset */
   g->profile_app = 1;

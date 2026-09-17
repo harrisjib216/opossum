@@ -820,6 +820,12 @@ static int is_bool_expr(Asm *a, Node *n) {
   if (n->kind == ND_CALL && n->kids[0]->kind == ND_MEMBER)
     return method_returns_bool(a, expr_struct(a, n->kids[0]->kids[0]), n->kids[0]->tok);
   if (n->kind == ND_IDENT) { int i = local_idx(a, n->tok); return i >= 0 ? a->lbool[i] : 0; }
+  if (n->kind == ND_MEMBER) { /* a bool field of a struct local */
+    Token st = expr_struct(a, n->kids[0]);
+    StructI *s = st.len ? struct_find(a, st) : NULL;
+    int k = s ? field_index(s, n->tok) : -1;
+    return k >= 0 && type_is_bool(s->ftype[k]);
+  }
   return 0;
 }
 
@@ -1354,6 +1360,35 @@ static void gen_block(Asm *a, Node *b) {
     gen_stmt(a, b);
 }
 
+/* store struct literal `lit` (of struct `s`) into the inline slots at x29+off.
+ * Every value is evaluated before any slot is written, so `p = P{ x: p.y,
+ * y: p.x }` reads the old fields; every slot the literal leaves unset — after
+ * fill_field_defaults, a field with no default — is zeroed (§17 zero-init). */
+static void gen_struct_store(Asm *a, StructI *s, Node *lit, int off) {
+  int idx[32], nv = 0, pos = 0;
+  char set[32] = {0};
+  for (int i = 1; i < lit->nkids; i++) {
+    Node *f = lit->kids[i];
+    Node *val = f->kind == ND_FIELDINIT ? f->kids[0] : f;
+    int k = f->kind == ND_FIELDINIT ? field_index(s, f->tok) : pos++;
+    if (k < 0 || k >= s->nf || set[k]) {
+      unsupported(a, f->tok, "this struct literal field");
+      return;
+    }
+    set[k] = 1;
+    if (s->ffloat[k]) { gen_as(a, val, T_FLOAT); push_d0(a); }
+    else { gen_as(a, val, T_INT); push_x0(a); }
+    idx[nv++] = k;
+  }
+  for (int k = 0; k < s->nf; k++)
+    if (!set[k]) bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", off + k * 8);
+  while (nv > 0) { /* pop in reverse; a float's bits move through x0 unchanged */
+    int k = idx[--nv];
+    bput(&a->text, "\tldr\tx0, [sp], #16\n");
+    bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off + k * 8);
+  }
+}
+
 static void gen_stmt(Asm *a, Node *n) {
   switch (n->kind) {
     case ND_BLOCK:
@@ -1421,17 +1456,7 @@ static void gen_stmt(Asm *a, Node *n) {
       StructI *s = (init && init->kind == ND_STRUCTLIT) ? struct_find(a, init->kids[0]->tok) : NULL;
       if (s) {
         int off = local_add_full(a, n->tok, s->nf, s->name, 0);
-        int pos = 0;
-        for (int i = 1; i < init->nkids; i++) {
-          Node *f = init->kids[i];
-          Node *val = f->kind == ND_FIELDINIT ? f->kids[0] : f;
-          int idx = f->kind == ND_FIELDINIT ? field_index(s, f->tok) : pos;
-          int isf = idx >= 0 && s->ffloat[idx];
-          gen_as(a, val, isf ? T_FLOAT : T_INT);
-          if (isf) bfmt(&a->text, "\tstr\td0, [x29, #%d]\n", off + idx * 8);
-          else bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off + idx * 8);
-          pos++;
-        }
+        gen_struct_store(a, s, init, off);
         return;
       }
       int off = local_add(a, n->tok);
@@ -1529,18 +1554,7 @@ static void gen_stmt(Asm *a, Node *n) {
       if (n->tok.kind == TOK_EQ && n->kids[1]->kind == ND_STRUCTLIT) {
         StructI *s = struct_find(a, n->kids[1]->kids[0]->tok);
         if (s) {
-          Node *lit = n->kids[1];
-          int pos = 0;
-          for (int i = 1; i < lit->nkids; i++) {
-            Node *f = lit->kids[i];
-            Node *val = f->kind == ND_FIELDINIT ? f->kids[0] : f;
-            int idx = f->kind == ND_FIELDINIT ? field_index(s, f->tok) : pos;
-            int ff = idx >= 0 && s->ffloat[idx];
-            gen_as(a, val, ff ? T_FLOAT : T_INT);
-            if (ff) bfmt(&a->text, "\tstr\td0, [x29, #%d]\n", off + idx * 8);
-            else bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off + idx * 8);
-            pos++;
-          }
+          gen_struct_store(a, s, n->kids[1], off);
           return;
         }
       }
@@ -1924,6 +1938,7 @@ char *codegen_asm(Node *root, Diagnostics *out) {
 
   /* expand generics into concrete specializations before codegen (same as C) */
   monomorphize(root);
+  fill_field_defaults(root); /* omitted struct fields → default / zero (F26) */
 
   for (int i = 0; i < root->nkids; i++)
     if (root->kids[i]->kind == ND_ENUM) {

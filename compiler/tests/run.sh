@@ -2329,6 +2329,178 @@ func pick() -> i64 {
 func main() { println(pick()) }'
 
 echo
+echo "== F26: struct field defaults and zero-init (both backends) =="
+# `height: f64 = 2.0` then `Rect{ width: 3.0 }` left height 0 (C) or stack
+# garbage such as 9.0359e-314 (native). Omitted fields with no default were
+# never zeroed natively (a string field was NULL in C, so `.len` crashed), and a
+# misspelled or repeated field name was accepted — natively it wrote to slot -1.
+cat > $SCRATCH/opo_fdef_c.opo <<'FDEOF'
+profile app
+struct Rect {
+  width: f64
+  height: f64 = 2.0
+  tag: i64 = 7
+}
+struct Frame {
+  inner: Rect
+  depth: i64 = 3
+  name: string = "frame"
+}
+struct Pair<T> {
+  first: T
+  second: i64 = 99
+}
+func area(r: Rect) -> f64 { return r.width * r.height }
+func make(w: f64) -> Rect { return Rect{ width: w } }
+func main(ctx: Context) {
+  let a = Rect{ width: 3.0 }
+  ctx.io.println(format("let {} {} {}", a.width, a.height, a.tag))
+  ctx.io.println(format("arg {}", area(Rect{ width: 4.0 })))
+  let b = make(5.0)
+  ctx.io.println(format("ret {} {}", b.height, b.tag))
+  let f = Frame{ inner: Rect{ width: 1.5 } }
+  ctx.io.println(format("nested {} {} {} {}", f.inner.height, f.inner.tag, f.depth, f.name))
+  let arr = [Rect{ width: 1.0 }, Rect{ width: 2.0, tag: 9 }]
+  ctx.io.println(format("array {} {} {}", arr[0].height, arr[1].tag, arr[1].height))
+  var list = List<Rect>{}
+  list.append(Rect{ width: 6.0 })
+  ctx.io.println(format("list {} {}", list[0].height, list[0].tag))
+  let g = Pair<string>{ first: "x" }
+  ctx.io.println(format("generic {} {}", g.first, g.second))
+  let h = Frame{ depth: 1 }
+  ctx.io.println(format("omitted struct field {} {} {}", h.inner.width, h.inner.height, h.name))
+}
+FDEOF
+fdexp="let 3 2 7|arg 8|ret 2 7|nested 2 7 3 frame|array 2 9 2|list 2 7|generic x 99|omitted struct field 0 2 frame|"
+fdc=$(./build/opo run $SCRATCH/opo_fdef_c.opo 2>&1 | tr '\n' '|' || true)
+if [ "$fdc" = "$fdexp" ]; then
+  printf "  ok    C: omitted fields take their default in let/arg/return/nested/array/List/generic literals\n"
+else
+  printf "  FAIL  C field defaults printed: %s\n" "$fdc"; status=1
+fi
+cat > $SCRATCH/opo_fdef_zero.opo <<'FDEOF'
+profile app
+struct Inner {
+  k: i64 = 11
+  label: string
+}
+struct Z {
+  name: string
+  n: i64
+  items: List<i64>
+  m: Map<string, i64>
+  inner: Inner
+  maybe: i64?
+}
+func main(ctx: Context) {
+  var t = Z{ n: 1 }
+  ctx.io.println(format("[{}] {} {}", t.name, t.name.len, t.name == ""))
+  t.items.append(5)
+  ctx.io.println(format("{} {} {}", t.items.len, t.items[0], t.m.len))
+  let v = t.maybe orelse 77
+  ctx.io.println(format("{} [{}] {}", t.inner.k, t.inner.label, v))
+}
+FDEOF
+fdz=$(./build/opo run $SCRATCH/opo_fdef_zero.opo 2>&1 | tr '\n' '|' || true)
+if [ "$fdz" = "[] 0 true|1 5 0|11 [] 77|" ]; then
+  printf "  ok    C: omitted fields without a default are zero values (\"\", empty List/Map, T{}, null)\n"
+else
+  printf "  FAIL  C zero-init printed: %s\n" "$fdz"; status=1
+fi
+cat > $SCRATCH/opo_fdef_n.opo <<'FDEOF'
+profile app
+enum Color { red, green, blue }
+const SCALE: f64 = 2
+const LIMIT = 10
+struct P {
+  x: i64
+  y: i64
+}
+struct Cfg {
+  ratio: f64 = SCALE / 4
+  limit: i64 = LIMIT * 3 + 1
+  color: Color = Color.blue
+  neg: i64 = -5
+  on: bool = !false
+  title: string = "cfg"
+  count: i64
+  weight: f64
+}
+struct Pair<T> {
+  first: T
+  second: i64 = 99
+}
+func main(ctx: Context) {
+  var junk = Cfg{ ratio: 9.5, limit: 9, count: 55, weight: 5.5 }
+  junk = Cfg{ limit: 1 }
+  ctx.io.println(format("reassign {} {} {} {}", junk.ratio, junk.limit, junk.count, junk.weight))
+  let LIMIT = 500
+  let c = Cfg{}
+  ctx.io.println(format("cfg {} {} {} {} {} {} {} {}", c.ratio, c.limit, c.color == Color.blue, c.neg, c.on, c.title, c.count, c.weight))
+  let d = Cfg{ 0.25 }
+  ctx.io.println(format("positional {} {} {}", d.ratio, d.limit, LIMIT))
+  let q = Pair<i64>{ first: 4 }
+  ctx.io.println(format("generic {} {}", q.first, q.second))
+  var p = P{ x: 1, y: 2 }
+  p = P{ x: p.y, y: p.x }
+  ctx.io.println(format("swap {} {}", p.x, p.y))
+}
+FDEOF
+fdnexp="reassign 0.5 1 0 0|cfg 0.5 31 true -5 true cfg 0 0|positional 0.25 31 500|generic 4 99|swap 2 1|"
+fdnc=$(./build/opo run $SCRATCH/opo_fdef_n.opo 2>&1 | tr '\n' '|' || true)
+fdnn=$(./build/opo native $SCRATCH/opo_fdef_n.opo 2>&1 | tr '\n' '|' || true)
+if [ "$fdnc" = "$fdnexp" ]; then
+  printf "  ok    C: const/enum/typed-const defaults, positional + defaults, a shadowing local does not capture a const\n"
+else
+  printf "  FAIL  C defaults probe printed: %s\n" "$fdnc"; status=1
+fi
+if [ "$fdnn" = "$fdnexp" ]; then
+  printf "  ok    native: defaults applied, fields without one zeroed (also on re-assign), swap reads old fields\n"
+else
+  printf "  FAIL  native defaults probe printed: %s\n" "$fdnn"; status=1
+fi
+# where native cannot lower a literal it must say so, never emit garbage
+fdef_native_loud() {  # $1 = label, $2 = expected output, $3 = program file
+  if ./build/opo native "$3" >$SCRATCH/fdl.txt 2>&1; then
+    if [ "$(tr '\n' '|' < $SCRATCH/fdl.txt)" = "$2" ]; then
+      printf "  ok    native: %s is correct\n" "$1"
+    else
+      printf "  FAIL  native: %s printed %s\n" "$1" "$(tr '\n' ' ' < $SCRATCH/fdl.txt)"; status=1
+    fi
+  elif grep -q "error\[E9001\]" $SCRATCH/fdl.txt; then
+    printf "  ok    native: %s is rejected with E9001, not miscompiled\n" "$1"
+  else
+    printf "  FAIL  native: %s failed without E9001: %s\n" "$1" "$(tr '\n' ' ' < $SCRATCH/fdl.txt)"; status=1
+  fi
+}
+printf 'profile app\nstruct Rect {\n  width: f64\n  height: f64 = 2.0\n}\nfunc area(r: Rect) -> f64 { return r.width * r.height }\nfunc main(ctx: Context) {\n  ctx.io.println(area(Rect{ width: 4.0 }))\n}\n' \
+  > $SCRATCH/opo_fdef_l1.opo
+fdef_native_loud "a defaulted literal as an argument" "8|" $SCRATCH/opo_fdef_l1.opo
+printf 'profile app\nstruct Rect {\n  width: f64\n  height: f64 = 2.0\n}\nstruct Frame {\n  inner: Rect\n  depth: i64\n}\nfunc main(ctx: Context) {\n  let f = Frame{ depth: 4 }\n  ctx.io.println(format("{} {}", f.depth, f.inner.height))\n}\n' \
+  > $SCRATCH/opo_fdef_l2.opo
+fdef_native_loud "an omitted struct-typed field" "4 2|" $SCRATCH/opo_fdef_l2.opo
+# naming a missing field, naming one twice, or a non-constant / mistyped default
+fdef_rejects() {  # $1 = label, $2 = error code, $3 = line:col, $4 = struct body, $5 = main body
+  printf 'profile app\nfunc seed() -> f64 { return 1.0 }\nstruct Rect {\n  width: f64\n%s\n}\nfunc main(ctx: Context) {\n  %s\n  ctx.io.println(r.width)\n}\n' "$4" "$5" \
+    > $SCRATCH/opo_fdef_bad.opo
+  if ./build/opo run $SCRATCH/opo_fdef_bad.opo >$SCRATCH/fdb.txt 2>&1; then
+    printf "  FAIL  %s was accepted (printed: %s)\n" "$1" "$(tr '\n' ' ' < $SCRATCH/fdb.txt)"; status=1
+  elif ! grep -q "opo_fdef_bad.opo:$3: error\[$2\]" $SCRATCH/fdb.txt; then
+    printf "  FAIL  %s: expected error[%s] at %s, got: %s\n" "$1" "$2" "$3" "$(tr '\n' ' ' < $SCRATCH/fdb.txt)"; status=1
+  elif ./build/opo native $SCRATCH/opo_fdef_bad.opo >/dev/null 2>&1; then
+    printf "  FAIL  %s was accepted by the native backend\n" "$1"; status=1
+  else
+    printf "  ok    %s is error[%s] at %s (both backends refuse)\n" "$1" "$2" "$3"
+  fi
+}
+fdef_rejects "a misspelled field name" E0040 8:29 '  height: f64 = 2.0' 'let r = Rect{ width: 3.0, heigth: 4.0 }'
+fdef_rejects "a field named twice" E0041 8:29 '  height: f64 = 2.0' 'let r = Rect{ width: 3.0, width: 4.0 }'
+fdef_rejects "too many positional values" E0040 8:27 '  height: f64 = 2.0' 'let r = Rect{ 1.0, 2.0, 3.0 }'
+fdef_rejects "a positional value after a named one" E0042 8:30 '  height: f64 = 2.0' 'let r = Rect{ height: 1.0, 3.0 }'
+fdef_rejects "a call as a field default" E0043 5:17 '  height: f64 = seed()' 'let r = Rect{ width: 3.0 }'
+fdef_rejects "a default of the wrong type" E0012 5:14 '  tag: i64 = 2.5' 'let r = Rect{ width: 3.0 }'
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else
