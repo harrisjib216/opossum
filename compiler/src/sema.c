@@ -1302,7 +1302,9 @@ static void check(Ctx *c, Node *n) {
   if (!n) return;
   switch (n->kind) {
     case ND_STRUCTLIT:
+      /* field names/duplicates/order first, then `&x` borrows in the values */
       if (n->nkids > 0) check_structlit(c, n);
+      check_mut_structlit(c, n);
       check_kids(c, n);
       return;
     case ND_BLOCK: {
@@ -1364,10 +1366,6 @@ static void check(Ctx *c, Node *n) {
     }
     case ND_CALL:
       check_mut_call(c, n);
-      check_kids(c, n);
-      return;
-    case ND_STRUCTLIT:
-      check_mut_structlit(c, n);
       check_kids(c, n);
       return;
     case ND_BREAK:
