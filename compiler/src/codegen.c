@@ -8,6 +8,7 @@
  * the user's main — see `opo test`. */
 static int g_test_mode = 0;
 void codegen_set_test_mode(int on) { g_test_mode = on; }
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2189,7 +2190,10 @@ static void gen_member(Gen *g, Node *n) {
 
 /* --- comptime: fold constant int/bool expressions at compile time --- */
 typedef struct { int ok; long long v; } CTVal;
-/* parse an integer-literal token (underscores allowed; 0x/0o/0b via strtoll) */
+/* parse an integer-literal token (underscores allowed; 0x/0o/0b). Read
+ * unsigned, like the native backend's int_value(): strtoll saturates at
+ * INT64_MAX, so 9223372036854775808 (the operand of the i64 minimum) folded to
+ * one less than the value the program wrote. */
 static long long ct_int(Token t) {
   char buf[40]; int j = 0;
   for (int i = 0; i < t.len && j < 39; i++)
@@ -2200,7 +2204,7 @@ static long long ct_int(Token t) {
   if (buf[0] == '0' && (buf[1] == 'x' || buf[1] == 'X')) { base = 16; s = buf + 2; }
   else if (buf[0] == '0' && (buf[1] == 'o' || buf[1] == 'O')) { base = 8; s = buf + 2; }
   else if (buf[0] == '0' && (buf[1] == 'b' || buf[1] == 'B')) { base = 2; s = buf + 2; }
-  return strtoll(s, NULL, base);
+  return (long long)strtoull(s, NULL, base);
 }
 /* `target.arch` — the one target field the minimal model knows about */
 static int is_target_arch(Node *n) {
@@ -2391,7 +2395,15 @@ static CTVal ct_expr(Node *root, Node *n, CTEnv *env, int *budget) {
     case ND_UNARY: {
       CTVal a = ct_expr(root, n->kids[0], env, budget);
       if (!a.ok) return bad;
-      if (n->tok.kind == TOK_MINUS) return (CTVal){1, -a.v};
+      if (n->tok.kind == TOK_MINUS) {
+        /* `-<literal>` is a value (the i64 minimum is spelled that way); any
+         * other negation that leaves i64 is not folded, so the expression is
+         * emitted and the runtime trap reports it (SYNTAX.md 6) */
+        if (n->kids[0]->kind == ND_INT) return (CTVal){1, (long long)(0ULL - (uint64_t)a.v)};
+        long long r;
+        if (__builtin_sub_overflow(0LL, a.v, &r)) return bad;
+        return (CTVal){1, r};
+      }
       if (n->tok.kind == TOK_BANG) return (CTVal){1, !a.v};
       if (n->tok.kind == TOK_TILDE) return (CTVal){1, ~a.v};
       return bad;
@@ -2410,11 +2422,31 @@ static CTVal ct_expr(Node *root, Node *n, CTEnv *env, int *budget) {
       CTVal a = ct_expr(root, n->kids[0], env, budget), b = ct_expr(root, n->kids[1], env, budget);
       if (!a.ok || !b.ok) return bad;
       switch (n->tok.kind) {
-        case TOK_PLUS: case TOK_PLUSPCT: return (CTVal){1, a.v + b.v};
-        case TOK_MINUS: case TOK_MINUSPCT: return (CTVal){1, a.v - b.v};
-        case TOK_STAR: case TOK_STARPCT: return (CTVal){1, a.v * b.v};
-        case TOK_SLASH: return b.v ? (CTVal){1, a.v / b.v} : bad;
-        case TOK_PERCENT: return b.v ? (CTVal){1, a.v % b.v} : bad;
+        /* an overflowing fold is not a value: leave it unfolded so the emitted
+         * code runs and traps, which is what the same expression does at run
+         * time in either backend (SYNTAX.md 6). The `%` forms fold wrapping. */
+        case TOK_PLUS: { long long r;
+          if (__builtin_add_overflow(a.v, b.v, &r)) return bad;
+          return (CTVal){1, r}; }
+        case TOK_MINUS: { long long r;
+          if (__builtin_sub_overflow(a.v, b.v, &r)) return bad;
+          return (CTVal){1, r}; }
+        case TOK_STAR: { long long r;
+          if (__builtin_mul_overflow(a.v, b.v, &r)) return bad;
+          return (CTVal){1, r}; }
+        case TOK_PLUSPCT: return (CTVal){1, (long long)((uint64_t)a.v + (uint64_t)b.v)};
+        case TOK_MINUSPCT: return (CTVal){1, (long long)((uint64_t)a.v - (uint64_t)b.v)};
+        case TOK_STARPCT: return (CTVal){1, (long long)((uint64_t)a.v * (uint64_t)b.v)};
+        /* a zero divisor, and MIN / -1, trap rather than fold */
+        case TOK_SLASH:
+          if (b.v == 0) return bad;
+          if (b.v == -1) { long long r;
+            if (__builtin_sub_overflow(0LL, a.v, &r)) return bad;
+            return (CTVal){1, r}; }
+          return (CTVal){1, a.v / b.v};
+        case TOK_PERCENT:
+          if (b.v == 0) return bad;
+          return (CTVal){1, b.v == -1 ? 0 : a.v % b.v};
         case TOK_EQEQ: return (CTVal){1, a.v == b.v};
         case TOK_BANGEQ: return (CTVal){1, a.v != b.v};
         case TOK_LT: return (CTVal){1, a.v < b.v};
@@ -2426,8 +2458,12 @@ static CTVal ct_expr(Node *root, Node *n, CTEnv *env, int *budget) {
         case TOK_AMP: return (CTVal){1, a.v & b.v};
         case TOK_PIPE: return (CTVal){1, a.v | b.v};
         case TOK_CARET: return (CTVal){1, a.v ^ b.v};
-        case TOK_SHL: return (CTVal){1, a.v << b.v};
-        case TOK_SHR: return (CTVal){1, a.v >> b.v};
+        /* a count at or past 64 has no answer in an i64: not folded, so the
+         * runtime shift-count trap reports it */
+        case TOK_SHL:
+          return (b.v >= 0 && b.v < 64) ? (CTVal){1, (long long)((uint64_t)a.v << b.v)} : bad;
+        case TOK_SHR:
+          return (b.v >= 0 && b.v < 64) ? (CTVal){1, a.v >> b.v} : bad;
         default: return bad;
       }
     }
@@ -2697,7 +2733,15 @@ static void gen_expr(Gen *g, Node *n) {
   /* comptime: a `comp <expr>` folds to its constant value */
   if ((n->flags & F_COMP) && n->kind != ND_INT) {
     CTVal c = cteval(g->root, n);
-    if (c.ok) { char b[24]; snprintf(b, sizeof(b), "%lld", c.v); bemit(&g->out, b); return; }
+    if (c.ok) {
+      char b[32];
+      /* C has no literal for the i64 minimum: -9223372036854775808 is read as
+       * an unsigned literal that is then negated, which draws a warning */
+      if (c.v == (-9223372036854775807LL - 1)) snprintf(b, sizeof(b), "(-9223372036854775807LL-1)");
+      else snprintf(b, sizeof(b), "%lld", c.v);
+      bemit(&g->out, b);
+      return;
+    }
   }
   switch (n->kind) {
     case ND_IDENT:

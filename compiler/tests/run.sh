@@ -1287,6 +1287,39 @@ if [ "$nwc" = "$nwexp" ] && [ "$nwn" = "$nwexp" ]; then
 else
   printf "  FAIL  in-range arithmetic trapped or printed wrong: C=%s native=%s\n" "$nwc" "$nwn"; status=1
 fi
+# a `comp` fold must not launder an overflow past the trap: the C backend folded
+# `comp i64max + 1` to -9223372036854775808 and printed it, while opo native
+# (which does not fold) trapped — the two backends disagreed, and the C answer
+# was wrong. An overflowing, zero-divisor or out-of-range-shift fold is now
+# refused, so the expression is emitted and traps in both backends.
+num_trap "comp i64 max + 1 is not folded past the trap" 'integer overflow in `+` on i64' \
+  'let x = comp 9223372036854775807 + 1  ctx.io.println(x)'
+num_trap "comp 10 / 0 is not folded past the trap" 'divide by zero in `/` on i64' \
+  'let x = comp 10 / 0  ctx.io.println(x)'
+num_trap "comp 1 << 64 is not folded past the trap" 'out of range for i64 (width 64)' \
+  'let x = comp 1 << 64  ctx.io.println(x)'
+# the folds that are values, not overflows, still fold — and `comp -i64min` used
+# to fold to -9223372036854775807 in the C backend (strtoll saturated)
+cat > $SCRATCH/opo_compfold.opo <<'CFEOF'
+profile app
+func main(ctx: Context) {
+  let m = comp -9223372036854775808
+  ctx.io.println(format("{} {} {} {}", m, comp 1 << 10, comp 9223372036854775807 +% 1, comp 0 -% 1))
+}
+CFEOF
+cfexp="-9223372036854775808 1024 -9223372036854775808 -1"
+cfc=$(./build/opo run $SCRATCH/opo_compfold.opo 2>$SCRATCH/cf.err)
+cfn=$(./build/opo native $SCRATCH/opo_compfold.opo 2>/dev/null)
+if [ "$cfc" = "$cfexp" ] && [ "$cfn" = "$cfexp" ]; then
+  printf "  ok    comp folds the i64 minimum and the wrapping operators, identically in both backends\n"
+else
+  printf "  FAIL  comp folding: C=%s native=%s want=%s\n" "$cfc" "$cfn" "$cfexp"; status=1
+fi
+if grep -q "warning" $SCRATCH/cf.err; then
+  printf "  FAIL  a folded i64 minimum still draws a C warning: %s\n" "$(head -1 $SCRATCH/cf.err)"; status=1
+else
+  printf "  ok    a folded i64 minimum reaches C without a too-large-literal warning\n"
+fi
 # the spec lists no compound wrapping forms, so `+%=` must not quietly work
 printf 'profile app\nfunc main(ctx: Context) {\n  var a: u8 = 1\n  a +%%= 2\n  ctx.io.println(a)\n}\n' > $SCRATCH/opo_wpcteq.opo
 if ./build/opo check $SCRATCH/opo_wpcteq.opo >$SCRATCH/wpcteq.txt 2>&1; then
