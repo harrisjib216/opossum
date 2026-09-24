@@ -1943,19 +1943,18 @@ static void check(Ctx *c, Node *n) {
       return;
     }
     case ND_LAMBDA: {
+      /* A lambda body is its own function, so it encloses no loop of the code
+       * it is written in: `break :outer` inside one names nothing (§8). The
+       * copied context also keeps its own loops out of the outer frames. */
       Scope s;
       scope_init(&s, c->scope);
-      Scope *saved = c->scope;
-      c->scope = &s;
-      define_params(c, n->kids[0]);
-      int was = c->in_lambda;
-      Node *was_ret = c->fn_ret_tnode; /* a lambda's `return` is its own */
-      c->in_lambda = 1;
-      c->fn_ret_tnode = NULL;
-      check(c, n->kids[1]); /* body */
-      c->fn_ret_tnode = was_ret;
-      c->in_lambda = was;
-      c->scope = saved;
+      Ctx lc = *c;
+      lc.scope = &s;
+      lc.loop_depth = 0;
+      lc.in_lambda = 1;
+      lc.fn_ret_tnode = NULL; /* a lambda's `return` is its own */
+      define_params(&lc, n->kids[0]);
+      check(&lc, n->kids[1]); /* body */
       scope_free(&s);
       return;
     }

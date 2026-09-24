@@ -5686,6 +5686,76 @@ if [ "$lbagg" = "2" ]; then
   printf "  ok    a struct or slice loop value is E9001 with a location in both backends\n"
 fi
 
+# Three places a `break` can appear to sit in a loop without actually being in
+# one, each of which used to lower to a bare C `break` that bound to the wrong
+# thing. `select` lowers to a poll loop of its own, so a break leaving the
+# enclosing opossum loop must jump past both.
+cat > $SCRATCH/opo_lsel.opo <<'LSEOF'
+profile app
+func feed(ch: Channel<i64>) {
+  for i in 0..<5 { ch <- i }
+}
+func main(ctx: Context) throws {
+  let jobs = Channel<i64>(4)
+  go feed(jobs)
+  var seen = 0
+  drain: loop {
+    select {
+      v = <- jobs => {
+        seen += v
+        if v == 3 { break :drain }
+      }
+    }
+  }
+  ctx.io.println(format("seen {}", seen))
+}
+LSEOF
+lselout=$(./build/opo run $SCRATCH/opo_lsel.opo 2>&1) || true
+lselgoto=0
+OPO_TMP_PREFIX=$SCRATCH/lselgen ./build/opo run $SCRATCH/opo_lsel.opo >/dev/null 2>&1 || true
+if [ -f $SCRATCH/lselgen.c ]; then
+  lselgoto=$(grep -c 'goto __opo_b' $SCRATCH/lselgen.c) || true
+fi
+if [ "$lselout" = "seen 6" ] && [ "$lselgoto" -ge 1 ]; then
+  printf "  ok    a break leaving a loop from a select arm jumps past the poll loop\n"
+else
+  printf "  FAIL  select-arm break: [%s] gotos=%s\n" "$lselout" "$lselgoto"; status=1
+fi
+
+# a `defer` body runs at function exit, where no loop is open: a `break` there
+# used to emit a bare C `break` into whatever loop happened to surround the exit
+cat > $SCRATCH/opo_ldef.opo <<'LDEOF'
+profile app
+func main(ctx: Context) throws {
+  for i in 0..<3 {
+    defer { break }
+    ctx.io.println("x")
+  }
+}
+LDEOF
+ldr=0; ./build/opo run $SCRATCH/opo_ldef.opo >$SCRATCH/ldef.txt 2>&1 || ldr=$?
+if [ "$ldr" -ne 0 ] && grep -q "opo_ldef.opo:4:[0-9]*: error\[E9001\]" $SCRATCH/ldef.txt; then
+  printf "  ok    a break inside a defer body is E9001, not a stray C break\n"
+else
+  printf "  FAIL  defer break: rc=%s (%s)\n" "$ldr" "$(tr '\n' ' ' < $SCRATCH/ldef.txt)"; status=1
+fi
+
+# a lambda body is its own function, so it encloses no loop of its surroundings
+lblam=0
+for lbody in 'break' 'break :outer' 'continue' 'continue :outer'; do
+  printf 'profile app\nfunc main(ctx: Context) throws {\n  outer: for i in 0..<3 {\n    let f = (x: i64) => {\n      %s\n    }\n    f(i)\n  }\n}\n' "$lbody" \
+    > $SCRATCH/opo_llam.opo
+  llr=0; ./build/opo check $SCRATCH/opo_llam.opo >$SCRATCH/llam.txt 2>&1 || llr=$?
+  if [ "$llr" -ne 0 ] && grep -q "opo_llam.opo:5:[0-9]*: error\[E0003\]: .*outside of a loop" $SCRATCH/llam.txt; then
+    lblam=$((lblam + 1))
+  else
+    printf "  FAIL  lambda %s: rc=%s (%s)\n" "$lbody" "$llr" "$(tr '\n' ' ' < $SCRATCH/llam.txt)"; status=1
+  fi
+done
+if [ "$lblam" = "4" ]; then
+  printf "  ok    break/continue in a lambda body names no enclosing loop\n"
+fi
+
 echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
