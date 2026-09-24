@@ -2810,6 +2810,13 @@ static void gen_expr(Gen *g, Node *n) {
         bemit(&g->out, ")");
         return;
       }
+      /* a Map is a {k,v} pair of arrays, not an indexable buffer: `m[k]` used
+       * to fall through to the slice case below and emit OPO_AT on an OpoMap,
+       * which clang rejects for having no `.ptr` */
+      if (name_is(lcoll, "Map")) {
+        unsupported(g, n->tok, "indexing a Map");
+        return;
+      }
       /* slice[i] -> OPO_AT(elem, slice, i) */
       Token elem = slice_elem_of(g, base);
       if (!elem.len) { unsupported(g, n->tok, "indexing this value"); return; }

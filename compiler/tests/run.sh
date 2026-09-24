@@ -4446,6 +4446,40 @@ else
 fi
 
 echo
+echo "== Map operations the C backend lacks are rejected, not miscompiled =="
+# `m["k"]` fell through to the slice case and emitted OPO_AT (the List index
+# macro) on an OpoMap: clang failed on the missing `.ptr` with no opossum
+# diagnostic. The C runtime's map is string->string (`get`/`put`/`len`); every
+# other shape must be an E9001 so no wrong program is produced.
+map_loud() {  # $1 = label, $2 = body of main
+  printf 'profile app\nfunc main(ctx: Context) {\n%s\n}\n' "$2" > $SCRATCH/opo_map_bad.opo
+  if ./build/opo run $SCRATCH/opo_map_bad.opo >$SCRATCH/mb.txt 2>&1; then
+    printf "  FAIL  %s was accepted (printed: %s)\n" "$1" "$(tr '\n' ' ' < $SCRATCH/mb.txt)"; status=1
+  elif grep -q "error\[E9001\]" $SCRATCH/mb.txt; then
+    printf "  ok    %s is error[E9001], not invalid C\n" "$1"
+  else
+    printf "  FAIL  %s failed without E9001: %s\n" "$1" "$(head -2 $SCRATCH/mb.txt | tr '\n' ' ')"; status=1
+  fi
+}
+map_loud "writing a Map by subscript" '  var m = Map<string, i64>{}
+  m["k"] = 5
+  ctx.io.println(m.len)'
+map_loud "reading a Map by subscript" '  var m = Map<string, i64>{}
+  ctx.io.println(m["k"])'
+map_loud "a Map with a struct value" '  var m = Map<string, i64>{}
+  m.set("k", 1)
+  ctx.io.println(m.len)'
+# the string->string map the runtime does have still works
+printf 'profile app\nfunc main(ctx: Context) {\n  var m = Map<string, string>{}\n  m.put("a", "one")\n  let v = m.get("a") orelse "none"\n  ctx.io.println(format("{} {}", v, m.len))\n}\n' \
+  > $SCRATCH/opo_map_ok.opo
+mo=$(./build/opo run $SCRATCH/opo_map_ok.opo 2>&1 | tr '\n' '|' || true)
+if [ "$mo" = "one 1|" ]; then
+  printf "  ok    C: a string->string Map still puts, gets and counts\n"
+else
+  printf "  FAIL  C string Map printed: %s\n" "$mo"; status=1
+fi
+
+echo
 echo "== a wide struct keeps every field (C backend) =="
 # the field table held 64 entries and silently dropped the rest, so the type of
 # field 65 was unknown: `format("{}", b.f65)` printed an empty string instead of
