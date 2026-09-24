@@ -5758,42 +5758,53 @@ fi
 
 # The self-hosted backend has no labels and no `loop` at all. It used to accept
 # them and emit a program that quietly did nothing — `outer: for` fell out of its
-# error recovery and the labels on break/continue were dropped. It now marks each
-# one and emits `.error`, so the assembly fails to build instead.
+# error recovery and the labels on break/continue were dropped. Each one is now
+# marked NK.unsup, which F28 turns into a file:line:col error[E9001] on stderr, a
+# non-zero exit, and not one byte of assembly — the same contract as every other
+# construct the self-hosted backend cannot lower.
 lbsh=0
 lbshcase() { # <name> <fragment of the expected message> <body of run()>
   printf 'profile app\nfunc run() -> i32 {\n%s}\n' "$3" > $SCRATCH/opo_shlbl.opo
+  set +e
   ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_shlbl.opo \
-    > $SCRATCH/opo_shlbl.s 2>/dev/null || true
-  shrc=0
-  clang $SCRATCH/opo_shlbl.s -o $SCRATCH/opo_shlblbin 2>$SCRATCH/shlbl.txt || shrc=$?
-  if [ "$shrc" -ne 0 ] && grep -q "error: opossum: this backend does not support $2 yet" $SCRATCH/shlbl.txt; then
-    lbsh=$((lbsh + 1))
-  else
-    printf "  FAIL  selfhost %s: rc=%s (%s)\n" "$1" "$shrc" \
+    > $SCRATCH/opo_shlbl.s 2> $SCRATCH/shlbl.txt
+  shrc=$?
+  set -e
+  if [ "$shrc" = "0" ]; then
+    printf "  FAIL  selfhost %s: accepted the probe (exit 0)\n" "$1"; status=1
+  elif [ -s $SCRATCH/opo_shlbl.s ]; then
+    printf "  FAIL  selfhost %s: wrote assembly instead of refusing\n" "$1"; status=1
+  elif ! grep -qE "opo_shlbl\.opo:[0-9]+:[0-9]+: error\[E9001\]: self-hosted backend does not support " \
+          $SCRATCH/shlbl.txt; then
+    printf "  FAIL  selfhost %s: no file:line:col E9001 (%s)\n" "$1" \
       "$(head -2 $SCRATCH/shlbl.txt | tr '\n' ' ')"; status=1
+  elif ! grep -qF "$2" $SCRATCH/shlbl.txt; then
+    printf "  FAIL  selfhost %s: diagnostic never mentions '%s' (%s)\n" "$1" "$2" \
+      "$(head -2 $SCRATCH/shlbl.txt | tr '\n' ' ')"; status=1
+  else
+    lbsh=$((lbsh + 1))
   fi
 }
-lbshcase "labeled for" "a labeled loop" '  var t = 0
+lbshcase "labeled for" '`a labeled loop`' '  var t = 0
   outer: for i in 0..<3 {
     for j in 0..<3 { if j == 1 { continue :outer } }
     t = t + 1
   }
   return t
 '
-lbshcase "labeled while" "a labeled loop" '  var i = 0
+lbshcase "labeled while" '`a labeled loop`' '  var i = 0
   spin: while i < 3 { i = i + 1  break :spin }
   return i
 '
-lbshcase "labeled break in a plain loop" "a labeled .break./.continue." '  var i = 0
+lbshcase "labeled break in a plain loop" 'a labeled `break`/`continue`' '  var i = 0
   while i < 3 { i = i + 1  if i == 2 { break :gone } }
   return i
 '
-lbshcase "loop as a statement" '.loop.' '  var t = 0
+lbshcase "loop as a statement" '``loop`` here yet' '  var t = 0
   loop { t = t + 1  if t == 3 { break } }
   return t
 '
-lbshcase "loop as a value" '.loop. as a value' '  var n = 0
+lbshcase "loop as a value" '`loop` as a value' '  var n = 0
   let v = loop { n = n + 1  if n == 4 { break n } }
   return v
 '
