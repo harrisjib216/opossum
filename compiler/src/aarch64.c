@@ -149,6 +149,7 @@ typedef struct {
   int nstr;       /* number of emitted string literals */
   const char *ret_label; /* epilogue label of the current function */
   int had_error;
+  Node *root; /* the program root — for folding a `[N]T` length written as a const */
 } Asm;
 
 static int name_is(Token t, const char *w) {
@@ -291,9 +292,13 @@ static int type_is_optional(Node *t) { return t && t->kind == ND_TYPE_OPTIONAL; 
 static int type_is_slice(Node *t) {
   return t && (t->kind == ND_TYPE_SLICE || t->kind == ND_TYPE_ARRAY);
 }
-/* the element type node of a slice/array type, or NULL */
+/* the element type node of a slice/array type, or NULL. `[]T` holds only T, but
+ * `[N]T` holds the length first — taking kids[0] there read the length
+ * expression as the element type, so a `[2]f32` parameter lost its float flag
+ * and its elements came back as the integers their bit patterns spell. */
 static Node *slice_elem_type(Node *t) {
-  return (type_is_slice(t) && t->nkids > 0) ? t->kids[0] : NULL;
+  if (!type_is_slice(t) || t->nkids == 0) return NULL;
+  return t->kids[t->nkids - 1];
 }
 /* is a primitive numeric type name a float? (for T(x) conversions) */
 static int fname_is_float(Token t) {
@@ -537,6 +542,29 @@ static long long int_value(Token t) {
   else if (buf[0] == '0' && (buf[1] == 'o' || buf[1] == 'O')) { base = 8; s = buf + 2; }
   else if (buf[0] == '0' && (buf[1] == 'b' || buf[1] == 'B')) { base = 2; s = buf + 2; }
   return (long long)strtoull(s, NULL, base);
+}
+
+/* fold a `[N]T` length to a positive constant: an integer literal, or a
+ * top-level `const N = <literal>` it names. Returns 0 when it does not fold —
+ * the caller must then report the declaration rather than guess a length. */
+static long long const_int_of(Asm *a, Node *e, int depth) {
+  if (!e || depth > 4) return 0;
+  if (e->kind == ND_INT) return int_value(e->tok);
+  if (e->kind == ND_IDENT && a->root) {
+    for (int i = 0; i < a->root->nkids; i++) {
+      Node *it = a->root->kids[i];
+      if (it->kind != ND_VARDECL || !tok_eq(it->tok, e->tok)) continue;
+      return const_int_of(a, vardecl_init(it), depth + 1);
+    }
+  }
+  return 0;
+}
+/* the element count of a fixed-size array type, or 0 if `t` is not one (or its
+ * length does not fold). A `[]T` slice has no inline storage and returns 0. */
+static long long array_decl_len(Asm *a, Node *t) {
+  if (!t || t->kind != ND_TYPE_ARRAY || t->nkids < 2) return 0;
+  long long v = const_int_of(a, t->kids[0], 0);
+  return v > 0 ? v : 0;
 }
 
 /* emit a string literal into __cstring, return its label number */
@@ -1988,6 +2016,11 @@ static void gen_stmt(Asm *a, Node *n) {
       if (type_is_slice(dt) || (init && is_slice_expr(a, init, NULL, NULL))) {
         int li = local_idx(a, n->tok);
         int off = a->offs[li];
+        long long alen = array_decl_len(a, dt);
+        if (alen && init && init->kind == ND_ARRAYLIT && init->nkids > alen) {
+          unsupported(a, n->tok, "more values than this array holds");
+          return;
+        }
         if (init && init->kind == ND_ARRAYLIT) {
           int backing = off + 16; /* backing region follows the {ptr,len} header */
           for (int i = 0; i < init->nkids; i++) {
@@ -2002,13 +2035,30 @@ static void gen_stmt(Asm *a, Node *n) {
               bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", backing + i * 8);
             }
           }
+          /* a `[N]T` literal that sets fewer than N elements leaves the rest
+           * zero, and the view still spans all N */
+          for (long long i = init->nkids; i < alen; i++)
+            bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", backing + (int)i * 8);
           bfmt(&a->text, "\tadd\tx0, x29, #%d\n\tstr\tx0, [x29, #%d]\n", backing, off);
-          mov_imm(a, "x1", init->nkids);
+          mov_imm(a, "x1", alen > init->nkids ? alen : init->nkids);
           bfmt(&a->text, "\tstr\tx1, [x29, #%d]\n", off + 8);
         } else if (init) {
           gen_slice(a, init);                 /* {ptr,len} → x0,x1 */
           bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off);
           bfmt(&a->text, "\tstr\tx1, [x29, #%d]\n", off + 8);
+        } else if (alen) {
+          /* `var buf: [N]T` — N zeroed elements of storage, and a view over
+           * them (§3). Storing {NULL, 0} instead made `.len` 0 and every index
+           * a read through a null pointer. */
+          int backing = off + 16;
+          for (long long i = 0; i < alen; i++)
+            bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", backing + (int)i * 8);
+          bfmt(&a->text, "\tadd\tx0, x29, #%d\n\tstr\tx0, [x29, #%d]\n", backing, off);
+          mov_imm(a, "x1", alen);
+          bfmt(&a->text, "\tstr\tx1, [x29, #%d]\n", off + 8);
+        } else if (dt && dt->kind == ND_TYPE_ARRAY) {
+          unsupported(a, n->tok, "a fixed-size array whose length is not a constant");
+          return;
         } else {
           bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n\tstr\txzr, [x29, #%d]\n", off, off + 8);
         }
@@ -2424,8 +2474,13 @@ static void collect_locals(Asm *a, Node *n) {
     if (tc) {
       local_add_full(a, n->tok, 1 + tc->payload_slots, tc->name, 0); /* {tag, payload...} */
     } else if (is_sl) {
-      /* slice local: 2 slots {ptr,len}; array-literal init adds N inline slots */
+      /* slice local: 2 slots {ptr,len}; inline storage follows the header.
+       * A `[N]T` owns N elements whatever the initializer says (§3): a shorter
+       * literal leaves the rest zero and no literal at all zeroes them all, so
+       * the length is always N. `[]T` has no inline storage of its own. */
       int backing = (init && init->kind == ND_ARRAYLIT) ? init->nkids : 0;
+      long long alen = array_decl_len(a, type);
+      if (alen > backing) backing = (int)alen;
       local_add_full(a, n->tok, 2 + backing, (Token){0}, 0);
       int li = local_idx(a, n->tok);
       a->lslice[li] = 1;
@@ -2659,6 +2714,7 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
 char *codegen_asm(Node *root, Diagnostics *out) {
   Asm *a = calloc(1, sizeof(Asm));
   a->d = out;
+  a->root = root;
 
   /* expand generics into concrete specializations before codegen (same as C) */
   monomorphize(root);

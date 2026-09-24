@@ -6151,6 +6151,96 @@ else
 fi
 
 echo
+echo "== a '[N]T' local owns N elements in both backends =="
+# The native backend sized a '[N]T' local from its initializer, not from N: an
+# array declared without one was stored as {NULL, 0}, so '.len' was 0 and every
+# index read through a null pointer, and a literal shorter than N left the view
+# spanning only the values given. It also read '[N]T''s element type from the
+# length expression (kids[0] is N, not T), so a '[2]f32' parameter lost its
+# float flag and its elements came back as the integers their bits spell.
+cat > $SCRATCH/opo_narr.opo <<'NAEOF'
+profile app
+func total(xs: []u8) -> i64 {
+  var s: i64 = 0
+  for x in xs { s = s + i64(x) }
+  return s
+}
+func second(s: [2]f32) -> f64 { return s[1] }
+func main(ctx: Context) {
+  var buf: [8]u8
+  var n: i64
+  buf[0] = 5
+  buf[3] = 7
+  ctx.io.println(format("{} {} {} {} {}", n, buf.len, buf[0], buf[1], total(buf)))
+  var short: [4]i64 = [1, 2]
+  ctx.io.println(format("{} {} {}", short.len, short[1], short[3]))
+  var fs: [2]f32 = [1.5, 2.5]
+  ctx.io.println(format("{}", second(fs)))
+  var names: [2]string
+  ctx.io.println(format("[{}] {}", names[0], names.len))
+}
+NAEOF
+naexp="0 8 5 0 12|4 2 0|2.5|[] 2|"
+nac=$(./build/opo run $SCRATCH/opo_narr.opo 2>&1 | tr '\n' '|' || true)
+if [ "$nac" = "$naexp" ]; then
+  printf "  ok    C: an array declared without a literal is N zeroed elements\n"
+else
+  printf "  FAIL  C array-local output: %s (want %s)\n" "$nac" "$naexp"; status=1
+fi
+nan=$(./build/opo native $SCRATCH/opo_narr.opo 2>&1 | tr '\n' '|' || true)
+if [ "$nan" = "$naexp" ]; then
+  printf "  ok    native: a '[N]T' local matches the C backend exactly\n"
+else
+  printf "  FAIL  native array-local output: %s (want %s)\n" "$nan" "$naexp"; status=1
+fi
+# the old bugs, precisely: len 0 for a declared-but-uninitialized array, and a
+# f32 element read as an integer
+case "$nan" in
+  *"0 0 "*) printf "  FAIL  native still sizes an array local from its initializer\n"; status=1 ;;
+  *) printf "  ok    native: '.len' of an uninitialized '[8]u8' is 8, not 0\n" ;;
+esac
+case "$nan" in
+  *e+1*) printf "  FAIL  native still reads a [2]f32 element as an integer\n"; status=1 ;;
+  *) printf "  ok    native: a '[2]f32' parameter keeps its elements as floats\n" ;;
+esac
+# a '[N]T' whose length is a const folds; one that is not a constant is refused
+cat > $SCRATCH/opo_narr_const.opo <<'NAEOF'
+profile app
+const N = 3
+func main(ctx: Context) {
+  var buf: [N]i64
+  buf[2] = 9
+  ctx.io.println(format("{} {} {}", buf.len, buf[0], buf[2]))
+}
+NAEOF
+ncexp="3 0 9|"
+ncc=$(./build/opo run $SCRATCH/opo_narr_const.opo 2>&1 | tr '\n' '|' || true)
+if [ "$ncc" = "$ncexp" ]; then
+  printf "  ok    C: a '[N]T' length written as a const folds\n"
+else
+  printf "  FAIL  C const-length array: %s (want %s)\n" "$ncc" "$ncexp"; status=1
+fi
+fdef_native_loud "a const-length array local" "$ncexp" $SCRATCH/opo_narr_const.opo
+# more values than the array holds is a diagnostic in both backends, never a
+# silently longer array
+printf 'profile app\nfunc main(ctx: Context) {\n  var buf: [2]i64 = [1, 2, 3]\n  ctx.io.println(buf.len)\n}\n' \
+  > $SCRATCH/opo_narr_over.opo
+if ./build/opo run $SCRATCH/opo_narr_over.opo >$SCRATCH/nao.txt 2>&1; then
+  printf "  FAIL  C accepted more values than the array holds\n"; status=1
+elif grep -q "opo_narr_over.opo:3:7: error\[E9001\]" $SCRATCH/nao.txt; then
+  printf "  ok    C: more values than a '[2]i64' holds is error[E9001] at 3:7\n"
+else
+  printf "  FAIL  C overlong array literal: %s\n" "$(tr '\n' ' ' < $SCRATCH/nao.txt)"; status=1
+fi
+if ./build/opo native $SCRATCH/opo_narr_over.opo >$SCRATCH/naon.txt 2>&1; then
+  printf "  FAIL  native accepted more values than the array holds\n"; status=1
+elif grep -q "opo_narr_over.opo:3:7: error\[E9001\]" $SCRATCH/naon.txt; then
+  printf "  ok    native: more values than a '[2]i64' holds is error[E9001] at 3:7\n"
+else
+  printf "  FAIL  native overlong array literal: %s\n" "$(tr '\n' ' ' < $SCRATCH/naon.txt)"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else
