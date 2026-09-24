@@ -654,6 +654,10 @@ struct Arm {
 
   // evaluate an expression, leaving its result in x0
   func genExpr(self: *Arm, p: *Parser, i: i32, io: Console) {
+    if p.nodes[i].kind == NK.unsup {
+      io.println(format("\t.error\t\"opossum: this backend does not support {} yet\"", p.nodes[i].text))
+      return
+    }
     let n = p.nodes[i]
     if n.kind == NK.num && self.isFloatLit(n.text) {
       let k = self.fltLabel(i)                   // load the double's bit pattern
@@ -1316,6 +1320,10 @@ struct Arm {
     } else if n.kind == NK.cont {
       if self.loopKind == 1 { io.println(format("\tb\tLwhile{}", self.loopId)) }
       else if self.loopKind == 2 { io.println(format("\tb\tLforcont{}", self.loopId)) }
+    } else if n.kind == NK.unsup {
+      // a construct the parser recognized but this backend cannot lower: fail
+      // the assembly rather than emit a program that quietly does the wrong thing
+      io.println(format("\t.error\t\"opossum: this backend does not support {} yet\"", n.text))
     } else if n.kind == NK.estmt {
       self.genExpr(p, p.kid(i, 0), io)          // evaluate for effect (e.g. a call)
     }

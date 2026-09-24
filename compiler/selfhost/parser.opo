@@ -223,6 +223,14 @@ struct Parser {
     let t = self.curText()
     if t == "if" { return self.ifStmt() }         // if/switch are also expressions
     if t == "switch" { return self.switchStmt() }
+    // `loop { ... break v ... }` as a value (§8): recognized, not lowerable here
+    if t == "loop" || (k == TokKind.ident && self.peekText(1) == ":" && self.peekText(2) == "loop") {
+      if t != "loop" { self.advance()  self.advance() }   // a label on it
+      self.advance()                                     // 'loop'
+      let u = self.mk(NK.unsup, "`loop` as a value")
+      self.addKid(u, self.block())
+      return u
+    }
     if k == TokKind.intlit || k == TokKind.floatlit || k == TokKind.charlit {
       self.advance()
       return self.mk(NK.num, t)   // a char literal keeps its raw 'x' text; codegen takes its ordinal
@@ -415,6 +423,25 @@ struct Parser {
   // ---- statements ----
   func stmt(self: *Parser) -> i32 {
     let t = self.curText()
+    // §8 constructs this backend cannot lower yet. They are parsed far enough
+    // to keep the token stream in step and then marked NK.unsup, which codegen
+    // turns into an assembler error — never into a silently wrong program.
+    if self.curKind() == TokKind.ident && self.peekText(1) == ":" {
+      let after = self.peekText(2)
+      if after == "for" || after == "while" || after == "loop" {
+        self.advance()                       // the label name
+        self.advance()                       // ':'
+        let u = self.mk(NK.unsup, "a labeled loop")
+        self.addKid(u, self.stmt())          // consume the loop it labels
+        return u
+      }
+    }
+    if t == "loop" {
+      self.advance()
+      let u = self.mk(NK.unsup, "`loop`")
+      self.addKid(u, self.block())
+      return u
+    }
     if t == "if" { return self.ifStmt() }
     if t == "while" { return self.whileStmt() }
     if t == "for" { return self.forStmt() }
@@ -433,8 +460,15 @@ struct Parser {
       self.addKid(th, self.expr(1))          // `error.Negative` or a bare name
       return th
     }
-    if t == "break" { self.advance()  return self.mk(NK.brk, "") }
-    if t == "continue" { self.advance()  return self.mk(NK.cont, "") }
+    if t == "break" || t == "continue" {
+      self.advance()
+      if self.curText() == ":" {             // `break :outer` / `continue :outer`
+        self.advance()                       // ':'
+        self.advance()                       // the label name
+        return self.mk(NK.unsup, "a labeled `break`/`continue`")
+      }
+      return self.mk(if t == "break" { NK.brk } else { NK.cont }, "")
+    }
     if t == "let" || t == "var" {
       self.advance()
       let nm = self.curText()

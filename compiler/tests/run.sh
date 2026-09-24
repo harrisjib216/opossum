@@ -5756,6 +5756,80 @@ if [ "$lblam" = "4" ]; then
   printf "  ok    break/continue in a lambda body names no enclosing loop\n"
 fi
 
+# The self-hosted backend has no labels and no `loop` at all. It used to accept
+# them and emit a program that quietly did nothing — `outer: for` fell out of its
+# error recovery and the labels on break/continue were dropped. It now marks each
+# one and emits `.error`, so the assembly fails to build instead.
+lbsh=0
+lbshcase() { # <name> <fragment of the expected message> <body of run()>
+  printf 'profile app\nfunc run() -> i32 {\n%s}\n' "$3" > $SCRATCH/opo_shlbl.opo
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_shlbl.opo \
+    > $SCRATCH/opo_shlbl.s 2>/dev/null || true
+  shrc=0
+  clang $SCRATCH/opo_shlbl.s -o $SCRATCH/opo_shlblbin 2>$SCRATCH/shlbl.txt || shrc=$?
+  if [ "$shrc" -ne 0 ] && grep -q "error: opossum: this backend does not support $2 yet" $SCRATCH/shlbl.txt; then
+    lbsh=$((lbsh + 1))
+  else
+    printf "  FAIL  selfhost %s: rc=%s (%s)\n" "$1" "$shrc" \
+      "$(head -2 $SCRATCH/shlbl.txt | tr '\n' ' ')"; status=1
+  fi
+}
+lbshcase "labeled for" "a labeled loop" '  var t = 0
+  outer: for i in 0..<3 {
+    for j in 0..<3 { if j == 1 { continue :outer } }
+    t = t + 1
+  }
+  return t
+'
+lbshcase "labeled while" "a labeled loop" '  var i = 0
+  spin: while i < 3 { i = i + 1  break :spin }
+  return i
+'
+lbshcase "labeled break in a plain loop" "a labeled .break./.continue." '  var i = 0
+  while i < 3 { i = i + 1  if i == 2 { break :gone } }
+  return i
+'
+lbshcase "loop as a statement" '.loop.' '  var t = 0
+  loop { t = t + 1  if t == 3 { break } }
+  return t
+'
+lbshcase "loop as a value" '.loop. as a value' '  var n = 0
+  let v = loop { n = n + 1  if n == 4 { break n } }
+  return v
+'
+if [ "$lbsh" = "5" ]; then
+  printf "  ok    the self-hosted backend refuses labels and \`loop\`, and says so\n"
+fi
+
+# ...and plain break/continue in the self-hosted backend still work
+cat > $SCRATCH/opo_shbc.opo <<'SBEOF'
+profile app
+func run() -> i32 {
+  var t = 0
+  var i = 0
+  while i < 5 {
+    i = i + 1
+    if i == 2 { continue }
+    if i == 5 { break }
+    t = t + i
+  }
+  for j in 0..<6 {
+    if j == 3 { continue }
+    if j == 5 { break }
+    t = t + 10
+  }
+  return t
+}
+SBEOF
+./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_shbc.opo > $SCRATCH/opo_shbc.s 2>/dev/null
+clang $SCRATCH/opo_shbc.s -o $SCRATCH/opo_shbcbin 2>/dev/null
+set +e; $SCRATCH/opo_shbcbin; shbcrc=$?; set -e
+if [ "$shbcrc" = "48" ]; then
+  printf "  ok    self-hosted plain break/continue still run (8 + 40 = 48)\n"
+else
+  printf "  FAIL  selfhost plain break/continue returned %s (expected 48)\n" "$shbcrc"; status=1
+fi
+
 echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
