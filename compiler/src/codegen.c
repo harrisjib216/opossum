@@ -1432,6 +1432,16 @@ static void gen_structlit(Gen *g, Node *n) {
      * T (C brace elision would otherwise put the value in `.has` and leave
      * `.val` 0). Anything of unknown type is passed through as before. */
     Node *ft = fd ? fd->type : NULL;
+    /* A `[]T` field is a view, and an array literal's storage lives only until
+     * the enclosing block returns: `xs: []i64 = [1, 2, 3]` read garbage as soon
+     * as the struct outlived the literal. A fixed `[N]T` field holds its
+     * elements inline and is the way to own them. */
+    if (ft && ft->kind == ND_TYPE_SLICE && val->kind == ND_ARRAYLIT) {
+      unsupported(g, f->tok,
+                  "an array literal in a `[]T` field (its storage would not "
+                  "outlive the literal — declare the field `[N]T`)");
+      continue;
+    }
     /* an inline array field takes an initializer list, not an OpoSlice */
     long long falen = array_type_len(g, ft);
     if (falen) {

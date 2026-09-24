@@ -4600,6 +4600,46 @@ afield_rejects "a non-array value for an array field" '  cells: [3]i64' ' cells:
 afield_rejects "an array field with a non-constant length" '  cells: [n]i64' '' 'g.cells[0]'
 afield_rejects "an array-of-arrays field" '  cells: [2][2]i64' '' 'g.tag'
 fdef_native_loud "a fixed-size array field" "$afexp" $SCRATCH/opo_afield.opo
+# a `[]T` field is a view: an array literal there pointed at storage that died
+# with the enclosing block, so a returned struct read 0 6124514800 8541241680
+cat > $SCRATCH/opo_sfield.opo <<'AFEOF'
+profile app
+struct Buf {
+  xs: []i64 = [1, 2, 3]
+  tag: i64 = 4
+}
+func makeBuf() -> Buf { return Buf{ tag: 9 } }
+func main(ctx: Context) {
+  let b = makeBuf()
+  ctx.io.println(format("{} {} {}", b.xs[0], b.xs[2], b.tag))
+}
+AFEOF
+if ./build/opo run $SCRATCH/opo_sfield.opo >$SCRATCH/sf.txt 2>&1; then
+  printf "  FAIL  an array literal in a []T field was accepted (printed: %s)\n" "$(tr '\n' ' ' < $SCRATCH/sf.txt)"; status=1
+elif grep -q "error\[E9001\]: code generation does not support an array literal in a \`\[\]T\` field" $SCRATCH/sf.txt; then
+  printf "  ok    C: an array literal in a \`[]T\` field is error[E9001], not a dangling view\n"
+else
+  printf "  FAIL  []T field default: %s\n" "$(head -2 $SCRATCH/sf.txt | tr '\n' ' ')"; status=1
+fi
+# a `[]T` field fed a slice the caller owns is still fine
+cat > $SCRATCH/opo_sfield_ok.opo <<'AFEOF'
+profile app
+struct Buf {
+  xs: []i64
+  tag: i64 = 4
+}
+func main(ctx: Context) {
+  let src = [1, 2, 3]
+  let b = Buf{ xs: src }
+  ctx.io.println(format("{} {} {} {}", b.xs.len, b.xs[0], b.xs[2], b.tag))
+}
+AFEOF
+sfo=$(./build/opo run $SCRATCH/opo_sfield_ok.opo 2>&1 | tr '\n' '|' || true)
+if [ "$sfo" = "3 1 3 4|" ]; then
+  printf "  ok    C: a \`[]T\` field still views a slice the caller owns\n"
+else
+  printf "  FAIL  C slice field printed: %s\n" "$sfo"; status=1
+fi
 
 echo
 echo "== fixed-size array locals, parameters and element defaults =="
