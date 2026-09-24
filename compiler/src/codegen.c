@@ -1267,6 +1267,23 @@ static Token coll_elem_of(Gen *g, Node *n) {
   return (Token){0};
 }
 
+/* the key type of a Map expression (its first type argument), len 0 if absent */
+static Token coll_key_of(Gen *g, Node *n) {
+  Node *ft = NULL;
+  if (n->kind == ND_IDENT) {
+    Binding *b = var_find(g, n->tok);
+    if (b) ft = b->tnode;
+  }
+  if (!ft) ft = field_type_node(g, n);
+  if (!ft) ft = call_ret_type_node(g, n);
+  if (!ft) ft = expr_type_node(g, n);
+  if (ft) {
+    Node *args = find_kid(ft, ND_TYPE_ARGS);
+    if (args && args->nkids > 1) return args->kids[0]->tok;
+  }
+  return (Token){0};
+}
+
 /* the element type produced by `recv.map((x) => body)`: infer `body` with the
  * lambda parameter bound to the source element type */
 static Token map_result_elem(Gen *g, Node *call) {
@@ -2138,6 +2155,16 @@ static void gen_call(Gen *g, Node *n) {
       for (int i = 1; i < n->nkids; i++)
         if (n->kids[i]->kind == ND_ARG) { if (!a0) a0 = arg_value(n->kids[i]); else if (!a1) a1 = arg_value(n->kids[i]); }
       if (name_is(coll, "Map")) {
+        /* the runtime Map is a pair of string arrays, so a key or value of any
+         * other type reaches opo_map_put as a `const char *` it is not — an
+         * integer value was passed as a pointer under -Wint-conversion, which
+         * is only a warning in some clangs */
+        Token mk = coll_key_of(g, recv), mv = coll_elem_of(g, recv);
+        if ((mk.len && !name_is(mk, "string")) ||
+            (mv.len && !name_is(mv, "string"))) {
+          unsupported(g, callee->tok, "a Map whose keys or values are not strings");
+          return;
+        }
         if (name_is(callee->tok, "get")) {
           bemit(&g->out, "opo_map_get("); gen_expr(g, recv); bemit(&g->out, ", "); gen_expr(g, a0); bemit(&g->out, ")");
           return;

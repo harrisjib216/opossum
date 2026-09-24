@@ -6492,6 +6492,46 @@ fi
 fdef_native_loud "a generic over a parameterized type" "$gnexp" $SCRATCH/opo_gennest.opo
 
 echo
+echo "== a Map of anything but strings is rejected, not mistyped =="
+# The runtime Map is a pair of string arrays, so `m.put("a", 7)` emitted
+# opo_map_put(&m, "a", 7) — an integer where a `const char *` is expected. clang
+# calls that -Wint-conversion, which is an error in this clang and a warning in
+# others, where the 7 would have been dereferenced as a pointer.
+for mcase in 'var m = Map<string, i64>{}
+  m.put("a", 7)' 'var m = Map<i64, string>{}
+  m.put(1, "v")'; do
+  printf 'profile app\nfunc main(ctx: Context) {\n  %s\n  ctx.io.println(m.len)\n}\n' "$mcase" > $SCRATCH/opo_mapty.opo
+  if ./build/opo run $SCRATCH/opo_mapty.opo >$SCRATCH/mt.txt 2>&1; then
+    printf "  FAIL  a non-string Map was accepted: %s\n" "$mcase"; status=1
+  elif grep -q "error\[E9001\]: code generation does not support a Map whose keys or values are not strings" $SCRATCH/mt.txt; then
+    printf "  ok    C: a non-string Map key/value is error[E9001], not an int passed as a pointer\n"
+  else
+    printf "  FAIL  non-string Map: expected E9001, got: %s\n" "$(tr '\n' ' ' < $SCRATCH/mt.txt)"; status=1
+  fi
+done
+# and a Map<string, string> — the one shape the runtime has — still works, as a
+# local and as a struct field
+cat > $SCRATCH/opo_mapok.opo <<'MPEOF'
+profile app
+struct Cfg {
+  values: Map<string, string>
+}
+func main(ctx: Context) {
+  var m = Map<string, string>{}
+  m.put("a", "v")
+  var c = Cfg{ values: Map<string, string>{} }
+  c.values.put("k", "w")
+  ctx.io.println(format("{} {} {} {}", m.len, m.get("a") orelse "none", c.values.len, c.values.get("k") orelse "none"))
+}
+MPEOF
+mo=$(./build/opo run $SCRATCH/opo_mapok.opo 2>&1 | tr '\n' '|' || true)
+if [ "$mo" = "1 v 1 w|" ]; then
+  printf "  ok    C: a Map<string, string> local and field still put and get\n"
+else
+  printf "  FAIL  Map<string, string> printed: %s (want 1 v 1 w|)\n" "$mo"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else
