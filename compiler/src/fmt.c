@@ -455,6 +455,11 @@ static void fmt_expr(F *f, Node *n) {
     }
     case ND_SWITCH: fmt_switch(f, n); return;
     case ND_IF: fmt_if(f, n); return;       /* if is also an expression */
+    case ND_LOOP:                           /* ...and so is `loop` (§8) */
+      if (n->label.len > 0) { emit_tok(&f->out, n->label); emit(&f->out, ": "); }
+      emit(&f->out, "loop ");
+      fmt_block(f, n->kids[0]);
+      return;
     case ND_IFLET: fmt_iflet(f, n); return;
     case ND_ARRAYLIT:
       emit(&f->out, "[");
@@ -559,9 +564,13 @@ static void fmt_stmt(F *f, Node *n) {
       break;
     case ND_BREAK:
       emit(&f->out, "break");
-      if (n->tok.len > 0) { emit(&f->out, " "); emit_tok(&f->out, n->tok); }
+      if (n->label.len > 0) { emit(&f->out, " :"); emit_tok(&f->out, n->label); }
+      if (n->nkids > 0) { emit(&f->out, " "); fmt_expr(f, n->kids[0]); }
       break;
-    case ND_CONTINUE: emit(&f->out, "continue"); break;
+    case ND_CONTINUE:
+      emit(&f->out, "continue");
+      if (n->label.len > 0) { emit(&f->out, " :"); emit_tok(&f->out, n->label); }
+      break;
     case ND_THROW: emit(&f->out, "throw "); fmt_expr(f, n->kids[0]); break;
     case ND_GO: emit(&f->out, "go "); fmt_expr(f, n->kids[0]); break;
     case ND_DEFER:
@@ -573,16 +582,19 @@ static void fmt_stmt(F *f, Node *n) {
     case ND_IF: fmt_if(f, n); break;
     case ND_IFLET: fmt_iflet(f, n); break;
     case ND_WHILE:
+      if (n->label.len > 0) { emit_tok(&f->out, n->label); emit(&f->out, ": "); }
       emit(&f->out, "while ");
       fmt_expr(f, n->kids[0]);
       emit(&f->out, " ");
       fmt_block(f, n->kids[1]);
       break;
     case ND_LOOP:
+      if (n->label.len > 0) { emit_tok(&f->out, n->label); emit(&f->out, ": "); }
       emit(&f->out, "loop ");
       fmt_block(f, n->kids[0]);
       break;
     case ND_FOR: {
+      if (n->label.len > 0) { emit_tok(&f->out, n->label); emit(&f->out, ": "); }
       emit(&f->out, "for ");
       Node *pat = n->kids[0];
       if (pat->kind == ND_FORPAT) {
@@ -735,6 +747,8 @@ static void fmt_switch(F *f, Node *n) {
     emit(&f->out, " => ");
     Node *body = arm->kids[arm->nkids - 1];
     if (body->kind == ND_BLOCK) fmt_block(f, body);
+    else if (body->kind == ND_BREAK || body->kind == ND_CONTINUE)
+      fmt_stmt_inline(f, body);
     else fmt_expr(f, body);
     nl(f);
     if (node_hi(arm) > f->last_line) f->last_line = node_hi(arm);

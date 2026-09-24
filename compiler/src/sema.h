@@ -55,6 +55,12 @@ enum {
   /* integer literal ranges (F26) */
   SEMA_E_INT_RANGE = 44,     /* an integer constant does not fit the type it is used at */
   SEMA_E_FLOAT_AT_INT = 45,  /* a float literal where an integer type is required */
+  /* loop labels and `loop` as a value (§8) */
+  SEMA_E_NO_LABEL = 60,      /* break/continue names no enclosing loop */
+  SEMA_E_DUP_LABEL = 61,     /* a loop label shadows an enclosing loop's label */
+  SEMA_E_BREAK_VALUE = 62,   /* `break v` where the loop yields no value */
+  SEMA_E_BREAK_TYPE = 63,    /* two `break` values of one loop disagree */
+  SEMA_E_LOOP_NO_VALUE = 64, /* a loop used as a value never breaks with one */
 };
 
 #endif /* OPO_SEMA_H */

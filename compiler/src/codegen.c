@@ -258,6 +258,19 @@ typedef struct {
   Node *root;           /* the program root — for comptime const/func lookup */
   Token lit_elem;       /* declared element type for the array literal about to be
                          * emitted (`let xs: []u8 = [..]`), consumed by it */
+  /* enclosing loops of the function being emitted — labels and `loop` as a
+   * value (§8). C has no labeled break, so a jump that leaves more than the
+   * innermost loop becomes a `goto` to a label this frame owns. */
+  struct {
+    Token label;  /* the loop's declared label (len 0 if unlabeled) */
+    int brk_id;   /* id of the `goto` label placed after the loop, or -1 */
+    int cont_id;  /* id of the one placed at the end of its body, or -1 */
+    int isval;    /* a `loop` in value position: `break v` fills `slot` */
+    int nsel;     /* g->nsel when the frame was pushed */
+    char slot[24]; /* the C temporary holding its value (isval only) */
+  } loops[32];
+  int nloops;
+  int nsel;             /* select poll loops open here — plain `break` can't cross one */
 } Gen;
 
 static Token mk_tok(const char *lit); /* an identifier token for a literal name */
@@ -815,6 +828,18 @@ static Ty infer(Gen *g, Node *n) {
     }
     case ND_IF: /* if-expression: type of the then-branch value */
       return n->nkids > 1 ? infer(g, block_value(n->kids[1])) : TY_UNK;
+    case ND_LOOP: { /* loop-expression: the type of its `break` value (§8) */
+      /* every break of one loop shares a type, so take the first the streaming
+       * emitter can already resolve — a later one may name a loop variable that
+       * is only bound once the body is emitted */
+      Node *bvs[32];
+      int nb = ast_loop_break_values(n, bvs, 32);
+      for (int i = 0; i < nb; i++) {
+        Ty t = infer(g, bvs[i]);
+        if (t != TY_UNK) return t;
+      }
+      return TY_UNK;
+    }
     case ND_TRY: /* `try f()` has the call's success type */
       return infer(g, n->kids[0]);
     case ND_CATCH: { /* `f() catch v`: the success value, or the fallback's */
@@ -1228,6 +1253,10 @@ static const NumInfo *num_of(Gen *g, Node *n) {
 
 static void gen_expr(Gen *g, Node *n);
 static void gen_stmt(Gen *g, Node *n);
+/* loop frames — labels and `loop` as a value (§8) */
+static int gen_loop_push(Gen *g, Node *n);
+static void gen_loop_body(Gen *g, Node *body, int fi);
+static void gen_loop_pop(Gen *g, int fi);
 static void emit_elem_ctype(Gen *g, Token elem);
 /* the constant length of a `[N]T` type (0 if it is not one) */
 static long long array_type_len(Gen *g, Node *t);
@@ -3054,6 +3083,29 @@ static void gen_expr(Gen *g, Node *n) {
       bemit(&g->out, ")");
       return;
     }
+    case ND_LOOP: { /* `loop { ... break v ... }` as a value (§8) */
+      Node *bv = ast_loop_break_value(n);
+      const char *ct = c_from_ty(infer(g, n));
+      if (!bv || !ct) {
+        unsupported(g, n->tok, "a `loop` value of this type");
+        return;
+      }
+      int fi = gen_loop_push(g, n);
+      if (fi < 0) return;
+      char slot[24];
+      snprintf(slot, sizeof(slot), "__lv%d", g->tmp++);
+      snprintf(g->loops[fi].slot, sizeof(g->loops[fi].slot), "%s", slot);
+      bemit(&g->out, "({ ");
+      bemit(&g->out, ct);
+      bemit(&g->out, " ");
+      bemit(&g->out, slot);
+      bemit(&g->out, " = 0;\nfor (;;) ");
+      gen_loop_body(g, n->kids[0], fi);
+      gen_loop_pop(g, fi); /* places the label every `break v` jumps to */
+      bemit(&g->out, slot);
+      bemit(&g->out, "; })");
+      return;
+    }
     case ND_IF: { /* if cond { a } else { b } in value position -> (cond?a:b) */
       Node *then = n->kids[1], *els = n->nkids > 2 ? n->kids[2] : NULL;
       bemit(&g->out, "(");
@@ -3583,6 +3635,115 @@ static void emit_defers(Gen *g, int on_error) {
 /* ------------------------------------------------------------------ */
 /* Statements                                                          */
 /* ------------------------------------------------------------------ */
+
+/* ---- loops, labels, and `loop` as a value (§8) -------------------------- */
+
+/* does this subtree contain a node of kind `k`? (a lambda body is its own
+ * function, so the walk stops there) */
+static int subtree_has(Node *n, NodeKind k) {
+  if (!n || n->kind == ND_LAMBDA) return 0;
+  if (n->kind == k) return 1;
+  for (int i = 0; i < n->nkids; i++)
+    if (subtree_has(n->kids[i], k)) return 1;
+  return 0;
+}
+
+/* Open a loop frame. `goto` labels are allocated only where a plain C
+ * `break`/`continue` could not do the job: a labeled jump from a deeper loop, a
+ * `loop` whose value has to be captured, or a jump out of a `select` (whose
+ * lowering is itself a C loop). */
+static int gen_loop_push(Gen *g, Node *n) {
+  if (g->nloops >= 32) { unsupported(g, n->tok, "loops nested this deeply"); return -1; }
+  int i = g->nloops++;
+  Node *body = ast_loop_body(n);
+  int cross = subtree_has(body, ND_SELECT);
+  g->loops[i].label = n->label;
+  g->loops[i].isval = (n->kind == ND_LOOP) && (n->flags & F_LOOPVAL) != 0;
+  g->loops[i].nsel = g->nsel;
+  g->loops[i].slot[0] = 0;
+  g->loops[i].brk_id =
+      (g->loops[i].isval || cross || ast_loop_has_labeled_jump(n, ND_BREAK))
+          ? g->tmp++ : -1;
+  g->loops[i].cont_id =
+      (cross || ast_loop_has_labeled_jump(n, ND_CONTINUE)) ? g->tmp++ : -1;
+  return i;
+}
+
+/* the loop body, braced by us so the `continue` label lands at its end — where
+ * falling off it re-runs the C loop's increment, exactly like `continue` */
+static void gen_loop_body(Gen *g, Node *body, int fi) {
+  char buf[48];
+  bemit(&g->out, "{\n");
+  if (body->kind == ND_BLOCK)
+    for (int i = 0; i < body->nkids; i++) gen_stmt(g, body->kids[i]);
+  else gen_stmt(g, body);
+  if (fi >= 0 && g->loops[fi].cont_id >= 0) {
+    snprintf(buf, sizeof(buf), "__opo_c%d: ;\n", g->loops[fi].cont_id);
+    bemit(&g->out, buf);
+  }
+  bemit(&g->out, "}\n");
+}
+
+/* Close a loop frame, emitting the `break` label just past the loop. */
+static void gen_loop_pop(Gen *g, int fi) {
+  char buf[48];
+  if (fi < 0) return;
+  if (g->loops[fi].brk_id >= 0) {
+    snprintf(buf, sizeof(buf), "__opo_b%d: ;\n", g->loops[fi].brk_id);
+    bemit(&g->out, buf);
+  }
+  g->nloops = fi;
+}
+
+/* the frame a `break`/`continue` leaves (sema has already rejected a label that
+ * names no enclosing loop, so an unresolved one here only means a broken tree) */
+static int gen_loop_target(Gen *g, Node *n) {
+  if (n->label.len == 0) return g->nloops - 1;
+  for (int i = g->nloops - 1; i >= 0; i--)
+    if (tok_eq(g->loops[i].label, n->label)) return i;
+  return -1;
+}
+
+/* Is plain C `break`/`continue` enough to reach frame `ti`? Only when it is the
+ * innermost loop and no other C loop (a `select`) has been opened inside it. */
+static int gen_plain_jump_ok(Gen *g, int ti) {
+  return ti == g->nloops - 1 && g->nsel == g->loops[ti].nsel;
+}
+
+static void gen_break(Gen *g, Node *n) {
+  char buf[64];
+  int ti = gen_loop_target(g, n);
+  if (ti < 0) { unsupported(g, n->tok, "this `break`"); return; }
+  if (n->nkids > 0) { /* `break v` out of a loop used as a value */
+    if (!g->loops[ti].isval || !g->loops[ti].slot[0] || g->loops[ti].brk_id < 0) {
+      unsupported(g, n->tok, "`break` with a value here");
+      return;
+    }
+    bemit(&g->out, "{ ");
+    bemit(&g->out, g->loops[ti].slot);
+    bemit(&g->out, " = (");
+    gen_expr(g, n->kids[0]);
+    snprintf(buf, sizeof(buf), "); goto __opo_b%d; }\n", g->loops[ti].brk_id);
+    bemit(&g->out, buf);
+    return;
+  }
+  if (gen_plain_jump_ok(g, ti)) { bemit(&g->out, "break;\n"); return; }
+  if (g->loops[ti].brk_id < 0) { unsupported(g, n->tok, "this `break`"); return; }
+  snprintf(buf, sizeof(buf), "goto __opo_b%d;\n", g->loops[ti].brk_id);
+  bemit(&g->out, buf);
+}
+
+static void gen_continue(Gen *g, Node *n) {
+  char buf[64];
+  int ti = gen_loop_target(g, n);
+  if (ti < 0) { unsupported(g, n->tok, "this `continue`"); return; }
+  if (gen_plain_jump_ok(g, ti)) { bemit(&g->out, "continue;\n"); return; }
+  if (g->loops[ti].cont_id < 0) { unsupported(g, n->tok, "this `continue`"); return; }
+  snprintf(buf, sizeof(buf), "goto __opo_c%d;\n", g->loops[ti].cont_id);
+  bemit(&g->out, buf);
+}
+
+static void gen_for(Gen *g, Node *n, int fi);
 
 static void gen_stmt(Gen *g, Node *n) {
   switch (n->kind) {
@@ -4167,198 +4328,27 @@ emit_coll_frees(g);
       bemit(&g->out, "}\n");
       return;
     }
-    case ND_WHILE:
+    case ND_WHILE: {
+      int fi = gen_loop_push(g, n);
       bemit(&g->out, "while (");
       gen_expr(g, n->kids[0]);
       bemit(&g->out, ") ");
-      gen_stmt(g, n->kids[1]);
+      gen_loop_body(g, n->kids[1], fi);
+      gen_loop_pop(g, fi);
       return;
-    case ND_LOOP:
+    }
+    case ND_LOOP: {
+      /* a `loop` in value position is an expression; see gen_expr */
+      int fi = gen_loop_push(g, n);
       bemit(&g->out, "for (;;) ");
-      gen_stmt(g, n->kids[0]);
+      gen_loop_body(g, n->kids[0], fi);
+      gen_loop_pop(g, fi);
       return;
+    }
     case ND_FOR: {
-      Node *pat = n->kids[0], *iter = n->kids[1], *body = n->kids[2];
-      /* destructuring: `for (i, x) in coll.enumerate()` — index + element */
-      if (pat->kind == ND_FORPAT) {
-        int ok = pat->nkids == 2 && iter->kind == ND_CALL &&
-                 iter->kids[0]->kind == ND_MEMBER &&
-                 name_is(iter->kids[0]->tok, "enumerate");
-        Node *recv = ok ? iter->kids[0]->kids[0] : NULL;
-        Token elem = recv ? slice_elem_of(g, recv) : (Token){0};
-        if (!ok || !elem.len) { unsupported(g, n->tok, "destructuring for-loops"); return; }
-        Node *iname = pat->kids[0], *ename = pat->kids[1];
-        char sv[32], iv[32];
-        snprintf(sv, sizeof(sv), "__sl%d", g->tmp++);
-        snprintf(iv, sizeof(iv), "__ix%d", g->tmp++);
-        bemit(&g->out, "{\nOpoSlice ");
-        bemit(&g->out, sv);
-        bemit(&g->out, " = ");
-        gen_expr(g, recv);
-        bemit(&g->out, ";\nfor (size_t ");
-        bemit(&g->out, iv);
-        bemit(&g->out, " = 0; ");
-        bemit(&g->out, iv);
-        bemit(&g->out, " < ");
-        bemit(&g->out, sv);
-        bemit(&g->out, ".len; ");
-        bemit(&g->out, iv);
-        bemit(&g->out, "++) {\n");
-        /* bind index (skip if named `_`) */
-        if (!name_is(iname->tok, "_")) {
-          bemit(&g->out, "size_t ");
-          bemit_tok(&g->out, iname->tok);
-          bemit(&g->out, " = ");
-          bemit(&g->out, iv);
-          bemit(&g->out, ";\n");
-          var_set(g, iname->tok, TY_INT, (Token){0}, 0);
-        }
-        emit_elem_ctype(g, elem);
-        bemit(&g->out, " ");
-        bemit_tok(&g->out, ename->tok);
-        bemit(&g->out, " = OPO_AT(");
-        emit_elem_ctype(g, elem);
-        bemit(&g->out, ", ");
-        bemit(&g->out, sv);
-        bemit(&g->out, ", ");
-        bemit(&g->out, iv);
-        bemit(&g->out, ");\n");
-        Token esn = (struct_find(g, elem) || tagged_find(g, elem)) ? elem : (Token){0};
-        var_set_n(g, ename->tok, ty_from_name(elem), esn, 0, elem);
-        if (body->kind == ND_BLOCK)
-          for (int i = 0; i < body->nkids; i++) gen_stmt(g, body->kids[i]);
-        else gen_stmt(g, body);
-        bemit(&g->out, "}\n}\n");
-        return;
-      }
-      if (pat->kind != ND_IDENT) { unsupported(g, n->tok, "destructuring for-loops"); return; }
-      /* for x in <Channel> — receive until the channel is closed and drained */
-      if (iter->kind != ND_RANGE && is_chan(g, iter)) {
-        Token elem = chan_elem_of(g, iter);
-        bemit(&g->out, "{\n");
-        emit_elem_ctype(g, elem);
-        bemit(&g->out, " ");
-        bemit_tok(&g->out, pat->tok);
-        bemit(&g->out, ";\nwhile (opo_chan_recv(");
-        gen_expr(g, iter);
-        bemit(&g->out, ", &");
-        bemit_tok(&g->out, pat->tok);
-        bemit(&g->out, ")) ");
-        Token esn = (struct_find(g, elem) || tagged_find(g, elem)) ? elem : (Token){0};
-        var_set_n(g, pat->tok, ty_from_name(elem), esn, 0, elem);
-        gen_stmt(g, body);
-        bemit(&g->out, "}\n");
-        return;
-      }
-      /* for c in <string> — the string's bytes, each a u8 (§5: a string is a
-       * UTF-8 byte view; code point / grapheme iteration is an open question) */
-      if (iter->kind != ND_RANGE && is_string(g, iter)) {
-        char sv[32], nv[32], iv[32];
-        snprintf(sv, sizeof(sv), "__ss%d", g->tmp++);
-        snprintf(nv, sizeof(nv), "__sn%d", g->tmp++);
-        snprintf(iv, sizeof(iv), "__si%d", g->tmp++);
-        bemit(&g->out, "{\nconst char *");
-        bemit(&g->out, sv);
-        bemit(&g->out, " = ");
-        gen_expr(g, iter);
-        bemit(&g->out, ";\nsize_t ");
-        bemit(&g->out, nv); bemit(&g->out, " = strlen("); bemit(&g->out, sv);
-        bemit(&g->out, ");\nfor (size_t ");
-        bemit(&g->out, iv); bemit(&g->out, " = 0; ");
-        bemit(&g->out, iv); bemit(&g->out, " < "); bemit(&g->out, nv); bemit(&g->out, "; ");
-        bemit(&g->out, iv); bemit(&g->out, "++) {\nuint8_t ");
-        bemit_tok(&g->out, pat->tok);
-        bemit(&g->out, " = (uint8_t)"); bemit(&g->out, sv);
-        bemit(&g->out, "["); bemit(&g->out, iv); bemit(&g->out, "];\n");
-        var_set(g, pat->tok, TY_INT, (Token){0}, 0);
-        if (body->kind == ND_BLOCK)
-          for (int i = 0; i < body->nkids; i++) gen_stmt(g, body->kids[i]);
-        else gen_stmt(g, body);
-        bemit(&g->out, "}\n}\n");
-        return;
-      }
-      /* for x in <List> — iterate a growable list */
-      if (iter->kind != ND_RANGE && name_is(coll_name(g, iter), "List")) {
-        Token elem = coll_elem_of(g, iter);
-        char lv[32], iv[32];
-        snprintf(lv, sizeof(lv), "__ls%d", g->tmp++);
-        snprintf(iv, sizeof(iv), "__li%d", g->tmp++);
-        bemit(&g->out, "{\nOpoList ");
-        bemit(&g->out, lv);
-        bemit(&g->out, " = ");
-        gen_expr(g, iter);
-        bemit(&g->out, ";\nfor (size_t ");
-        bemit(&g->out, iv);
-        bemit(&g->out, " = 0; ");
-        bemit(&g->out, iv); bemit(&g->out, " < "); bemit(&g->out, lv); bemit(&g->out, ".len; ");
-        bemit(&g->out, iv); bemit(&g->out, "++) {\n");
-        emit_elem_ctype(g, elem);
-        bemit(&g->out, " ");
-        bemit_tok(&g->out, pat->tok);
-        bemit(&g->out, " = OPO_LIST_AT(");
-        emit_elem_ctype(g, elem);
-        bemit(&g->out, ", "); bemit(&g->out, lv); bemit(&g->out, ", "); bemit(&g->out, iv);
-        bemit(&g->out, ");\n");
-        Token esn = (struct_find(g, elem) || tagged_find(g, elem)) ? elem : (Token){0};
-        var_set_n(g, pat->tok, ty_from_name(elem), esn, 0, elem);
-        if (body->kind == ND_BLOCK)
-          for (int i = 0; i < body->nkids; i++) gen_stmt(g, body->kids[i]);
-        else gen_stmt(g, body);
-        bemit(&g->out, "}\n}\n");
-        return;
-      }
-      /* for x in <slice> — index into a runtime slice */
-      if (iter->kind != ND_RANGE) {
-        Token elem = slice_elem_of(g, iter);
-        if (!elem.len) { unsupported(g, n->tok, "for-loops over non-ranges"); return; }
-        char sv[32], iv[32];
-        snprintf(sv, sizeof(sv), "__sl%d", g->tmp++);
-        snprintf(iv, sizeof(iv), "__i%d", g->tmp++);
-        bemit(&g->out, "{\nOpoSlice ");
-        bemit(&g->out, sv);
-        bemit(&g->out, " = ");
-        gen_expr(g, iter);
-        bemit(&g->out, ";\nfor (size_t ");
-        bemit(&g->out, iv);
-        bemit(&g->out, " = 0; ");
-        bemit(&g->out, iv);
-        bemit(&g->out, " < ");
-        bemit(&g->out, sv);
-        bemit(&g->out, ".len; ");
-        bemit(&g->out, iv);
-        bemit(&g->out, "++) {\n");
-        emit_elem_ctype(g, elem);
-        bemit(&g->out, " ");
-        bemit_tok(&g->out, pat->tok);
-        bemit(&g->out, " = OPO_AT(");
-        emit_elem_ctype(g, elem);
-        bemit(&g->out, ", ");
-        bemit(&g->out, sv);
-        bemit(&g->out, ", ");
-        bemit(&g->out, iv);
-        bemit(&g->out, ");\n");
-        Token esn = (struct_find(g, elem) || tagged_find(g, elem)) ? elem : (Token){0};
-        var_set_n(g, pat->tok, ty_from_name(elem), esn, 0, elem);
-        if (body->kind == ND_BLOCK)
-          for (int i = 0; i < body->nkids; i++) gen_stmt(g, body->kids[i]);
-        else gen_stmt(g, body);
-        bemit(&g->out, "}\n}\n");
-        return;
-      }
-      var_set(g, pat->tok, TY_INT, (Token){0}, 0);
-      const char *cmp = (iter->tok.kind == TOK_RANGE_CLOSED) ? "<=" : "<";
-      bemit(&g->out, "for (long long ");
-      bemit_tok(&g->out, pat->tok);
-      bemit(&g->out, " = ");
-      gen_expr(g, iter->kids[0]);
-      bemit(&g->out, "; ");
-      bemit_tok(&g->out, pat->tok);
-      bemit(&g->out, " "); bemit(&g->out, cmp); bemit(&g->out, " ");
-      gen_expr(g, iter->kids[1]);
-      bemit(&g->out, "; ");
-      bemit_tok(&g->out, pat->tok);
-      bemit(&g->out, "++) ");
-      gen_stmt(g, body);
+      int fi = gen_loop_push(g, n);
+      gen_for(g, n, fi);
+      gen_loop_pop(g, fi);
       return;
     }
     case ND_GO: { /* spawn a detached thread running the call */
@@ -4381,13 +4371,8 @@ emit_coll_frees(g);
       return;
     }
     case ND_SELECT: gen_select(g, n); return;
-    case ND_BREAK:
-      if (n->nkids > 0) { unsupported(g, n->tok, "break with a value"); return; }
-      bemit(&g->out, "break;\n");
-      return;
-    case ND_CONTINUE:
-      bemit(&g->out, "continue;\n");
-      return;
+    case ND_BREAK: gen_break(g, n); return;
+    case ND_CONTINUE: gen_continue(g, n); return;
     case ND_SWITCH:
       gen_switch_stmt(g, n);
       return;
@@ -4395,6 +4380,184 @@ emit_coll_frees(g);
       unsupported(g, n->tok, "this statement");
       return;
   }
+}
+
+/* `for` in all its shapes. `fi` is the loop frame gen_stmt opened for it. */
+static void gen_for(Gen *g, Node *n, int fi) {
+    Node *pat = n->kids[0], *iter = n->kids[1], *body = n->kids[2];
+    /* destructuring: `for (i, x) in coll.enumerate()` — index + element */
+    if (pat->kind == ND_FORPAT) {
+      int ok = pat->nkids == 2 && iter->kind == ND_CALL &&
+               iter->kids[0]->kind == ND_MEMBER &&
+               name_is(iter->kids[0]->tok, "enumerate");
+      Node *recv = ok ? iter->kids[0]->kids[0] : NULL;
+      Token elem = recv ? slice_elem_of(g, recv) : (Token){0};
+      if (!ok || !elem.len) { unsupported(g, n->tok, "destructuring for-loops"); return; }
+      Node *iname = pat->kids[0], *ename = pat->kids[1];
+      char sv[32], iv[32];
+      snprintf(sv, sizeof(sv), "__sl%d", g->tmp++);
+      snprintf(iv, sizeof(iv), "__ix%d", g->tmp++);
+      bemit(&g->out, "{\nOpoSlice ");
+      bemit(&g->out, sv);
+      bemit(&g->out, " = ");
+      gen_expr(g, recv);
+      bemit(&g->out, ";\nfor (size_t ");
+      bemit(&g->out, iv);
+      bemit(&g->out, " = 0; ");
+      bemit(&g->out, iv);
+      bemit(&g->out, " < ");
+      bemit(&g->out, sv);
+      bemit(&g->out, ".len; ");
+      bemit(&g->out, iv);
+      bemit(&g->out, "++) {\n");
+      /* bind index (skip if named `_`) */
+      if (!name_is(iname->tok, "_")) {
+        bemit(&g->out, "size_t ");
+        bemit_tok(&g->out, iname->tok);
+        bemit(&g->out, " = ");
+        bemit(&g->out, iv);
+        bemit(&g->out, ";\n");
+        var_set(g, iname->tok, TY_INT, (Token){0}, 0);
+      }
+      emit_elem_ctype(g, elem);
+      bemit(&g->out, " ");
+      bemit_tok(&g->out, ename->tok);
+      bemit(&g->out, " = OPO_AT(");
+      emit_elem_ctype(g, elem);
+      bemit(&g->out, ", ");
+      bemit(&g->out, sv);
+      bemit(&g->out, ", ");
+      bemit(&g->out, iv);
+      bemit(&g->out, ");\n");
+      Token esn = (struct_find(g, elem) || tagged_find(g, elem)) ? elem : (Token){0};
+      var_set_n(g, ename->tok, ty_from_name(elem), esn, 0, elem);
+      gen_loop_body(g, body, fi);
+      bemit(&g->out, "}\n}\n");
+      return;
+    }
+    if (pat->kind != ND_IDENT) { unsupported(g, n->tok, "destructuring for-loops"); return; }
+    /* for x in <Channel> — receive until the channel is closed and drained */
+    if (iter->kind != ND_RANGE && is_chan(g, iter)) {
+      Token elem = chan_elem_of(g, iter);
+      bemit(&g->out, "{\n");
+      emit_elem_ctype(g, elem);
+      bemit(&g->out, " ");
+      bemit_tok(&g->out, pat->tok);
+      bemit(&g->out, ";\nwhile (opo_chan_recv(");
+      gen_expr(g, iter);
+      bemit(&g->out, ", &");
+      bemit_tok(&g->out, pat->tok);
+      bemit(&g->out, ")) ");
+      Token esn = (struct_find(g, elem) || tagged_find(g, elem)) ? elem : (Token){0};
+      var_set_n(g, pat->tok, ty_from_name(elem), esn, 0, elem);
+      gen_loop_body(g, body, fi);
+      bemit(&g->out, "}\n");
+      return;
+    }
+    /* for c in <string> — the string's bytes, each a u8 (§5: a string is a
+     * UTF-8 byte view; code point / grapheme iteration is an open question) */
+    if (iter->kind != ND_RANGE && is_string(g, iter)) {
+      char sv[32], nv[32], iv[32];
+      snprintf(sv, sizeof(sv), "__ss%d", g->tmp++);
+      snprintf(nv, sizeof(nv), "__sn%d", g->tmp++);
+      snprintf(iv, sizeof(iv), "__si%d", g->tmp++);
+      bemit(&g->out, "{\nconst char *");
+      bemit(&g->out, sv);
+      bemit(&g->out, " = ");
+      gen_expr(g, iter);
+      bemit(&g->out, ";\nsize_t ");
+      bemit(&g->out, nv); bemit(&g->out, " = strlen("); bemit(&g->out, sv);
+      bemit(&g->out, ");\nfor (size_t ");
+      bemit(&g->out, iv); bemit(&g->out, " = 0; ");
+      bemit(&g->out, iv); bemit(&g->out, " < "); bemit(&g->out, nv); bemit(&g->out, "; ");
+      bemit(&g->out, iv); bemit(&g->out, "++) {\nuint8_t ");
+      bemit_tok(&g->out, pat->tok);
+      bemit(&g->out, " = (uint8_t)"); bemit(&g->out, sv);
+      bemit(&g->out, "["); bemit(&g->out, iv); bemit(&g->out, "];\n");
+      var_set(g, pat->tok, TY_INT, (Token){0}, 0);
+      gen_loop_body(g, body, fi);
+      bemit(&g->out, "}\n}\n");
+      return;
+    }
+    /* for x in <List> — iterate a growable list */
+    if (iter->kind != ND_RANGE && name_is(coll_name(g, iter), "List")) {
+      Token elem = coll_elem_of(g, iter);
+      char lv[32], iv[32];
+      snprintf(lv, sizeof(lv), "__ls%d", g->tmp++);
+      snprintf(iv, sizeof(iv), "__li%d", g->tmp++);
+      bemit(&g->out, "{\nOpoList ");
+      bemit(&g->out, lv);
+      bemit(&g->out, " = ");
+      gen_expr(g, iter);
+      bemit(&g->out, ";\nfor (size_t ");
+      bemit(&g->out, iv);
+      bemit(&g->out, " = 0; ");
+      bemit(&g->out, iv); bemit(&g->out, " < "); bemit(&g->out, lv); bemit(&g->out, ".len; ");
+      bemit(&g->out, iv); bemit(&g->out, "++) {\n");
+      emit_elem_ctype(g, elem);
+      bemit(&g->out, " ");
+      bemit_tok(&g->out, pat->tok);
+      bemit(&g->out, " = OPO_LIST_AT(");
+      emit_elem_ctype(g, elem);
+      bemit(&g->out, ", "); bemit(&g->out, lv); bemit(&g->out, ", "); bemit(&g->out, iv);
+      bemit(&g->out, ");\n");
+      Token esn = (struct_find(g, elem) || tagged_find(g, elem)) ? elem : (Token){0};
+      var_set_n(g, pat->tok, ty_from_name(elem), esn, 0, elem);
+      gen_loop_body(g, body, fi);
+      bemit(&g->out, "}\n}\n");
+      return;
+    }
+    /* for x in <slice> — index into a runtime slice */
+    if (iter->kind != ND_RANGE) {
+      Token elem = slice_elem_of(g, iter);
+      if (!elem.len) { unsupported(g, n->tok, "for-loops over non-ranges"); return; }
+      char sv[32], iv[32];
+      snprintf(sv, sizeof(sv), "__sl%d", g->tmp++);
+      snprintf(iv, sizeof(iv), "__i%d", g->tmp++);
+      bemit(&g->out, "{\nOpoSlice ");
+      bemit(&g->out, sv);
+      bemit(&g->out, " = ");
+      gen_expr(g, iter);
+      bemit(&g->out, ";\nfor (size_t ");
+      bemit(&g->out, iv);
+      bemit(&g->out, " = 0; ");
+      bemit(&g->out, iv);
+      bemit(&g->out, " < ");
+      bemit(&g->out, sv);
+      bemit(&g->out, ".len; ");
+      bemit(&g->out, iv);
+      bemit(&g->out, "++) {\n");
+      emit_elem_ctype(g, elem);
+      bemit(&g->out, " ");
+      bemit_tok(&g->out, pat->tok);
+      bemit(&g->out, " = OPO_AT(");
+      emit_elem_ctype(g, elem);
+      bemit(&g->out, ", ");
+      bemit(&g->out, sv);
+      bemit(&g->out, ", ");
+      bemit(&g->out, iv);
+      bemit(&g->out, ");\n");
+      Token esn = (struct_find(g, elem) || tagged_find(g, elem)) ? elem : (Token){0};
+      var_set_n(g, pat->tok, ty_from_name(elem), esn, 0, elem);
+      gen_loop_body(g, body, fi);
+      bemit(&g->out, "}\n}\n");
+      return;
+    }
+    var_set(g, pat->tok, TY_INT, (Token){0}, 0);
+    const char *cmp = (iter->tok.kind == TOK_RANGE_CLOSED) ? "<=" : "<";
+    bemit(&g->out, "for (long long ");
+    bemit_tok(&g->out, pat->tok);
+    bemit(&g->out, " = ");
+    gen_expr(g, iter->kids[0]);
+    bemit(&g->out, "; ");
+    bemit_tok(&g->out, pat->tok);
+    bemit(&g->out, " "); bemit(&g->out, cmp); bemit(&g->out, " ");
+    gen_expr(g, iter->kids[1]);
+    bemit(&g->out, "; ");
+    bemit_tok(&g->out, pat->tok);
+    bemit(&g->out, "++) ");
+    gen_loop_body(g, body, fi);
+    return;
 }
 
 /* ------------------------------------------------------------------ */
@@ -4635,9 +4798,16 @@ static void emit_switch_ternary(Gen *g, Node *sw) {
 }
 
 /* a switch arm body in statement position (block or expression) */
+/* a `break`/`continue` arm body is a statement, not a value (§8) */
+static int arm_body_is_stmt(Node *body) {
+  return body->kind == ND_BREAK || body->kind == ND_CONTINUE;
+}
+
 static void gen_arm_body(Gen *g, Node *body) {
   if (body->kind == ND_BLOCK) gen_stmt(g, body);
-  else { bemit(&g->out, "{ "); gen_expr(g, body); bemit(&g->out, "; }\n"); }
+  else if (arm_body_is_stmt(body)) {
+    bemit(&g->out, "{\n"); gen_stmt(g, body); bemit(&g->out, "}\n");
+  } else { bemit(&g->out, "{ "); gen_expr(g, body); bemit(&g->out, "; }\n"); }
 }
 
 /* switch as a statement → if / else if / else */
@@ -4655,6 +4825,7 @@ static void gen_switch_stmt(Gen *g, Node *sw) {
     Node *body = arms[k]->kids[arms[k]->nkids - 1];
     if (body->kind == ND_BLOCK)
       for (int i = 0; i < body->nkids; i++) gen_stmt(g, body->kids[i]);
+    else if (arm_body_is_stmt(body)) gen_stmt(g, body);
     else { gen_expr(g, body); bemit(&g->out, ";\n"); }
     bemit(&g->out, "}\n");
   }
@@ -4668,6 +4839,9 @@ static void gen_switch_stmt(Gen *g, Node *sw) {
  * first ready arm's body. A simple busy-poll (with a short sleep) is enough for
  * the bootstrap. */
 static void gen_select(Gen *g, Node *sel) {
+  /* the poll loop is a C loop an enclosing opossum loop knows nothing about, so
+   * a `break`/`continue` inside an arm has to leave it by `goto` (§8) */
+  g->nsel++;
   bemit(&g->out, "for (;;) {\n");
   for (int i = 0; i < sel->nkids; i++) {
     Node *arm = sel->kids[i];
@@ -4703,6 +4877,7 @@ static void gen_select(Gen *g, Node *sel) {
     bemit(&g->out, "break;\n} }\n");
   }
   bemit(&g->out, "usleep(200);\n}\n");
+  g->nsel--;
 }
 
 /* ------------------------------------------------------------------ */
@@ -4807,6 +4982,8 @@ static void seed_body(Gen *g, Node *fn, Token sname, int self_is_ptr) {
                         : (Token){0};
   g->cur_ret_type = ret ? ret->kids[0] : NULL;
   g->ndefer = 0;
+  g->nloops = 0;
+  g->nsel = 0;
   g->nbox = 0;
   g->nboxholder = 0;
   g->nfreecoll = 0;
@@ -5138,6 +5315,8 @@ static void gen_test_func(Gen *g, Node *t, int idx) {
   g->cur_res_name = (Token){0};
   g->cur_ret_type = NULL;
   g->ndefer = 0;
+  g->nloops = 0;
+  g->nsel = 0;
   g->nbox = 0;
   g->nboxholder = 0;
   g->nfreecoll = 0;

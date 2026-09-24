@@ -5341,6 +5341,237 @@ else
 fi
 
 echo
+echo "== labeled break/continue and loop as an expression (§8) =="
+# Before: `outer: for ...` and `let x = loop { break v }` did not parse at all;
+# `break :nosuch` parsed and then silently acted as a plain `break`; and `opo
+# fmt` printed a bare `break` as `break break`.
+
+lbexp='  search done
+firstMultiple 6
+firstPowerOver 128
+firstDigitOf found
+firstDigitOf none
+00 01 10 11 20 21 30 31 
+1 3 | k 5'
+lbout=$(./build/opo run ../examples/loops.opo 2>&1) || true
+if [ "$lbout" = "$lbexp" ]; then
+  printf "  ok    loops.opo runs (labels on for/while/loop, switch arms, loop values)\n"
+else
+  printf "  FAIL  loops.opo output was: [%s]\n" "$(printf '%s' "$lbout" | tr '\n' '|')"; status=1
+fi
+
+# labeled `continue` out of a nested loop must resume the OUTER loop's next
+# iteration — the increment of a range for, the index step of a slice or string
+# for, and the condition re-test of a while.
+cat > $SCRATCH/opo_lbl.opo <<'LBEOF'
+profile app
+func main(ctx: Context) throws {
+  rows: for i in 0..<4 {
+    for j in 0..<4 {
+      if j == 2 { continue :rows }
+      if i == 3 { break :rows }
+      ctx.io.print(format("{}{} ", i, j))
+    }
+  }
+  ctx.io.println("")
+  let xs = [10, 20, 30, 40]
+  scan: for x in xs {
+    if x == 30 { break :scan }
+    for y in xs {
+      if y == 20 { continue :scan }
+      ctx.io.print(format("{}/{} ", x, y))
+    }
+  }
+  ctx.io.println("")
+  letters: for c in "abcd" {
+    if c == 99 { break :letters }
+    ctx.io.print(format("{} ", c))
+  }
+  ctx.io.println("")
+  var q = 0
+  spin: loop {
+    q += 1
+    if q < 3 { continue :spin }
+    break
+  }
+  var k = 0
+  tally: while k < 6 {
+    k += 1
+    if k % 2 == 0 { continue :tally }
+    ctx.io.print(format("{} ", k))
+  }
+  ctx.io.println(format("| q {} k {}", q, k))
+}
+LBEOF
+lblexp='00 01 10 11 20 21 
+10/10 20/10 
+97 98 
+1 3 5 | q 3 k 6'
+lblout=$(./build/opo run $SCRATCH/opo_lbl.opo 2>&1) || true
+if [ "$lblout" = "$lblexp" ]; then
+  printf "  ok    labeled continue resumes the outer loop (range, slice, string, while)\n"
+else
+  printf "  FAIL  labeled continue: [%s]\n" "$(printf '%s' "$lblout" | tr '\n' '|')"; status=1
+fi
+
+# breaking out of three levels, from inside a switch arm, with a defer in the
+# function: the defer runs once, and no iteration after the break happens.
+cat > $SCRATCH/opo_lbl3.opo <<'L3EOF'
+profile app
+func hunt(ctx: Context, limit: i64) -> i64 {
+  defer ctx.io.println("defer")
+  var hits = 0
+  a: for i in 0..<limit {
+    b: while true {
+      c: loop {
+        hits += 1
+        switch hits {
+          2 => continue :b
+          4 => break :a
+          else => break :c
+        }
+      }
+      if hits > 8 { break :b }
+    }
+  }
+  return hits
+}
+func main(ctx: Context) throws {
+  ctx.io.println(format("hits {}", hunt(ctx, 5)))
+}
+L3EOF
+l3exp='defer
+hits 4'
+l3out=$(./build/opo run $SCRATCH/opo_lbl3.opo 2>&1) || true
+if [ "$l3out" = "$l3exp" ]; then
+  printf "  ok    break out of three loop levels from a switch arm; defer runs once\n"
+else
+  printf "  FAIL  three-level break: [%s]\n" "$(printf '%s' "$l3out" | tr '\n' '|')"; status=1
+fi
+
+# a `loop` in value position, with int and string break values, a labeled value
+# loop broken from a nested for, and one used directly as a call argument
+cat > $SCRATCH/opo_lval.opo <<'LVEOF'
+profile app
+func main(ctx: Context) throws {
+  var n = 0
+  let doubled = loop {
+    n += 1
+    if n == 4 { break n * 10 }
+    if n == 9 { break 0 }
+  }
+  var m = 0
+  let word = loop {
+    m += 1
+    if m == 2 { break "two" }
+  }
+  let sq = outer: loop {
+    for k in 0..<10 {
+      if k == 5 { break :outer k * k }
+    }
+    break 0
+  }
+  var t = 0
+  ctx.io.println(format("{} {} {} {}", doubled, word, sq, loop {
+    t += 1
+    if t == 3 { break t }
+  }))
+}
+LVEOF
+lvexp='40 two 25 3'
+lvout=$(./build/opo run $SCRATCH/opo_lval.opo 2>&1) || true
+if [ "$lvout" = "$lvexp" ]; then
+  printf "  ok    a \`loop\` used as a value yields its break value (int, string, labeled)\n"
+else
+  printf "  FAIL  loop as a value: [%s]\n" "$(printf '%s' "$lvout" | tr '\n' '|')"; status=1
+fi
+
+# the five sema rules §8 asks for, each reported with a location
+lbdiag=0
+lbcase() { # <name> <code> <program>
+  printf '%s' "$3" > $SCRATCH/opo_lbd.opo
+  lrc=0; ./build/opo check $SCRATCH/opo_lbd.opo >$SCRATCH/lbd.txt 2>&1 || lrc=$?
+  if [ "$lrc" -ne 0 ] && grep -q "opo_lbd.opo:[0-9]*:[0-9]*: error\[$2\]" $SCRATCH/lbd.txt; then
+    lbdiag=$((lbdiag + 1))
+  else
+    printf "  FAIL  %s: rc=%s (%s)\n" "$1" "$lrc" "$(tr '\n' ' ' < $SCRATCH/lbd.txt)"; status=1
+  fi
+}
+lbcase "break names no enclosing loop" E0060 'profile app
+func main(ctx: Context) throws {
+  for i in 0..<3 { break :nosuch }
+}
+'
+lbcase "continue names no enclosing loop" E0060 'profile app
+func main(ctx: Context) throws {
+  for i in 0..<3 { continue :nosuch }
+}
+'
+lbcase "a label may not shadow an enclosing one" E0061 'profile app
+func main(ctx: Context) throws {
+  dup: for i in 0..<3 {
+    dup: for j in 0..<3 { break :dup }
+  }
+}
+'
+lbcase "break with a value in a statement loop" E0062 'profile app
+func main(ctx: Context) throws {
+  var i = 0
+  while i < 3 { i += 1 break i }
+}
+'
+lbcase "break values of one loop must agree" E0063 'profile app
+func main(ctx: Context) throws {
+  var i = 0
+  let x = loop { i += 1 if i == 1 { break 1 } else { break "two" } }
+  ctx.io.println(format("{}", x))
+}
+'
+lbcase "a value loop must break with a value" E0064 'profile app
+func main(ctx: Context) throws {
+  var i = 0
+  let x = loop { i += 1 if i == 3 { break } }
+  ctx.io.println(format("{}", x))
+}
+'
+if [ "$lbdiag" = "6" ]; then
+  printf "  ok    the six §8 loop diagnostics fire with a file:line:col\n"
+fi
+
+# a bare `break` used to format as `break break`; a labeled one must keep its
+# label, and `break v` its value, through a format round-trip
+cat > $SCRATCH/opo_lfmt.opo <<'LFEOF'
+profile app
+func main(ctx: Context) throws {
+  var i = 0
+  top: while i < 9 {
+    i += 1
+    if i == 2 { continue :top }
+    if i == 3 { break :top }
+    if i == 4 { break }
+    continue
+  }
+  let v = loop { if i > 0 { break i * 2 } }
+  ctx.io.println(format("{}", v))
+}
+LFEOF
+./build/opo fmt $SCRATCH/opo_lfmt.opo > $SCRATCH/lfmt1.opo 2>&1 || true
+nbb=$(grep -c 'break break' $SCRATCH/lfmt1.opo) || true
+nlb=$(grep -c 'break :top' $SCRATCH/lfmt1.opo) || true
+nlc=$(grep -c 'continue :top' $SCRATCH/lfmt1.opo) || true
+nbv=$(grep -c 'break i \* 2' $SCRATCH/lfmt1.opo) || true
+ntl=$(grep -c 'top: while i < 9' $SCRATCH/lfmt1.opo) || true
+./build/opo ast $SCRATCH/opo_lfmt.opo > $SCRATCH/lfa0 2>&1 || true
+./build/opo ast $SCRATCH/lfmt1.opo > $SCRATCH/lfa1 2>&1 || true
+if [ "$nbb" = "0" ] && [ "$nlb" = "1" ] && [ "$nlc" = "1" ] && [ "$nbv" = "1" ] \
+   && [ "$ntl" = "1" ] && diff -q $SCRATCH/lfa0 $SCRATCH/lfa1 >/dev/null 2>&1; then
+  printf "  ok    opo fmt round-trips loop labels, \`break :l\` and \`break v\`\n"
+else
+  printf "  FAIL  fmt: breakbreak=%s :top=%s cont=%s val=%s label=%s\n" \
+    "$nbb" "$nlb" "$nlc" "$nbv" "$ntl"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

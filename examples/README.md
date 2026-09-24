@@ -15,6 +15,7 @@ target look-and-feel.
 | [`defer.opo`](defer.opo) | app | `defer` (LIFO at exit) and `errdefer` (error path only) — **runs natively** |
 | [`geometry.opo`](geometry.opo) | app | tagged unions + payload-binding `switch` — **runs natively** |
 | [`defaults.opo`](defaults.opo) | app | struct field defaults (§9) and zero-initialized fields |
+| [`loops.opo`](loops.opo) | app | labeled `break`/`continue` on `for`/`while`/`loop`, `loop` as an expression |
 | [`app/todo.opo`](app/todo.opo) | app | capabilities, `throws`/`catch`, optionals, `format`, inline `test`s |
 | [`app/worker_pool.opo`](app/worker_pool.opo) | app | Go-style `go` + channels, `<-`, `for`-over-channel, `select` |
 | [`lib/ring_buffer.opo`](lib/ring_buffer.opo) | core | generics, mutating vs read methods, explicit allocator, `assert`, `pub` |

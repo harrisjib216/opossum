@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static const char *const kNames[] = {
 #define X(name) #name,
@@ -88,9 +89,85 @@ static void print_node(const Node *n, int depth) {
   if (show_text(n->kind) && n->tok.len > 0) {
     printf(" `%.*s`", n->tok.len, n->tok.start);
   }
+  if (n->label.len > 0) printf(" :%.*s", n->label.len, n->label.start);
   print_flags(n->flags);
   putchar('\n');
   for (int i = 0; i < n->nkids; i++) print_node(n->kids[i], depth + 1);
 }
 
 void ast_print(const Node *node) { print_node(node, 0); }
+
+/* ---- loop labels and `loop` as a value (§8) ---------------------------- */
+
+Node *ast_loop_body(Node *loop) {
+  if (!loop) return NULL;
+  switch (loop->kind) {
+    case ND_LOOP: return loop->nkids > 0 ? loop->kids[0] : NULL;
+    case ND_WHILE: return loop->nkids > 1 ? loop->kids[1] : NULL;
+    case ND_FOR: return loop->nkids > 2 ? loop->kids[2] : NULL;
+    default: return NULL;
+  }
+}
+
+/* two labels naming the same loop (a zero-length label matches nothing) */
+static int label_eq(Token a, Token b) {
+  return a.len > 0 && a.len == b.len &&
+         memcmp(a.start, b.start, (size_t)a.len) == 0;
+}
+
+/* A lambda body is a separate function: its `break`s belong to loops inside it,
+ * never to a loop it is written within. Both walks below stop there. */
+static int scan_labeled(const Node *n, NodeKind want, Token label) {
+  if (!n || n->kind == ND_LAMBDA) return 0;
+  if (n->kind == want && label_eq(n->label, label)) return 1;
+  for (int i = 0; i < n->nkids; i++)
+    if (scan_labeled(n->kids[i], want, label)) return 1;
+  return 0;
+}
+
+int ast_loop_has_labeled_jump(Node *loop, NodeKind want) {
+  if (!loop || loop->label.len == 0) return 0;
+  return scan_labeled(ast_loop_body(loop), want, loop->label);
+}
+
+/* `nested`: we are inside a loop written within the loop being asked about, so
+ * only an explicitly labeled `break` can still be leaving the outer one. */
+static Node *scan_break_value(Node *n, Token label, int nested) {
+  if (!n || n->kind == ND_LAMBDA) return NULL;
+  if (n->kind == ND_BREAK) {
+    int mine = n->label.len > 0 ? label_eq(n->label, label) : !nested;
+    return (mine && n->nkids > 0) ? n->kids[0] : NULL;
+  }
+  int sub = nested || n->kind == ND_WHILE || n->kind == ND_FOR ||
+            n->kind == ND_LOOP;
+  for (int i = 0; i < n->nkids; i++) {
+    Node *r = scan_break_value(n->kids[i], label, sub);
+    if (r) return r;
+  }
+  return NULL;
+}
+
+Node *ast_loop_break_value(Node *loop) {
+  if (!loop) return NULL;
+  return scan_break_value(ast_loop_body(loop), loop->label, 0);
+}
+
+static void scan_break_values(Node *n, Token label, int nested, Node **out,
+                              int max, int *count) {
+  if (!n || n->kind == ND_LAMBDA) return;
+  if (n->kind == ND_BREAK) {
+    int mine = n->label.len > 0 ? label_eq(n->label, label) : !nested;
+    if (mine && n->nkids > 0 && *count < max) out[(*count)++] = n->kids[0];
+    return;
+  }
+  int sub = nested || n->kind == ND_WHILE || n->kind == ND_FOR ||
+            n->kind == ND_LOOP;
+  for (int i = 0; i < n->nkids; i++)
+    scan_break_values(n->kids[i], label, sub, out, max, count);
+}
+
+int ast_loop_break_values(Node *loop, Node **out, int max) {
+  int count = 0;
+  if (loop) scan_break_values(ast_loop_body(loop), loop->label, 0, out, max, &count);
+  return count;
+}

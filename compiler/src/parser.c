@@ -305,6 +305,14 @@ static Node *parse_primary(P *p) {
     case TOK_KW_ERROR: advance(p); return node_new(ND_IDENT, t);
     case TOK_KW_IF: return parse_if(p);
     case TOK_KW_SWITCH: return parse_switch(p);
+    /* `loop { ... break v ... }` in value position (§8) */
+    case TOK_KW_LOOP: {
+      advance(p);
+      Node *n = node_new(ND_LOOP, t);
+      n->flags |= F_LOOPVAL;
+      node_add(n, parse_block(p));
+      return n;
+    }
     case TOK_KW_STRUCT: { /* an anonymous struct *type* as a value (types-as-values) */
       advance(p); /* 'struct' */
       Node *s = node_new(ND_STRUCT, t);
@@ -323,6 +331,16 @@ static Node *parse_primary(P *p) {
       return node_new(ND_IDENT, name);
     }
     case TOK_IDENT:
+      /* `outer: loop { ... }` — a labeled loop in value position, so a nested
+       * loop can `break :outer v` out to it. Only `loop` produces a value, so
+       * only `loop` is accepted here; `for`/`while` labels are statements. */
+      if (peek(p, 1).kind == TOK_COLON && peek(p, 2).kind == TOK_KW_LOOP) {
+        Token lbl = advance(p); /* the label name */
+        advance(p);             /* ':' */
+        Node *n = parse_primary(p);
+        n->label = lbl;
+        return n;
+      }
       if (peek(p, 1).kind == TOK_LT) {
         Node *g = try_generic(p);
         if (g) return g;
@@ -591,7 +609,12 @@ static Node *parse_switch(P *p) {
       } while (match(p, TOK_COMMA));
     }
     expect(p, TOK_FATARROW, "expected '=>' in switch arm");
-    node_add(arm, at(p, TOK_LBRACE) ? parse_block(p) : parse_expr(p));
+    /* an arm's body is an expression, a block, or — inside a loop — a bare
+     * `break`/`continue`, labeled or not (§8) */
+    node_add(arm, at(p, TOK_LBRACE) ? parse_block(p)
+                  : (at(p, TOK_KW_BREAK) || at(p, TOK_KW_CONTINUE))
+                        ? parse_stmt(p)
+                        : parse_expr(p));
     node_add(n, arm);
     match(p, TOK_COMMA); /* optional separator */
   }
@@ -670,6 +693,20 @@ static Node *parse_for_pattern(P *p) {
 
 static Node *parse_stmt(P *p) {
   Token t = cur(p);
+  /* `outer: for ...` / `outer: while ...` / `outer: loop ...` (§8) — a loop
+   * label. The three-token lookahead keeps it clear of every other use of
+   * `name :`: struct-literal fields and named call arguments consume their own
+   * `name :` before an expression is parsed. */
+  if (t.kind == TOK_IDENT && peek(p, 1).kind == TOK_COLON) {
+    TokenKind k = peek(p, 2).kind;
+    if (k == TOK_KW_FOR || k == TOK_KW_WHILE || k == TOK_KW_LOOP) {
+      Token lbl = advance(p); /* the label name */
+      advance(p);             /* ':' */
+      Node *loop = parse_stmt(p);
+      loop->label = lbl;
+      return loop;
+    }
+  }
   switch (t.kind) {
     case TOK_KW_LET: return parse_var(p, F_LET);
     case TOK_KW_VAR: return parse_var(p, F_VAR);
@@ -710,19 +747,22 @@ static Node *parse_stmt(P *p) {
     case TOK_KW_BREAK: {
       advance(p);
       Node *n = node_new(ND_BREAK, t);
-      if (match(p, TOK_COLON)) { /* :label */
-        n->tok = cur(p);
+      if (match(p, TOK_COLON)) { /* break :label */
+        n->label = cur(p);
         expect(p, TOK_IDENT, "expected label after ':'");
-      } else if (!at(p, TOK_RBRACE) && !at(p, TOK_SEMI)) {
-        node_add(n, parse_expr(p)); /* break value */
       }
+      /* `break value` — but only when the value starts on the same line, so a
+       * bare `break` followed by the next statement stays a bare `break`. */
+      if (!at(p, TOK_RBRACE) && !at(p, TOK_SEMI) && !at_end(p) &&
+          cur(p).line == t.line)
+        node_add(n, parse_expr(p));
       return n;
     }
     case TOK_KW_CONTINUE: {
       advance(p);
       Node *n = node_new(ND_CONTINUE, t);
-      if (match(p, TOK_COLON)) {
-        n->tok = cur(p);
+      if (match(p, TOK_COLON)) { /* continue :label */
+        n->label = cur(p);
         expect(p, TOK_IDENT, "expected label after ':'");
       }
       return n;

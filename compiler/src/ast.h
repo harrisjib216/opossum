@@ -54,12 +54,18 @@ enum {
   F_FORALL = 1 << 11,
   F_ELSE = 1 << 12,
   F_NAMED = 1 << 13,
+  F_LOOPVAL = 1 << 14, /* a `loop` parsed in value position (§8) */
 };
 
 typedef struct Node Node;
 struct Node {
   NodeKind kind;
   Token tok; /* name/operator/literal — also the source location */
+  /* Loop label (§8). On WHILE/FOR/LOOP it is the name the loop was declared
+   * with (`outer: for ...`); on BREAK/CONTINUE the name it targets
+   * (`break :outer`). Length 0 when there is none. Kept out of `tok` so the
+   * node still points at its own keyword for diagnostics. */
+  Token label;
   int flags;
   Node **kids;
   int nkids;
@@ -74,5 +80,25 @@ void node_free(Node *node);             /* recursive */
 
 /* Pretty-print an indented tree to stdout. */
 void ast_print(const Node *node);
+
+/* ---- loop labels and `loop` as a value (§8) ---------------------------- */
+
+/* the body block of a WHILE / FOR / LOOP node (NULL for anything else) */
+Node *ast_loop_body(Node *loop);
+
+/* Does some `break :L` / `continue :L` inside this loop's body name the label
+ * the loop was declared with? `want` is ND_BREAK or ND_CONTINUE. Always 0 for
+ * an unlabeled loop: an unlabeled jump can only mean the innermost loop. */
+int ast_loop_has_labeled_jump(Node *loop, NodeKind want);
+
+/* The value expression of the first `break v` that leaves *this* loop — an
+ * unlabeled `break v` directly in its body, or a `break :L v` at any depth.
+ * NULL when no `break` out of this loop carries a value. */
+Node *ast_loop_break_value(Node *loop);
+
+/* Every such value expression, in source order, into `out` (at most `max`);
+ * returns how many were written. Sema has already required them to share a
+ * type, so a backend may take whichever one it can resolve. */
+int ast_loop_break_values(Node *loop, Node **out, int max);
 
 #endif /* OPO_AST_H */

@@ -1,0 +1,76 @@
+// Labeled break/continue and `loop` as an expression (§8).
+//
+// A label is declared by writing `name:` in front of a `for`, `while` or `loop`;
+// `break :name` / `continue :name` then act on that loop instead of the nearest
+// one, from any depth — including from inside a `switch` arm. A `loop` in value
+// position is an expression: it yields the value its `break` carries.
+profile app
+
+// The first product of two small factors that is divisible by `of`, searched with
+// a labeled break out of two levels. `defer` still runs exactly once, on the way out.
+func firstMultiple(ctx: Context, n: i64, of: i64) -> i64 {
+  defer ctx.io.println("  search done")
+  var found = -1
+  rows: for r in 1..<n {
+    cols: for c in 1..<n {
+      switch (r * c) % of {
+        0 => break :rows
+        else => continue :cols
+      }
+    }
+  }
+  scan: for r in 1..<n {
+    for c in 1..<n {
+      if (r * c) % of != 0 { continue }
+      found = r * c
+      break :scan
+    }
+  }
+  return found
+}
+
+// `loop` as an expression: every `break` out of it carries a value of one type,
+// and the loop is the value of the declaration it initializes.
+func firstPowerOver(limit: i64) -> i64 {
+  var p = 1
+  return loop {
+    p = p * 2
+    if p > limit { break p }
+  }
+}
+
+// A labeled value loop, broken from inside a nested `for`.
+func firstDigitOf(s: string) -> string {
+  return digits: loop {
+    for b in s {
+      if b >= 48 && b <= 57 { break :digits "found" }
+    }
+    break "none"
+  }
+}
+
+func main(ctx: Context) throws {
+  ctx.io.println(format("firstMultiple {}", firstMultiple(ctx, 6, 6)))
+  ctx.io.println(format("firstPowerOver {}", firstPowerOver(100)))
+  ctx.io.println(format("firstDigitOf {}", firstDigitOf("ab3")))
+  ctx.io.println(format("firstDigitOf {}", firstDigitOf("abc")))
+
+  // labeled `continue` on a range loop still advances the outer loop variable
+  grid: for i in 0..<4 {
+    for j in 0..<4 {
+      if j == 2 { continue :grid }
+      ctx.io.print(format("{}{} ", i, j))
+    }
+  }
+  ctx.io.println("")
+
+  // labels work on `while` too
+  var k = 0
+  count: while k < 6 {
+    k += 1
+    if k % 2 == 0 { continue :count }
+    if k == 5 { break :count }
+    ctx.io.print(format("{} ", k))
+  }
+  ctx.io.println(format("| k {}", k))
+}

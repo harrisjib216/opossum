@@ -136,11 +136,22 @@ typedef struct {
   Node *root; /* the program, for looking up top-level declarations */
 } SemaTables;
 
+/* one enclosing loop, for labels and `loop` as a value (§8) */
+typedef struct {
+  Token label; /* the name it was declared with; len 0 if unlabeled */
+  int isval;   /* it is a `loop` in value position, so it must yield a value */
+  int nbval;   /* how many `break v` have left it so far */
+  Type btype;  /* the type the first of those carried */
+} LoopFrame;
+
+#define MAXLOOP 32
+
 typedef struct {
   Diagnostics *d;
   Scope *scope;
   SemaTables *t; /* shared signature tables (never copied by value) */
   int loop_depth;
+  LoopFrame loops[MAXLOOP]; /* enclosing loops, innermost last */
   int fn_throws;  /* may the current function emit errors? */
   int fn_has_ret; /* does it declare a `-> T` return type? */
   Node *fn_ret_tnode; /* its declared return type node, for `return <const>` */
@@ -753,6 +764,9 @@ static Type infer(Ctx *c, Node *n) {
     case ND_RAWSTRING: return t_of(T_STRING);
     case ND_BOOL: return t_of(T_BOOL);
     case ND_NULLLIT: return t_of(T_OPT);
+    /* `loop { ... break v ... }` in value position: the type of its break value
+     * (§8). Every break of one loop shares a type, so the first one decides. */
+    case ND_LOOP: return infer(c, ast_loop_break_value(n));
     case ND_IDENT: {
       Sym *s = scope_lookup(c->scope, n->tok);
       return s ? s->type : t_of(T_UNKNOWN);
@@ -1636,6 +1650,98 @@ static void check_structlit(Ctx *c, Node *n) {
   }
 }
 
+/* ---- loops, labels, and `loop` as a value (§8) -------------------------- */
+
+static int label_same(Token a, Token b) {
+  return a.len > 0 && a.len == b.len &&
+         memcmp(a.start, b.start, (size_t)a.len) == 0;
+}
+
+/* Enter a loop. `c->loop_depth` is the number of open frames, so the innermost
+ * is loops[loop_depth - 1]. A label may not shadow an enclosing loop's label:
+ * with duplicates, `break :x` would have two readings. */
+static void loop_enter(Ctx *c, Node *n) {
+  if (n->label.len > 0) {
+    int top = c->loop_depth < MAXLOOP ? c->loop_depth : MAXLOOP;
+    for (int i = 0; i < top; i++)
+      if (label_same(c->loops[i].label, n->label)) {
+        ERR(c, SEMA_E_DUP_LABEL, n->label,
+            "label `%.*s` is already the label of an enclosing loop",
+            n->label.len, n->label.start);
+        break;
+      }
+  }
+  if (c->loop_depth < MAXLOOP) {
+    LoopFrame *f = &c->loops[c->loop_depth];
+    f->label = n->label;
+    f->isval = (n->kind == ND_LOOP) && (n->flags & F_LOOPVAL) != 0;
+    f->nbval = 0;
+    f->btype = t_of(T_UNKNOWN);
+  }
+  c->loop_depth++;
+}
+
+/* Leave a loop. A `loop` used as a value has to produce one. */
+static void loop_leave(Ctx *c, Node *n) {
+  c->loop_depth--;
+  if (c->loop_depth < MAXLOOP && c->loops[c->loop_depth].isval &&
+      c->loops[c->loop_depth].nbval == 0)
+    ERR(c, SEMA_E_LOOP_NO_VALUE, n->tok,
+        "a `loop` used as a value must `break` with a value");
+}
+
+/* the frame a `break`/`continue` leaves: the innermost loop, or the one whose
+ * label it names. -1 when the label matches no enclosing loop. */
+static int loop_target(Ctx *c, Node *n) {
+  int top = c->loop_depth < MAXLOOP ? c->loop_depth : MAXLOOP;
+  if (n->label.len == 0) return top - 1;
+  for (int i = top - 1; i >= 0; i--)
+    if (label_same(c->loops[i].label, n->label)) return i;
+  return -1;
+}
+
+static void check_loopctl(Ctx *c, Node *n) {
+  const char *kw = n->kind == ND_BREAK ? "break" : "continue";
+  if (c->loop_depth == 0) {
+    ERR(c, SEMA_E_LOOPCTL, n->tok, "`%s` outside of a loop", kw);
+    check_kids(c, n);
+    return;
+  }
+  int ti = loop_target(c, n);
+  if (n->label.len > 0 && ti < 0) {
+    ERR(c, SEMA_E_NO_LABEL, n->tok, "no enclosing loop is labeled `%.*s`",
+        n->label.len, n->label.start);
+    check_kids(c, n);
+    return;
+  }
+  if (n->kind == ND_CONTINUE) return; /* `continue` never carries a value */
+  LoopFrame *f = (ti >= 0 && ti < MAXLOOP) ? &c->loops[ti] : NULL;
+  if (n->nkids == 0) {
+    /* leaving a value loop without a value would leave the result undefined */
+    if (f && f->isval)
+      ERR(c, SEMA_E_LOOP_NO_VALUE, n->tok,
+          "`break` out of a `loop` used as a value must carry a value");
+    return;
+  }
+  check(c, n->kids[0]);
+  Type v = infer(c, n->kids[0]);
+  if (!f) return;
+  if (!f->isval) {
+    ERR(c, SEMA_E_BREAK_VALUE, n->tok,
+        "`break` with a value is only valid in a `loop` used as an expression");
+    return;
+  }
+  if (f->nbval == 0) {
+    f->btype = v;
+  } else if (!assignable(f->btype, v) && !assignable(v, f->btype)) {
+    ERR(c, SEMA_E_BREAK_TYPE, n->tok,
+        "every `break` value of one loop must have the same type");
+  } else if (f->btype.untyped && !v.untyped) {
+    f->btype = v; /* a concrete type pins an earlier literal */
+  }
+  f->nbval++;
+}
+
 static void check(Ctx *c, Node *n) {
   if (!n) return;
   switch (n->kind) {
@@ -1713,13 +1819,9 @@ static void check(Ctx *c, Node *n) {
       check_kids(c, n);
       return;
     case ND_BREAK:
-    case ND_CONTINUE: {
-      if (c->loop_depth == 0)
-        ERR(c, SEMA_E_LOOPCTL, n->tok, "`%s` outside of a loop",
-            n->kind == ND_BREAK ? "break" : "continue");
-      check_kids(c, n);
+    case ND_CONTINUE:
+      check_loopctl(c, n);
       return;
-    }
     case ND_IF: {
       check(c, n->kids[0]); /* effects */
       need_bool(c, n->kids[0], SEMA_E_NONBOOL_COND, "`if` condition");
@@ -1730,15 +1832,15 @@ static void check(Ctx *c, Node *n) {
     case ND_WHILE: {
       check(c, n->kids[0]); /* effects */
       need_bool(c, n->kids[0], SEMA_E_NONBOOL_COND, "`while` condition");
-      c->loop_depth++;
+      loop_enter(c, n);
       check(c, n->kids[1]);
-      c->loop_depth--;
+      loop_leave(c, n);
       return;
     }
     case ND_LOOP: {
-      c->loop_depth++;
+      loop_enter(c, n);
       check_kids(c, n);
-      c->loop_depth--;
+      loop_leave(c, n);
       return;
     }
     case ND_FOR: {
@@ -1769,9 +1871,9 @@ static void check(Ctx *c, Node *n) {
                              : t_of(T_UNKNOWN));
       }
       check(c, n->kids[1]); /* iterable */
-      c->loop_depth++;
+      loop_enter(c, n);
       check(c, n->kids[2]); /* body */
-      c->loop_depth--;
+      loop_leave(c, n);
       c->scope = saved;
       scope_free(&s);
       return;
