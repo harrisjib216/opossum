@@ -405,6 +405,14 @@ func encodeOne(a: *Asm, s: string) {
     let isldr = mn[0] == 'l'
     let rtTok = opAt(ops, 0)
     let isf = rtTok.len > 0 && rtTok[0] == 'd'
+    // a `w` destination is the 32-bit form: the size field (bits 31:30) drops
+    // from 0b11 to 0b10 — 0x40000000 less — and the unsigned-offset immediate
+    // scales by 4 rather than 8. Both used to be ignored, so `ldr w0, [x9]`
+    // assembled as a 64-bit load: the wrong instruction, encoded in silence.
+    let isw = rtTok.len > 0 && rtTok[0] == 'w'
+    var wadj: i64 = 0
+    var oscale: i64 = 8
+    if isw { wadj = 0 - 1073741824  oscale = 4 }
     let rt = regOf(rtTok)
     let inside = memInside(ops)
     let second = opAt(inside, 1)
@@ -418,7 +426,7 @@ func encodeOne(a: *Asm, s: string) {
       if isf { base = 0xFC207800 }
       if isldr { base = 0xF8607800  if isf { base = 0xFC607800 } }
       // clear bit 12 then set it from S
-      a.emit(base - 4096 + sbit * 4096 + rm * 65536 + rn * 32 + rt)
+      a.emit(base + wadj - 4096 + sbit * 4096 + rm * 65536 + rn * 32 + rt)
       return
     }
     let rn2 = memBase(ops)
@@ -437,8 +445,8 @@ func encodeOne(a: *Asm, s: string) {
       if isldr { base2 = 0xF8400400 }
       if isf { base2 = 0xFC000400  if isldr { base2 = 0xFC400400 } }
     }
-    if mode == 0 { a.emit(base2 + maskN(off / 8, 4096) * 1024 + rn2 * 32 + rt) }
-    else { a.emit(base2 + maskN(off, 512) * 4096 + rn2 * 32 + rt) }
+    if mode == 0 { a.emit(base2 + wadj + maskN(off / oscale, 4096) * 1024 + rn2 * 32 + rt) }
+    else { a.emit(base2 + wadj + maskN(off, 512) * 4096 + rn2 * 32 + rt) }
     return
   }
 
@@ -967,4 +975,21 @@ test "encodes bitwise and shift instructions" {
   assert(a.text[6] == 0xC1 && a.text[7] == 0x9A)     // lslv x0,x0,x1 -> 9AC12000
   assert(a.text[9] == 0x28)                          // asrv x0,x0,x1 -> 9AC12800
   assert(a.text[12] == 0xE0 && a.text[15] == 0xAA)   // mvn  x0,x0    -> AA2003E0
+}
+
+test "32-bit ldr/str keep the w width and the 4-byte offset scale" {
+  // `ldr w0, [x1]` used to assemble as the 64-bit F9400020, and `[x3, #8]` took
+  // the 8-byte scale: the wrong instruction, encoded without a word of warning.
+  // Every expected word here is what clang emits for the same line.
+  var a = assemble("\tldr\tw0, [x1]\n\tldr\tw2, [x3, #8]\n\tstr\tw4, [x5, #12]\n\tstr\tw6, [sp, #-16]!\n\tldr\tw7, [sp], #16\n\tldr\tw8, [x9, x10]\n\tstr\tw11, [x12, x13, lsl #2]\n\tldr\tx0, [x1, #8]\n")
+  assert(a.text.len == 32)
+  assert(a.text[0] == 0x20 && a.text[1] == 0x00 && a.text[2] == 0x40 && a.text[3] == 0xB9)
+  assert(a.text[4] == 0x62 && a.text[5] == 0x08 && a.text[6] == 0x40 && a.text[7] == 0xB9)
+  assert(a.text[8] == 0xA4 && a.text[9] == 0x0C && a.text[10] == 0x00 && a.text[11] == 0xB9)
+  assert(a.text[12] == 0xE6 && a.text[13] == 0x0F && a.text[14] == 0x1F && a.text[15] == 0xB8)
+  assert(a.text[16] == 0xE7 && a.text[17] == 0x07 && a.text[18] == 0x41 && a.text[19] == 0xB8)
+  assert(a.text[20] == 0x28 && a.text[21] == 0x69 && a.text[22] == 0x6A && a.text[23] == 0xB8)
+  assert(a.text[24] == 0x8B && a.text[25] == 0x79 && a.text[26] == 0x2D && a.text[27] == 0xB8)
+  // the 64-bit and double forms are untouched: ldr x0, [x1, #8] → F9400420
+  assert(a.text[28] == 0x20 && a.text[29] == 0x04 && a.text[30] == 0x40 && a.text[31] == 0xF9)
 }

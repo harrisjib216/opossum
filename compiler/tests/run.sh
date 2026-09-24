@@ -1844,10 +1844,45 @@ fi
 echo
 echo "== self-hosted aarch64 assembler (opossum, no external assembler) =="
 asmt=$(./build/opo test selfhost/assembler.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$asmt" = "7" ]; then
-  printf "  ok    selfhost/assembler.opo — encoder, operands, sections, IEEE-754 doubles, bitwise (7)\n"
+if [ "$asmt" = "8" ]; then
+  printf "  ok    selfhost/assembler.opo — encoder, operands, sections, IEEE-754 doubles, bitwise, w-forms (8)\n"
 else
-  printf "  FAIL  selfhost/assembler.opo tests: %s/7 passed\n" "$asmt"; status=1
+  printf "  FAIL  selfhost/assembler.opo tests: %s/8 passed\n" "$asmt"; status=1
+fi
+# 32-bit loads and stores: the size field and the offset scale both come from the
+# `w` operand. They used to be taken from the x form, so `ldr w0, [x9]` assembled
+# as a 64-bit load — clang is the oracle, byte for byte, over every addressing mode.
+cat > $SCRATCH/opo_as_w.s <<'ASMW'
+	.text
+	.p2align 2
+	.globl	_t
+_t:
+	ldr	w0, [x1]
+	ldr	w2, [x3, #8]
+	str	w4, [x5, #12]
+	str	w6, [sp, #-16]!
+	ldr	w7, [sp], #16
+	ldr	w8, [x9, x10]
+	str	w11, [x12, x13, lsl #2]
+	ldr	x0, [x1, #8]
+	str	xzr, [x2, #24]
+	ldr	d0, [x2, #16]
+	ret
+ASMW
+if command -v clang >/dev/null 2>&1 && command -v otool >/dev/null 2>&1; then
+  ./build/opo run selfhost/assembler.opo $SCRATCH/opo_as_w.s $SCRATCH/opo_as_w.bin >/dev/null 2>&1 || true
+  clang -c $SCRATCH/opo_as_w.s -o $SCRATCH/opo_as_w.o 2>/dev/null
+  od -An -tx4 -v $SCRATCH/opo_as_w.bin | tr -s ' ' '\n' | grep -v '^$' > $SCRATCH/opo_as_w_ours.txt
+  otool -s __TEXT __text $SCRATCH/opo_as_w.o | tail -n +3 | awk '{for(i=2;i<=NF;i++) print $i}' > $SCRATCH/opo_as_w_clang.txt
+  wgrep=$(grep -c . $SCRATCH/opo_as_w_ours.txt || true)
+  if [ "$wgrep" = "11" ] && diff -q $SCRATCH/opo_as_w_ours.txt $SCRATCH/opo_as_w_clang.txt >/dev/null 2>&1; then
+    printf "  ok    our assembler matches clang on 32-bit w-form loads/stores (11 words)\n"
+  else
+    printf "  FAIL  w-form encoding differs from clang (%s words): %s\n" "$wgrep" \
+           "$(diff $SCRATCH/opo_as_w_ours.txt $SCRATCH/opo_as_w_clang.txt 2>/dev/null | tr '\n' ' ')"; status=1
+  fi
+else
+  printf "  --    skipped the w-form byte comparison (no clang/otool)\n"
 fi
 if command -v clang >/dev/null 2>&1 && command -v otool >/dev/null 2>&1; then
   for comp in lexer parser sema codegen_arm; do
