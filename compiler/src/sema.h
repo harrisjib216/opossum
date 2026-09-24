@@ -14,6 +14,8 @@
  *   - no implicit numeric coercion (mixing distinct numeric types is an error;
  *     untyped literals adapt; `T(x)` converts explicitly)
  *   - typed `let`/`var` initializers and assignments must be type-compatible
+ *   - an integer constant must fit the sized integer type it adapts to, and a
+ *     float literal is never accepted where an integer type is required
  * Inference is conservative: anything it can't resolve is `unknown` and never errors.
  */
 #ifndef OPO_SEMA_H
@@ -50,6 +52,9 @@ enum {
   SEMA_E_DUP_FIELD = 41,     /* literal initializes the same field twice */
   SEMA_E_FIELD_ORDER = 42,   /* positional value after a named field */
   SEMA_E_FIELD_DEFAULT = 43, /* field default is not a constant expression */
+  /* integer literal ranges (F26) */
+  SEMA_E_INT_RANGE = 44,     /* an integer constant does not fit the type it is used at */
+  SEMA_E_FLOAT_AT_INT = 45,  /* a float literal where an integer type is required */
 };
 
 #endif /* OPO_SEMA_H */

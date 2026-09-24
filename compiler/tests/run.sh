@@ -3174,6 +3174,236 @@ else
   printf "  FAIL  legal mutation program: got '%s' (want '7 7 4 1 7 7 ')\n" "$mokrun"; status=1
 fi
 
+echo '== F26: integer literal ranges (a constant must fit the type it is used at) =='
+# SYNTAX.md §5 lists the sized integer types and §6 forbids silent narrowing,
+# but an out-of-range literal was accepted anyway: `let u: u8 = 256` compiled
+# and printed 0, and `let v: u8 = -1` printed 255. Both are error[E0044] now,
+# naming the type's range. (`let c: i16 = 300` is legal — 300 fits an i16.)
+cat > $SCRATCH/opo_range_probe.opo <<'RGEOF'
+func main() {
+  let c: i16 = 300
+  let u: u8 = 256
+  let v: u8 = -1
+  println(c)
+  println(u)
+  println(v)
+}
+RGEOF
+set +e
+./build/opo check $SCRATCH/opo_range_probe.opo >$SCRATCH/range_check.txt 2>&1; rgck=$?
+./build/opo run $SCRATCH/opo_range_probe.opo >$SCRATCH/range_run.txt 2>&1; rgrun=$?
+./build/opo native $SCRATCH/opo_range_probe.opo >$SCRATCH/range_native.txt 2>&1; rgnat=$?
+set -e
+if [ "$rgck" -ne 0 ] \
+   && grep -qF 'opo_range_probe.opo:3:15: error[E0044]: 256 does not fit in `u8` (range 0 to 255)' $SCRATCH/range_check.txt \
+   && grep -qF 'opo_range_probe.opo:4:15: error[E0044]: -1 does not fit in `u8` (range 0 to 255)' $SCRATCH/range_check.txt; then
+  printf "  ok    an out-of-range literal is error[E0044] naming the type's range\n"
+else
+  printf "  FAIL  256/-1 at a u8 were not both rejected: %s\n" "$(tr '\n' ' ' < $SCRATCH/range_check.txt)"; status=1
+fi
+if [ "$rgrun" -ne 0 ] && [ "$rgnat" -ne 0 ] \
+   && ! grep -qx '0' $SCRATCH/range_run.txt $SCRATCH/range_native.txt \
+   && ! grep -qx '255' $SCRATCH/range_run.txt $SCRATCH/range_native.txt \
+   && grep -q 'E0044' $SCRATCH/range_run.txt && grep -q 'E0044' $SCRATCH/range_native.txt; then
+  printf "  ok    opo run and opo native refuse it too (no silent 0, no silent 255)\n"
+else
+  printf "  FAIL  run/native still built it: run=%s native=%s\n" "$(tr '\n' ' ' < $SCRATCH/range_run.txt)" "$(tr '\n' ' ' < $SCRATCH/range_native.txt)"; status=1
+fi
+
+range_rejects() {  # $1 = label, $2 = code, $3 = expected message fragment, $4 = program
+  printf '%s\n' "$4" > $SCRATCH/opo_range_bad.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_range_bad.opo >$SCRATCH/range_bad.txt 2>&1; rc=$?
+  set -e
+  if [ "$rc" -eq 0 ]; then
+    printf "  FAIL  %s was accepted\n" "$1"; status=1
+  elif grep "error\[$2\]" $SCRATCH/range_bad.txt | grep -qF -- "$3"; then
+    printf "  ok    %s: %s (%s)\n" "$1" "$2" "$3"
+  else
+    printf "  FAIL  %s: expected %s with '%s', got: %s\n" "$1" "$2" "$3" "$(tr '\n' ' ' < $SCRATCH/range_bad.txt)"; status=1
+  fi
+}
+range_accepts() {  # $1 = label, $2 = program
+  printf '%s\n' "$2" > $SCRATCH/opo_range_good.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_range_good.opo >$SCRATCH/range_good.txt 2>&1; rc=$?
+  set -e
+  if [ "$rc" -eq 0 ]; then
+    printf "  ok    %s stays legal\n" "$1"
+  else
+    printf "  FAIL  %s was rejected: %s\n" "$1" "$(tr '\n' ' ' < $SCRATCH/range_good.txt)"; status=1
+  fi
+}
+
+# every context where an untyped constant takes on a sized integer type
+range_rejects "a u8 parameter" E0044 '300 does not fit in `u8` (range 0 to 255)' \
+  'func take(x: u8) { println(x) }
+func main() { take(300) }'
+range_rejects "a u8 parameter reached by name" E0044 '300 does not fit in `u8`' \
+  'func take(x: i64 = 0, y: u8 = 0) { println(x) }
+func main() { take(y: 300) }'
+range_rejects "a mutating method argument" E0044 '300 does not fit in `u8`' \
+  'struct S {
+  n: u8
+  func set(self: *S, v: u8) { self.n = v }
+}
+func main() { var s = S{ n: 0 }  s.set(300) }'
+range_rejects "a -> u8 return value" E0044 '300 does not fit in `u8`' \
+  'func give() -> u8 { return 300 }
+func main() { println(give()) }'
+range_rejects "a named i8 struct field" E0044 '200 does not fit in `i8` (range -128 to 127)' \
+  'struct S { a: i8 }
+func main() { let s = S{ a: 200 }  println(s.a) }'
+range_rejects "a positional u8 struct field" E0044 '256 does not fit in `u8`' \
+  'struct S { a: u8, b: i8 }
+func main() { let s = S{ 256, 0 }  println(s.a) }'
+range_rejects "an i8 field default" E0044 '200 does not fit in `i8`' \
+  'struct S { a: i8 = 200 }
+func main() { let s = S{}  println(s.a) }'
+range_rejects "a u8 parameter default" E0044 '300 does not fit in `u8`' \
+  'func take(x: u8 = 300) { println(x) }
+func main() { take() }'
+range_rejects "an element of a typed array" E0044 '300 does not fit in `u8`' \
+  'func main() { let a: [3]u8 = [1, 2, 300]  println(a[2]) }'
+range_rejects "an element of a typed slice" E0044 '40000 does not fit in `i16` (range -32768 to 32767)' \
+  'func main() { let s: []i16 = [40000]  println(s[0]) }'
+range_rejects "an optional u8" E0044 '300 does not fit in `u8`' \
+  'func main() { let x: u8? = 300  println(1) }'
+range_rejects "a comparison against a u8" E0044 '300 does not fit in `u8`' \
+  'func main() { let y: u8 = 5  if y == 300 { println(1) } }'
+range_rejects "arithmetic against a u8" E0044 '300 does not fit in `u8`' \
+  'func main() { let y: u8 = 5  println(y + 300) }'
+range_rejects "an assignment to a u8" E0044 '300 does not fit in `u8`' \
+  'func main() { var y: u8 = 5  y = 300  println(y) }'
+range_rejects "a compound assignment to a u8" E0044 '300 does not fit in `u8`' \
+  'func main() { var y: u8 = 5  y += 300  println(y) }'
+range_rejects "an assignment to a u8 array element" E0044 '300 does not fit in `u8`' \
+  'func main() { var a: [2]u8 = [0, 0]  a[0] = 300  println(a[0]) }'
+range_rejects "a switch arm that can never match" E0044 '300 does not fit in `u8`' \
+  'func main() { let x: u8 = 5
+  switch x { 300 => println(1) else => println(2) } }'
+range_rejects "a switch range arm out of the type" E0044 '300 does not fit in `u8`' \
+  'func main() { let x: u8 = 5
+  switch x { 0..<300 => println(1) else => println(2) } }'
+# every literal spelling, and every constant sema can fold
+range_rejects "hex 0x100 at a u8" E0044 '256 does not fit in `u8`' \
+  'func main() { let x: u8 = 0x100  println(x) }'
+range_rejects "octal 0o400 at a u8" E0044 '256 does not fit in `u8`' \
+  'func main() { let x: u8 = 0o400  println(x) }'
+range_rejects "binary 0b1_0000_0000 at a u8" E0044 '256 does not fit in `u8`' \
+  'func main() { let x: u8 = 0b1_0000_0000  println(x) }'
+range_rejects "an underscored 1_000 at a u8" E0044 '1000 does not fit in `u8`' \
+  'func main() { let x: u8 = 1_000  println(x) }'
+range_rejects "a folded 200 + 100 at a u8" E0044 '300 does not fit in `u8`' \
+  'func main() { let x: u8 = 200 + 100  println(x) }'
+range_rejects "a folded argument" E0044 '300 does not fit in `u8`' \
+  'func take(x: u8) { println(x) }
+func main() { take(200 + 100) }'
+range_rejects "a top-level const" E0044 '300 does not fit in `u8`' \
+  'const BIG = 300
+func main() { let x: u8 = BIG  println(x) }'
+range_rejects "a comp-folded const" E0044 '1024 does not fit in `u8`' \
+  'const KB = comp 1 << 10
+func main() { let x: u8 = KB  println(x) }'
+# the boundary of every sized type the bootstrap knows
+range_rejects "i8 = 128" E0044 '128 does not fit in `i8` (range -128 to 127)' \
+  'func main() { let x: i8 = 128  println(x) }'
+range_rejects "i8 = -129" E0044 '-129 does not fit in `i8` (range -128 to 127)' \
+  'func main() { let x: i8 = -129  println(x) }'
+range_rejects "i16 = 40000" E0044 '40000 does not fit in `i16` (range -32768 to 32767)' \
+  'func main() { let x: i16 = 40000  println(x) }'
+range_rejects "i32 = 2147483648" E0044 '2147483648 does not fit in `i32` (range -2147483648 to 2147483647)' \
+  'func main() { let x: i32 = 2147483648  println(x) }'
+range_rejects "u32 = 0x1_0000_0000" E0044 '4294967296 does not fit in `u32` (range 0 to 4294967295)' \
+  'func main() { let x: u32 = 0x1_0000_0000  println(x) }'
+range_rejects "i64 below its minimum" E0044 '-9223372036854775809 does not fit in `i64` (range -9223372036854775808 to 9223372036854775807)' \
+  'func main() { let x: i64 = -9223372036854775809  println(x) }'
+range_rejects "byte = 256" E0044 '256 does not fit in `byte` (range 0 to 255)' \
+  'func main() { let x: byte = 256  println(x) }'
+range_rejects "char = -1" E0044 '-1 does not fit in `char` (range 0 to 4294967295)' \
+  'func main() { let x: char = -1  println(x) }'
+range_rejects "a literal wider than 64 bits" E0044 'the integer literal `18446744073709551616` does not fit in `u64`' \
+  'func main() { let x: u64 = 18446744073709551616  println(x) }'
+# a float literal is never an integer (§6: no silent narrowing)
+range_rejects "a float at an i32 binding" E0045 'a float literal cannot be used where `i32` is required' \
+  'func main() { let x: i32 = 1.5  println(x) }'
+range_rejects "a float compared with an i64" E0045 'a float literal cannot be used where `i64` is required' \
+  'func main() { let y: i64 = 1  if y > 1.5 { println(1) } }'
+range_rejects "a float added to an i64" E0045 'a float literal cannot be used where `i64` is required' \
+  'func main() { let y: i64 = 1  println(y + 1.5) }'
+range_rejects "a float as a u8 argument" E0045 'a float literal cannot be used where `u8` is required' \
+  'func take(x: u8) { println(x) }
+func main() { take(1.5) }'
+range_rejects "a float returned from -> i32" E0045 'a float literal cannot be used where `i32` is required' \
+  'func give() -> i32 { return 1.5 }
+func main() { println(give()) }'
+range_rejects "a float in an i64 struct field" E0045 'a float literal cannot be used where `i64` is required' \
+  'struct S { n: i64 }
+func main() { let s = S{ n: 2.5 }  println(s.n) }'
+range_rejects "a float const at an i32 binding" E0045 'a float literal cannot be used where `i32` is required' \
+  'const PI = 3.14
+func main() { let x: i32 = PI  println(x) }'
+
+# what must stay legal: every value that does fit, in every spelling
+range_accepts "i16 = 300" 'func main() { let x: i16 = 300  println(x) }'
+range_accepts "0xFF, 0o377 and 0b1111_1111 at a u8" \
+  'func main() { let a: u8 = 0xFF  let b: u8 = 0o377  let c: u8 = 0b1111_1111
+  println(a) println(b) println(c) }'
+range_accepts "u32 = 0xFFFF_FFFF" 'func main() { let x: u32 = 0xFFFF_FFFF  println(x) }'
+range_accepts "u64 = its maximum" 'func main() { let x: u64 = 18446744073709551615  println(x) }'
+range_accepts "i64 = its minimum and maximum" \
+  'func main() { let lo: i64 = -9223372036854775808  let hi: i64 = 9223372036854775807
+  println(lo) println(hi) }'
+range_accepts "char = 65 and byte = 255" \
+  'func main() { let c: char = 65  let b: byte = 255  println(c) println(b) }'
+range_accepts "usize = 1024 and isize = -1" \
+  'func main() { let u: usize = 1024  let i: isize = -1  println(u) println(i) }'
+range_accepts "an int literal at an f64" 'func main() { let x: f64 = 2  println(x) }'
+range_accepts "1 << 20 at an i32" 'func main() { let x: i32 = 1 << 20  println(x) }'
+range_accepts "a shift count wider than the type" \
+  'func main() { var v: u8 = 1  v <<= 9  println(v) }'
+range_accepts "a full-range 0..<256 arm on a u8" \
+  'func main() { let x: u8 = 5
+  switch x { 0..<256 => println(1) else => println(2) } }'
+range_accepts "a 0..=255 arm on a u8" \
+  'func main() { let x: u8 = 5
+  switch x { 0..=255 => println(1) else => println(2) } }'
+range_accepts "a big literal at a generic parameter" \
+  'func id<T>(x: T) -> T { return x }
+func main() { println(id(300)) }'
+range_accepts ".len compared with a literal" \
+  'func main() { let a: [3]u8 = [1, 2, 3]  if a.len == 3 { println(1) } }'
+
+# and the values at the edge still compute the same thing on both backends
+cat > $SCRATCH/opo_range_ok.opo <<'RGOKEOF'
+struct Box { lo: i8 = -128, hi: u8 = 0xFF }
+func take(x: u8) -> i64 { return i64(x) }
+func main() {
+  let b = Box{}
+  let m: u32 = 0xFFFF_FFFF
+  let mx: i64 = 9223372036854775807
+  let mn: i64 = -9223372036854775808
+  let arr: [3]u8 = [0, 128, 255]
+  println(take(255))
+  println(b.lo)
+  println(b.hi)
+  println(m)
+  println(mx)
+  println(mn)
+  println(arr[1])
+}
+RGOKEOF
+RGWANT='255 -128 255 4294967295 9223372036854775807 -9223372036854775808 128 '
+set +e
+rgokc=$(./build/opo run $SCRATCH/opo_range_ok.opo 2>&1 | tr '\n' ' ')
+rgokn=$(./build/opo native $SCRATCH/opo_range_ok.opo 2>&1 | tr '\n' ' ')
+set -e
+if [ "$rgokc" = "$RGWANT" ] && [ "$rgokn" = "$RGWANT" ]; then
+  printf "  ok    the in-range boundary values still compute %s(C + native)\n" "$RGWANT"
+else
+  printf "  FAIL  boundary values: run='%s' native='%s' (want '%s')\n" "$rgokc" "$rgokn" "$RGWANT"; status=1
+fi
+
 echo
 echo "== F26: unicode escapes in char and string literals (both backends) =="
 # '\u{1F600}' used to evaluate to 117 (the letter u); 'é' to 195 (its first
