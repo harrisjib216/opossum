@@ -34,10 +34,35 @@ static void bemit(Buf *b, const char *s) {
   b->n += l;
   b->s[b->n] = '\0';
 }
+/* Words C reserves that opossum does not: `default`, `int`, `static`, the
+ * fixed-width typedefs the runtime uses, ... A field or local named after one
+ * emitted `long long default;`, which clang rejects. An identifier that
+ * collides gets a trailing underscore — at its declaration and at every use,
+ * since every opossum identifier reaches C through bemit_tok. */
+static int c_reserved_word(Token t) {
+  static const char *words[] = {
+      "auto",     "case",     "char",     "default",  "do",       "double",
+      "extern",   "float",    "goto",     "inline",   "int",      "long",
+      "register", "restrict", "short",    "signed",   "sizeof",   "static",
+      "typedef",  "unsigned", "void",     "bool",     "size_t",   "ssize_t",
+      "ptrdiff_t","wchar_t",  "va_list",  "int8_t",   "int16_t",  "int32_t",
+      "int64_t",  "uint8_t",  "uint16_t", "uint32_t", "uint64_t", "complex",
+      "_Bool",    "_Atomic",  "_Generic", "_Noreturn","_Thread_local",
+  };
+  if (t.kind != TOK_IDENT) return 0; /* literals and keywords pass through */
+  for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
+    size_t n = strlen(words[i]);
+    if ((size_t)t.len == n && memcmp(t.start, words[i], n) == 0) return 1;
+  }
+  return 0;
+}
+
 static void bemit_tok(Buf *b, Token t) {
-  buf_reserve(b, (size_t)t.len);
+  int esc = c_reserved_word(t);
+  buf_reserve(b, (size_t)t.len + (esc ? 1u : 0u));
   memcpy(b->s + b->n, t.start, (size_t)t.len);
   b->n += (size_t)t.len;
+  if (esc) b->s[b->n++] = '_';
   b->s[b->n] = '\0';
 }
 

@@ -4446,6 +4446,48 @@ else
 fi
 
 echo
+echo "== identifiers that are C keywords (both backends) =="
+# `default`, `int`, `static`, `register`, `short` and the fixed-width typedefs
+# are ordinary identifiers in opossum. A field named `default` emitted
+# `long long default;` — a clang syntax error with no opossum diagnostic.
+cat > $SCRATCH/opo_ckw.opo <<'CKEOF'
+profile app
+struct static {
+  int: i64 = 7
+  default: i64 = 1
+  len: i64 = 3
+  size_t: f64 = 1.5
+}
+func double(register: i64) -> i64 { return register * 2 }
+func main(ctx: Context) {
+  let default = 3
+  var short = "default"
+  let s = static{}
+  ctx.io.println(format("{} {} {} {} {} {}", default, short, double(default), s.int, s.default, s.size_t))
+  ctx.io.println("static and int stay put")
+}
+CKEOF
+ckexp="3 default 6 7 1 1.5|static and int stay put|"
+ckc=$(./build/opo run $SCRATCH/opo_ckw.opo 2>&1 | tr '\n' '|' || true)
+ckn=$(./build/opo native $SCRATCH/opo_ckw.opo 2>&1 | tr '\n' '|' || true)
+if [ "$ckc" = "$ckexp" ]; then
+  printf "  ok    C: a field, local, param or type named after a C keyword works\n"
+else
+  printf "  FAIL  C keyword identifiers printed: %s\n" "$ckc"; status=1
+fi
+if [ "$ckn" = "$ckexp" ]; then
+  printf "  ok    native: same program, same output\n"
+else
+  printf "  FAIL  native keyword identifiers printed: %s\n" "$ckn"; status=1
+fi
+# a string whose text is a C keyword must not be renamed along with identifiers
+if ./build/opo run $SCRATCH/opo_ckw.opo 2>&1 | grep -q '^3 default_'; then
+  printf "  FAIL  the escape leaked into a string literal\n"; status=1
+else
+  printf "  ok    C: the escape touches identifiers only, not string literals\n"
+fi
+
+echo
 echo "== Map operations the C backend lacks are rejected, not miscompiled =="
 # `m["k"]` fell through to the slice case and emitted OPO_AT (the List index
 # macro) on an OpoMap: clang failed on the missing `.ptr` with no opossum
