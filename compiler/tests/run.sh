@@ -131,10 +131,10 @@ else
   status=1
 fi
 smout=$(./build/opo run ../examples/lib/safe_math.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$smout" = "3" ]; then
-  printf "  ok    safe_math.opo tests pass (slices, string.toInt, optional-of-struct, contracts, test runner)\n"
+if [ "$smout" = "4" ]; then
+  printf "  ok    safe_math.opo tests pass (slices, string.toInt, optional-of-struct, contracts, wrapping operators, test runner)\n"
 else
-  printf "  FAIL  safe_math.opo passed %s/3 tests\n" "$smout"
+  printf "  FAIL  safe_math.opo passed %s/4 tests\n" "$smout"
   status=1
 fi
 iniout=$(./build/opo run ../examples/lib/ini.opo 2>/dev/null | grep -c "^ok  ")
@@ -731,11 +731,13 @@ fi
 echo
 echo "== F3: sized and unsigned integers keep their width and signedness =="
 # Every integer used to be a signed 64-bit value in the operators and printing:
-# `let a: u64 = 0; a - 1` printed -1, `u8` 255 + 1 printed 256, and a `[]u8`
+# `let a: u64 = 0; a -% 1` printed -1, `u8` 255 +% 1 printed 256, and a `[]u8`
 # array literal was laid out as 8-byte words while being read back as bytes.
 # One probe per type, each at its minimum and maximum; the expected values
 # were computed independently (two's-complement wraparound at the type width,
 # truncating division, arithmetic >> for signed, logical >> for unsigned).
+# Anything that leaves the type is written with the wrapping operators, which is
+# the only way to ask for wraparound now that + - * trap (SYNTAX.md 6).
 sized_prog=$SCRATCH/opo_sized.opo
 printf 'profile app\n\n' > $sized_prog
 while read -r st slo shi; do
@@ -747,20 +749,20 @@ func t_@T@(ctx: Context) {
   let three: @T@ = 3
   ctx.io.println(lo)
   ctx.io.println(hi)
-  ctx.io.println(format("@T@ {} {} {} {} {} {} {} {}", lo, hi, hi + one, lo - one, hi * 2, hi / three, hi % 7, lo % three))
-  ctx.io.println(format("{} {} {} {} {} {} {} {}", hi >> 1, lo >> 1, hi << 1, one << 3, ~lo, ~hi, -one, hi & 0x5A))
-  ctx.io.println(format("{} {} {} {} {} {} {} {} {} {}", lo < hi, hi > lo, hi - one > 5, lo - one > 5, hi == lo - one, lo <= one, ~one < one, ~one >> 1 > one, lo / three < one, hi / three >= hi))
-  let d = lo - one
+  ctx.io.println(format("@T@ {} {} {} {} {} {} {} {}", lo, hi, hi +% one, lo -% one, hi *% 2, hi / three, hi % 7, lo % three))
+  ctx.io.println(format("{} {} {} {} {} {} {} {}", hi >> 1, lo >> 1, hi << 1, one << 3, ~lo, ~hi, 0 -% one, hi & 0x5A))
+  ctx.io.println(format("{} {} {} {} {} {} {} {} {} {}", lo < hi, hi > lo, hi - one > 5, lo -% one > 5, hi == lo -% one, lo <= one, ~one < one, ~one >> 1 > one, lo / three < one, hi / three >= hi))
+  let d = lo -% one
   ctx.io.println(d)
   var x: @T@ = hi
-  x += one
+  x = x +% one
   ctx.io.println(x)
-  x -= 1
+  x = x -% 1
   x >>= 1
   ctx.io.println(x)
   ctx.io.println(add_@T@(hi, one))
 }
-func add_@T@(a: @T@, b: @T@) -> @T@ { return a + b }
+func add_@T@(a: @T@, b: @T@) -> @T@ { return a +% b }
 
 SZEOF
 done <<'TYEOF'
@@ -894,12 +896,12 @@ cat > $SCRATCH/opo_sized_audit.opo <<'SAEOF'
 profile app
 func main(ctx: Context) {
   let a: u64 = 0
-  ctx.io.println(a - 1)
-  ctx.io.println(a - 1 > 5)
+  ctx.io.println(a -% 1)
+  ctx.io.println(a -% 1 > 5)
   let m: i32 = 2147483647
-  ctx.io.println(m + 1)
+  ctx.io.println(m +% 1)
   let b: u8 = 255
-  ctx.io.println(b + 1)
+  ctx.io.println(b +% 1)
   let f: u64 = 18446744073709551615
   ctx.io.println(format("{} {} {}", f, f >> 60, f / 3))
 }
@@ -907,7 +909,7 @@ SAEOF
 saexp="18446744073709551615 true -2147483648 0 18446744073709551615 15 6148914691236517205 "
 sac=$(./build/opo run $SCRATCH/opo_sized_audit.opo 2>$SCRATCH/opo_sized_audit.err | tr '\n' ' ')
 if [ "$sac" = "$saexp" ]; then
-  printf "  ok    u64 0 - 1 is 18446744073709551615 (was -1) and > 5; i32 max + 1 wraps; u8 255 + 1 is 0 (C)\n"
+  printf "  ok    u64 0 -%% 1 is 18446744073709551615 (was -1) and > 5; i32 max +%% 1 wraps; u8 255 +%% 1 is 0 (C)\n"
 else
   printf "  FAIL  audit reproductions (C backend) printed: %s\n" "$sac"; status=1
 fi
@@ -927,15 +929,15 @@ struct Px {
   count: u32
   off: i16
 
-  func bump(self: *Px) -> u8 { return self.r + 1 }
+  func bump(self: *Px) -> u8 { return self.r +% 1 }
 }
 
 func mk() -> u64 { return 18446744073709551615 }
 
 func main(ctx: Context) {
   var p = Px{ r: 255, g: 16, count: 4294967295, off: -32768 }
-  ctx.io.println(format("{} {} {} {}", p.r + 1, p.count + 1, p.off - 1, p.g << 4))
-  p.count = p.count + 2
+  ctx.io.println(format("{} {} {} {}", p.r +% 1, p.count +% 1, p.off -% 1, p.g << 4))
+  p.count = p.count +% 2
   ctx.io.println(p.count)
   ctx.io.println(p.bump())
   let big = mk()
@@ -943,11 +945,11 @@ func main(ctx: Context) {
   ctx.io.println(big / 2)
   ctx.io.println(big > 1)
   let xs: []u8 = [250, 5, 128]
-  ctx.io.println(xs[0] + xs[1] + 1)
+  ctx.io.println(xs[0] +% xs[1] +% 1)
   var ys: []i8 = [127, -128]
-  ys[0] += 1
+  ys[0] = ys[0] +% 1
   ctx.io.println(ys[0])
-  ys[1] -= 1
+  ys[1] = ys[1] -% 1
   ctx.io.println(ys[1])
   let w: i64 = -1
   ctx.io.println(u64(w))
@@ -992,7 +994,7 @@ fi
 # the audit's exact reproductions again, this time natively
 san=$(./build/opo native $SCRATCH/opo_sized_audit.opo 2>/dev/null | tr '\n' ' ')
 if [ "$san" = "$saexp" ]; then
-  printf "  ok    u64 0 - 1 is 18446744073709551615 (was -1) and > 5; i32 max + 1 wraps; u8 255 + 1 is 0 (native)\n"
+  printf "  ok    u64 0 -%% 1 is 18446744073709551615 (was -1) and > 5; i32 max +%% 1 wraps; u8 255 +%% 1 is 0 (native)\n"
 else
   printf "  FAIL  audit reproductions (native) printed: %s\n" "$san"; status=1
 fi
@@ -1092,12 +1094,12 @@ echo "== divide-by-zero and out-of-range shifts trap (SYNTAX.md 6, 17) =="
 # unconditional — there is no release mode that removes them.
 # $1 = label, $2 = message fragment that must appear, $3 = the body
 num_trap() {
-  printf 'profile app\nfunc main(ctx: Context) {\n  %s\n}\n' "$3" > $SCRATCH/opo_ntrap.opo
+  printf 'profile app\n%s\nfunc main(ctx: Context) {\n  %s\n}\n' "$4" "$3" > $SCRATCH/opo_ntrap.opo
   for nb in run native; do
     if ./build/opo $nb $SCRATCH/opo_ntrap.opo >$SCRATCH/nt.txt 2>&1; then
       printf "  FAIL  %s did NOT trap in opo %s (printed: %s)\n" \
         "$1" "$nb" "$(tr '\n' ' ' < $SCRATCH/nt.txt)"; status=1
-    elif grep -q "$2" $SCRATCH/nt.txt; then
+    elif grep -qF "$2" $SCRATCH/nt.txt; then
       printf "  ok    %s traps in opo %s\n" "$1" "$nb"
     else
       printf "  FAIL  %s failed in opo %s without the expected diagnostic: %s\n" \
@@ -1152,6 +1154,146 @@ if [ "$ntoc" = "$ntoexp" ] && [ "$ntonat" = "$ntoexp" ]; then
 else
   printf "  FAIL  legal division/shifts trapped or printed wrong: C=%s native=%s\n" "$ntoc" "$ntonat"; status=1
 fi
+
+echo
+echo "== + - * trap on overflow; +% -% *% wrap (SYNTAX.md 6) =="
+# Every sized integer wrapped silently: the largest i32 plus 1 was
+# -2147483648, a u8 255 + 1 was 0, a u64 0 - 1 was the largest u64, and -(-128)
+# on an i8 was -128 again. SYNTAX.md 6 says overflow traps and wraps only with
+# the explicit +%% -%% *%% operators, so each of these now aborts with a
+# diagnostic naming the operator, the type and the opossum file:line:col.
+# Traps are unconditional: there is no release mode that removes them.
+# num_trap() (defined above) runs each probe through opo run AND opo native.
+num_trap "i32 max + 1" 'integer overflow in `+` on i32' \
+  'let a: i32 = 2147483647  ctx.io.println(a + 1)'
+num_trap "i8 min - 1" 'integer overflow in `-` on i8' \
+  'let a: i8 = -128  ctx.io.println(a - 1)'
+num_trap "u8 255 + 1" 'integer overflow in `+` on u8' \
+  'let a: u8 = 255  ctx.io.println(a + 1)'
+num_trap "u8 0 - 1 (unsigned underflow)" 'integer overflow in `-` on u8' \
+  'let a: u8 = 0  ctx.io.println(a - 1)'
+num_trap "i16 max * 2" 'integer overflow in `*` on i16' \
+  'let a: i16 = 32767  ctx.io.println(a * 2)'
+num_trap "u16 max * 2" 'integer overflow in `*` on u16' \
+  'let a: u16 = 65535  ctx.io.println(a * 2)'
+num_trap "u32 max + 1" 'integer overflow in `+` on u32' \
+  'let a: u32 = 4294967295  ctx.io.println(a + 1)'
+num_trap "i64 max + 1" 'integer overflow in `+` on i64' \
+  'let a: i64 = 9223372036854775807  ctx.io.println(a + 1)'
+num_trap "i64 min - 1" 'integer overflow in `-` on i64' \
+  'let a: i64 = -9223372036854775808  ctx.io.println(a - 1)'
+num_trap "u64 0 - 1 (unsigned underflow)" 'integer overflow in `-` on u64' \
+  'let a: u64 = 0  ctx.io.println(a - 1)'
+num_trap "u64 max + 1" 'integer overflow in `+` on u64' \
+  'let a: u64 = 18446744073709551615  ctx.io.println(a + 1)'
+num_trap "i64 4e9 * 4e9 (64-bit signed product)" 'integer overflow in `*` on i64' \
+  'let a: i64 = 4000000000  ctx.io.println(a * a)'
+num_trap "u64 4e12 * 4e12 (64-bit unsigned product)" 'integer overflow in `*` on u64' \
+  'let a: u64 = 4000000000000  ctx.io.println(a * a)'
+num_trap "x += 1 at i32 max (compound assign)" 'integer overflow in `+` on i32' \
+  'var a: i32 = 2147483647  a += 1  ctx.io.println(a)'
+num_trap "x *= 2 at u32 max (compound assign)" 'integer overflow in `*` on u32' \
+  'var a: u32 = 4294967295  a *= 2  ctx.io.println(a)'
+num_trap "x -= 1 at u8 0 (compound assign)" 'integer overflow in `-` on u8' \
+  'var a: u8 = 0  a -= 1  ctx.io.println(a)'
+num_trap "-x at i8 min (unary minus)" 'integer overflow in `-` on i8' \
+  'let a: i8 = -128  ctx.io.println(-a)'
+num_trap "-x at i64 min (unary minus)" 'integer overflow in `-` on i64' \
+  'let a: i64 = -9223372036854775808  ctx.io.println(-a)'
+num_trap "-x on a non-zero u8 (unary minus)" 'integer overflow in `-` on u8' \
+  'let a: u8 = 5  ctx.io.println(-a)'
+num_trap "overflow through a struct field" 'integer overflow in `+` on u32' \
+  'var p = Q{ n: 4294967295 }  p.n = p.n + 1  ctx.io.println(p.n)' \
+  'struct Q { n: u32 }'
+num_trap "overflow through a slice element" 'integer overflow in `+` on i8' \
+  'var ys: []i8 = [127]  ys[0] += 1  ctx.io.println(ys[0])'
+num_trap "overflow inside a function's return" 'integer overflow in `*` on i32' \
+  'let a: i32 = 100000  ctx.io.println(sq(a))' \
+  'func sq(x: i32) -> i32 { return x * x }'
+# an untyped integer is an i64 (SYNTAX.md 5), so it traps like a declared one
+num_trap "untyped int max + 1" 'integer overflow in `+` on i64' \
+  'let a = 9223372036854775807  ctx.io.println(a + 1)'
+num_trap "untyped int min - 1" 'integer overflow in `-` on i64' \
+  'let a = -9223372036854775808  ctx.io.println(a - 1)'
+num_trap "untyped int 4e9 * 4e9" 'integer overflow in `*` on i64' \
+  'let a = 4000000000  ctx.io.println(a * a)'
+num_trap "untyped int x += 1 at max" 'integer overflow in `+` on i64' \
+  'var a = 9223372036854775807  a += 1  ctx.io.println(a)'
+num_trap "-x on the untyped int minimum" 'integer overflow in `-` on i64' \
+  'let a = -9223372036854775808  ctx.io.println(-a)'
+# the wrapping operators wrap at the type's width, at every width and both
+# signednesses. Every line here would trap with + - *; expected values computed
+# by hand (two's complement, modulo 2^width).
+cat > $SCRATCH/opo_wrapops.opo <<'WOEOF'
+profile app
+func main(ctx: Context) {
+  let i8hi: i8 = 127
+  let i8lo: i8 = -128
+  ctx.io.println(format("{} {} {}", i8hi +% 1, i8lo -% 1, i8hi *% 2))
+  let u8hi: u8 = 255
+  let u8lo: u8 = 0
+  ctx.io.println(format("{} {} {}", u8hi +% 1, u8lo -% 1, u8hi *% 3))
+  let i16hi: i16 = 32767
+  ctx.io.println(format("{} {} {}", i16hi +% 1, i16hi *% 2, i16hi *% i16hi))
+  let u32hi: u32 = 4294967295
+  ctx.io.println(format("{} {} {}", u32hi +% 1, u32hi *% 2, u32hi *% u32hi))
+  let i64hi: i64 = 9223372036854775807
+  let i64lo: i64 = -9223372036854775808
+  ctx.io.println(format("{} {} {}", i64hi +% 1, i64lo -% 1, i64hi *% 2))
+  let u64hi: u64 = 18446744073709551615
+  ctx.io.println(format("{} {} {}", u64hi +% 1, u64hi -% u64hi, u64hi *% 2))
+  // precedence and associativity: *% binds tighter, both are left-associative
+  ctx.io.println(format("{} {} {}", 2 +% 3 *% 4, 1 -% 2 -% 3, 0 -% u8hi))
+}
+WOEOF
+cat > $SCRATCH/opo_wrapops.exp <<'WOEXP'
+-128 127 -2
+0 255 253
+-32768 -2 1
+0 4294967294 1
+-9223372036854775808 9223372036854775807 -2
+0 0 18446744073709551614
+14 -4 1
+WOEXP
+for wb in run native; do
+  ./build/opo $wb $SCRATCH/opo_wrapops.opo > $SCRATCH/opo_wrapops.$wb.out 2>&1 || true
+  if diff -q $SCRATCH/opo_wrapops.exp $SCRATCH/opo_wrapops.$wb.out >/dev/null 2>&1; then
+    printf "  ok    +%% -%% *%% wrap at i8/u8/i16/u32/i64/u64 width in opo %s\n" "$wb"
+  else
+    printf "  FAIL  wrapping operators in opo %s:\n" "$wb"
+    diff $SCRATCH/opo_wrapops.exp $SCRATCH/opo_wrapops.$wb.out | head -6; status=1
+  fi
+done
+# the values that must NOT trap: a negative literal is the type's minimum, not
+# an overflow, and ordinary arithmetic well inside the range is untouched
+cat > $SCRATCH/opo_nowrap.opo <<'NWEOF'
+profile app
+func main(ctx: Context) {
+  let i8min: i8 = -128
+  let i64min: i64 = -9223372036854775808
+  let umin = -9223372036854775808
+  let five = 5
+  let b: u8 = 200
+  ctx.io.println(format("{} {} {}", i8min, i64min, umin))
+  ctx.io.println(format("{} {} {} {}", five + 1, five * 3, -five, b + 55))
+  ctx.io.println(format("{} {} {}", i64min + 1, i8min + 1, 0 - five))
+}
+NWEOF
+nwexp="-128 -9223372036854775808 -9223372036854775808 6 15 -5 255 -9223372036854775807 -127 -5 "
+nwc=$(./build/opo run $SCRATCH/opo_nowrap.opo 2>&1 | tr '\n' ' ')
+nwn=$(./build/opo native $SCRATCH/opo_nowrap.opo 2>&1 | tr '\n' ' ')
+if [ "$nwc" = "$nwexp" ] && [ "$nwn" = "$nwexp" ]; then
+  printf "  ok    a negative literal minimum and in-range arithmetic do not trap (both backends)\n"
+else
+  printf "  FAIL  in-range arithmetic trapped or printed wrong: C=%s native=%s\n" "$nwc" "$nwn"; status=1
+fi
+# the spec lists no compound wrapping forms, so `+%=` must not quietly work
+printf 'profile app\nfunc main(ctx: Context) {\n  var a: u8 = 1\n  a +%%= 2\n  ctx.io.println(a)\n}\n' > $SCRATCH/opo_wpcteq.opo
+if ./build/opo check $SCRATCH/opo_wpcteq.opo >$SCRATCH/wpcteq.txt 2>&1; then
+  printf "  FAIL  a +%%= 2 was accepted; the spec lists no compound wrapping operators\n"; status=1
+else
+  printf "  ok    a +%%= 2 is a parse error (no +%%= -%%= *%%= in the spec)\n"
+fi
 # a tagged-union payload carries its declared width too: the payload used to be
 # stored and read back as a raw 64-bit word, so a u8 255 + 1 was 256 and a u64
 # 0 - 1 was -1. (The C backend cannot infer the type of a tagged switch used as
@@ -1168,16 +1310,16 @@ func main(ctx: Context) {
   let s = Val.small(255)
   let b = Val.wide(0)
   let c = Val.off(-32768)
-  ctx.io.println(switch s { small(v) => v + 1, wide(w) => w, off(o) => o })
-  ctx.io.println(switch b { small(v) => v, wide(w) => w - 1, off(o) => o })
-  ctx.io.println(switch c { small(v) => v, wide(w) => w, off(o) => o - 1 })
+  ctx.io.println(switch s { small(v) => v +% 1, wide(w) => w, off(o) => o })
+  ctx.io.println(switch b { small(v) => v, wide(w) => w -% 1, off(o) => o })
+  ctx.io.println(switch c { small(v) => v, wide(w) => w, off(o) => o -% 1 })
 }
 STEOF
 stexp="0 18446744073709551615 32767 "
 stn=$(./build/opo native $SCRATCH/opo_sized_tagged.opo 2>/dev/null | tr '\n' ' ')
 sto=$(./build/opo obj $SCRATCH/opo_sized_tagged.opo 2>/dev/null | tr '\n' ' ')
 if [ "$stn" = "$stexp" ] && [ "$sto" = "$stexp" ]; then
-  printf "  ok    tagged-union payloads keep their width (u8 255 + 1 is 0, u64 0 - 1 is unsigned)\n"
+  printf "  ok    tagged-union payloads keep their width (u8 255 +%% 1 is 0, u64 0 -%% 1 is unsigned)\n"
 else
   printf "  FAIL  tagged payload widths: native '%s' obj '%s' want '%s'\n" "$stn" "$sto" "$stexp"; status=1
 fi
@@ -1211,7 +1353,7 @@ profile app
 func main(ctx: Context) {
   let h: u8 = 0xFF
   let o: u16 = 0b1111_1111_1111_1111
-  ctx.io.println(format("{} {} {} {}", h, h + 1, o, o + 1))
+  ctx.io.println(format("{} {} {} {}", h, h +% 1, o, o +% 1))
   var m: u8 = 200
   m %= 7
   ctx.io.println(m)

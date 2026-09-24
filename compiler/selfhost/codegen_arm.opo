@@ -633,6 +633,10 @@ struct Arm {
     else if op == "*" { io.println("\tmul\tx0, x0, x1") }
     else if op == "/" { io.println("\tsdiv\tx0, x0, x1") }
     else if op == "%" { io.println("\tsdiv\tx2, x0, x1")  io.println("\tmsub\tx0, x2, x1, x0") }
+    // the explicit wrapping forms (SYNTAX.md 6): keep the low bits
+    else if op == "+%" { io.println("\tadd\tx0, x0, x1") }
+    else if op == "-%" { io.println("\tsub\tx0, x0, x1") }
+    else if op == "*%" { io.println("\tmul\tx0, x0, x1") }
     else if op == "&" { io.println("\tand\tx0, x0, x1") }
     else if op == "|" { io.println("\torr\tx0, x0, x1") }
     else if op == "^" { io.println("\teor\tx0, x0, x1") }

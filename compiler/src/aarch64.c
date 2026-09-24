@@ -1036,12 +1036,58 @@ static void emit_int_binop(Asm *a, TokenKind op, Token nty, Token at) {
   char loc[512], msg[640];
   trap_loc(a, at, loc, sizeof(loc));
   switch (op) {
-    case TOK_PLUS: case TOK_PLUSPCT: case TOK_PLUSEQ:
-      bput(&a->text, "\tadd\tx0, x0, x1\n"); break;
-    case TOK_MINUS: case TOK_MINUSPCT: case TOK_MINUSEQ:
-      bput(&a->text, "\tsub\tx0, x0, x1\n"); break;
-    case TOK_STAR: case TOK_STARPCT: case TOK_STAREQ:
-      bput(&a->text, "\tmul\tx0, x0, x1\n"); break;
+    /* the explicit wrapping forms: keep the low bits, whatever the width */
+    case TOK_PLUSPCT: bput(&a->text, "\tadd\tx0, x0, x1\n"); break;
+    case TOK_MINUSPCT: bput(&a->text, "\tsub\tx0, x0, x1\n"); break;
+    case TOK_STARPCT: bput(&a->text, "\tmul\tx0, x0, x1\n"); break;
+    /* + - * (and their compound forms) trap on overflow (SYNTAX.md 6). Below 64
+     * bits the operands come into the type first, so the 64-bit result is exact
+     * and "does it survive narrowing?" is the whole test. At 64 bits the carry
+     * out has to be reconstructed: the sign trick for + and -, the high half of
+     * the product for *. Only add/sub/mul/eor/and/mvn/cmp/asr appear, so our own
+     * Mach-O and ELF emitters can encode all of it. */
+    case TOK_PLUS: case TOK_PLUSEQ:
+    case TOK_MINUS: case TOK_MINUSEQ:
+    case TOK_STAR: case TOK_STAREQ: {
+      int kind = (op == TOK_PLUS || op == TOK_PLUSEQ) ? 0
+               : (op == TOK_MINUS || op == TOK_MINUSEQ) ? 1 : 2;
+      const char *ops[] = {"add", "sub", "mul"};
+      snprintf(msg, sizeof(msg), "opossum: integer overflow in `%s` on %s at %s",
+               kind == 0 ? "+" : kind == 1 ? "-" : "*", tyn, loc);
+      if (bits < 64) {
+        emit_narrow_reg(a, k, 0);
+        emit_narrow_reg(a, k, 1);
+        bfmt(&a->text, "\t%s\tx0, x0, x1\n", ops[kind]);
+        bput(&a->text, "\tmov\tx2, x0\n");
+        emit_narrow_reg(a, k, 2);
+        bput(&a->text, "\tcmp\tx0, x2\n");
+        emit_trap_unless(a, "eq", msg);
+      } else if (kind == 2) {
+        if (sgn) { /* the high half must be the sign fill of the low half */
+          bput(&a->text, "\tmul\tx2, x0, x1\n\tsmulh\tx3, x0, x1\n"
+                         "\tmov\tx1, #63\n\tasr\tx1, x2, x1\n"
+                         "\tcmp\tx3, x1\n\tmov\tx0, x2\n");
+        } else {   /* the high half must be zero */
+          bput(&a->text, "\tumulh\tx2, x0, x1\n\tmul\tx0, x0, x1\n\tcmp\tx2, #0\n");
+        }
+        emit_trap_unless(a, "eq", msg);
+      } else if (sgn) {
+        /* signed: overflow iff the operand signs allow it and the result's
+         * differs — ~(a^b)&(a^r) for +, (a^b)&(a^r) for - , tested by its sign */
+        bfmt(&a->text, "\t%s\tx2, x0, x1\n", ops[kind]);  /* x2 = r */
+        bput(&a->text, "\teor\tx1, x0, x1\n");            /* x1 = a^b */
+        if (kind == 0) bput(&a->text, "\tmvn\tx1, x1\n"); /* + wants ~(a^b) */
+        bput(&a->text, "\teor\tx0, x0, x2\n"               /* x0 = a^r */
+                       "\tand\tx0, x0, x1\n\tcmp\tx0, #0\n\tmov\tx0, x2\n");
+        emit_trap_unless(a, "ge", msg);
+      } else {
+        /* unsigned: a + b overflows iff the sum is below a; a - b iff a < b */
+        if (kind == 0) bput(&a->text, "\tadd\tx2, x0, x1\n\tcmp\tx2, x0\n\tmov\tx0, x2\n");
+        else bput(&a->text, "\tcmp\tx0, x1\n\tsub\tx0, x0, x1\n");
+        emit_trap_unless(a, "hs", msg);
+      }
+      break;
+    }
     case TOK_AMP: case TOK_AMPEQ: case TOK_AMPAMP:
       bput(&a->text, "\tand\tx0, x0, x1\n"); break;
     case TOK_PIPE: case TOK_PIPEEQ: case TOK_PIPEPIPE:
@@ -1535,10 +1581,36 @@ static void gen_expr(Asm *a, Node *n) {
         bput(&a->text, "\tfneg\td0, d0\n");
       } else {
         gen_expr(a, n->kids[0]);
-        /* negating / complementing a sized integer stays in its width */
-        if (n->tok.kind == TOK_MINUS) {
+        /* negating / complementing a sized integer stays in its width; `-` also
+         * traps when the result has no representation in the type. A literal is
+         * a value, not an operation: `-9223372036854775808` is the i64 minimum,
+         * so it negates unchecked. Write `0 -% x` for a wrapping negation. */
+        if (n->tok.kind == TOK_MINUS && n->kids[0]->kind == ND_INT) {
           bput(&a->text, "\tneg\tx0, x0\n");
           emit_narrow(a, num_ty(a, n->kids[0]));
+        } else if (n->tok.kind == TOK_MINUS) {
+          Token nt = num_ty(a, n->kids[0]);
+          const NumK *nk = int_k(nt);
+          char loc[512], msg[640];
+          trap_loc(a, n->tok, loc, sizeof(loc));
+          snprintf(msg, sizeof(msg), "opossum: integer overflow in `-` on %s at %s",
+                   nk ? nk->name : "i64", loc);
+          if (nk && !nk->is_signed) { /* only 0 negates inside an unsigned type */
+            bput(&a->text, "\tcmp\tx0, #0\n");
+            emit_trap_unless(a, "eq", msg);
+            bput(&a->text, "\tneg\tx0, x0\n");
+          } else if (nk && nk->bits < 64) {
+            bput(&a->text, "\tneg\tx0, x0\n\tmov\tx2, x0\n");
+            emit_narrow_reg(a, nk, 2);
+            bput(&a->text, "\tcmp\tx0, x2\n");
+            emit_trap_unless(a, "eq", msg);
+          } else { /* 64-bit signed: only the minimum has no negation */
+            mov_imm(a, "x2", -9223372036854775807LL - 1);
+            bput(&a->text, "\tcmp\tx0, x2\n");
+            emit_trap_unless(a, "ne", msg);
+            bput(&a->text, "\tneg\tx0, x0\n");
+          }
+          emit_narrow(a, nt);
         } else if (n->tok.kind == TOK_BANG) {
           bput(&a->text, "\tcmp\tx0, #0\n\tcset\tx0, eq\n");
         } else if (n->tok.kind == TOK_TILDE) {

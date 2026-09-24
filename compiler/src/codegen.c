@@ -2571,9 +2571,20 @@ static const NumInfo *binop_num(Gen *g, TokenKind op, Node *l, Node *r) {
     k = num_of(g, l);
     if (!k) k = num_of(g, r);
   }
-  if (!k && (op == TOK_SLASH || op == TOK_PERCENT || op == TOK_SHL || op == TOK_SHR) &&
-      infer(g, l) == TY_INT && infer(g, r) == TY_INT)
-    k = num_info(mk_tok("i64"));
+  /* an untyped integer is an i64 (SYNTAX.md 5), so it computes in i64: the same
+   * defined edge cases and the same overflow, divide-by-zero and shift traps a
+   * declared i64 gets, instead of C's undefined behaviour */
+  if (!k && infer(g, l) == TY_INT && infer(g, r) == TY_INT) {
+    switch (op) {
+      case TOK_PLUS: case TOK_MINUS: case TOK_STAR:
+      case TOK_PLUSPCT: case TOK_MINUSPCT: case TOK_STARPCT:
+      case TOK_SLASH: case TOK_PERCENT: case TOK_SHL: case TOK_SHR:
+        k = num_info(mk_tok("i64"));
+        break;
+      default:
+        break;
+    }
+  }
   return k;
 }
 /* does `op` on type `k` have a sized lowering? */
@@ -2657,7 +2668,22 @@ static void emit_sized_binop(Gen *g, TokenKind op, const NumInfo *k, Node *l,
       emit_trap_args(g, k, at, 1);
       bemit(&g->out, ")");
       return;
-    default: /* + - * & | ^ — the low bits are the same in any width */
+    case TOK_PLUS: case TOK_MINUS: case TOK_STAR: {
+      /* + - * trap when the answer leaves the type (SYNTAX.md 6) */
+      static const char *sh[] = {"opo_sadd(", "opo_ssub(", "opo_smul("};
+      static const char *uh[] = {"opo_uadd(", "opo_usub(", "opo_umul("};
+      int i = op == TOK_PLUS ? 0 : op == TOK_MINUS ? 1 : 2;
+      const char *wide = k->is_signed ? "int64_t" : "uint64_t";
+      bemit(&g->out, k->is_signed ? sh[i] : uh[i]);
+      bemit(&g->out, "("); bemit(&g->out, wide); bemit(&g->out, ")");
+      emit_cast_operand(g, ct, l, lraw);
+      bemit(&g->out, ", ("); bemit(&g->out, wide); bemit(&g->out, ")");
+      emit_cast_operand(g, ct, r, NULL);
+      emit_trap_args(g, k, at, 1);
+      bemit(&g->out, ")");
+      return;
+    }
+    default: /* +% -% *% & | ^ — the low bits are the same in any width */
       bemit(&g->out, "(");
       emit_cast_operand(g, "uint64_t", l, lraw);
       bemit(&g->out, " "); bemit(&g->out, o); bemit(&g->out, " ");
@@ -2854,14 +2880,32 @@ static void gen_expr(Gen *g, Node *n) {
         bemit(&g->out, ", &__rv); __rv; })");
         return;
       }
-      /* negating / complementing a sized integer stays in its width */
-      if (n->tok.kind == TOK_MINUS || n->tok.kind == TOK_TILDE) {
+      /* negating / complementing a sized integer stays in its width; `~` is a
+       * bit pattern, but `-` is arithmetic and traps when the result has no
+       * representation (the minimum of a signed type, anything non-zero in an
+       * unsigned one). Write `0 -% x` for the wrapping negation. */
+      if (n->tok.kind == TOK_TILDE) {
         const NumInfo *k = num_of(g, n->kids[0]);
         if (k && !k->is_float) {
           bemit(&g->out, "(("); bemit(&g->out, k->c);
-          bemit(&g->out, n->tok.kind == TOK_MINUS ? ")(0 - (uint64_t)(" : ")~((uint64_t)(");
+          bemit(&g->out, ")~((uint64_t)(");
           gen_expr(g, n->kids[0]);
           bemit(&g->out, ")))");
+          return;
+        }
+      }
+      if (n->tok.kind == TOK_MINUS && n->kids[0]->kind != ND_INT) {
+        const NumInfo *k = num_of(g, n->kids[0]);
+        /* an untyped integer negates as an i64 — same traps as a declared one.
+         * A literal is exempt: `-9223372036854775808` is the i64 minimum, a
+         * value rather than an operation. */
+        if (!k && infer(g, n->kids[0]) == TY_INT) k = num_info(mk_tok("i64"));
+        if (k && !k->is_float) {
+          bemit(&g->out, "(("); bemit(&g->out, k->c); bemit(&g->out, ")");
+          bemit(&g->out, k->is_signed ? "opo_sneg((int64_t)" : "opo_uneg((uint64_t)");
+          emit_cast_operand(g, k->c, n->kids[0], NULL);
+          emit_trap_args(g, k, n->tok, k->is_signed);
+          bemit(&g->out, ")");
           return;
         }
       }
@@ -5547,6 +5591,43 @@ static const char *RUNTIME =
     "  return bits >= 64 || (v >= -(((int64_t)1) << (bits - 1)) &&\n"
     "                        v <   (((int64_t)1) << (bits - 1))); }\n"
     "static int opo_ufits(uint64_t v, int bits){ return bits >= 64 || (v >> bits) == 0; }\n"
+    /* + - * and unary - trap when the answer is outside the type (SYNTAX.md 6).
+       Both operands come into the type first, so the 64-bit sum/difference/
+       product is exact for every width below 64 and the range test decides;
+       at 64 bits the builtin decides. `+%` `-%` `*%` are the wrapping forms. */
+    "static int64_t opo_sadd(int64_t a, int64_t b, int bits, const char *ty, const char *at){\n"
+    "  int64_t r;\n"
+    "  if (__builtin_add_overflow(a, b, &r) || !opo_sfits(r, bits)) opo_trap_ovf(\"+\", ty, at);\n"
+    "  return r; }\n"
+    "static int64_t opo_ssub(int64_t a, int64_t b, int bits, const char *ty, const char *at){\n"
+    "  int64_t r;\n"
+    "  if (__builtin_sub_overflow(a, b, &r) || !opo_sfits(r, bits)) opo_trap_ovf(\"-\", ty, at);\n"
+    "  return r; }\n"
+    "static int64_t opo_smul(int64_t a, int64_t b, int bits, const char *ty, const char *at){\n"
+    "  int64_t r;\n"
+    "  if (__builtin_mul_overflow(a, b, &r) || !opo_sfits(r, bits)) opo_trap_ovf(\"*\", ty, at);\n"
+    "  return r; }\n"
+    "static int64_t opo_sneg(int64_t a, int bits, const char *ty, const char *at){\n"
+    "  int64_t r;\n"
+    "  if (__builtin_sub_overflow((int64_t)0, a, &r) || !opo_sfits(r, bits))\n"
+    "    opo_trap_ovf(\"-\", ty, at);\n"
+    "  return r; }\n"
+    "static uint64_t opo_uadd(uint64_t a, uint64_t b, int bits, const char *ty, const char *at){\n"
+    "  uint64_t r;\n"
+    "  if (__builtin_add_overflow(a, b, &r) || !opo_ufits(r, bits)) opo_trap_ovf(\"+\", ty, at);\n"
+    "  return r; }\n"
+    "static uint64_t opo_usub(uint64_t a, uint64_t b, int bits, const char *ty, const char *at){\n"
+    "  uint64_t r;\n"
+    "  if (__builtin_sub_overflow(a, b, &r) || !opo_ufits(r, bits)) opo_trap_ovf(\"-\", ty, at);\n"
+    "  return r; }\n"
+    "static uint64_t opo_umul(uint64_t a, uint64_t b, int bits, const char *ty, const char *at){\n"
+    "  uint64_t r;\n"
+    "  if (__builtin_mul_overflow(a, b, &r) || !opo_ufits(r, bits)) opo_trap_ovf(\"*\", ty, at);\n"
+    "  return r; }\n"
+    /* nothing but 0 has a negation inside an unsigned type */
+    "static uint64_t opo_uneg(uint64_t a, const char *ty, const char *at){\n"
+    "  if (a != 0) opo_trap_ovf(\"-\", ty, at);\n"
+    "  return 0; }\n"
     "static int64_t opo_sdiv(int64_t a, int64_t b, int bits, const char *ty, const char *at){\n"
     "  if (b == 0) opo_trap_div0(\"/\", ty, at);\n"
     "  if (b == -1){ int64_t r;\n"

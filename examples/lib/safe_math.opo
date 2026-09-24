@@ -40,6 +40,22 @@ pub func averageBytes(data: []byte) -> u8 {
   return u8(avg)              // explicit narrowing — checked, traps in debug if out of range
 }
 
+// --- Overflow traps. `+%` `-%` `*%` are the only way to ask for wraparound. ---
+// `sum + b` on a u8 at 255 is a bug and traps (§6). A checksum is modular by
+// design, so it says so with the wrapping operator instead of hoping.
+pub func checksum(data: []byte) -> u8 {
+  var sum: u8 = 0
+  for b in data {
+    sum = sum +% b
+  }
+  return sum
+}
+
+// a hash step that wants the wraparound: multiply, mix, wrap, all explicit
+pub func mix(seed: u32, x: u32) -> u32 {
+  return seed *% 31 +% x -% 1
+}
+
 // --- Environmental failure (defense) vs. a bug (offense). ---
 error ParseError { Empty, NotANumber }
 
@@ -55,6 +71,12 @@ test "divide cannot be handed a zero" {
   let two = NonZero.from(2) orelse unreachable
   assert(divide(10, two) == 5)
   assert(NonZero.from(0) == null)        // the boundary rejects it
+}
+
+test "wrapping operators wrap at the type's width" {
+  let data: []byte = [200, 100]
+  assert(checksum(data) == 44)              // 300 mod 256
+  assert(mix(4294967295, 2) == 4294967266)  // (2^32-1)*31 mod 2^32 = 4294967265
 }
 
 test "clamp honors its contract" {

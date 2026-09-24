@@ -67,7 +67,8 @@ func opLen(src: string, i: i32) -> i32 {
        two == "&&" || two == "||" || two == "+=" || two == "-=" || two == "*=" ||
        two == "/=" || two == "%=" || two == "<<" || two == ">>" || two == "?." ||
        two == ".." || two == "::" || two == "=>" || two == "<-" ||
-       two == "&=" || two == "|=" || two == "^=" { return 2 }
+       two == "&=" || two == "|=" || two == "^=" ||
+       two == "+%" || two == "-%" || two == "*%" { return 2 }
   }
   return 1
 }

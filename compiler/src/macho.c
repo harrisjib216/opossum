@@ -306,6 +306,14 @@ static void encode(Asm *a, const char *line) {
     w = 0x9B007C00u | ((uint32_t)reg(m,NULL)<<16) | ((uint32_t)reg(n,NULL)<<5) | (uint32_t)reg(d,NULL);
     b32(&a->text, w); return;
   }
+  /* the high half of a 64x64 product — how the overflow check on `*` sees the
+     bits that do not fit in the low word */
+  if (!strcmp(mn, "smulh") || !strcmp(mn, "umulh")) { /* SMULH/UMULH Rd,Rn,Rm */
+    char d[16]={0},n[16]={0},m[16]={0}; sscanf(ops,"%15[^,], %15[^,], %15s",d,n,m);
+    w = (mn[0]=='s' ? 0x9B407C00u : 0x9BC07C00u) |
+        ((uint32_t)reg(m,NULL)<<16) | ((uint32_t)reg(n,NULL)<<5) | (uint32_t)reg(d,NULL);
+    b32(&a->text, w); return;
+  }
   if (!strcmp(mn, "msub")) { /* MSUB Rd,Rn,Rm,Ra */
     char d[16]={0},n[16]={0},m[16]={0},ra[16]={0}; sscanf(ops,"%15[^,], %15[^,], %15[^,], %15s",d,n,m,ra);
     w = 0x9B008000u | ((uint32_t)reg(m,NULL)<<16) | ((uint32_t)reg(ra,NULL)<<10) | ((uint32_t)reg(n,NULL)<<5) | (uint32_t)reg(d,NULL);

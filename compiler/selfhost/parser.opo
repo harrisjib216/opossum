@@ -87,8 +87,8 @@ func prec(op: string) -> i32 {
   // (`List<List<i32>>{}`) relies on the generic-instantiation backtrack, not
   // on prec(), to avoid being read as a shift.
   if op == "<<" || op == ">>" { return 10 }
-  if op == "+" || op == "-" { return 11 }
-  if op == "*" || op == "/" || op == "%" { return 12 }
+  if op == "+" || op == "-" || op == "+%" || op == "-%" { return 11 }
+  if op == "*" || op == "/" || op == "%" || op == "*%" { return 12 }
   return 0
 }
 
