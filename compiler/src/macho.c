@@ -411,6 +411,16 @@ static void encode(Asm *a, const char *line) {
     w = 0x9E780000u | ((uint32_t)atoi(n+1)<<5) | (uint32_t)reg(d,NULL);
     b32(&a->text, w); return;
   }
+  /* FCVT between precisions: `fcvt s0, d0` then `fcvt d0, s0` rounds an f32
+     value through single precision (the backend keeps floats in d-registers) */
+  if (!strcmp(mn,"fcvt")) {
+    char d[16]={0},n[16]={0}; sscanf(ops,"%15[^,], %15s",d,n);
+    if (d[0]=='s' && n[0]=='d')      w = 0x1E624000u; /* double → single */
+    else if (d[0]=='d' && n[0]=='s') w = 0x1E22C000u; /* single → double */
+    else { fail(a, line); return; }
+    w |= ((uint32_t)atoi(n+1)<<5) | (uint32_t)atoi(d+1);
+    b32(&a->text, w); return;
+  }
 
   if (!strcmp(mn, "cmp")) {
     char n[16] = {0}, m[16] = {0}; sscanf(ops, "%15[^,], %15s", n, m);

@@ -784,6 +784,26 @@ static Token num_ty(Asm *a, Node *n) {
 /* the integer NumK of an expression's type, or NULL when untyped / float */
 static const NumK *num_of(Asm *a, Node *n) { return int_k(num_ty(a, n)); }
 
+/* is this an f32 (single-precision) type? */
+static int is_f32(Token nty) {
+  const NumK *k = numk(nty);
+  return k && k->is_float && k->bits == 32;
+}
+/* The precision a float-classed expression computes in: 32 for an f32, 64 for
+ * anything else — an untyped float literal is a double, as in C. An
+ * int-classed expression returns 0: it converts to whatever the other operand
+ * is and does not force double. */
+static int float_bits(Asm *a, Node *n) {
+  if (expr_type(a, n) != T_FLOAT) return 0;
+  return is_f32(num_ty(a, n)) ? 32 : 64;
+}
+/* does `l op r` produce a single-precision result? C's rule: float op float (or
+ * float op int) is a float, and anything mixed with a double is a double. */
+static int binop_f32(Asm *a, Node *l, Node *r) {
+  int lw = float_bits(a, l), rw = float_bits(a, r);
+  return (lw == 32 || rw == 32) && lw != 64 && rw != 64;
+}
+
 static void push_x0(Asm *a) { bput(&a->text, "\tstr\tx0, [sp, #-16]!\n"); }
 static void push_d0(Asm *a) { bput(&a->text, "\tstr\td0, [sp, #-16]!\n"); }
 
@@ -958,6 +978,20 @@ static void emit_narrow_reg(Asm *a, const NumK *k, int r) {
          k->bits == 8 ? 0xffULL : k->bits == 16 ? 0xffffULL : 0xffffffffULL);
 }
 static void emit_narrow(Asm *a, Token nty) { emit_narrow_reg(a, int_k(nty), 0); }
+
+/* Round d<r> through single precision. The backend computes floats in
+ * d-registers, so an f32 is held as the double a C `float` promotes to: every
+ * f32 result and every store into an f32 location rounds. That is what makes
+ * `let a: f32 = 0.1; a == 0.1` false in both backends and an f32 1e20 squared
+ * inf rather than 1e40. Rounding a double result to single is equivalent to
+ * computing in single for + - * / (53 bits ≥ 2×24 + 2), so no operation loses
+ * or gains precision against C's `float`. */
+static void emit_round_f32_reg(Asm *a, int r) {
+  bfmt(&a->text, "\tfcvt\ts%d, d%d\n\tfcvt\td%d, s%d\n", r, r, r, r);
+}
+static void emit_round_f32(Asm *a, Token nty) {
+  if (is_f32(nty)) emit_round_f32_reg(a, 0);
+}
 
 /* x0 = x0 <op> x1 in type `nty` (len 0 → the historical signed 64-bit path),
  * leaving the result narrowed to the width. The lowerings match the C
@@ -1502,12 +1536,15 @@ static void gen_expr(Asm *a, Node *n) {
         gen_as(a, n->kids[1], T_FLOAT);
         bput(&a->text, "\tfmov\td1, d0\n\tldr\td0, [sp], #16\n");
         switch (n->tok.kind) {
-          case TOK_PLUS: bput(&a->text, "\tfadd\td0, d0, d1\n"); return;
-          case TOK_MINUS: bput(&a->text, "\tfsub\td0, d0, d1\n"); return;
-          case TOK_STAR: bput(&a->text, "\tfmul\td0, d0, d1\n"); return;
-          case TOK_SLASH: bput(&a->text, "\tfdiv\td0, d0, d1\n"); return;
+          case TOK_PLUS: bput(&a->text, "\tfadd\td0, d0, d1\n"); break;
+          case TOK_MINUS: bput(&a->text, "\tfsub\td0, d0, d1\n"); break;
+          case TOK_STAR: bput(&a->text, "\tfmul\td0, d0, d1\n"); break;
+          case TOK_SLASH: bput(&a->text, "\tfdiv\td0, d0, d1\n"); break;
           default: unsupported(a, n->tok, "this float operator"); return;
         }
+        /* f32 op f32 is single-precision, as in C */
+        if (binop_f32(a, n->kids[0], n->kids[1])) emit_round_f32_reg(a, 0);
+        return;
       }
       gen_expr(a, n->kids[0]);
       bput(&a->text, "\tstr\tx0, [sp, #-16]!\n"); /* push left */
@@ -1626,8 +1663,10 @@ static void gen_expr(Asm *a, Node *n) {
         if (arg) {
           int tof = fname_is_float(n->kids[0]->tok);
           gen_as(a, arg, tof ? T_FLOAT : T_INT);
-          /* u8(200) is 200, i8(u8(200)) is -56: a conversion truncates */
-          if (!tof) emit_narrow(a, nty_of_name(n->kids[0]->tok));
+          /* u8(200) is 200, i8(u8(200)) is -56: a conversion truncates.
+           * f32(x) rounds to single precision the same way. */
+          if (tof) emit_round_f32(a, nty_of_name(n->kids[0]->tok));
+          else emit_narrow(a, nty_of_name(n->kids[0]->tok));
           return;
         }
       }
@@ -1682,7 +1721,7 @@ static void gen_struct_store(Asm *a, StructI *s, Node *lit, int off) {
       return;
     }
     set[k] = 1;
-    if (s->ffloat[k]) { gen_as(a, val, T_FLOAT); push_d0(a); }
+    if (s->ffloat[k]) { gen_as(a, val, T_FLOAT); emit_round_f32(a, type_nty(s->ftype[k])); push_d0(a); }
     else { gen_as(a, val, T_INT); emit_narrow(a, type_nty(s->ftype[k])); push_x0(a); }
     idx[nv++] = k;
   }
@@ -1711,7 +1750,11 @@ static void gen_stmt(Asm *a, Node *n) {
         if (init && init->kind == ND_ARRAYLIT) {
           int backing = off + 16; /* backing region follows the {ptr,len} header */
           for (int i = 0; i < init->nkids; i++) {
-            if (a->lelemf[li]) { gen_as(a, init->kids[i], T_FLOAT); bfmt(&a->text, "\tstr\td0, [x29, #%d]\n", backing + i * 8); }
+            if (a->lelemf[li]) {
+              gen_as(a, init->kids[i], T_FLOAT);
+              emit_round_f32(a, a->lelemn[li]); /* a []f32 literal holds singles */
+              bfmt(&a->text, "\tstr\td0, [x29, #%d]\n", backing + i * 8);
+            }
             else {
               gen_expr(a, init->kids[i]);
               emit_narrow(a, a->lelemn[li]); /* a []u8 literal holds bytes */
@@ -1741,7 +1784,11 @@ static void gen_stmt(Asm *a, Node *n) {
         for (int i = 1; i < init->nkids; i++) {
           if (init->kids[i]->kind != ND_ARG) continue;
           Node *v = init->kids[i]->kids[init->kids[i]->nkids - 1];
-          if (p < 4 && tc->vff[vidx][p]) { gen_as(a, v, T_FLOAT); bfmt(&a->text, "\tstr\td0, [x29, #%d]\n", off + 8 + p * 8); }
+          if (p < 4 && tc->vff[vidx][p]) {
+            gen_as(a, v, T_FLOAT);
+            if (vidx >= 0) emit_round_f32(a, tc->vfn[vidx][p]);
+            bfmt(&a->text, "\tstr\td0, [x29, #%d]\n", off + 8 + p * 8);
+          }
           else {
             gen_expr(a, v);
             /* a sized payload is stored in its width, so an arm that binds it
@@ -1777,13 +1824,15 @@ static void gen_stmt(Asm *a, Node *n) {
       }
       int off = local_add(a, n->tok);
       int isf = local_float(a, n->tok);
+      int vli = local_idx(a, n->tok);
       if (init) gen_as(a, init, isf ? T_FLOAT : T_INT);
       else if (isf) bput(&a->text, "\tfmov\td0, xzr\n");
       else mov_imm(a, "x0", 0);
-      if (isf) bfmt(&a->text, "\tstr\td0, [x29, #%d]\n", off);
-      else {
-        int li = local_idx(a, n->tok); /* a sized local stores its width only */
-        if (li >= 0) emit_narrow(a, a->lnty[li]);
+      if (isf) { /* an f32 local holds only what a single can represent */
+        if (vli >= 0) emit_round_f32(a, a->lnty[vli]);
+        bfmt(&a->text, "\tstr\td0, [x29, #%d]\n", off);
+      } else {
+        if (vli >= 0) emit_narrow(a, a->lnty[vli]); /* a sized local, its width only */
         bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off);
       }
       return;
@@ -1807,7 +1856,7 @@ static void gen_stmt(Asm *a, Node *n) {
         Token enty = slice_elem_nty(a, tgt->kids[0]);
         if (n->tok.kind == TOK_EQ) {
           gen_as(a, n->kids[1], elemf ? T_FLOAT : T_INT);
-          if (!elemf) emit_narrow(a, enty);
+          if (elemf) emit_round_f32(a, enty); else emit_narrow(a, enty);
         } else if (elemf) {
           gen_as(a, n->kids[1], T_FLOAT);
           bput(&a->text, "\tfmov\td1, d0\n\tldr\tx2, [sp]\n\tldr\td0, [x2]\n");
@@ -1818,6 +1867,7 @@ static void gen_stmt(Asm *a, Node *n) {
             case TOK_SLASHEQ: bput(&a->text, "\tfdiv\td0, d0, d1\n"); break;
             default: unsupported(a, n->tok, "this compound assignment"); return;
           }
+          emit_round_f32(a, enty);
         } else {
           gen_expr(a, n->kids[1]);
           bput(&a->text, "\tmov\tx1, x0\n\tldr\tx2, [sp]\n\tldr\tx0, [x2]\n");
@@ -1836,7 +1886,8 @@ static void gen_stmt(Asm *a, Node *n) {
         if (fi >= 0 && n->tok.kind == TOK_EQ) {
           int isf = s->ffloat[fi];
           gen_as(a, n->kids[1], isf ? T_FLOAT : T_INT);
-          if (!isf) emit_narrow(a, type_nty(s->ftype[fi]));
+          if (isf) emit_round_f32(a, type_nty(s->ftype[fi]));
+          else emit_narrow(a, type_nty(s->ftype[fi]));
           if (isf) push_d0(a); else push_x0(a);   /* save value */
           load_struct_addr(a, mem->kids[0]);        /* base -> x0 */
           if (isf) { bput(&a->text, "\tldr\td1, [sp], #16\n"); bfmt(&a->text, "\tstr\td1, [x0, #%d]\n", fi * 8); }
@@ -1874,7 +1925,7 @@ static void gen_stmt(Asm *a, Node *n) {
       Token lnty = li >= 0 ? a->lnty[li] : (Token){0};
       if (n->tok.kind == TOK_EQ) {
         gen_as(a, n->kids[1], isf ? T_FLOAT : T_INT);
-        if (!isf) emit_narrow(a, lnty);
+        if (isf) emit_round_f32(a, lnty); else emit_narrow(a, lnty);
       } else if (isf) {
         /* float compound: load d0, op with rhs in d1, store */
         gen_as(a, n->kids[1], T_FLOAT);
@@ -1886,6 +1937,7 @@ static void gen_stmt(Asm *a, Node *n) {
           case TOK_STAREQ: bput(&a->text, "\tfmul\td0, d0, d1\n"); break;
           default: unsupported(a, n->tok, "this compound assignment"); return;
         }
+        emit_round_f32(a, lnty);
       } else {
         /* int compound: load, op in the variable's width, store */
         gen_expr(a, n->kids[1]);
@@ -1933,7 +1985,8 @@ static void gen_stmt(Asm *a, Node *n) {
       } else if (n->nkids > 0) {
         emit_defers(a, 0); /* defers don't affect the (silent) value computation */
         gen_as(a, n->kids[0], a->cur_ret_float ? T_FLOAT : T_INT);
-        if (!a->cur_ret_float) emit_narrow(a, a->cur_ret_nty);
+        if (a->cur_ret_float) emit_round_f32(a, a->cur_ret_nty);
+        else emit_narrow(a, a->cur_ret_nty);
       } else {
         emit_defers(a, 0);
       }
@@ -2122,9 +2175,14 @@ static void collect_locals(Asm *a, Node *n) {
       int isf = type_is_float(type) || (!type && init && expr_type(a, init) == T_FLOAT);
       a->lfloat[local_idx(a, n->tok)] = isf;
       /* the declared sized type, or the initializer's — `let d = a - 1` on a
-       * u64 is a u64, not an i64 */
+       * u64 is a u64, not an i64. An untyped float `let` stays f64 though: the
+       * C backend declares it `double`, so `let q = f32a / f32b` keeps the
+       * single-precision quotient in a double and the two backends agree. */
       Token nt = type_nty(type);
-      if (!nt.len && !type && init) nt = num_ty(a, init);
+      if (!nt.len && !type && init) {
+        nt = num_ty(a, init);
+        if (is_f32(nt)) nt = (Token){0};
+      }
       a->lnty[local_idx(a, n->tok)] = nt;
       int iss = type_is_string(type) || (!type && init && is_str_expr(a, init));
       a->lstr[local_idx(a, n->tok)] = iss;
@@ -2270,7 +2328,10 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
         if (ii < 8) bfmt(&a->text, "\tstr\tx%d, [x29, #%d]\n", ii, off + 8);
         ii++;
       } else if (a->lfloat[li]) {
-        if (fi < 8) bfmt(&a->text, "\tstr\td%d, [x29, #%d]\n", fi, off);
+        if (fi < 8) { /* an f32 param arrives in single precision */
+          if (is_f32(a->lnty[li])) emit_round_f32_reg(a, fi);
+          bfmt(&a->text, "\tstr\td%d, [x29, #%d]\n", fi, off);
+        }
         fi++;
       } else {
         /* an incoming sized param arrives in its width: a caller that passed a

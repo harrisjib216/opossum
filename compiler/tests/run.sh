@@ -1119,6 +1119,79 @@ else
 fi
 
 echo
+echo "== F3 (native): f32 is single precision, not a double in disguise =="
+# The native backend keeps floats in d-registers, so an f32 used to be computed
+# and stored as a double: `let a: f32 = 0.1; a == 0.1` was true there and false
+# in C, an f32 1e20 squared was 1e+40 instead of inf, and 1/3 in f32 times 3 was
+# exactly 1. An f32 is now held as the double a C `float` promotes to — every
+# f32 result and every store into an f32 local, param, field, payload, slice
+# element or return value rounds through single precision. The C backend is the
+# oracle; f64 must be untouched (the last line squares 1e20 in f64 and stays
+# 1e+40), and our own object emitter has to encode the new fcvt pair too.
+cat > $SCRATCH/opo_f32.opo <<'F3EOF'
+profile app
+func mk(x: f32) -> f32 { return x * x }
+struct P { u: f32 }
+func main(ctx: Context) {
+  let t: f32 = 1.0e20
+  ctx.io.println(t * t)
+  ctx.io.println(mk(t))
+  let a: f32 = 0.1
+  ctx.io.println(a == 0.1)
+  let one: f32 = 1.0
+  let three: f32 = 3.0
+  let q = one / three
+  ctx.io.println(q)
+  ctx.io.println(q * three == one)
+  ctx.io.println(q + q + q == one)
+  var p = P{ u: 0.1 }
+  ctx.io.println(p.u == 0.1)
+  p.u = 1.0e20
+  ctx.io.println(p.u * p.u)
+  var fs: []f32 = [0.1, 1.0e20]
+  ctx.io.println(fs[0] == 0.1)
+  ctx.io.println(fs[1] * fs[1])
+  var acc: f32 = 1.0e20
+  acc *= acc
+  ctx.io.println(acc)
+  let dd: f64 = 1.0e20
+  ctx.io.println(dd * dd)
+}
+F3EOF
+cat > $SCRATCH/opo_f32.exp <<'F3EXP'
+inf
+inf
+false
+0.333333
+false
+false
+false
+inf
+false
+inf
+inf
+1e+40
+F3EXP
+./build/opo run $SCRATCH/opo_f32.opo > $SCRATCH/opo_f32.c.out 2>/dev/null || true
+./build/opo native $SCRATCH/opo_f32.opo > $SCRATCH/opo_f32.n.out 2>/dev/null || true
+./build/opo obj $SCRATCH/opo_f32.opo > $SCRATCH/opo_f32.o.out 2>/dev/null || true
+if diff $SCRATCH/opo_f32.exp $SCRATCH/opo_f32.c.out > $SCRATCH/opo_f32.c.diff; then
+  printf "  ok    f32 overflows to inf and never equals 0.1 (C backend, the oracle)\n"
+else
+  printf "  FAIL  f32 (C backend) differs:\n"; head -6 $SCRATCH/opo_f32.c.diff; status=1
+fi
+if diff $SCRATCH/opo_f32.exp $SCRATCH/opo_f32.n.out > $SCRATCH/opo_f32.n.diff; then
+  printf "  ok    native rounds f32 through single precision in locals, fields, slices and returns\n"
+else
+  printf "  FAIL  f32 (native) differs from the C backend:\n"; head -6 $SCRATCH/opo_f32.n.diff; status=1
+fi
+if diff $SCRATCH/opo_f32.exp $SCRATCH/opo_f32.o.out > $SCRATCH/opo_f32.o.diff; then
+  printf "  ok    the fcvt pair encodes in our own Mach-O object (f32 through opo obj)\n"
+else
+  printf "  FAIL  f32 (obj) differs from the C backend:\n"; head -6 $SCRATCH/opo_f32.o.diff; status=1
+fi
+
+echo
 echo "== self-hosting: a compiler component written in opossum =="
 shlex=$(./build/opo test selfhost/lexer.opo 2>/dev/null | grep -c "^ok  ")
 if [ "$shlex" = "3" ]; then
