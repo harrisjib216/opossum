@@ -61,6 +61,7 @@ typedef struct {
   Token variants[16];
   int vnf[16];              /* payload field count per variant */
   unsigned char vff[16][4]; /* payload field float flags */
+  Token vfn[16][4];         /* payload field sized numeric type ({0} if none) */
   int nv;
   int payload_slots;        /* max payload fields across variants */
 } TaggedI;
@@ -323,6 +324,11 @@ static Token nty_of_name(Token t) {
 static Token type_nty(Node *t) {
   return (t && t->kind == ND_TYPE_NAME) ? nty_of_name(t->tok) : (Token){0};
 }
+/* do two numeric-type tokens name the same type? (len 0 == untyped == equal) */
+static int nty_eq(Token a, Token b) {
+  if (a.len == 0 && b.len == 0) return 1;
+  return a.len == b.len && a.len > 0 && memcmp(a.start, b.start, (size_t)a.len) == 0;
+}
 
 /* the value expression of a `=>` arm body (block → its last expr) */
 static Node *block_value(Node *n) {
@@ -351,7 +357,11 @@ static void record_tagged(Asm *a, Node *en) {
     if (v->kind != ND_VARIANT || t->nv >= 16) continue;
     int nf = 0;
     for (int j = 0; j < v->nkids && nf < 4; j++)
-      if (v->kids[j]->kind == ND_TYPE_NAME) { t->vff[t->nv][nf] = type_is_float(v->kids[j]); nf++; }
+      if (v->kids[j]->kind == ND_TYPE_NAME) {
+        t->vff[t->nv][nf] = type_is_float(v->kids[j]);
+        t->vfn[t->nv][nf] = type_nty(v->kids[j]);
+        nf++;
+      }
     t->vnf[t->nv] = nf;
     if (nf > t->payload_slots) t->payload_slots = nf;
     t->variants[t->nv++] = v->tok;
@@ -1732,7 +1742,13 @@ static void gen_stmt(Asm *a, Node *n) {
           if (init->kids[i]->kind != ND_ARG) continue;
           Node *v = init->kids[i]->kids[init->kids[i]->nkids - 1];
           if (p < 4 && tc->vff[vidx][p]) { gen_as(a, v, T_FLOAT); bfmt(&a->text, "\tstr\td0, [x29, #%d]\n", off + 8 + p * 8); }
-          else { gen_expr(a, v); bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off + 8 + p * 8); }
+          else {
+            gen_expr(a, v);
+            /* a sized payload is stored in its width, so an arm that binds it
+             * reads back a u8 255, not the 64-bit word it was computed in */
+            if (p < 4 && vidx >= 0) emit_narrow(a, tc->vfn[vidx][p]);
+            bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off + 8 + p * 8);
+          }
           p++;
         }
         return;
@@ -2155,8 +2171,25 @@ static void collect_locals(Asm *a, Node *n) {
         for (int j = 1; j < arm->kids[0]->nkids; j++) {
           if (arm->kids[0]->kids[j]->kind != ND_ARG) continue;
           Node *bind = arm->kids[0]->kids[j]->kids[arm->kids[0]->kids[j]->nkids - 1];
+          int existed = local_idx(a, bind->tok) >= 0;
           local_add(a, bind->tok);
-          if (vi >= 0 && p < 4) a->lfloat[local_idx(a, bind->tok)] = t->vff[vi][p];
+          int bi = local_idx(a, bind->tok);
+          Token want = (vi >= 0 && p < 4) ? t->vfn[vi][p] : (Token){0};
+          int wantf = (vi >= 0 && p < 4) ? t->vff[vi][p] : 0;
+          /* one frame slot per name: binding the same name to a different type
+           * in another arm would read the payload back at the wrong width, so
+           * say so instead of answering wrongly */
+          if (existed && (nty_eq(a->lnty[bi], want) == 0 || a->lfloat[bi] != wantf)) {
+            a->had_error = 1;
+            diag_add(a->d, DIAG_ERROR, 9001, bind->tok,
+                     "native backend gives one frame slot per name, so binding "
+                     "`%.*s` to a different type in another arm would read back "
+                     "the wrong width — give each arm its own name",
+                     bind->tok.len, bind->tok.start);
+          } else {
+            a->lfloat[bi] = wantf;
+            a->lnty[bi] = want;
+          }
           p++;
         }
       }

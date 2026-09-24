@@ -1068,6 +1068,55 @@ if grep -q "warning" $SCRATCH/opo_sized_edge.c.err; then
 else
   printf "  ok    the C the corners lower to compiles without a single warning\n"
 fi
+# a tagged-union payload carries its declared width too: the payload used to be
+# stored and read back as a raw 64-bit word, so a u8 255 + 1 was 256 and a u64
+# 0 - 1 was -1. (The C backend cannot infer the type of a tagged switch used as
+# an expression at all — it reports E9001 — so the values here were computed by
+# hand from the widths, and both native and our own object emitter must match.)
+cat > $SCRATCH/opo_sized_tagged.opo <<'STEOF'
+profile app
+enum Val {
+  small(v: u8)
+  wide(w: u64)
+  off(o: i16)
+}
+func main(ctx: Context) {
+  let s = Val.small(255)
+  let b = Val.wide(0)
+  let c = Val.off(-32768)
+  ctx.io.println(switch s { small(v) => v + 1, wide(w) => w, off(o) => o })
+  ctx.io.println(switch b { small(v) => v, wide(w) => w - 1, off(o) => o })
+  ctx.io.println(switch c { small(v) => v, wide(w) => w, off(o) => o - 1 })
+}
+STEOF
+stexp="0 18446744073709551615 32767 "
+stn=$(./build/opo native $SCRATCH/opo_sized_tagged.opo 2>/dev/null | tr '\n' ' ')
+sto=$(./build/opo obj $SCRATCH/opo_sized_tagged.opo 2>/dev/null | tr '\n' ' ')
+if [ "$stn" = "$stexp" ] && [ "$sto" = "$stexp" ]; then
+  printf "  ok    tagged-union payloads keep their width (u8 255 + 1 is 0, u64 0 - 1 is unsigned)\n"
+else
+  printf "  FAIL  tagged payload widths: native '%s' obj '%s' want '%s'\n" "$stn" "$sto" "$stexp"; status=1
+fi
+# the native backend gives one frame slot per name, so the same payload name
+# bound to two different types across arms is reported, never silently read at
+# one arm's width (it used to answer with the last arm's type)
+cat > $SCRATCH/opo_sized_tagged_clash.opo <<'SCEOF'
+profile app
+enum Val {
+  small(v: u8)
+  wide(v: u64)
+}
+func main(ctx: Context) {
+  let s = Val.small(255)
+  ctx.io.println(switch s { small(v) => v + 1, wide(v) => v })
+}
+SCEOF
+scout=$(./build/opo native $SCRATCH/opo_sized_tagged_clash.opo 2>&1 || true)
+if printf '%s' "$scout" | grep -q "error\[E9001\]" && ! printf '%s' "$scout" | grep -q "^256$"; then
+  printf "  ok    native rejects one payload name bound to two widths (no wrong answer)\n"
+else
+  printf "  FAIL  native payload-name clash was not reported: %s\n" "$(printf '%s' "$scout" | head -1)"; status=1
+fi
 
 echo
 echo "== self-hosting: a compiler component written in opossum =="
