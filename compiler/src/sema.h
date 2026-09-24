@@ -2,7 +2,8 @@
  *
  * Slice 1 — name/scope resolution and structural + effect rules:
  *   - duplicate definitions (top-level, params, locals in a scope)
- *   - assignment to immutable bindings (let / const / params)
+ *   - assignment to immutable bindings (let / const / params), including any
+ *     field or element reached from one, and calling a `self: *T` method on one
  *   - break / continue outside a loop
  *   - throw / try outside a `throws` function
  *   - return-value presence vs. the declared return type
@@ -42,6 +43,8 @@ enum {
   SEMA_E_ARITY = 13,      /* wrong number of arguments in a call */
   SEMA_E_STRUCT_EQ = 14,  /* `==` on struct values that have no structural equality */
   SEMA_E_NONEXHAUSTIVE = 15, /* enum switch missing variants / switch expression without else */
+  SEMA_E_MUT_RECV = 16,   /* mutating method (`self: *T`) called on an immutable receiver */
+  SEMA_E_MUT_BORROW = 17, /* `&x` of an immutable binding where a mutable `*T` is required */
   /* struct literals and field defaults (F26) */
   SEMA_E_NO_FIELD = 40,      /* literal names a field the struct lacks / too many values */
   SEMA_E_DUP_FIELD = 41,     /* literal initializes the same field twice */

@@ -45,10 +45,14 @@ static int is_float_name(Token t) { return name_is(t, "f32") || name_is(t, "f64"
 /* Scopes                                                              */
 /* ------------------------------------------------------------------ */
 
+/* sema-only binding flags, layered above the AST's F_* bits */
+enum { S_PARAM = 1 << 20 };
+
 typedef struct {
   Token name;
   int flags; /* binding flags: F_VAR means mutable; otherwise immutable */
   Type type;
+  Node *tnode; /* declared type node (`*T`, `[]T`, `[N]T`, …), or NULL */
 } Sym;
 
 typedef struct Scope {
@@ -80,7 +84,7 @@ static Sym *scope_lookup(Scope *s, Token t) {
   }
   return NULL;
 }
-static void scope_add(Scope *s, Token t, int flags, Type type) {
+static void scope_add(Scope *s, Token t, int flags, Type type, Node *tnode) {
   if (s->n == s->cap) {
     s->cap = s->cap ? s->cap * 2 : 8;
     s->syms = realloc(s->syms, (size_t)s->cap * sizeof(Sym));
@@ -88,6 +92,7 @@ static void scope_add(Scope *s, Token t, int flags, Type type) {
   s->syms[s->n].name = t;
   s->syms[s->n].flags = flags;
   s->syms[s->n].type = type;
+  s->syms[s->n].tnode = tnode;
   s->n++;
 }
 
@@ -102,13 +107,15 @@ typedef struct {
   Type ret;
   int nreq;    /* parameters without a default (minimum arg count) */
   int nparams; /* total parameters (maximum arg count) */
+  Node *decl;  /* the ND_FUNC node, for per-parameter type nodes */
 } FnSig;
 
 typedef struct {
   Token name;
   struct { Token name; Type type; Node *tnode; } fields[48];
   int nfields;
-  struct { Token name; Type ret; } methods[48];
+  /* `mut_recv`: the receiver is a mutable `self: *T` — a mutating method */
+  struct { Token name; Type ret; Node *decl; int mut_recv; } methods[48];
   int nmethods;
 } StructSig;
 
@@ -142,12 +149,16 @@ typedef struct {
 #define ERR(c, code, tok, ...)                                                  \
   diag_add((c)->d, DIAG_ERROR, (code), (tok), __VA_ARGS__)
 
-static void define_typed(Ctx *c, Token t, int flags, int dup_code, Type type) {
+static void define_full(Ctx *c, Token t, int flags, int dup_code, Type type,
+                        Node *tnode) {
   if (scope_find_local(c->scope, t)) {
     ERR(c, dup_code, t, "redefinition of `%.*s`", t.len, t.start);
     return;
   }
-  scope_add(c->scope, t, flags, type);
+  scope_add(c->scope, t, flags, type, tnode);
+}
+static void define_typed(Ctx *c, Token t, int flags, int dup_code, Type type) {
+  define_full(c, t, flags, dup_code, type, NULL);
 }
 static void define(Ctx *c, Token t, int flags, int dup_code) {
   define_typed(c, t, flags, dup_code, t_of(T_UNKNOWN));
@@ -184,6 +195,32 @@ static Node *decl_type_node(Node *n) {
         k == ND_TYPE_FUNC || k == ND_TYPE_MEMBER)
       return n->kids[i];
   }
+  return NULL;
+}
+
+/* a single- or many-item pointer type node */
+static int is_ptr_tnode(Node *t) {
+  return t && (t->kind == ND_TYPE_PTR || t->kind == ND_TYPE_MANYPTR);
+}
+/* `*T` (the pointee may be written) as opposed to `*const T` */
+static int is_mut_ptr_tnode(Node *t) {
+  return is_ptr_tnode(t) && !(t->flags & F_PTRCONST);
+}
+
+static Node *fn_params(Node *fn) {
+  for (int i = 0; i < fn->nkids; i++)
+    if (fn->kids[i]->kind == ND_PARAMS) return fn->kids[i];
+  return NULL;
+}
+
+/* the receiver parameter of a method (`self`, `self: T` or `self: *T`), or NULL
+ * for a free/associated function */
+static Node *self_param(Node *fn) {
+  Node *ps = fn_params(fn);
+  if (!ps) return NULL;
+  for (int i = 0; i < ps->nkids; i++)
+    if (ps->kids[i]->kind == ND_PARAM && ps->kids[i]->tok.kind == TOK_KW_SELF)
+      return ps->kids[i];
   return NULL;
 }
 
@@ -253,6 +290,7 @@ static void collect_signatures(Ctx *c, Node *root) {
     if (it->kind == ND_FUNC && c->t->nfns < 256) {
       FnSig *f = &c->t->fns[c->t->nfns++];
       f->name = it->tok;
+      f->decl = it;
       f->ret = fn_return_type(it);
       /* a generic function's return type is a type variable — it only becomes
        * concrete after monomorphization, so don't type-check against it here */
@@ -275,8 +313,12 @@ static void collect_signatures(Ctx *c, Node *root) {
           s->fields[s->nfields].type = type_of_typenode(decl_type_node(m));
           s->nfields++;
         } else if (m->kind == ND_FUNC && s->nmethods < 48) {
+          Node *recv = self_param(m);
           s->methods[s->nmethods].name = m->tok;
           s->methods[s->nmethods].ret = fn_return_type(m);
+          s->methods[s->nmethods].decl = m;
+          s->methods[s->nmethods].mut_recv =
+              recv && is_mut_ptr_tnode(decl_type_node(recv));
           s->nmethods++;
         }
       }
@@ -518,6 +560,339 @@ static Type infer(Ctx *c, Node *n) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Mutation rules (§3 `let` is immutable, §7 params are immutable,      */
+/* §9 a `self: *T` method needs a `var` receiver)                       */
+/* ------------------------------------------------------------------ */
+
+enum { MUT_NO = 0, MUT_YES = 1, MUT_UNKNOWN = -1 };
+
+/* infer a type without reporting: the expression itself is checked by the
+ * normal walk, the mutation rules only need its shape */
+static Type quiet_type(Ctx *c, Node *e) {
+  Diagnostics quiet;
+  diag_init(&quiet, c->d->path);
+  Diagnostics *saved = c->d;
+  c->d = &quiet;
+  Type t = infer(c, e);
+  c->d = saved;
+  diag_free(&quiet);
+  return t;
+}
+
+static StructSig *struct_of_expr(Ctx *c, Node *e);
+
+/* the declared type node of the storage an expression denotes, or NULL when
+ * sema cannot tell (a call result, a `List`/`Map` element, an unannotated
+ * binding whose type is not a known struct, …) */
+static Node *storage_tnode(Ctx *c, Node *e) {
+  if (!e) return NULL;
+  switch (e->kind) {
+    case ND_IDENT:
+    case ND_SELF: {
+      Sym *s = scope_lookup(c->scope, e->tok);
+      return s ? s->tnode : NULL;
+    }
+    case ND_MEMBER:
+    case ND_OPTMEMBER: {
+      StructSig *s = struct_of_expr(c, e->nkids ? e->kids[0] : NULL);
+      if (!s) return NULL;
+      for (int f = 0; f < s->nfields; f++)
+        if (tok_eq(s->fields[f].name, e->tok)) return s->fields[f].tnode;
+      return NULL;
+    }
+    case ND_INDEX: {
+      Node *b = storage_tnode(c, e->nkids ? e->kids[0] : NULL);
+      if (!b) return NULL;
+      if (b->kind == ND_TYPE_SLICE || b->kind == ND_TYPE_MANYPTR)
+        return b->nkids ? b->kids[0] : NULL;
+      if (b->kind == ND_TYPE_ARRAY) return b->nkids > 1 ? b->kids[1] : NULL;
+      return NULL;
+    }
+    case ND_UNARY:
+      if (e->tok.kind == TOK_STAR && e->nkids) {
+        Node *b = storage_tnode(c, e->kids[0]);
+        if (is_ptr_tnode(b)) return b->nkids ? b->kids[0] : NULL;
+      }
+      return NULL;
+    default:
+      return NULL;
+  }
+}
+
+/* the struct/extend signature an expression's value belongs to, auto-dereffing
+ * pointers (`p.field` on a `*T` reads the pointee, Go-style) */
+static StructSig *struct_of_expr(Ctx *c, Node *e) {
+  if (!e) return NULL;
+  Node *tn = storage_tnode(c, e);
+  while (tn && (is_ptr_tnode(tn) || tn->kind == ND_TYPE_OPTIONAL))
+    tn = tn->nkids ? tn->kids[0] : NULL;
+  if (tn) return tn->kind == ND_TYPE_NAME ? struct_lookup(c, tn->tok) : NULL;
+  if (e->kind == ND_SELF)
+    return c->self_type.len ? struct_lookup(c, c->self_type) : NULL;
+  Type t = quiet_type(c, e);
+  return t.kind == T_NAMED ? struct_lookup(c, t.name) : NULL;
+}
+
+/* why a place cannot be written: the hop that blocks it. `at` is the deepest
+ * sub-expression that decides (the binding, or the `*const` pointer the path
+ * goes through); `why` says which of the two it is. */
+enum { B_BINDING, B_CONSTPTR, B_CONSTSLICE };
+typedef struct {
+  Node *at;
+  int why; /* B_BINDING: `at` is a `let`/param/value receiver; else a const view */
+} Blame;
+
+/* May the storage `e` denotes be written? MUT_UNKNOWN whenever sema cannot
+ * prove it either way — the rule never guesses. A `*T` grants write access to
+ * its pointee, so `p.n = 1` and `self.n = 1` (on `self: *T`) are fine even
+ * though the pointer binding itself is immutable; `*const T` does not. */
+static int lval_mut_ex(Ctx *c, Node *e, Blame *b) {
+  if (!e) return MUT_UNKNOWN;
+  switch (e->kind) {
+    case ND_IDENT: {
+      Sym *s = scope_lookup(c->scope, e->tok);
+      if (!s) return MUT_UNKNOWN;
+      if (s->flags & F_VAR) return MUT_YES;
+      if (b) b->at = e;
+      return MUT_NO;
+    }
+    case ND_SELF: {
+      Sym *s = scope_lookup(c->scope, e->tok);
+      if (!s) return MUT_UNKNOWN;
+      if (is_ptr_tnode(s->tnode)) {
+        if (is_mut_ptr_tnode(s->tnode)) return MUT_YES;
+        if (b) { b->at = e; b->why = B_CONSTPTR; }
+        return MUT_NO;
+      }
+      if (b) b->at = e; /* a value receiver (`self` / `self: T`) is immutable */
+      return MUT_NO;
+    }
+    case ND_MEMBER:
+    case ND_OPTMEMBER: {
+      Node *base = e->nkids ? e->kids[0] : NULL;
+      Node *btn = storage_tnode(c, base);
+      if (is_ptr_tnode(btn)) {
+        if (is_mut_ptr_tnode(btn)) return MUT_YES;
+        if (b) { b->at = base; b->why = B_CONSTPTR; }
+        return MUT_NO;
+      }
+      if (btn && btn->kind != ND_TYPE_NAME && btn->kind != ND_TYPE_ARRAY &&
+          btn->kind != ND_TYPE_MEMBER)
+        return MUT_UNKNOWN; /* a slice's `.len`, an optional, a fn type, … */
+      if (!btn && !struct_of_expr(c, base)) return MUT_UNKNOWN;
+      /* a field is exactly as mutable as the value that holds it */
+      return lval_mut_ex(c, base, b);
+    }
+    case ND_INDEX: {
+      Node *base = e->nkids ? e->kids[0] : NULL;
+      Node *btn = storage_tnode(c, base);
+      if (is_ptr_tnode(btn)) {
+        if (is_mut_ptr_tnode(btn)) return MUT_YES;
+        if (b) { b->at = base; b->why = B_CONSTPTR; }
+        return MUT_NO;
+      }
+      if (btn && btn->kind == ND_TYPE_SLICE) {
+        if (!(btn->flags & F_SLICECONST)) return MUT_YES;
+        if (b) { b->at = base; b->why = B_CONSTSLICE; }
+        return MUT_NO;
+      }
+      if (btn && btn->kind == ND_TYPE_ARRAY) return lval_mut_ex(c, base, b);
+      return MUT_UNKNOWN; /* List / Map / string / unannotated: stay quiet */
+    }
+    case ND_UNARY:
+      if (e->tok.kind == TOK_STAR && e->nkids) {
+        Node *btn = storage_tnode(c, e->kids[0]);
+        if (is_ptr_tnode(btn)) {
+          if (is_mut_ptr_tnode(btn)) return MUT_YES;
+          if (b) { b->at = e->kids[0]; b->why = B_CONSTPTR; }
+          return MUT_NO;
+        }
+      }
+      return MUT_UNKNOWN;
+    default:
+      return MUT_UNKNOWN;
+  }
+}
+
+/* the receiver of a mutating method: `p.m()` where `p: *T` writes the pointee */
+static int recv_mut(Ctx *c, Node *e, Blame *b) {
+  Node *tn = storage_tnode(c, e);
+  if (is_ptr_tnode(tn)) {
+    if (is_mut_ptr_tnode(tn)) return MUT_YES;
+    if (b) { b->at = e; b->why = B_CONSTPTR; }
+    return MUT_NO;
+  }
+  return lval_mut_ex(c, e, b);
+}
+
+/* is `e` the whole place, or the root of a longer field/element path? */
+static int is_path(Node *e) {
+  return e && (e->kind == ND_MEMBER || e->kind == ND_OPTMEMBER ||
+               e->kind == ND_INDEX ||
+               (e->kind == ND_UNARY && e->tok.kind == TOK_STAR));
+}
+
+/* "immutable binding `x`" / "parameter `p`" / "the value receiver `self`" /
+ * "`p`, a `*const` pointer" */
+static void blame_desc(Ctx *c, Blame b, char *buf, size_t cap) {
+  Node *at = b.at;
+  if (b.why != B_BINDING) {
+    const char *what = b.why == B_CONSTSLICE ? "a `[]const` slice"
+                                             : "a `*const` pointer";
+    if (at && at->kind == ND_SELF)
+      snprintf(buf, cap, "the `*const` receiver `self`");
+    else if (at && (at->kind == ND_IDENT || at->kind == ND_MEMBER ||
+                    at->kind == ND_OPTMEMBER))
+      snprintf(buf, cap, "`%.*s`, %s", at->tok.len, at->tok.start, what);
+    else
+      snprintf(buf, cap, "%s", what);
+    return;
+  }
+  if (at && at->kind == ND_SELF) {
+    snprintf(buf, cap, "the value receiver `self`");
+    return;
+  }
+  if (at && at->kind == ND_IDENT) {
+    Sym *s = scope_lookup(c->scope, at->tok);
+    snprintf(buf, cap, "%s `%.*s`",
+             (s && (s->flags & S_PARAM)) ? "parameter" : "immutable binding",
+             at->tok.len, at->tok.start);
+    return;
+  }
+  snprintf(buf, cap, "an immutable value");
+}
+
+/* the fix-it hint that goes with blame_desc */
+static const char *blame_hint(Ctx *c, Blame b) {
+  if (b.why == B_CONSTSLICE) return "declare it `[]T` instead of `[]const T`";
+  if (b.why == B_CONSTPTR) return "declare it `*T` instead of `*const T`";
+  if (b.at && b.at->kind == ND_SELF) return "declare the receiver as `self: *T`";
+  if (b.at && b.at->kind == ND_IDENT) {
+    Sym *s = scope_lookup(c->scope, b.at->tok);
+    if (s && (s->flags & S_PARAM))
+      return "parameters are immutable — take a `*T` to mutate the caller's value";
+  }
+  return "declare it with `var`";
+}
+
+/* report at the hop that has to change, when it has a name of its own */
+static Token blame_token(Blame b, Node *fallback) {
+  if (b.at && (b.at->kind == ND_IDENT || b.at->kind == ND_SELF ||
+               b.at->kind == ND_MEMBER || b.at->kind == ND_OPTMEMBER))
+    return b.at->tok;
+  return fallback->tok;
+}
+
+/* `x = …` / `x += …` where the target is a `let`, a parameter, a `*const`
+ * pointee, or a field or element reached from one */
+static void check_assign_target(Ctx *c, Node *lv) {
+  Blame b = {0};
+  if (lval_mut_ex(c, lv, &b) != MUT_NO) return;
+  char d[160];
+  blame_desc(c, b, d, sizeof d);
+  ERR(c, SEMA_E_IMMUTABLE, blame_token(b, lv), "cannot assign %s %s (%s)",
+      is_path(lv) ? "through" : "to", d, blame_hint(c, b));
+}
+
+/* `&x` handed to a mutable `*T`: the place must be writable (`*const T` is fine) */
+static void check_mut_borrow(Ctx *c, Node *ptype, Node *arg) {
+  if (!ptype || !arg) return;
+  if (ptype->kind != ND_TYPE_PTR || (ptype->flags & F_PTRCONST)) return;
+  if (arg->kind != ND_UNARY || arg->tok.kind != TOK_AMP || !arg->nkids) return;
+  Node *place = arg->kids[0];
+  Blame b = {0};
+  if (lval_mut_ex(c, place, &b) != MUT_NO) return;
+  char d[160];
+  blame_desc(c, b, d, sizeof d);
+  ERR(c, SEMA_E_MUT_BORROW, blame_token(b, arg),
+      "cannot take a mutable pointer to %s (%s, or take `*const T`)", d,
+      blame_hint(c, b));
+}
+
+/* the nth ND_PARAM of a parameter list (ignoring non-param children) */
+static Node *nth_param(Node *ps, int n) {
+  int seen = 0;
+  for (int j = 0; j < ps->nkids; j++) {
+    if (ps->kids[j]->kind != ND_PARAM) continue;
+    if (seen == n) return ps->kids[j];
+    seen++;
+  }
+  return NULL;
+}
+
+/* a call: the receiver of a mutating method must be mutable, and every `&x`
+ * passed to a mutable `*T` parameter must name a mutable place */
+static void check_mut_call(Ctx *c, Node *n) {
+  Node *callee = n->nkids ? n->kids[0] : NULL;
+  if (!callee) return;
+  Node *ps = NULL;
+  /* ND_GENERIC is `f<T>(…)`: its token is still the function's name */
+  if (callee->kind == ND_IDENT || callee->kind == ND_GENERIC) {
+    FnSig *f = fn_lookup(c, callee->tok);
+    if (f && f->decl) ps = fn_params(f->decl);
+  } else if (callee->kind == ND_MEMBER || callee->kind == ND_OPTMEMBER) {
+    Node *recv = callee->nkids ? callee->kids[0] : NULL;
+    StructSig *s = struct_of_expr(c, recv);
+    if (s)
+      for (int m = 0; m < s->nmethods; m++) {
+        if (!tok_eq(s->methods[m].name, callee->tok)) continue;
+        if (s->methods[m].mut_recv) {
+          Blame b = {0};
+          if (recv_mut(c, recv, &b) == MUT_NO) {
+            char d[160];
+            blame_desc(c, b, d, sizeof d);
+            ERR(c, SEMA_E_MUT_RECV, blame_token(b, recv),
+                "cannot call mutating method `%.*s` on %s (%s)", callee->tok.len,
+                callee->tok.start, d, blame_hint(c, b));
+          }
+        }
+        if (s->methods[m].decl) ps = fn_params(s->methods[m].decl);
+        break;
+      }
+  }
+  if (!ps) return;
+  /* arguments line up after the receiver parameter, when there is one */
+  int base = (ps->nkids > 0 && ps->kids[0]->kind == ND_PARAM &&
+              ps->kids[0]->tok.kind == TOK_KW_SELF)
+                 ? 1
+                 : 0;
+  int pos = 0;
+  for (int i = 1; i < n->nkids; i++) {
+    Node *a = n->kids[i];
+    if (a->kind != ND_ARG) continue;
+    Node *p = NULL;
+    if (a->flags & F_NAMED) {
+      for (int j = 0; j < ps->nkids; j++)
+        if (ps->kids[j]->kind == ND_PARAM && tok_eq(ps->kids[j]->tok, a->tok)) {
+          p = ps->kids[j];
+          break;
+        }
+    } else {
+      p = nth_param(ps, base + pos);
+      pos++;
+    }
+    if (p) check_mut_borrow(c, decl_type_node(p), arg_value(a));
+  }
+}
+
+/* `T{ p: &x }` — a `*T` field needs a mutable place just like a `*T` parameter */
+static void check_mut_structlit(Ctx *c, Node *n) {
+  if (!n->nkids) return;
+  Node *name = n->kids[0];
+  StructSig *s = struct_lookup(c, name->tok);
+  if (!s) return;
+  for (int i = 1; i < n->nkids; i++) {
+    Node *fi = n->kids[i];
+    if (fi->kind != ND_FIELDINIT || !fi->nkids) continue;
+    for (int f = 0; f < s->nfields; f++)
+      if (tok_eq(s->fields[f].name, fi->tok)) {
+        check_mut_borrow(c, s->fields[f].tnode, fi->kids[0]);
+        break;
+      }
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Walk                                                                */
 /* ------------------------------------------------------------------ */
 
@@ -532,8 +907,8 @@ static void check_kids(Ctx *c, Node *n) {
 static void define_params(Ctx *c, Node *params) {
   for (int j = 0; j < params->nkids; j++) {
     Node *p = params->kids[j];
-    define_typed(c, p->tok, F_LET, SEMA_E_DUP_PARAM,
-                 type_of_typenode(decl_type_node(p)));
+    define_full(c, p->tok, F_LET | S_PARAM, SEMA_E_DUP_PARAM,
+                type_of_typenode(decl_type_node(p)), decl_type_node(p));
     for (int q = 0; q < p->nkids; q++) check(c, p->kids[q]); /* default expr */
   }
 }
@@ -964,20 +1339,21 @@ static void check(Ctx *c, Node *n) {
             n->tok.len, n->tok.start);
       /* the binding's type: the annotation, else inferred from the init.
        * literal-inferred bindings stay `untyped` so they adapt (conservative). */
-      define_typed(c, n->tok, n->flags, SEMA_E_DUP, typenode ? declared : ity);
+      define_full(c, n->tok, n->flags, SEMA_E_DUP, typenode ? declared : ity,
+                  typenode);
+      /* `var p: *T = &x` / `let p: *T = &x` needs a mutable place to point at */
+      if (init) check_mut_borrow(c, typenode, init);
       return;
     }
     case ND_ASSIGN: {
       check_kids(c, n); /* effect checks on lvalue + rhs */
       Type rhs = n->nkids > 1 ? infer(c, n->kids[1]) : t_of(T_UNKNOWN);
+      if (n->nkids >= 1) check_assign_target(c, n->kids[0]);
+      /* `p = &x` where the target is a mutable `*T` place */
+      if (n->nkids > 1 && n->tok.kind == TOK_EQ)
+        check_mut_borrow(c, storage_tnode(c, n->kids[0]), n->kids[1]);
       if (n->nkids >= 1 && n->kids[0]->kind == ND_IDENT) {
         Sym *s = scope_lookup(c->scope, n->kids[0]->tok);
-        if (s && !(s->flags & F_VAR)) {
-          Token t = n->kids[0]->tok;
-          ERR(c, SEMA_E_IMMUTABLE, t,
-              "cannot assign to immutable binding `%.*s` (declare it with `var`)",
-              t.len, t.start);
-        }
         /* plain `=` to a typed binding must be type-compatible */
         if (s && n->tok.kind == TOK_EQ && !assignable(s->type, rhs))
           ERR(c, SEMA_E_ASSIGN_TYPE, n->kids[0]->tok,
@@ -986,6 +1362,14 @@ static void check(Ctx *c, Node *n) {
       }
       return;
     }
+    case ND_CALL:
+      check_mut_call(c, n);
+      check_kids(c, n);
+      return;
+    case ND_STRUCTLIT:
+      check_mut_structlit(c, n);
+      check_kids(c, n);
+      return;
     case ND_BREAK:
     case ND_CONTINUE: {
       if (c->loop_depth == 0)
@@ -1178,8 +1562,13 @@ static void register_toplevel(Ctx *c, Node *item) {
     case ND_UNION:
     case ND_PROTOCOL:
     case ND_ERRORSET:
-    case ND_VARDECL:
       define(c, item->tok, item->flags, SEMA_E_DUP);
+      return;
+    case ND_VARDECL:
+      /* keep the annotation (`[4]i32`, `*T`, …) so the mutation rules can see
+       * through a module-level binding; its Type stays unknown on purpose */
+      define_full(c, item->tok, item->flags, SEMA_E_DUP, t_of(T_UNKNOWN),
+                  decl_type_node(item));
       return;
     case ND_IMPORT: {
       int named = 0, aliased = 0;

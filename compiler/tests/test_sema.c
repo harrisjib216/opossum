@@ -44,6 +44,78 @@ int main(void) {
   expect("assign to var ok", "func f() { var x = 1\n x = 2 }", 0);
   expect("assign to param", "func f(x: i32) { x = 2 }", SEMA_E_IMMUTABLE);
 
+  /* mutation rules (§3 let, §7 params, §9 `self: *T` needs a `var`) */
+#define MUT_C                                                                  \
+  "struct C {\n"                                                               \
+  "  n: i64\n"                                                                 \
+  "  func inc(self: *C) { self.n = self.n + 1 }\n"                             \
+  "  func get(self) -> i64 { return self.n }\n"                                \
+  "}\n"                                                                        \
+  "struct G { c: C }\n"
+  expect("mutating method on a let", MUT_C "func f() { let c = C{ n: 1 }\n c.inc() }",
+         SEMA_E_MUT_RECV);
+  expect("mutating method on a var ok", MUT_C "func f() { var c = C{ n: 1 }\n c.inc() }", 0);
+  expect("mutating method on a field path rooted at a let",
+         MUT_C "func f() { let g = G{ c: C{ n: 1 } }\n g.c.inc() }", SEMA_E_MUT_RECV);
+  expect("mutating method on a value parameter", MUT_C "func f(c: C) { c.inc() }",
+         SEMA_E_MUT_RECV);
+  expect("mutating method through a *T parameter ok", MUT_C "func f(p: *C) { p.inc() }", 0);
+  expect("mutating method through a *const parameter",
+         MUT_C "func f(p: *const C) { p.inc() }", SEMA_E_MUT_RECV);
+  expect("read-only method on a let ok",
+         MUT_C "func f() { let c = C{ n: 1 }\n println(c.get()) }", 0);
+  expect("self: *T may call another mutating method on self",
+         "struct C {\n"
+         "  n: i64\n"
+         "  func inc(self: *C) { self.n = self.n + 1 }\n"
+         "  func twice(self: *C) { self.inc()\n self.inc() }\n"
+         "}\n",
+         0);
+  expect("a value receiver may not call a mutating method",
+         "struct C {\n"
+         "  n: i64\n"
+         "  func inc(self: *C) { self.n = self.n + 1 }\n"
+         "  func twice(self) { self.inc() }\n"
+         "}\n",
+         SEMA_E_MUT_RECV);
+  expect("a value receiver may not write a field",
+         "struct C { n: i64\n func zero(self) { self.n = 0 } }\n", SEMA_E_IMMUTABLE);
+  expect("assign to a field of a let", MUT_C "func f() { let c = C{ n: 1 }\n c.n = 2 }",
+         SEMA_E_IMMUTABLE);
+  expect("compound-assign to a field of a let",
+         MUT_C "func f() { let c = C{ n: 1 }\n c.n += 2 }", SEMA_E_IMMUTABLE);
+  expect("assign to a field of a var ok", MUT_C "func f() { var c = C{ n: 1 }\n c.n = 2 }", 0);
+  expect("assign to a field of a value parameter", MUT_C "func f(c: C) { c.n = 2 }",
+         SEMA_E_IMMUTABLE);
+  expect("assign through a *T parameter ok", MUT_C "func f(p: *C) { p.n = 2 }", 0);
+  expect("assign through a *const parameter", MUT_C "func f(p: *const C) { p.n = 2 }",
+         SEMA_E_IMMUTABLE);
+  expect("assign to an element of a let array",
+         "func f() { let a: [3]i64 = [1, 2, 3]\n a[0] = 9 }", SEMA_E_IMMUTABLE);
+  expect("assign to an element of a var array ok",
+         "func f() { var a: [3]i64 = [1, 2, 3]\n a[0] = 9 }", 0);
+  expect("assign through a []const parameter", "func f(s: []const i64) { s[0] = 9 }",
+         SEMA_E_IMMUTABLE);
+  expect("assign through a []T parameter ok", "func f(s: []i64) { s[0] = 9 }", 0);
+  expect("&let handed to a *T parameter",
+         MUT_C "func bump(p: *C) { p.n = p.n + 1 }\n"
+               "func f() { let c = C{ n: 1 }\n bump(&c) }",
+         SEMA_E_MUT_BORROW);
+  expect("&var handed to a *T parameter ok",
+         MUT_C "func bump(p: *C) { p.n = p.n + 1 }\n"
+               "func f() { var c = C{ n: 1 }\n bump(&c) }",
+         0);
+  expect("&let handed to a *const T parameter ok",
+         MUT_C "func peek(p: *const C) -> i64 { return p.n }\n"
+               "func f() { let c = C{ n: 1 }\n println(peek(&c)) }",
+         0);
+  expect("&let bound to a *T binding",
+         MUT_C "func f() { let c = C{ n: 1 }\n let p: *C = &c\n println(p.n) }",
+         SEMA_E_MUT_BORROW);
+  expect("an unresolved receiver stays quiet",
+         "func f(io: Console) { io.println(1) }", 0);
+#undef MUT_C
+
   /* loop control placement */
   expect("break outside loop", "func f() { break }", SEMA_E_LOOPCTL);
   expect("break inside loop ok", "func f() { loop { break } }", 0);

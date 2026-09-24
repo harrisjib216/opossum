@@ -1857,7 +1857,7 @@ struct P { n: i64
   func big(self: *P) -> bool { return self.n > 10 } }
 func eqi(a: i64, b: i64) -> bool { return a == b }
 func main(ctx: Context) {
-  let p = P{ n: 20 }
+  var p = P{ n: 20 }   // `big` takes `self: *P`, so its receiver must be a `var` (F26)
   let loc = eqi(1, 2)
   ctx.io.println(format("{} {} {} {}", eqi(4, 4), p.big(), 4 == 4, loc))
   ctx.io.println(eqi(7, 7))
@@ -2635,6 +2635,210 @@ if clang $SCRATCH/opo_shf25.s -o $SCRATCH/opo_shf25_bin 2>/dev/null && \
   printf "  ok    self-hosted aarch64: one-line struct fields read back like the C backend (3 4)\n"
 else
   printf "  FAIL  self-hosted F25 program output differs from the C backend\n"; status=1
+fi
+
+echo '== F26: mutation rules (a `let` is immutable; `self: *T` needs a `var`) =='
+# SYNTAX.md §3 (a `let` binding is immutable), §7 (parameters are immutable) and
+# §9 ("a mutating method can only be called on a `var` binding; calling it on a
+# `let` is a compile error"). This probe used to compile and print 2: `c` was a
+# `let`, and `c.inc()` mutated it anyway. It is now error[E0016].
+cat > $SCRATCH/opo_mut_probe.opo <<'MUEOF'
+struct C {
+  n: i64
+  func inc(self: *C) { self.n = self.n + 1 }
+  func get(self) -> i64 { return self.n }
+}
+func main() {
+  let c = C{ n: 1 }
+  c.inc()
+  println(c.get())
+}
+MUEOF
+set +e
+./build/opo check $SCRATCH/opo_mut_probe.opo >$SCRATCH/mut_check.txt 2>&1; mck=$?
+./build/opo run $SCRATCH/opo_mut_probe.opo >$SCRATCH/mut_run.txt 2>&1; mrun=$?
+./build/opo native $SCRATCH/opo_mut_probe.opo >$SCRATCH/mut_native.txt 2>&1; mnat=$?
+set -e
+if [ "$mck" -ne 0 ] && grep -qF 'opo_mut_probe.opo:8:3: error[E0016]: cannot call mutating method `inc` on immutable binding `c` (declare it with `var`)' $SCRATCH/mut_check.txt; then
+  printf "  ok    mutating method on a \`let\` is error[E0016] at the receiver\n"
+else
+  printf "  FAIL  \`let\` receiver was not rejected: %s\n" "$(tr '\n' ' ' < $SCRATCH/mut_check.txt)"; status=1
+fi
+if [ "$mrun" -ne 0 ] && [ "$mnat" -ne 0 ] \
+   && ! grep -q '^2$' $SCRATCH/mut_run.txt $SCRATCH/mut_native.txt \
+   && grep -q 'E0016' $SCRATCH/mut_run.txt && grep -q 'E0016' $SCRATCH/mut_native.txt; then
+  printf "  ok    opo run and opo native refuse it too (no silent mutation, no \"2\")\n"
+else
+  printf "  FAIL  run/native still built it: run=%s native=%s\n" "$(tr '\n' ' ' < $SCRATCH/mut_run.txt)" "$(tr '\n' ' ' < $SCRATCH/mut_native.txt)"; status=1
+fi
+# the same program with `var` is the legal one, and still prints 2 on both backends
+sed 's/let c = C/var c = C/' $SCRATCH/opo_mut_probe.opo > $SCRATCH/opo_mut_var.opo
+set +e
+mvr=$(./build/opo run $SCRATCH/opo_mut_var.opo 2>&1)
+mvn=$(./build/opo native $SCRATCH/opo_mut_var.opo 2>&1)
+set -e
+if [ "$mvr" = "2" ] && [ "$mvn" = "2" ]; then
+  printf "  ok    the same method on a \`var\` receiver still mutates: 2 (C + native)\n"
+else
+  printf "  FAIL  var receiver: run=%s native=%s (want 2/2)\n" "$mvr" "$mvn"; status=1
+fi
+
+mut_rejects() {   # $1 = label, $2 = code, $3 = expected message fragment, $4 = program
+  printf '%s\n' "$4" > $SCRATCH/opo_mut_bad.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_mut_bad.opo >$SCRATCH/mut_bad.txt 2>&1; rc=$?
+  set -e
+  if [ "$rc" -eq 0 ]; then
+    printf "  FAIL  %s was accepted\n" "$1"; status=1
+  elif grep "error\[$2\]" $SCRATCH/mut_bad.txt | grep -qF "$3"; then
+    printf "  ok    %s: %s (%s)\n" "$1" "$2" "$3"
+  else
+    printf "  FAIL  %s: expected %s with '%s', got: %s\n" "$1" "$2" "$3" "$(tr '\n' ' ' < $SCRATCH/mut_bad.txt)"; status=1
+  fi
+}
+mut_accepts() {   # $1 = label, $2 = program
+  printf '%s\n' "$2" > $SCRATCH/opo_mut_good.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_mut_good.opo >$SCRATCH/mut_good.txt 2>&1; rc=$?
+  set -e
+  if [ "$rc" -eq 0 ]; then
+    printf "  ok    %s stays legal\n" "$1"
+  else
+    printf "  FAIL  %s was rejected: %s\n" "$1" "$(tr '\n' ' ' < $SCRATCH/mut_good.txt)"; status=1
+  fi
+}
+
+MUT_C='struct C {
+  n: i64
+  func inc(self: *C) { self.n = self.n + 1 }
+  func get(self) -> i64 { return self.n }
+}
+struct G { c: C }
+'
+# writes to a `let`, to its fields, and to its elements
+mut_rejects "assign to a field of a let" E0002 'cannot assign through immutable binding `c`' \
+  "$MUT_C"'func main() { let c = C{ n: 1 }  c.n = 5 }'
+mut_rejects "compound-assign to a field of a let" E0002 'cannot assign through immutable binding `c`' \
+  "$MUT_C"'func main() { let c = C{ n: 1 }  c.n += 5 }'
+mut_rejects "assign two fields deep from a let" E0002 'cannot assign through immutable binding `g`' \
+  "$MUT_C"'func main() { let g = G{ c: C{ n: 1 } }  g.c.n = 5 }'
+mut_rejects "assign to an element of a let array" E0002 'cannot assign through immutable binding `arr`' \
+  'func main() { let arr: [3]i64 = [1, 2, 3]  arr[0] = 9 }'
+mut_rejects "assign to a field of a value parameter" E0002 'cannot assign through parameter `c`' \
+  "$MUT_C"'func f(c: C) { c.n = 5 }
+func main() { println(0) }'
+# mutating methods
+mut_rejects "mutating method on a field path rooted at a let" E0016 'cannot call mutating method `inc` on immutable binding `g`' \
+  "$MUT_C"'func main() { let g = G{ c: C{ n: 1 } }  g.c.inc() }'
+mut_rejects "mutating method on a value parameter" E0016 'cannot call mutating method `inc` on parameter `c`' \
+  "$MUT_C"'func f(c: C) { c.inc() }
+func main() { println(0) }'
+mut_rejects "mutating method on a value receiver" E0016 'cannot call mutating method `inc` on the value receiver `self`' \
+  'struct C {
+  n: i64
+  func inc(self: *C) { self.n = self.n + 1 }
+  func twice(self) { self.inc() }
+}
+func main() { println(0) }'
+mut_rejects "write through a value receiver" E0002 'cannot assign through the value receiver `self`' \
+  'struct C {
+  n: i64
+  func zero(self) { self.n = 0 }
+}
+func main() { println(0) }'
+# `*const T` / `[]const T` are views of immutable data
+mut_rejects "write through a *const parameter" E0002 'a `*const` pointer' \
+  "$MUT_C"'func f(p: *const C) { p.n = 5 }
+func main() { println(0) }'
+mut_rejects "mutating method through a *const parameter" E0016 'a `*const` pointer' \
+  "$MUT_C"'func f(p: *const C) { p.inc() }
+func main() { println(0) }'
+mut_rejects "write through a []const parameter" E0002 'a `[]const` slice' \
+  'func f(s: []const i64) { s[0] = 5 }
+func main() { println(0) }'
+mut_rejects "write through a *const field two hops in" E0002 'cannot assign through `p`, a `*const` pointer' \
+  "$MUT_C"'struct H { p: *const C }
+func f(h: *H) { h.p.n = 5 }
+func main() { println(0) }'
+# &x where a mutable *T is required
+mut_rejects "&let passed to a *T parameter" E0017 'cannot take a mutable pointer to immutable binding `c`' \
+  "$MUT_C"'func bump(p: *C) { p.n = p.n + 1 }
+func main() { let c = C{ n: 1 }  bump(&c) }'
+mut_rejects "&value-parameter passed to a *T parameter" E0017 'cannot take a mutable pointer to parameter `c`' \
+  "$MUT_C"'func bump(p: *C) { p.n = p.n + 1 }
+func f(c: C) { bump(&c) }
+func main() { println(0) }'
+mut_rejects "&let bound to a *T binding" E0017 'cannot take a mutable pointer to immutable binding `c`' \
+  "$MUT_C"'func main() { let c = C{ n: 1 }  let p: *C = &c  println(p.n) }'
+mut_rejects "&let passed by name to a *T parameter" E0017 'cannot take a mutable pointer to immutable binding `c`' \
+  "$MUT_C"'func bump(p: *C, by: i64 = 1) { p.n = p.n + by }
+func main() { let c = C{ n: 1 }  bump(p: &c) }'
+
+# the rules must not fire on the code the spec calls out as legal
+mut_accepts "a var receiver" \
+  "$MUT_C"'func main() { var c = C{ n: 1 }  c.inc()  println(c.get()) }'
+mut_accepts "a *T parameter mutating its pointee and calling a mutating method" \
+  "$MUT_C"'func bump(p: *C) { p.n = p.n + 1  p.inc() }
+func main() { var c = C{ n: 1 }  bump(&c)  println(c.get()) }'
+mut_accepts "a self: *T method calling another mutating method on self" \
+  'struct C {
+  n: i64
+  func inc(self: *C) { self.n = self.n + 1 }
+  func twice(self: *C) { self.inc()  self.inc() }
+}
+func main() { var c = C{ n: 1 }  c.twice() }'
+mut_accepts "a read-only method on a let" \
+  "$MUT_C"'func main() { let c = C{ n: 1 }  println(c.get()) }'
+mut_accepts "&let handed to a *const T parameter" \
+  "$MUT_C"'func peek(p: *const C) -> i64 { return p.n }
+func main() { let c = C{ n: 1 }  println(peek(&c)) }'
+mut_accepts "a []T parameter writing its elements" \
+  'func fill(s: []i64) { s[0] = 1 }
+func main() { var arr: [3]i64 = [0, 0, 0]  fill(arr[0..<3])  println(arr[0]) }'
+mut_accepts "a var array element and a var field path" \
+  "$MUT_C"'func main() { var arr: [3]i64 = [1, 2, 3]  arr[0] = 9
+  var g = G{ c: C{ n: 1 } }  g.c.n = 4  println(arr[0] + g.c.n) }'
+mut_accepts "examples/rect.opo — scale(self: *Rect) on a var, straight from the spec" \
+  "$(cat ../examples/rect.opo)"
+
+# end to end: every legal shape above compiles and computes the right values
+cat > $SCRATCH/opo_mut_ok.opo <<'MOEOF'
+struct C {
+  n: i64
+  func inc(self: *C) { self.n = self.n + 1 }
+  func twice(self: *C) { self.inc()  self.inc() }
+  func get(self) -> i64 { return self.n }
+}
+struct G { c: C }
+func bump(p: *C) { p.n = p.n + 1  p.inc() }
+func peek(p: *const C) -> i64 { return p.n }
+func fill(s: []i64) { s[0] = 1 }
+func main() {
+  var c = C{ n: 1 }
+  c.inc()
+  c.twice()
+  c.n = c.n + 1
+  bump(&c)
+  println(c.get())
+  println(peek(&c))
+  var g = G{ c: C{ n: 0 } }
+  g.c.n = 4
+  println(g.c.n)
+  var arr: [3]i64 = [0, 0, 0]
+  fill(arr[0..<3])
+  println(arr[0])
+  let ro = C{ n: 7 }
+  println(ro.get())
+  println(peek(&ro))
+}
+MOEOF
+set +e
+mokrun=$(./build/opo run $SCRATCH/opo_mut_ok.opo 2>&1 | tr '\n' ' ')
+set -e
+if [ "$mokrun" = "7 7 4 1 7 7 " ]; then
+  printf "  ok    the legal mutation shapes still compute 7 7 4 1 7 7\n"
+else
+  printf "  FAIL  legal mutation program: got '%s' (want '7 7 4 1 7 7 ')\n" "$mokrun"; status=1
 fi
 
 echo
