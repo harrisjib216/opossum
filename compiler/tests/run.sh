@@ -4531,6 +4531,77 @@ else
 fi
 
 echo
+echo "== a fixed-size array field is stored inline (C backend) =="
+# `cells: [3]i64 = [1, 2, 3]` made the field a {ptr,len} view of the literal's
+# block-scoped storage, so `sumOf(makeGrid().cells)` read a dead stack frame and
+# printed 1152921517395005830 instead of 66. Indexing such a field was E9001, so
+# only `.len` was usable at all. §7: an array is a value type, stored inline.
+cat > $SCRATCH/opo_afield.opo <<'AFEOF'
+profile app
+struct Rect {
+  width: f64 = 1.0
+}
+struct Grid {
+  cells: [3]i64 = [11, 22, 33]
+  ratios: [2]f64 = [0.5, 1.5]
+  rects: [2]Rect
+  part: [3]i64 = [7]
+  tag: i64 = 4
+}
+func makeGrid() -> Grid { return Grid{ tag: 9 } }
+func sumOf(xs: []i64) -> i64 { return xs[0] + xs[1] + xs[2] }
+func totalOf(g: Grid) -> i64 {
+  var t = 0
+  for c in g.cells {
+    t = t + c
+  }
+  return t
+}
+func main(ctx: Context) {
+  var a = makeGrid()
+  var b = a
+  b.cells[0] = 99
+  ctx.io.println(format("copy {} {} {}", a.cells[0], b.cells[0], a.tag))
+  ctx.io.println(format("read {} {} {} {}", a.cells[2], a.ratios[1], a.ratios.len, a.part[1]))
+  ctx.io.println(format("pass {} {} {}", sumOf(a.cells), totalOf(a), sizeOf(Grid)))
+  var xs = List<Grid>{}
+  xs.append(a)
+  xs.append(Grid{ cells: [4, 5, 6] })
+  ctx.io.println(format("inlist {} {} {}", xs[0].cells[2], xs[1].cells[1], xs.len))
+}
+AFEOF
+afexp="copy 11 99 9|read 33 1.5 2 0|pass 66 66 88|inlist 33 5 2|"
+af=$(./build/opo run $SCRATCH/opo_afield.opo 2>&1 | tr '\n' '|' || true)
+if [ "$af" = "$afexp" ]; then
+  printf "  ok    C: an array field reads, writes, iterates, copies by value and survives a return\n"
+else
+  printf "  FAIL  C array field printed: %s\n" "$af"; status=1
+fi
+# the old bug, precisely: the sum through a returned struct's array field
+if ./build/opo run $SCRATCH/opo_afield.opo 2>&1 | grep -q '^pass 66 66'; then
+  printf "  ok    C: an array field no longer views a dead stack frame\n"
+else
+  printf "  FAIL  an array field still reads freed storage\n"; status=1
+fi
+# what the backend cannot lower must be said, not guessed
+afield_rejects() {  # $1 = label, $2 = fields, $3 = literal body, $4 = expr
+  printf 'profile app\nstruct Grid {\n%s\n  tag: i64 = 1\n}\nfunc main(ctx: Context) {\n  let g = Grid{%s}\n  ctx.io.println(format("{} {}", g.tag, %s))\n}\n' \
+    "$2" "$3" "$4" > $SCRATCH/opo_afield_bad.opo
+  if ./build/opo run $SCRATCH/opo_afield_bad.opo >$SCRATCH/afb.txt 2>&1; then
+    printf "  FAIL  %s was accepted (printed: %s)\n" "$1" "$(tr '\n' ' ' < $SCRATCH/afb.txt)"; status=1
+  elif grep -q "error\[E9001\]" $SCRATCH/afb.txt; then
+    printf "  ok    %s is error[E9001]\n" "$1"
+  else
+    printf "  FAIL  %s failed without E9001: %s\n" "$1" "$(head -2 $SCRATCH/afb.txt | tr '\n' ' ')"; status=1
+  fi
+}
+afield_rejects "more values than an array field holds" '  cells: [3]i64 = [1, 2, 3, 4]' '' 'g.cells[0]'
+afield_rejects "a non-array value for an array field" '  cells: [3]i64' ' cells: 5' 'g.cells[0]'
+afield_rejects "an array field with a non-constant length" '  cells: [n]i64' '' 'g.cells[0]'
+afield_rejects "an array-of-arrays field" '  cells: [2][2]i64' '' 'g.tag'
+fdef_native_loud "a fixed-size array field" "$afexp" $SCRATCH/opo_afield.opo
+
+echo
 echo "== sub-slicing a List (C backend) =="
 # a List is {p,len,cap,esz} and a slice is {ptr,len}: `xs[1..<3]` emitted
 # `OpoSlice __sb = xs;`, which clang rejected as an incompatible type, with no

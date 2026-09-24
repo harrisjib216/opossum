@@ -480,6 +480,15 @@ static Ty ty_from_typename(Node *type) {
   return ty_from_name(type->tok);
 }
 
+/* the element type node of `[N]T` (kids: length, element) or `[]T` (kids:
+ * element); NULL for anything else */
+static Node *seq_elem_type(Node *t) {
+  if (!t || t->nkids == 0) return NULL;
+  if (t->kind == ND_TYPE_ARRAY) return t->kids[t->nkids - 1];
+  if (t->kind == ND_TYPE_SLICE) return t->kids[0];
+  return NULL;
+}
+
 static const char *c_prim(Token t) {
   struct { const char *opo, *c; } map[] = {
       {"i8", "int8_t"},   {"i16", "int16_t"},  {"i32", "int32_t"},
@@ -902,12 +911,11 @@ static Token slice_elem_of(Gen *g, Node *n) {
       (name_is(n->kids[0]->tok, "split") || name_is(n->kids[0]->tok, "splitLines")) &&
       is_string(g, n->kids[0]->kids[0]))
     return mk_tok("string");
-  /* a slice-typed struct field (e.g. self.buf : []T) */
+  /* a slice- or array-typed struct field (e.g. self.buf : []T, cells: [3]T).
+   * `[N]T` holds its length first, so the element is the last child. */
   if (n->kind == ND_MEMBER) {
-    Node *ft = field_type_node(g, n);
-    if (ft && (ft->kind == ND_TYPE_SLICE || ft->kind == ND_TYPE_ARRAY) &&
-        ft->nkids > 0 && ft->kids[0]->kind == ND_TYPE_NAME)
-      return ft->kids[0]->tok;
+    Node *et = seq_elem_type(field_type_node(g, n));
+    if (et && et->kind == ND_TYPE_NAME) return et->tok;
   }
   return (Token){0};
 }
@@ -1220,6 +1228,8 @@ static const NumInfo *num_of(Gen *g, Node *n) {
 static void gen_expr(Gen *g, Node *n);
 static void gen_stmt(Gen *g, Node *n);
 static void emit_elem_ctype(Gen *g, Token elem);
+/* the constant length of a `[N]T` type (0 if it is not one) */
+static long long array_type_len(Gen *g, Node *t);
 /* the element type token of a slice/array expression, len 0 if not a slice */
 static Token slice_elem_of(Gen *g, Node *n);
 static void emit_switch_ternary(Gen *g, Node *sw);
@@ -1422,6 +1432,25 @@ static void gen_structlit(Gen *g, Node *n) {
      * T (C brace elision would otherwise put the value in `.has` and leave
      * `.val` 0). Anything of unknown type is passed through as before. */
     Node *ft = fd ? fd->type : NULL;
+    /* an inline array field takes an initializer list, not an OpoSlice */
+    long long falen = array_type_len(g, ft);
+    if (falen) {
+      if (val->kind != ND_ARRAYLIT) {
+        unsupported(g, f->tok, "this value for a fixed-size array field");
+      } else if (val->nkids > falen) {
+        unsupported(g, f->tok, "more values than this array field holds");
+      } else if (val->nkids == 0) {
+        bemit(&g->out, "{0}");
+      } else {
+        bemit(&g->out, "{ ");
+        for (int k = 0; k < val->nkids; k++) {
+          if (k) bemit(&g->out, ", ");
+          gen_expr(g, val->kids[k]);
+        }
+        bemit(&g->out, " }"); /* C zeroes any element the literal omits */
+      }
+      continue;
+    }
     if (ft && ft->kind == ND_TYPE_OPTIONAL && ft->nkids > 0 &&
         ft->kids[0]->kind == ND_TYPE_NAME &&
         (val->kind == ND_NULLLIT ||
@@ -2123,10 +2152,29 @@ static void gen_member(Gen *g, Node *n) {
     FieldInfo *bf = member_field(g, base);
     if (bf && bf->type && bf->type->kind == ND_TYPE_PTR) deref = 1;
   }
+  /* A `[N]T` field is stored inline (§7: arrays are value types), so reading it
+   * yields a {ptr,len} view of those elements, built at the use site: indexing,
+   * `.len`, iteration and passing it to a `[]T` parameter all work, and the
+   * view never outlives the struct it points into. */
+  FieldInfo *mf = member_field(g, n);
+  Node *mft = mf ? mf->type : NULL;
+  long long alen = array_type_len(g, mft);
+  if (mft && mft->kind == ND_TYPE_ARRAY && !alen) {
+    unsupported(g, n->tok, "an array field whose length is not a constant");
+    return;
+  }
+  /* parenthesized: the view is often a macro argument, and the comma inside
+   * the braces would otherwise split it */
+  if (alen) bemit(&g->out, "((OpoSlice){ (void*)");
   if (deref) { bemit(&g->out, "(*"); gen_expr(g, base); bemit(&g->out, ")"); }
   else gen_expr(g, base);
   bemit(&g->out, ".");
   bemit_tok(&g->out, n->tok);
+  if (alen) {
+    char nb[32];
+    snprintf(nb, sizeof(nb), ", %lld })", alen);
+    bemit(&g->out, nb);
+  }
 }
 
 /* --- comptime: fold constant int/bool expressions at compile time --- */
@@ -2387,6 +2435,16 @@ static CTVal cteval(Node *root, Node *n) {
     return ct_exec(root, n, &env, &budget, &ret) == 1 ? (CTVal){1, ret} : (CTVal){0, 0};
   }
   return ct_expr(root, n, NULL, &budget);
+}
+
+/* The constant length of a `[N]T` type; 0 when `t` is not a fixed-size array,
+ * or its length does not fold to a positive constant. A C array member's size
+ * must be a constant expression, so a length that cannot be folded here has to
+ * be reported rather than emitted. */
+static long long array_type_len(Gen *g, Node *t) {
+  if (!t || t->kind != ND_TYPE_ARRAY || t->nkids < 2) return 0;
+  CTVal v = cteval(g->root, t->kids[0]);
+  return (v.ok && v.v > 0) ? v.v : 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -4948,8 +5006,28 @@ static void gen_struct_def(Gen *g, Node *st) {
   for (int i = 0; i < st->nkids; i++) {
     Node *m = st->kids[i];
     if (m->kind != ND_FIELD) continue;
+    Node *ft = param_type(m);
+    /* `cells: [3]i64` is N elements inline, not a {ptr,len} view of storage
+     * that belongs to whoever built the literal (that pointer dangled as soon
+     * as the enclosing block returned) */
+    if (ft && ft->kind == ND_TYPE_ARRAY) {
+      long long alen = array_type_len(g, ft);
+      Node *et = seq_elem_type(ft);
+      if (!alen || !et || et->kind != ND_TYPE_NAME) {
+        unsupported(g, m->tok, "this array field type");
+        continue;
+      }
+      char nb[32];
+      snprintf(nb, sizeof(nb), "[%lld];\n", alen);
+      bemit(&g->out, "  ");
+      emit_elem_ctype(g, et->tok);
+      bemit(&g->out, " ");
+      bemit_tok(&g->out, m->tok);
+      bemit(&g->out, nb);
+      continue;
+    }
     bemit(&g->out, "  ");
-    emit_ctype(g, param_type(m)); /* field type lives like a param type */
+    emit_ctype(g, ft); /* field type lives like a param type */
     bemit(&g->out, " ");
     bemit_tok(&g->out, m->tok);
     bemit(&g->out, ";\n");
