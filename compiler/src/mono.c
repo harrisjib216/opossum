@@ -107,15 +107,25 @@ static int already_done(Mono *m, const char *name) {
 /* mangling                                                            */
 /* ------------------------------------------------------------------ */
 
-/* "Box" + <i32,string> -> "Box_i32_string" (owned token). `args` is TYPE_ARGS */
+/* "Box" + <i32,string> -> "Box_i32_string" (owned token). A parameterized
+ * argument contributes its own arguments too, so `Box<List<i64>>` and
+ * `Box<List<string>>` are two specializations rather than one `Box_List`
+ * holding whichever was seen first. `args` is TYPE_ARGS */
+static void mangle_arg(char *buf, int cap, int *n, Node *a) {
+  if (*n >= cap - 1) return;
+  *n += snprintf(buf + *n, (size_t)(cap - *n), "_%.*s", a->tok.len, a->tok.start);
+  if (*n >= cap - 1) { *n = cap - 1; return; }
+  Node *sub = find_child(a, ND_TYPE_ARGS);
+  if (!sub) return;
+  for (int i = 0; i < sub->nkids; i++) mangle_arg(buf, cap, n, sub->kids[i]);
+}
 static Token mangle(Token base, Node *args) {
   char buf[256];
   int n = 0;
   n += snprintf(buf + n, sizeof(buf) - n, "%.*s", base.len, base.start);
-  for (int i = 0; i < args->nkids; i++) {
-    Token a = args->kids[i]->tok;
-    n += snprintf(buf + n, sizeof(buf) - n, "_%.*s", a.len, a.start);
-  }
+  if (n >= (int)sizeof(buf) - 1) n = (int)sizeof(buf) - 1;
+  for (int i = 0; i < args->nkids; i++)
+    mangle_arg(buf, (int)sizeof(buf), &n, args->kids[i]);
   return tok_owned(buf, n);
 }
 
@@ -123,15 +133,23 @@ static Token mangle(Token base, Node *args) {
 /* substitution: param name -> concrete type token                     */
 /* ------------------------------------------------------------------ */
 
-typedef struct { Token param, concrete; } Bind;
+typedef struct { Token param, concrete; Node *cnode; } Bind;
 
 /* replace, in place, every TYPE_NAME/IDENT/GENERIC token that names a bound
- * parameter with its concrete type token */
+ * parameter with its concrete type token — and, when the concrete type carries
+ * type arguments of its own, with those too: `T` bound to `List<i64>` has to
+ * become `List<i64>`, not a bare `List` whose element type is then unknown. */
 static void subst(Node *n, Bind *b, int nb) {
   if (!n) return;
   if (n->kind == ND_TYPE_NAME || n->kind == ND_IDENT || n->kind == ND_GENERIC) {
     for (int i = 0; i < nb; i++)
-      if (tok_eq(n->tok, b[i].param)) { n->tok = b[i].concrete; break; }
+      if (tok_eq(n->tok, b[i].param)) {
+        n->tok = b[i].concrete;
+        Node *sub = b[i].cnode ? find_child(b[i].cnode, ND_TYPE_ARGS) : NULL;
+        if (sub && n->kind != ND_IDENT && !find_child(n, ND_TYPE_ARGS))
+          node_add(n, node_clone(sub));
+        break;
+      }
   }
   for (int i = 0; i < n->nkids; i++) subst(n->kids[i], b, nb);
 }
@@ -183,6 +201,7 @@ static void materialize(Mono *m, Generic *g, Node *args) {
   for (int i = 0; i < nb; i++) {
     binds[i].param = g->params[i];
     binds[i].concrete = args->kids[i]->tok;
+    binds[i].cnode = args->kids[i];
   }
 
   Node *clone = node_clone(g->decl);
@@ -413,7 +432,7 @@ static int gcall_binds(Mono *m, Env *env, Node *call, GFunc *gf, Bind *binds,
                  tok_eq(pt->kids[0]->tok, tv) && ae.len)
           concrete = ae;
       }
-    if (concrete.len) binds[nb++] = (Bind){tv, concrete};
+    if (concrete.len) binds[nb++] = (Bind){tv, concrete, NULL};
   }
   return nb;
 }

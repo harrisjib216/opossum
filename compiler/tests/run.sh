@@ -6443,6 +6443,55 @@ fi
 fdef_native_loud "nested type arguments" "$ngexp" $SCRATCH/opo_nest.opo
 
 echo
+echo "== a generic instantiated with a parameterized type (Box<List<i64>>) =="
+# Substitution replaced a type parameter with the head token of its argument
+# only, so `T` bound to `List<i64>` became a bare `List` whose element type was
+# then unknown — `b.value[0]` printed through %s and segfaulted. Mangling used
+# the head token too, so Box<List<i64>> and Box<List<string>> were one
+# specialization named Box_List, whichever was seen first.
+cat > $SCRATCH/opo_gennest.opo <<'GNEOF'
+profile app
+struct Box<T> {
+  value: T
+}
+struct Pair<A, B> {
+  first: A
+  second: B
+}
+func main(ctx: Context) {
+  var a = List<i64>{}
+  a.append(7)
+  a.append(8)
+  var b = List<string>{}
+  b.append("hi")
+  let x = Box<List<i64>>{ value: a }
+  let y = Box<List<string>>{ value: b }
+  ctx.io.println(format("{} {} {}", x.value.len, x.value[1], y.value[0]))
+  let p = Pair<i64, string>{ first: 3, second: "x" }
+  let q = Box<Pair<i64, string>>{ value: p }
+  ctx.io.println(format("{} {}", q.value.first, q.value.second))
+}
+GNEOF
+gnexp="2 8 hi|3 x|"
+gn=$(./build/opo run $SCRATCH/opo_gennest.opo 2>&1 | tr '\n' '|' || true)
+if [ "$gn" = "$gnexp" ]; then
+  printf "  ok    C: a generic keeps its argument's own type arguments\n"
+else
+  printf "  FAIL  Box<List<T>> printed: %s (want %s)\n" "$gn" "$gnexp"; status=1
+fi
+# the old bug, precisely: the two Box specializations shared one C struct
+if ./build/opo run $SCRATCH/opo_gennest.opo >$SCRATCH/gns.txt 2>&1; then
+  if grep -q "^2 8 hi$" $SCRATCH/gns.txt; then
+    printf "  ok    Box<List<i64>> and Box<List<string>> are distinct specializations\n"
+  else
+    printf "  FAIL  the two Box specializations still collide: %s\n" "$(tr '\n' ' ' < $SCRATCH/gns.txt)"; status=1
+  fi
+else
+  printf "  FAIL  Box<List<T>> did not run: %s\n" "$(tr '\n' ' ' < $SCRATCH/gns.txt)"; status=1
+fi
+fdef_native_loud "a generic over a parameterized type" "$gnexp" $SCRATCH/opo_gennest.opo
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else
