@@ -5571,6 +5571,121 @@ else
     "$nbb" "$nlb" "$nlc" "$nbv" "$ntl"; status=1
 fi
 
+# the native aarch64 backend: every break/continue used to be E9001, so this
+# control flow could not be compiled at all. It must now match the C backend
+# byte for byte — it branches to a per-loop label instead of a C `goto`.
+nlblout=$(./build/opo native $SCRATCH/opo_lbl.opo 2>&1) || true
+if [ "$nlblout" = "$lblexp" ]; then
+  printf "  ok    native: labeled break/continue match the C backend\n"
+else
+  printf "  FAIL  native labeled: [%s]\n" "$(printf '%s' "$nlblout" | tr '\n' '|')"; status=1
+fi
+
+# three loop levels, a labeled value loop broken from a nested for, and a defer
+cat > $SCRATCH/opo_nlbl3.opo <<'N3EOF'
+profile app
+func hunt(ctx: Context, limit: i64) -> i64 {
+  defer ctx.io.println("defer")
+  var hits = 0
+  a: for i in 0..<limit {
+    b: while true {
+      c: loop {
+        hits += 1
+        if hits == 2 { continue :b }
+        if hits == 4 { break :a }
+        break :c
+      }
+      if hits > 8 { break :b }
+    }
+  }
+  return hits
+}
+func main(ctx: Context) throws {
+  ctx.io.println(format("hits {}", hunt(ctx, 5)))
+  let sq = outer: loop {
+    for k in 0..<10 {
+      if k == 5 { break :outer k * k }
+    }
+    break 0
+  }
+  ctx.io.println(format("sq {}", sq))
+}
+N3EOF
+n3exp='defer
+hits 4
+sq 25'
+cn3=$(./build/opo run $SCRATCH/opo_nlbl3.opo 2>&1) || true
+nn3=$(./build/opo native $SCRATCH/opo_nlbl3.opo 2>&1) || true
+if [ "$cn3" = "$n3exp" ] && [ "$nn3" = "$n3exp" ]; then
+  printf "  ok    native: break out of three levels, defer once, labeled loop value\n"
+else
+  printf "  FAIL  native three-level: C=[%s] native=[%s]\n" \
+    "$(printf '%s' "$cn3" | tr '\n' '|')" "$(printf '%s' "$nn3" | tr '\n' '|')"; status=1
+fi
+
+# a loop value of each scalar class — a bool must still render true/false and an
+# f64 must travel in d0, not be truncated through x0
+cat > $SCRATCH/opo_nlv.opo <<'NLVEOF'
+profile app
+func main(ctx: Context) throws {
+  var n = 0
+  let doubled = loop {
+    n += 1
+    if n == 4 { break n * 10 }
+  }
+  var m = 0
+  let word = loop {
+    m += 1
+    if m == 2 { break "two" }
+  }
+  var t = 0
+  let flag = loop {
+    t += 1
+    if t == 3 { break true }
+  }
+  var u = 0
+  let half = loop {
+    u += 1
+    if u == 2 { break 1.5 }
+  }
+  var q = 0
+  spin: loop {
+    q += 1
+    if q < 3 { continue :spin }
+    break
+  }
+  ctx.io.println(format("{} {} {} {} {}", doubled, word, flag, half, q))
+}
+NLVEOF
+nlvexp='40 two true 1.5 3'
+cnlv=$(./build/opo run $SCRATCH/opo_nlv.opo 2>&1) || true
+nnlv=$(./build/opo native $SCRATCH/opo_nlv.opo 2>&1) || true
+if [ "$cnlv" = "$nlvexp" ] && [ "$nnlv" = "$nlvexp" ]; then
+  printf "  ok    native: loop values of every scalar class (int, string, bool, f64)\n"
+else
+  printf "  FAIL  native loop value: C=[%s] native=[%s]\n" "$cnlv" "$nnlv"; status=1
+fi
+
+# a value that does not fit one register must be refused, not truncated
+lbagg=0
+for lbv in 'P{ x: 7 }' 'xs'; do
+  printf 'profile app\nstruct P { x: i64 }\nfunc main(ctx: Context) throws {\n  var n = 0\n  let xs = [1, 2, 3]\n  let v = loop {\n    n += 1\n    if n == 2 { break %s }\n  }\n  ctx.io.println(format("{}", n))\n}\n' "$lbv" \
+    > $SCRATCH/opo_lbagg.opo
+  lcr=0; ./build/opo run $SCRATCH/opo_lbagg.opo >$SCRATCH/lbagg_c.txt 2>&1 || lcr=$?
+  lnr=0; ./build/opo native $SCRATCH/opo_lbagg.opo >$SCRATCH/lbagg_n.txt 2>&1 || lnr=$?
+  if [ "$lcr" -ne 0 ] && [ "$lnr" -ne 0 ] \
+     && grep -q "opo_lbagg.opo:[0-9]*:[0-9]*: error\[E9001\]" $SCRATCH/lbagg_c.txt \
+     && grep -q "opo_lbagg.opo:6:11: error\[E9001\]: .*not a scalar" $SCRATCH/lbagg_n.txt; then
+    lbagg=$((lbagg + 1))
+  else
+    printf "  FAIL  break %s: C rc=%s (%s) native rc=%s (%s)\n" "$lbv" "$lcr" \
+      "$(tr '\n' ' ' < $SCRATCH/lbagg_c.txt)" "$lnr" "$(tr '\n' ' ' < $SCRATCH/lbagg_n.txt)"; status=1
+  fi
+done
+if [ "$lbagg" = "2" ]; then
+  printf "  ok    a struct or slice loop value is E9001 with a location in both backends\n"
+fi
+
 echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"

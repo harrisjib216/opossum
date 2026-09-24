@@ -110,6 +110,18 @@ typedef struct {
   Node *defers[64];  /* deferred statements registered in the current function */
   int defer_err[64]; /* 1 if the corresponding entry is an errdefer */
   int ndefer;
+  /* enclosing loops of the function being emitted — labels and `loop` as a
+   * value (§8). `break`/`continue` branch to the frame's own labels, so
+   * leaving several levels at once is one branch. */
+  struct {
+    Token label; /* the loop's declared label (len 0 if unlabeled) */
+    int brk;     /* label id just past the loop */
+    int cont;    /* label id at its next-iteration point */
+    int isval;   /* a `loop` in value position: `break v` stores to `off` */
+    int off;     /* frame offset of the slot holding its value */
+    int isf;     /* that value is an f64, so it travels in d0 */
+  } loops[32];
+  int nloops;
   int used_format;   /* format() used → emit the shared snprintf buffer */
   int used_bool;     /* a bool was rendered by name outside format() */
   Token errs[64];    /* error variant names; code = index + 1 */
@@ -202,6 +214,19 @@ static Token str_cursor_name(Node *forn) {
   char buf[48];
   snprintf(buf, sizeof(buf), "for#%d:%d", forn->tok.line, forn->tok.col);
   Token t = forn->tok;
+  size_t len = strlen(buf);
+  char *text = malloc(len + 1); /* compared by text; lives for the compile */
+  memcpy(text, buf, len + 1);
+  t.start = text;
+  t.len = (int)len;
+  return t;
+}
+
+/* the hidden local a value-producing `loop` leaves its result in (§8) */
+static Token loop_slot_name(Node *loopn) {
+  char buf[48];
+  snprintf(buf, sizeof(buf), "loop#%d:%d", loopn->tok.line, loopn->tok.col);
+  Token t = loopn->tok;
   size_t len = strlen(buf);
   char *text = malloc(len + 1); /* compared by text; lives for the compile */
   memcpy(text, buf, len + 1);
@@ -532,6 +557,10 @@ static int emit_string(Asm *a, Token t) {
 /* ------------------------------------------------------------------ */
 
 static void gen_expr(Asm *a, Node *n);
+/* loop frames — labels and `loop` as a value (§8) */
+static int loop_open(Asm *a, Node *n, int off, int isf);
+static int loop_value_scalar(Asm *a, Node *bv);
+static void loop_close(Asm *a, int fi);
 static void gen_call_func(Asm *a, Node *call);
 static void gen_block(Asm *a, Node *b);
 
@@ -648,6 +677,10 @@ static Ty expr_type(Asm *a, Node *n) {
         if (n->kids[i]->kind == ND_ARM)
           return expr_type(a, n->kids[i]->kids[n->kids[i]->nkids - 1]);
       return T_INT;
+    case ND_LOOP: { /* a `loop` used as a value has its break value's class */
+      Node *bv = ast_loop_break_value(n);
+      return bv ? expr_type(a, bv) : T_INT;
+    }
     case ND_TRY:   /* `try f()` has the guarded call's class... */
     case ND_CATCH: /* ...and so does `f() catch v`, else the fallback's */
       if (expr_type(a, n->kids[0]) == T_FLOAT) return T_FLOAT;
@@ -662,6 +695,10 @@ static Ty expr_type(Asm *a, Node *n) {
  * format(), or a string-returning free function / method) */
 static int is_str_expr(Asm *a, Node *n) {
   if (n->kind == ND_STRING) return 1;
+  if (n->kind == ND_LOOP) { /* a `loop` used as a value (§8) */
+    Node *bv = ast_loop_break_value(n);
+    return bv && is_str_expr(a, bv);
+  }
   if (n->kind == ND_IDENT) return local_str(a, n->tok);
   if (n->kind == ND_INDEX) {
     if (n->nkids > 1 && n->kids[1]->kind == ND_RANGE) return 0; /* a sub-slice */
@@ -1206,6 +1243,10 @@ static void gen_tagged_switch(Asm *a, Node *sw, TaggedI *t) {
 /* an expression whose natural rendering is "true"/"false" */
 static int is_bool_expr(Asm *a, Node *n) {
   if (n->kind == ND_BOOL) return 1;
+  if (n->kind == ND_LOOP) { /* a `loop` used as a value (§8) */
+    Node *bv = ast_loop_break_value(n);
+    return bv && is_bool_expr(a, bv);
+  }
   if (n->kind == ND_UNARY && n->tok.kind == TOK_BANG) return 1;
   if (n->kind == ND_BINARY) return cmp_cond(n->tok.kind) != NULL;
   /* a call to a bool-returning function renders "true"/"false" too — without
@@ -1732,6 +1773,28 @@ static void gen_expr(Asm *a, Node *n) {
       else gen_switch_expr(a, n);
       return;
     }
+    case ND_LOOP: { /* `loop { ... break v ... }` as a value (§8) */
+      Node *bv = ast_loop_break_value(n);
+      int off = local_off(a, loop_slot_name(n));
+      if (!bv || off < 0) {
+        unsupported(a, n->tok, "this `loop` as a value");
+        return;
+      }
+      if (!loop_value_scalar(a, bv)) {
+        unsupported(a, n->tok, "a `loop` value that is not a scalar");
+        return;
+      }
+      int lf = expr_type(a, bv) == T_FLOAT;
+      int fi = loop_open(a, n, off, lf);
+      if (fi < 0) return;
+      bfmt(&a->text, "Lcnt%d:\n", a->loops[fi].cont);
+      gen_block(a, n->kids[0]);
+      bfmt(&a->text, "\tb\tLcnt%d\n", a->loops[fi].cont);
+      bfmt(&a->text, "Lbrk%d:\n", a->loops[fi].brk);
+      loop_close(a, fi);
+      bfmt(&a->text, "\tldr\t%s, [x29, #%d]\n", lf ? "d0" : "x0", off);
+      return;
+    }
     case ND_TRY: { /* try call → propagate error, else yield the value */
       int ok = a->label++;
       int isf = expr_type(a, n) == T_FLOAT; /* an f64 result comes back in d0 */
@@ -1862,6 +1925,54 @@ static void gen_struct_store(Asm *a, StructI *s, Node *lit, int off) {
     bput(&a->text, "\tldr\tx0, [sp], #16\n");
     bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off + k * 8);
   }
+}
+
+/* ---- loops, labels, and `loop` as a value (§8) -------------------------- */
+
+/* A `loop` value travels in one register, so only a scalar can carry it. A
+ * struct, slice or optional would be truncated to a word — refuse it instead. */
+static int loop_value_scalar(Asm *a, Node *bv) {
+  if (!bv) return 0;
+  if (bv->kind == ND_STRUCTLIT || bv->kind == ND_ARRAYLIT ||
+      bv->kind == ND_NULLLIT || bv->kind == ND_TUPLE)
+    return 0;
+  if (is_slice_expr(a, bv, NULL, NULL)) return 0;
+  if (expr_struct(a, bv).len) return 0;
+  if (bv->kind == ND_IDENT) {
+    int i = local_idx(a, bv->tok);
+    if (i >= 0 && (a->lopt[i] || a->lslice[i] || a->lstruct[i].len)) return 0;
+  }
+  return 1;
+}
+
+/* Open a loop frame. `off` is the frame slot a value loop's `break v` fills, or
+ * -1 for a loop that produces nothing. */
+static int loop_open(Asm *a, Node *n, int off, int isf) {
+  if (a->nloops >= 32) {
+    unsupported(a, n->tok, "loops nested this deeply");
+    return -1;
+  }
+  int i = a->nloops++;
+  a->loops[i].label = n->label;
+  a->loops[i].brk = a->label++;
+  a->loops[i].cont = a->label++;
+  a->loops[i].isval = off >= 0;
+  a->loops[i].off = off;
+  a->loops[i].isf = isf;
+  return i;
+}
+
+static void loop_close(Asm *a, int fi) {
+  if (fi >= 0) a->nloops = fi;
+}
+
+/* the frame a `break`/`continue` leaves: the innermost loop, or the one whose
+ * label it names (sema has already rejected a label that names no loop) */
+static int loop_find(Asm *a, Node *n) {
+  if (n->label.len == 0) return a->nloops - 1;
+  for (int i = a->nloops - 1; i >= 0; i--)
+    if (tok_eq(a->loops[i].label, n->label)) return i;
+  return -1;
 }
 
 static void gen_stmt(Asm *a, Node *n) {
@@ -2139,45 +2250,56 @@ static void gen_stmt(Asm *a, Node *n) {
       return;
     }
     case ND_WHILE: {
-      int s = a->label++, e = a->label++;
-      bfmt(&a->text, "Lws%d:\n", s);
+      /* the condition re-test is the `continue` target */
+      int fi = loop_open(a, n, -1, 0);
+      if (fi < 0) return;
+      bfmt(&a->text, "Lcnt%d:\n", a->loops[fi].cont);
       gen_expr(a, n->kids[0]);
-      bfmt(&a->text, "\tcbz\tx0, Lwe%d\n", e);
+      bfmt(&a->text, "\tcbz\tx0, Lbrk%d\n", a->loops[fi].brk);
       gen_block(a, n->kids[1]);
-      bfmt(&a->text, "\tb\tLws%d\n", s);
-      bfmt(&a->text, "Lwe%d:\n", e);
+      bfmt(&a->text, "\tb\tLcnt%d\n", a->loops[fi].cont);
+      bfmt(&a->text, "Lbrk%d:\n", a->loops[fi].brk);
+      loop_close(a, fi);
       return;
     }
     case ND_LOOP: {
-      int s = a->label++;
-      bfmt(&a->text, "Llp%d:\n", s);
+      /* a `loop` in value position is an expression; see gen_expr */
+      int fi = loop_open(a, n, -1, 0);
+      if (fi < 0) return;
+      bfmt(&a->text, "Lcnt%d:\n", a->loops[fi].cont);
       gen_block(a, n->kids[0]);
-      bfmt(&a->text, "\tb\tLlp%d\n", s);
+      bfmt(&a->text, "\tb\tLcnt%d\n", a->loops[fi].cont);
+      bfmt(&a->text, "Lbrk%d:\n", a->loops[fi].brk);
+      loop_close(a, fi);
       return;
     }
     case ND_FOR: {
       Node *pat = n->kids[0], *iter = n->kids[1], *body = n->kids[2];
+      int fi = loop_open(a, n, -1, 0);
+      if (fi < 0) return;
       /* for x in <slice>: [elem, index, ptr, len] at the loop var's base */
       if (pat->kind == ND_IDENT && iter->kind != ND_RANGE &&
           is_slice_expr(a, iter, NULL, NULL)) {
         int base = local_off(a, pat->tok);
         int elemf = a->lfloat[local_idx(a, pat->tok)];
-        int s = a->label++, e = a->label++;
+        int s = a->label++, e = a->loops[fi].brk;
         gen_slice(a, iter); /* ptr→x0, len→x1 */
         bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", base + 16); /* ptr */
         bfmt(&a->text, "\tstr\tx1, [x29, #%d]\n", base + 24); /* len */
         bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", base + 8);  /* index = 0 */
         bfmt(&a->text, "Lfs%d:\n", s);
         bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tldr\tx1, [x29, #%d]\n\tcmp\tx0, x1\n", base + 8, base + 24);
-        bfmt(&a->text, "\tb.ge\tLfe%d\n", e);
+        bfmt(&a->text, "\tb.ge\tLbrk%d\n", e);
         /* elem = ptr[index] */
         bfmt(&a->text, "\tldr\tx2, [x29, #%d]\n\tldr\tx3, [x29, #%d]\n", base + 16, base + 8);
         if (elemf) bfmt(&a->text, "\tldr\td0, [x2, x3, lsl #3]\n\tstr\td0, [x29, #%d]\n", base);
         else bfmt(&a->text, "\tldr\tx0, [x2, x3, lsl #3]\n\tstr\tx0, [x29, #%d]\n", base);
         gen_block(a, body);
+        bfmt(&a->text, "Lcnt%d:\n", a->loops[fi].cont);
         bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tadd\tx0, x0, #1\n\tstr\tx0, [x29, #%d]\n", base + 8, base + 8);
         bfmt(&a->text, "\tb\tLfs%d\n", s);
-        bfmt(&a->text, "Lfe%d:\n", e);
+        bfmt(&a->text, "Lbrk%d:\n", e);
+        loop_close(a, fi);
         return;
       }
       /* for c in <string>: each byte as a u8, up to the NUL. The element lives
@@ -2186,25 +2308,28 @@ static void gen_stmt(Asm *a, Node *n) {
           !is_slice_expr(a, iter, NULL, NULL)) {
         int base = local_off(a, pat->tok);
         int cur = local_off(a, str_cursor_name(n));
-        int s = a->label++, e = a->label++;
+        int s = a->label++, e = a->loops[fi].brk;
         gen_expr(a, iter); /* ptr → x0 */
         bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", cur);
         bfmt(&a->text, "Lfs%d:\n", s);
         bfmt(&a->text, "\tldr\tx2, [x29, #%d]\n\tldrb\tw0, [x2]\n", cur);
-        bfmt(&a->text, "\tcbz\tx0, Lfe%d\n", e);
+        bfmt(&a->text, "\tcbz\tx0, Lbrk%d\n", e);
         bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", base);
         gen_block(a, body);
+        bfmt(&a->text, "Lcnt%d:\n", a->loops[fi].cont);
         bfmt(&a->text, "\tldr\tx2, [x29, #%d]\n\tadd\tx2, x2, #1\n\tstr\tx2, [x29, #%d]\n", cur, cur);
         bfmt(&a->text, "\tb\tLfs%d\n", s);
-        bfmt(&a->text, "Lfe%d:\n", e);
+        bfmt(&a->text, "Lbrk%d:\n", e);
+        loop_close(a, fi);
         return;
       }
       if (pat->kind != ND_IDENT || iter->kind != ND_RANGE) {
         unsupported(a, n->tok, "for-loops that aren't over an integer range");
+        loop_close(a, fi);
         return;
       }
       int off = local_add(a, pat->tok);
-      int s = a->label++, e = a->label++;
+      int s = a->label++, e = a->loops[fi].brk;
       /* i = lo */
       gen_expr(a, iter->kids[0]);
       bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off);
@@ -2214,12 +2339,14 @@ static void gen_stmt(Asm *a, Node *n) {
       bput(&a->text, "\tstr\tx0, [sp, #-16]!\n");
       gen_expr(a, iter->kids[1]);
       bput(&a->text, "\tmov\tx1, x0\n\tldr\tx0, [sp], #16\n\tcmp\tx0, x1\n");
-      bfmt(&a->text, "\tb%s\tLfe%d\n", iter->tok.kind == TOK_RANGE_CLOSED ? "gt" : "ge", e);
+      bfmt(&a->text, "\tb%s\tLbrk%d\n", iter->tok.kind == TOK_RANGE_CLOSED ? "gt" : "ge", e);
       gen_block(a, body);
-      /* i++ */
+      /* i++ — also where `continue` lands, so it runs the step */
+      bfmt(&a->text, "Lcnt%d:\n", a->loops[fi].cont);
       bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tadd\tx0, x0, #1\n\tstr\tx0, [x29, #%d]\n", off, off);
       bfmt(&a->text, "\tb\tLfs%d\n", s);
-      bfmt(&a->text, "Lfe%d:\n", e);
+      bfmt(&a->text, "Lbrk%d:\n", e);
+      loop_close(a, fi);
       return;
     }
     case ND_IFLET: { /* if let v = opt { body } [else ...] */
@@ -2236,8 +2363,32 @@ static void gen_stmt(Asm *a, Node *n) {
       bfmt(&a->text, "Lil%d:\n", end);
       return;
     }
-    case ND_BREAK: unsupported(a, n->tok, "break"); return;
-    case ND_CONTINUE: unsupported(a, n->tok, "continue"); return;
+    case ND_BREAK: {
+      int ti = loop_find(a, n);
+      if (ti < 0) { unsupported(a, n->tok, "this `break`"); return; }
+      if (n->nkids > 0) { /* `break v` out of a loop used as a value */
+        if (!a->loops[ti].isval) {
+          unsupported(a, n->tok, "`break` with a value here");
+          return;
+        }
+        if (!loop_value_scalar(a, n->kids[0])) {
+          unsupported(a, n->tok, "a `break` value that is not a scalar");
+          return;
+        }
+        int bf = a->loops[ti].isf;
+        gen_as(a, n->kids[0], bf ? T_FLOAT : T_INT);
+        bfmt(&a->text, "\tstr\t%s, [x29, #%d]\n", bf ? "d0" : "x0",
+             a->loops[ti].off);
+      }
+      bfmt(&a->text, "\tb\tLbrk%d\n", a->loops[ti].brk);
+      return;
+    }
+    case ND_CONTINUE: {
+      int ti = loop_find(a, n);
+      if (ti < 0) { unsupported(a, n->tok, "this `continue`"); return; }
+      bfmt(&a->text, "\tb\tLcnt%d\n", a->loops[ti].cont);
+      return;
+    }
     default:
       unsupported(a, n->tok, "this statement");
       return;
@@ -2321,6 +2472,16 @@ static void collect_locals(Asm *a, Node *n) {
     }
   }
   if (n->kind == ND_IFLET) local_add(a, n->tok);
+  /* a `loop` in value position needs a slot for the value its `break` carries */
+  if (n->kind == ND_LOOP && (n->flags & F_LOOPVAL)) {
+    Token slot = loop_slot_name(n);
+    local_add(a, slot);
+    int li = local_idx(a, slot);
+    Node *bv = ast_loop_break_value(n);
+    a->lfloat[li] = bv ? expr_type(a, bv) == T_FLOAT : 0;
+    a->lstr[li] = bv ? is_str_expr(a, bv) : 0;
+    a->lbool[li] = bv ? is_bool_expr(a, bv) : 0;
+  }
   if (n->kind == ND_CATCH && n->nkids == 3) { /* catch (e) — bind the error code */
     local_add(a, n->kids[1]->tok);
     a->lerr[local_idx(a, n->kids[1]->tok)] = 1;
@@ -2392,6 +2553,7 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
   a->nlocals = 0;
   a->cursor = 16;
   a->ndefer = 0;
+  a->nloops = 0;
 
   Node *ret = find_kid(fn, ND_RET);
   a->cur_ret_float = ret && type_is_float(ret->kids[0]);
