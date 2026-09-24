@@ -6345,6 +6345,104 @@ else
 fi
 
 echo
+echo "== F27: nested type arguments (List<List<i64>>) =="
+# The lexer reads the closing >> of a nested type-argument list as a shift, so
+# every nested generic was a parse error ("expected an expression (near {)").
+# The parser now consumes >> in halves wherever type arguments close, and
+# a >> b is still a shift because a speculative parse that backtracks drops the
+# half it took.
+mxex="rows 3, cols 3, m[2][1] = 7|trace 12, total 36, halved 18|"
+mx=$(./build/opo run ../examples/matrix.opo 2>&1 | tr '\n' '|' || true)
+if [ "$mx" = "$mxex" ]; then
+  printf "  ok    examples/matrix.opo: a List<List<i64>> builds, indexes and iterates\n"
+else
+  printf "  FAIL  matrix.opo printed: %s (want %s)\n" "$mx" "$mxex"; status=1
+fi
+fdef_native_loud "examples/matrix.opo" "$mxex" ../examples/matrix.opo
+cat > $SCRATCH/opo_nest.opo <<'NGEOF'
+profile app
+struct Grid {
+  rows: List<List<i64>>
+}
+func total(m: List<List<i64>>) -> i64 {
+  var t: i64 = 0
+  for row in m {
+    for x in row {
+      t += x
+    }
+  }
+  return t
+}
+func main(ctx: Context) {
+  var grid = List<List<i64>>{}
+  for r in 0..<3 {
+    var row = List<i64>{}
+    for c in 0..<3 {
+      row.append(r * 3 + c)
+    }
+    grid.append(row)
+  }
+  ctx.io.println(format("{} {} {} {}", grid.len, grid[2].len, grid[2][2], total(grid)))
+  var words = List<List<string>>{}
+  var w = List<string>{}
+  w.append("ab")
+  w.append("cde")
+  words.append(w)
+  ctx.io.println(format("{} {} {}", words.len, words[0][1], words[0][1].len))
+  var deep = List<List<List<i64>>>{}
+  var mid = List<List<i64>>{}
+  var leaf = List<i64>{}
+  leaf.append(7)
+  mid.append(leaf)
+  deep.append(mid)
+  ctx.io.println(format("{} {} {} {}", deep.len, deep[0].len, deep[0][0].len, deep[0][0][0]))
+  var g = Grid{ rows: List<List<i64>>{} }
+  var gr = List<i64>{}
+  gr.append(6)
+  gr.append(7)
+  g.rows.append(gr)
+  ctx.io.println(format("{} {} {}", g.rows.len, g.rows[0][1], total(g.rows)))
+  var a = List<i64>{}
+  a.append(3)
+  var xs: []List<i64> = [a, gr]
+  ctx.io.println(format("{} {} {}", xs.len, xs[1].len, xs[1][1]))
+  ctx.io.println(format("{} {} {}", 64 >> 3, 1 << 4, 5 > 2))
+}
+NGEOF
+ngexp="3 3 8 36|1 cde 3|1 1 1 7|1 7 13|2 2 7|8 16 true|"
+ng=$(./build/opo run $SCRATCH/opo_nest.opo 2>&1 | tr '\n' '|' || true)
+if [ "$ng" = "$ngexp" ]; then
+  printf "  ok    C: nested lists append, index twice, count and iterate; >> still shifts\n"
+else
+  printf "  FAIL  nested type args printed: %s (want %s)\n" "$ng" "$ngexp"; status=1
+fi
+# the old bug, precisely: >> closing two type-argument lists was a parse error
+if ./build/opo ast $SCRATCH/opo_nest.opo >/dev/null 2>$SCRATCH/ngast.txt; then
+  printf "  ok    List<List<i64>> parses (the closing >> is split, not a shift)\n"
+else
+  printf "  FAIL  nested type args still fail to parse: %s\n" "$(tr '\n' ' ' < $SCRATCH/ngast.txt)"; status=1
+fi
+# ...and a real shift is still a shift, not a half-consumed type-argument close
+printf 'profile app\nfunc main(ctx: Context) {\n  let a = 64\n  let b = 2\n  ctx.io.println(format("{} {}", a >> b, a >> 2 >> 1))\n}\n' \
+  > $SCRATCH/opo_shift.opo
+sh1=$(./build/opo run $SCRATCH/opo_shift.opo 2>&1 | tr '\n' '|' || true)
+if [ "$sh1" = "16 8|" ]; then
+  printf "  ok    a >> b and a >> 2 >> 1 are shifts, not type arguments\n"
+else
+  printf "  FAIL  shift after the >> split printed: %s (want 16 8|)\n" "$sh1"; status=1
+fi
+# a nested type argument in a return type and a generic struct literal
+printf 'profile app\nfunc rows() -> List<List<i64>> {\n  var m = List<List<i64>>{}\n  var r = List<i64>{}\n  r.append(5)\n  m.append(r)\n  return m\n}\nfunc main(ctx: Context) {\n  let m = rows()\n  ctx.io.println(format("{} {}", m.len, m[0][0]))\n}\n' \
+  > $SCRATCH/opo_nestret.opo
+nr=$(./build/opo run $SCRATCH/opo_nestret.opo 2>&1 | tr '\n' '|' || true)
+if [ "$nr" = "1 5|" ]; then
+  printf "  ok    C: a nested type argument works in a return type\n"
+else
+  printf "  FAIL  nested return type printed: %s (want 1 5|)\n" "$nr"; status=1
+fi
+fdef_native_loud "nested type arguments" "$ngexp" $SCRATCH/opo_nest.opo
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

@@ -16,6 +16,7 @@ typedef struct {
   int no_struct_lit; /* when set, `{` after a primary is NOT a struct literal */
   int lex_echo;      /* parse errors at a lexer-error token (already reported) */
   int quiet;         /* > 0 while parsing speculatively: count errors, print none */
+  int half_gt;       /* index of a `>>` whose left `>` has been consumed, or -1 */
 } P;
 
 static Token cur(P *p) { return p->toks.data[p->pos]; }
@@ -75,6 +76,27 @@ static int expect(P *p, TokenKind k, const char *msg) {
   return 0;
 }
 
+/* `List<List<i64>>` closes two type-argument lists with one `>>`, which the
+ * lexer must read as a shift — it cannot know. So the parser consumes `>>` in
+ * halves: the inner close takes the left `>` and leaves the token in place, the
+ * outer close takes the right one and moves on. `half_gt` records which token
+ * is half-consumed, and a rewind drops it, so a speculative parse that
+ * backtracks leaves `a >> b` a shift. */
+static int at_gt(P *p) { return at(p, TOK_GT) || at(p, TOK_SHR); }
+static int eat_gt(P *p, const char *msg) {
+  if (at(p, TOK_SHR)) {
+    if (p->half_gt == p->pos) { p->half_gt = -1; advance(p); }
+    else p->half_gt = p->pos;
+    return 1;
+  }
+  return expect(p, TOK_GT, msg);
+}
+/* rewind a speculative parse, forgetting any half-consumed `>>` inside it */
+static void rewind_to(P *p, int save) {
+  p->pos = save;
+  if (p->half_gt >= save) p->half_gt = -1;
+}
+
 /* Skip ahead to a plausible recovery point after an error. */
 static void synchronize(P *p) {
   while (!at_end(p)) {
@@ -109,12 +131,12 @@ static Node *parse_member(P *p);
 static Node *parse_type_args(P *p) {
   Node *args = node_new(ND_TYPE_ARGS, cur(p));
   advance(p); /* '<' */
-  if (!at(p, TOK_GT)) {
+  if (!at_gt(p)) {
     do {
       node_add(args, parse_type(p));
     } while (match(p, TOK_COMMA));
   }
-  expect(p, TOK_GT, "expected '>' to close type arguments");
+  eat_gt(p, "expected '>' to close type arguments");
   return args;
 }
 
@@ -230,25 +252,25 @@ static Node *try_generic(P *p) {
     /* a type starts with one of these; keep it permissive */
     if (!(at(p, TOK_IDENT) || at(p, TOK_STAR) || at(p, TOK_LBRACKET) ||
           at(p, TOK_KW_FUNC) || at(p, TOK_KW_SELF))) {
-      p->pos = save;
+      rewind_to(p, save);
       return NULL;
     }
     int before = p->error_count;
     p->quiet++; /* `a < b, c <= d` is not a type list: fail silently */
     parse_type(p);
     p->quiet--;
-    if (p->error_count != before) { p->pos = save; p->error_count = before; return NULL; }
+    if (p->error_count != before) { rewind_to(p, save); p->error_count = before; return NULL; }
     if (match(p, TOK_COMMA)) continue;
     break;
   }
-  if (!at(p, TOK_GT)) { p->pos = save; return NULL; }
-  advance(p); /* '>' */
+  if (!at_gt(p)) { rewind_to(p, save); return NULL; }
+  eat_gt(p, "expected '>' to close type arguments");
   if (!(at(p, TOK_LPAREN) || at(p, TOK_LBRACE) || at(p, TOK_DOT))) {
-    p->pos = save;
+    rewind_to(p, save);
     return NULL;
   }
   /* commit: re-parse the args cleanly into the node */
-  p->pos = save;
+  rewind_to(p, save);
   Node *g = node_new(ND_GENERIC, name);
   advance(p); /* ident */
   node_add(g, parse_type_args(p));
@@ -265,7 +287,7 @@ static Node *try_lambda(P *p) {
   Node *params = node_new(ND_PARAMS, lp);
   if (!at(p, TOK_RPAREN)) {
     do {
-      if (!(at(p, TOK_IDENT) || at(p, TOK_KW_SELF))) { p->pos = save; node_free(params); return NULL; }
+      if (!(at(p, TOK_IDENT) || at(p, TOK_KW_SELF))) { rewind_to(p, save); node_free(params); return NULL; }
       Node *param = node_new(ND_PARAM, advance(p));
       if (match(p, TOK_COLON)) node_add(param, parse_type(p));
       node_add(params, param);
@@ -869,7 +891,7 @@ static Node *parse_generics(P *p) {
     if (match(p, TOK_COLON)) node_add(gp, parse_type(p)); /* constraint */
     node_add(g, gp);
   } while (match(p, TOK_COMMA));
-  expect(p, TOK_GT, "expected '>' to close generics");
+  eat_gt(p, "expected '>' to close generics");
   return g;
 }
 
@@ -1186,6 +1208,7 @@ ParseResult parse(const char *path, const char *src) {
   p.toks = lex(src);
   p.path = path;
   node_set_file(path); /* every node remembers the module it came from (§14) */
+  p.half_gt = -1;
   /* lexer errors (bad escapes, malformed literals, stray characters) first,
    * each with its own code and the column of the offending part */
   for (int i = 0; i < p.toks.count; i++) {

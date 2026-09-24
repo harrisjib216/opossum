@@ -1,0 +1,46 @@
+// Nested type arguments: `List<List<i64>>` closes two argument lists with one
+// `>>`, which the lexer has to read as a shift — the parser splits it. A row is
+// an ordinary `List<i64>`, so it indexes, counts and iterates like any other.
+profile app
+
+struct Matrix {
+  rows: List<List<i64>>
+}
+
+func build(n: i64) -> Matrix {
+  var m = Matrix{ rows: List<List<i64>>{} }
+  for r in 0..<n {
+    var row = List<i64>{}
+    for c in 0..<n {
+      row.append(r * n + c)
+    }
+    m.rows.append(row)
+  }
+  return m
+}
+
+func trace(m: List<List<i64>>) -> i64 {
+  var t: i64 = 0
+  var i: i64 = 0
+  for row in m {
+    t += row[i]
+    i += 1
+  }
+  return t
+}
+
+func total(m: List<List<i64>>) -> i64 {
+  var t: i64 = 0
+  for row in m {
+    for x in row {
+      t += x
+    }
+  }
+  return t
+}
+
+func main(ctx: Context) {
+  let m = build(3)
+  ctx.io.println(format("rows {}, cols {}, m[2][1] = {}", m.rows.len, m.rows[0].len, m.rows[2][1]))
+  ctx.io.println(format("trace {}, total {}, halved {}", trace(m.rows), total(m.rows), total(m.rows) >> 1))
+}

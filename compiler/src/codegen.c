@@ -141,6 +141,9 @@ typedef struct {
   Token slice_elem; /* element type name (len 0 if not a slice/array of T) */
   int is_err;       /* 1 if this binds an error code (a `catch (e)` capture) */
   Token nty;        /* sized numeric type (i8..u64, f32, f64; byte → u8), len 0 if untyped */
+  Node *tnode;      /* the declared type node, when there is one. A single
+                     * element token cannot describe `List<List<i64>>`, so
+                     * nested collections read their element off this. */
 } Binding;
 
 typedef struct {
@@ -368,7 +371,7 @@ static Ty var_ty(Gen *g, Token name) {
 static void var_set(Gen *g, Token name, Ty ty, Token sname, int is_ptr) {
   if (g->nvars >= 256) return;
   g->vars[g->nvars++] =
-      (Binding){name, ty, sname, is_ptr, (Token){0}, (Token){0}, 0, (Token){0}};
+      (Binding){name, ty, sname, is_ptr, (Token){0}, (Token){0}, 0, (Token){0}, NULL};
 }
 static Token num_canon(Token t); /* fwd */
 /* a scalar binding whose declared type is the type name `tname` (a sized
@@ -381,25 +384,30 @@ static void var_set_n(Gen *g, Token name, Ty ty, Token sname, int is_ptr, Token 
 static void var_set_opt(Gen *g, Token name, Ty elem_ty, Token elem) {
   if (g->nvars >= 256) return;
   g->vars[g->nvars++] =
-      (Binding){name, elem_ty, (Token){0}, 0, elem, (Token){0}, 0, (Token){0}};
+      (Binding){name, elem_ty, (Token){0}, 0, elem, (Token){0}, 0, (Token){0}, NULL};
 }
 /* a slice/array binding: `elem` is the element type name (len 0 = unknown). */
 static void var_set_slice(Gen *g, Token name, Token elem) {
   if (g->nvars >= 256) return;
   g->vars[g->nvars++] =
-      (Binding){name, TY_UNK, (Token){0}, 0, (Token){0}, elem, 0, (Token){0}};
+      (Binding){name, TY_UNK, (Token){0}, 0, (Token){0}, elem, 0, (Token){0}, NULL};
+}
+/* ...and the declared type node with it, so `[]List<i64>` keeps the inner args */
+static void var_set_slice_t(Gen *g, Token name, Token elem, Node *type) {
+  var_set_slice(g, name, elem);
+  if (g->nvars > 0) g->vars[g->nvars - 1].tnode = type;
 }
 /* an error-code binding (a `catch (e)` capture). */
 static void var_set_err(Gen *g, Token name) {
   if (g->nvars >= 256) return;
   g->vars[g->nvars++] =
-      (Binding){name, TY_INT, (Token){0}, 0, (Token){0}, (Token){0}, 1, (Token){0}};
+      (Binding){name, TY_INT, (Token){0}, 0, (Token){0}, (Token){0}, 1, (Token){0}, NULL};
 }
 /* a Channel<T> binding: sname marks it a channel, slice_elem is T. */
 static void var_set_chan(Gen *g, Token name, Token elem) {
   if (g->nvars >= 256) return;
   g->vars[g->nvars++] =
-      (Binding){name, TY_UNK, mk_tok("Channel"), 0, (Token){0}, elem, 0, (Token){0}};
+      (Binding){name, TY_UNK, mk_tok("Channel"), 0, (Token){0}, elem, 0, (Token){0}, NULL};
 }
 static FuncInfo *func_info(Gen *g, Token name) {
   for (int i = 0; i < g->nfuncs; i++)
@@ -919,6 +927,10 @@ static Ty loop_value_ty(Gen *g, Node *n) {
 static void emit_elem_ctype(Gen *g, Token elem) {
   const char *c = c_prim(elem);
   if (c) { bemit(&g->out, c); return; }
+  /* a collection element — `List<List<i64>>` holds OpoList values, and sizing
+   * them as `long long` would store only the first word of each */
+  if (name_is(elem, "List")) { bemit(&g->out, "OpoList"); return; }
+  if (name_is(elem, "Map")) { bemit(&g->out, "OpoMap"); return; }
   if (elem.len &&
       (struct_find(g, elem) || enum_find(g, elem) || tagged_find(g, elem))) {
     bemit_tok(&g->out, elem);
@@ -1148,6 +1160,66 @@ static Node *call_ret_type_node(Gen *g, Node *n) {
   return NULL;
 }
 
+/* The declared type node an expression evaluates to, or NULL. An element type
+ * held as a single token cannot describe `List<List<i64>>` — `m[0]` would come
+ * back as the bare name `List` with no argument list — so nested collections
+ * resolve through the node instead, one `[i]` step at a time. */
+static Node *expr_type_node(Gen *g, Node *n) {
+  if (!n) return NULL;
+  switch (n->kind) {
+    case ND_IDENT: {
+      Binding *b = var_find(g, n->tok);
+      return b ? b->tnode : NULL;
+    }
+    case ND_MEMBER: return field_type_node(g, n);
+    case ND_CALL: return call_ret_type_node(g, n);
+    case ND_INDEX: {
+      if (n->nkids > 1 && n->kids[1]->kind == ND_RANGE) return NULL; /* a sub-slice */
+      Node *bt = expr_type_node(g, n->kids[0]);
+      if (!bt) return NULL;
+      if (bt->kind == ND_TYPE_SLICE || bt->kind == ND_TYPE_ARRAY)
+        return seq_elem_type(bt);
+      Node *args = find_kid(bt, ND_TYPE_ARGS);
+      return (args && args->nkids > 0) ? args->kids[args->nkids - 1] : NULL;
+    }
+    default: return NULL;
+  }
+}
+
+/* the element type node of an iterable expression (one step into its type) */
+static Node *elem_type_node(Gen *g, Node *iter) {
+  Node *t = expr_type_node(g, iter);
+  if (!t) return NULL;
+  if (t->kind == ND_TYPE_SLICE || t->kind == ND_TYPE_ARRAY) return seq_elem_type(t);
+  Node *args = find_kid(t, ND_TYPE_ARGS);
+  return (args && args->nkids > 0) ? args->kids[args->nkids - 1] : NULL;
+}
+
+/* Bind a for-loop's element variable. An element that is itself a collection or
+ * a slice keeps its own type node, so `for row in grid` over `List<List<i64>>`
+ * gives `row` a `List<i64>` it can index, count and iterate in turn — binding
+ * it by the bare name `List` made its body "for-loops over non-ranges". */
+static void bind_elem(Gen *g, Token name, Token elem, Node *etype) {
+  if (etype && etype->kind == ND_TYPE_NAME &&
+      (name_is(elem, "List") || name_is(elem, "Map"))) {
+    Node *args = find_kid(etype, ND_TYPE_ARGS);
+    Token inner =
+        (args && args->nkids > 0) ? args->kids[args->nkids - 1]->tok : (Token){0};
+    if (g->nvars < 256)
+      g->vars[g->nvars++] = (Binding){name,       TY_UNK, elem, 0, (Token){0},
+                                      inner, 0,   (Token){0}, etype};
+    return;
+  }
+  if (etype && (etype->kind == ND_TYPE_SLICE || etype->kind == ND_TYPE_ARRAY)) {
+    Node *iet = seq_elem_type(etype);
+    var_set_slice_t(g, name, (iet && iet->kind == ND_TYPE_NAME) ? iet->tok : (Token){0},
+                    etype);
+    return;
+  }
+  Token esn = (struct_find(g, elem) || tagged_find(g, elem)) ? elem : (Token){0};
+  var_set_n(g, name, ty_from_name(elem), esn, 0, elem);
+}
+
 /* "Map"/"List" if the expression is that collection, else a zero-length token */
 static Token coll_name(Gen *g, Node *n) {
   if (n->kind == ND_IDENT) {
@@ -1157,6 +1229,7 @@ static Token coll_name(Gen *g, Node *n) {
   }
   Node *ft = field_type_node(g, n);
   if (!ft) ft = call_ret_type_node(g, n); /* a call returning a collection */
+  if (!ft) ft = expr_type_node(g, n);     /* an element of a nested collection */
   if (ft && ft->kind == ND_TYPE_NAME &&
       (name_is(ft->tok, "Map") || name_is(ft->tok, "List")))
     return ft->tok;
@@ -1186,6 +1259,7 @@ static Token coll_elem_of(Gen *g, Node *n) {
   }
   ft = field_type_node(g, n);
   if (!ft) ft = call_ret_type_node(g, n);
+  if (!ft) ft = expr_type_node(g, n); /* `m[0]` of a `List<List<i64>>` */
   if (ft) {
     Node *args = find_kid(ft, ND_TYPE_ARGS);
     if (args && args->nkids > 0) return args->kids[args->nkids - 1]->tok;
@@ -4014,22 +4088,25 @@ static void gen_stmt(Gen *g, Node *n) {
       {
         Token coll = (Token){0};
         Node *cargs = NULL; /* TYPE_ARGS node, for the element type */
+        Node *ctype = NULL; /* the `List<...>` node itself, for a nested element */
         if (type && type->kind == ND_TYPE_NAME &&
             (name_is(type->tok, "Map") || name_is(type->tok, "List"))) {
           coll = type->tok;
+          ctype = type;
           cargs = find_kid(type, ND_TYPE_ARGS);
         } else if (init && init->kind == ND_STRUCTLIT &&
                    init->kids[0]->kind == ND_GENERIC &&
                    (name_is(init->kids[0]->tok, "Map") ||
                     name_is(init->kids[0]->tok, "List"))) {
           coll = init->kids[0]->tok;
+          ctype = init->kids[0];
           cargs = find_kid(init->kids[0], ND_TYPE_ARGS);
         } else if (init && init->kind == ND_CALL) {
           Token c = coll_name(g, init); /* a call returning Map/List */
           if (c.len) {
             coll = c;
-            Node *rt = call_ret_type_node(g, init);
-            cargs = rt ? find_kid(rt, ND_TYPE_ARGS) : NULL;
+            ctype = call_ret_type_node(g, init);
+            cargs = ctype ? find_kid(ctype, ND_TYPE_ARGS) : NULL;
           }
         }
         if (coll.len) {
@@ -4057,10 +4134,12 @@ static void gen_stmt(Gen *g, Node *n) {
             bemit(&g->out, "opo_map_new()");
           }
           bemit(&g->out, ";\n");
-          /* record it: sname marks the collection kind, slice_elem its element */
+          /* record it: sname marks the collection kind, slice_elem its element,
+           * and tnode the whole `List<...>` so a nested element resolves */
           if (g->nvars < 256)
-            g->vars[g->nvars++] =
-                (Binding){n->tok, TY_UNK, coll, 0, (Token){0}, elem, 0, (Token){0}};
+            g->vars[g->nvars++] = (Binding){n->tok, TY_UNK, coll,       0,
+                                            (Token){0}, elem, 0, (Token){0},
+                                            ctype};
           return;
         }
       }
@@ -4148,7 +4227,7 @@ static void gen_stmt(Gen *g, Node *n) {
           bemit(&g->out, st);
           snprintf(nb, sizeof(nb), ", %lld };\n", alen);
           bemit(&g->out, nb);
-          var_set_slice(g, n->tok, elem);
+          var_set_slice_t(g, n->tok, elem, type);
           return;
         }
         bemit(&g->out, "OpoSlice ");
@@ -4158,7 +4237,7 @@ static void gen_stmt(Gen *g, Node *n) {
         else bemit(&g->out, " = {0}"); /* zero-init (§3): an empty slice */
         g->lit_elem = (Token){0};
         bemit(&g->out, ";\n");
-        var_set_slice(g, n->tok, elem);
+        var_set_slice_t(g, n->tok, elem, type);
         return;
       }
       /* a comp-folded initializer (`let x = comp {…}` / `comp expr`) → int local */
@@ -4581,8 +4660,7 @@ static void gen_for(Gen *g, Node *n, int fi) {
       emit_elem_ctype(g, elem);
       bemit(&g->out, ", "); bemit(&g->out, lv); bemit(&g->out, ", "); bemit(&g->out, iv);
       bemit(&g->out, ");\n");
-      Token esn = (struct_find(g, elem) || tagged_find(g, elem)) ? elem : (Token){0};
-      var_set_n(g, pat->tok, ty_from_name(elem), esn, 0, elem);
+      bind_elem(g, pat->tok, elem, elem_type_node(g, iter));
       gen_loop_body(g, body, fi);
       bemit(&g->out, "}\n}\n");
       return;
@@ -4617,8 +4695,7 @@ static void gen_for(Gen *g, Node *n, int fi) {
       bemit(&g->out, ", ");
       bemit(&g->out, iv);
       bemit(&g->out, ");\n");
-      Token esn = (struct_find(g, elem) || tagged_find(g, elem)) ? elem : (Token){0};
-      var_set_n(g, pat->tok, ty_from_name(elem), esn, 0, elem);
+      bind_elem(g, pat->tok, elem, elem_type_node(g, iter));
       gen_loop_body(g, body, fi);
       bemit(&g->out, "}\n}\n");
       return;
@@ -5089,7 +5166,7 @@ static void seed_body(Gen *g, Node *fn, Token sname, int self_is_ptr) {
        * it was E9001 */
       Node *pet = seq_elem_type(pt);
       Token elem = (pet && pet->kind == ND_TYPE_NAME) ? pet->tok : (Token){0};
-      var_set_slice(g, p->tok, elem);
+      var_set_slice_t(g, p->tok, elem, pt);
       continue;
     }
     /* a List<T>/Map<K,V> parameter — record the collection kind + element type
@@ -5100,8 +5177,8 @@ static void seed_body(Gen *g, Node *fn, Token sname, int self_is_ptr) {
       Token elem = (args && args->nkids > 0)
                        ? args->kids[args->nkids - 1]->tok : (Token){0};
       if (g->nvars < 256)
-        g->vars[g->nvars++] =
-            (Binding){p->tok, TY_UNK, pt->tok, 0, (Token){0}, elem, 0, (Token){0}};
+        g->vars[g->nvars++] = (Binding){p->tok, TY_UNK,     pt->tok, 0,
+                                        (Token){0}, elem, 0, (Token){0}, pt};
       continue;
     }
     if (pt && pt->kind == ND_TYPE_NAME && name_is(pt->tok, "Channel")) {
@@ -6417,8 +6494,8 @@ char *codegen_c(Node *root, Diagnostics *out) {
         bemit_tok(&g->out, it->tok);
         bemit(&g->out, " = {0};\n");
       }
-      g->gbind[g->ngbind++] =
-          (Binding){it->tok, TY_UNK, (Token){0}, 0, (Token){0}, elem, 0, (Token){0}};
+      g->gbind[g->ngbind++] = (Binding){it->tok, TY_UNK, (Token){0}, 0,
+                                        (Token){0}, elem, 0, (Token){0}, type};
       continue;
     }
     /* a struct-typed global: `const R = Rect{ width: 3.0 }` (a file-scope
@@ -6439,7 +6516,7 @@ char *codegen_c(Node *root, Diagnostics *out) {
       gen_expr(g, init);
       bemit(&g->out, ";\n");
       g->gbind[g->ngbind++] =
-          (Binding){it->tok, TY_UNK, sname, 0, (Token){0}, (Token){0}, 0, (Token){0}};
+          (Binding){it->tok, TY_UNK, sname, 0, (Token){0}, (Token){0}, 0, (Token){0}, NULL};
       continue;
     }
     /* the storage type: an annotation wins, else infer it from the value, so
