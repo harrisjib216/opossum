@@ -853,16 +853,21 @@ static void gen_cmp(Asm *a, Node *subj, Node *val) {
   bput(&a->text, "\tmov\tx1, x0\n\tldr\tx0, [sp], #16\n\tcmp\tx0, x1\n");
 }
 
-/* the trap a switch expression runs when no arm matched. Sema rejects a
- * switch expression that can fall through, so this is defence in depth: never
- * fall into the last arm. Hosted: report on stderr, then abort. Freestanding:
- * report over the UART, then halt. */
-static void emit_switch_trap(Asm *a, Node *sw) {
-  char msg[96];
-  int len = snprintf(msg, sizeof(msg), "opossum: no switch arm matched (switch at line %d:%d)",
-                     sw->tok.line, sw->tok.col);
+/* abort with `msg` (a newline is appended). Hosted: report on stderr, then
+ * abort. Freestanding: report over the UART, then halt. Clobbers x0-x2, which
+ * is safe because control never comes back. */
+static void emit_trap_msg(Asm *a, const char *msg) {
+  int len = (int)strlen(msg);
   int id = a->nstr++;
-  bfmt(&a->cstr, "Lstr%d:\n\t.asciz \"%s\\n\"\n", id, msg);
+  bput(&a->cstr, "Lstr");
+  { char b[16]; snprintf(b, sizeof(b), "%d", id); bput(&a->cstr, b); }
+  bput(&a->cstr, ":\n\t.asciz \"");
+  for (const char *p = msg; *p; p++) { /* the path can hold a quote or a backslash */
+    char s[2] = {*p, 0};
+    if (*p == '"' || *p == '\\') bput(&a->cstr, "\\");
+    bput(&a->cstr, s);
+  }
+  bput(&a->cstr, "\\n\"\n");
   bfmt(&a->text, "\tadrp\tx%d, Lstr%d@PAGE\n\tadd\tx%d, x%d, Lstr%d@PAGEOFF\n",
        g_freestanding ? 0 : 1, id, g_freestanding ? 0 : 1, g_freestanding ? 0 : 1, id);
   if (g_freestanding) {
@@ -872,6 +877,20 @@ static void emit_switch_trap(Asm *a, Node *sw) {
     mov_imm(a, "x2", len + 1); /* the message and its newline */
     bput(&a->text, "\tbl\t_write\n\tbl\t_abort\n");
   }
+}
+/* "<file>:<line>:<col>" — the opossum source location a trap reports */
+static void trap_loc(Asm *a, Token at, char *out, size_t n) {
+  snprintf(out, n, "%s:%d:%d", (a->d && a->d->path) ? a->d->path : "<input>",
+           at.line, at.col);
+}
+/* the trap a switch expression runs when no arm matched. Sema rejects a
+ * switch expression that can fall through, so this is defence in depth: never
+ * fall into the last arm. */
+static void emit_switch_trap(Asm *a, Node *sw) {
+  char msg[96];
+  snprintf(msg, sizeof(msg), "opossum: no switch arm matched (switch at line %d:%d)",
+           sw->tok.line, sw->tok.col);
+  emit_trap_msg(a, msg);
 }
 
 /* a `switch` used as an expression: result (int or string address) in x0 */
@@ -995,15 +1014,27 @@ static void emit_round_f32(Asm *a, Token nty) {
   if (is_f32(nty)) emit_round_f32_reg(a, 0);
 }
 
+/* trap unless the flags satisfy `cond`; control continues only when they do */
+static void emit_trap_unless(Asm *a, const char *cond, const char *msg) {
+  int ok = a->label++;
+  bfmt(&a->text, "\tb.%s\tL%d\n", cond, ok);
+  emit_trap_msg(a, msg);
+  bfmt(&a->text, "L%d:\n", ok);
+}
 /* x0 = x0 <op> x1 in type `nty` (len 0 → the historical signed 64-bit path),
  * leaving the result narrowed to the width. The lowerings match the C
  * backend's helpers exactly: / and % bring both operands into the type first
- * (so an out-of-range literal truncates the same way), a shift count at or
- * past 64 yields 0 — or the sign fill for an arithmetic >> — and >> is logical
- * for an unsigned type and arithmetic for a signed one. x2/x3 are scratch. */
+ * (so an out-of-range literal truncates the same way), a zero divisor, MIN / -1
+ * and a shift count at or past the width trap (SYNTAX.md 6, 17), and >> is
+ * logical for an unsigned type and arithmetic for a signed one. x2/x3 are
+ * scratch. */
 static void emit_int_binop(Asm *a, TokenKind op, Token nty, Token at) {
   const NumK *k = int_k(nty);
   int sgn = !k || k->is_signed;
+  int bits = k ? k->bits : 64;
+  const char *tyn = k ? k->name : "i64";
+  char loc[512], msg[640];
+  trap_loc(a, at, loc, sizeof(loc));
   switch (op) {
     case TOK_PLUS: case TOK_PLUSPCT: case TOK_PLUSEQ:
       bput(&a->text, "\tadd\tx0, x0, x1\n"); break;
@@ -1018,27 +1049,52 @@ static void emit_int_binop(Asm *a, TokenKind op, Token nty, Token at) {
     case TOK_CARET: case TOK_CARETEQ:
       bput(&a->text, "\teor\tx0, x0, x1\n"); break;
     case TOK_SLASH: case TOK_SLASHEQ:
+    case TOK_PERCENT: case TOK_PERCENTEQ: {
+      int isdiv = op == TOK_SLASH || op == TOK_SLASHEQ;
       emit_narrow_reg(a, k, 0);
       emit_narrow_reg(a, k, 1);
-      bput(&a->text, sgn ? "\tsdiv\tx0, x0, x1\n" : "\tudiv\tx0, x0, x1\n");
+      /* a zero divisor is a logic error: aarch64's sdiv answers 0, which is
+       * exactly the silent wrong answer this language refuses to give */
+      snprintf(msg, sizeof(msg), "opossum: divide by zero in `%s` on %s at %s",
+               isdiv ? "/" : "%", tyn, loc);
+      bput(&a->text, "\tcmp\tx1, #0\n");
+      emit_trap_unless(a, "ne", msg);
+      if (isdiv && sgn) { /* MIN / -1 is one past the largest value of the type */
+        snprintf(msg, sizeof(msg), "opossum: integer overflow in `/` on %s at %s", tyn, loc);
+        int ok = a->label++;
+        /* x3 = -1 (our own object emitter has no `cmn`, so compare registers) */
+        bput(&a->text, "\tmvn\tx3, xzr\n\tcmp\tx1, x3\n");
+        bfmt(&a->text, "\tb.ne\tL%d\n", ok);
+        mov_imm(a, "x2", bits >= 64 ? (-9223372036854775807LL - 1) : -(1LL << (bits - 1)));
+        bput(&a->text, "\tcmp\tx0, x2\n");
+        bfmt(&a->text, "\tb.ne\tL%d\n", ok);
+        emit_trap_msg(a, msg);
+        bfmt(&a->text, "L%d:\n", ok);
+      }
+      if (isdiv) {
+        bput(&a->text, sgn ? "\tsdiv\tx0, x0, x1\n" : "\tudiv\tx0, x0, x1\n");
+      } else {
+        bput(&a->text, sgn ? "\tsdiv\tx2, x0, x1\n" : "\tudiv\tx2, x0, x1\n");
+        bput(&a->text, "\tmsub\tx0, x2, x1, x0\n");
+      }
       break;
-    case TOK_PERCENT: case TOK_PERCENTEQ:
-      emit_narrow_reg(a, k, 0);
-      emit_narrow_reg(a, k, 1);
-      bput(&a->text, sgn ? "\tsdiv\tx2, x0, x1\n" : "\tudiv\tx2, x0, x1\n");
-      bput(&a->text, "\tmsub\tx0, x2, x1, x0\n");
-      break;
+    }
     case TOK_SHL: case TOK_SHLEQ:
-      bput(&a->text, "\tlsl\tx2, x0, x1\n\tcmp\tx1, #64\n\tcsel\tx0, xzr, x2, hs\n");
+    case TOK_SHR: case TOK_SHREQ: {
+      /* a count at or past the width has no meaning in the type; the count is
+       * compared unsigned, so a negative one traps too */
+      snprintf(msg, sizeof(msg),
+               "opossum: shift count out of range for %s (width %d) at %s", tyn, bits, loc);
+      bfmt(&a->text, "\tcmp\tx1, #%d\n", bits);
+      emit_trap_unless(a, "lo", msg);
+      if (op == TOK_SHL || op == TOK_SHLEQ) {
+        bput(&a->text, "\tlsl\tx0, x0, x1\n");
+      } else {
+        emit_narrow_reg(a, k, 0);
+        bput(&a->text, sgn ? "\tasr\tx0, x0, x1\n" : "\tlsr\tx0, x0, x1\n");
+      }
       break;
-    case TOK_SHR: case TOK_SHREQ:
-      emit_narrow_reg(a, k, 0);
-      if (sgn) /* clamp the count to 63: shifting that far is the sign fill */
-        bput(&a->text, "\tmov\tx3, #63\n\tcmp\tx1, #64\n\tcsel\tx1, x3, x1, hs\n"
-                       "\tasr\tx0, x0, x1\n");
-      else
-        bput(&a->text, "\tlsr\tx2, x0, x1\n\tcmp\tx1, #64\n\tcsel\tx0, xzr, x2, hs\n");
-      break;
+    }
     default:
       unsupported(a, at, "this operator");
       return;

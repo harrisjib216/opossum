@@ -2598,9 +2598,35 @@ static void emit_cast_operand(Gen *g, const char *ct, Node *x, const char *raw) 
   emit_operand(g, x, raw);
   bemit(&g->out, ")");
 }
+/* the source location a runtime trap reports, as a C string literal — the
+ * opossum file:line:col, not the generated C, so the message names the code the
+ * programmer wrote */
+static void emit_trap_loc(Gen *g, Token at) {
+  const char *p = (g->d && g->d->path) ? g->d->path : "<input>";
+  bemit(&g->out, "\"");
+  for (; *p; p++) {
+    char s[2] = {*p, 0};
+    if (*p == '"' || *p == '\\') bemit(&g->out, "\\");
+    bemit(&g->out, s);
+  }
+  char b[32];
+  snprintf(b, sizeof(b), ":%d:%d\"", at.line, at.col);
+  bemit(&g->out, b);
+}
+/* `, <bits>, "<type>", "<file:line:col>")` — the trailing arguments every
+ * trapping helper takes */
+static void emit_trap_args(Gen *g, const NumInfo *k, Token at, int with_bits) {
+  char b[32];
+  if (with_bits) { snprintf(b, sizeof(b), ", %d", k->bits); bemit(&g->out, b); }
+  bemit(&g->out, ", \"");
+  bemit(&g->out, k->name);
+  bemit(&g->out, "\", ");
+  emit_trap_loc(g, at);
+  bemit(&g->out, ")");
+}
 /* emit `l op r` in type `k` (sized_binop_ok must hold) */
 static void emit_sized_binop(Gen *g, TokenKind op, const NumInfo *k, Node *l,
-                             const char *lraw, Node *r) {
+                             const char *lraw, Node *r, Token at) {
   const char *o = binop_c(op);
   const char *ct = k->c;
   if (is_cmp_op(op)) { /* both sides in the operand type: unsigned stays unsigned */
@@ -2619,14 +2645,17 @@ static void emit_sized_binop(Gen *g, TokenKind op, const NumInfo *k, Node *l,
       emit_cast_operand(g, ct, l, lraw);
       bemit(&g->out, ", ");
       emit_cast_operand(g, ct, r, NULL);
-      bemit(&g->out, "))");
+      /* only `/` can overflow (MIN / -1), so only it needs the width */
+      emit_trap_args(g, k, at, op == TOK_SLASH && k->is_signed);
+      bemit(&g->out, ")");
       return;
     case TOK_SHL: case TOK_SHR:
       bemit(&g->out, op == TOK_SHL ? "opo_shl(" : k->is_signed ? "opo_sar(" : "opo_shr(");
       emit_cast_operand(g, op == TOK_SHL ? "uint64_t" : ct, l, lraw);
       bemit(&g->out, ", ");
       emit_cast_operand(g, "uint64_t", r, NULL);
-      bemit(&g->out, "))");
+      emit_trap_args(g, k, at, 1);
+      bemit(&g->out, ")");
       return;
     default: /* + - * & | ^ — the low bits are the same in any width */
       bemit(&g->out, "(");
@@ -2801,7 +2830,7 @@ static void gen_expr(Gen *g, Node *n) {
       {
         const NumInfo *k = binop_num(g, n->tok.kind, n->kids[0], n->kids[1]);
         if (sized_binop_ok(k, n->tok.kind)) {
-          emit_sized_binop(g, n->tok.kind, k, n->kids[0], NULL, n->kids[1]);
+          emit_sized_binop(g, n->tok.kind, k, n->kids[0], NULL, n->kids[1], n->tok);
           return;
         }
       }
@@ -3900,7 +3929,7 @@ static void gen_stmt(Gen *g, Node *n) {
           if (n->kids[0]->kind == ND_IDENT) {
             gen_expr(g, n->kids[0]);
             bemit(&g->out, " = ");
-            emit_sized_binop(g, bop, k, n->kids[0], NULL, n->kids[1]);
+            emit_sized_binop(g, bop, k, n->kids[0], NULL, n->kids[1], n->tok);
             bemit(&g->out, ";\n");
             return;
           }
@@ -3912,7 +3941,7 @@ static void gen_stmt(Gen *g, Node *n) {
           bemit(&g->out, ") *"); bemit(&g->out, p); bemit(&g->out, " = &(");
           gen_expr(g, n->kids[0]);
           bemit(&g->out, "); "); bemit(&g->out, dp); bemit(&g->out, " = ");
-          emit_sized_binop(g, bop, k, NULL, dp, n->kids[1]);
+          emit_sized_binop(g, bop, k, NULL, dp, n->kids[1], n->tok);
           bemit(&g->out, "; }\n");
           return;
         }
@@ -5498,14 +5527,51 @@ static const char *RUNTIME =
     "static void opo_print_int(long long v){ printf(\"%lld\", v); }\n"
     "static void opo_println_u64(unsigned long long v){ printf(\"%llu\\n\", v); }\n"
     "static void opo_print_u64(unsigned long long v){ printf(\"%llu\", v); }\n"
+    /* --- arithmetic traps (SYNTAX.md 6, 17): a zero divisor, a division that
+       has no representable answer and a shift count at or past the width all
+       come from a logic error, so they abort with a diagnostic naming the
+       opossum source location instead of answering with a wrong number.
+       Traps are unconditional: there is no release mode that removes them. --- */
+    "static void opo_trap_div0(const char *op, const char *ty, const char *at){\n"
+    "  fprintf(stderr, \"opossum: divide by zero in `%s` on %s at %s\\n\", op, ty, at);\n"
+    "  abort(); }\n"
+    "static void opo_trap_ovf(const char *op, const char *ty, const char *at){\n"
+    "  fprintf(stderr, \"opossum: integer overflow in `%s` on %s at %s\\n\", op, ty, at);\n"
+    "  abort(); }\n"
+    "static void opo_trap_shift(unsigned long long n, int bits, const char *ty, const char *at){\n"
+    "  fprintf(stderr, \"opossum: shift count %llu out of range for %s (width %d) at %s\\n\",\n"
+    "          n, ty, bits, at);\n"
+    "  abort(); }\n"
     /* --- sized integer operators: 64-bit helpers with no undefined cases --- */
-    "static int64_t opo_sdiv(int64_t a, int64_t b){ return b == -1 ? (int64_t)(0 - (uint64_t)a) : a / b; }\n"
-    "static int64_t opo_srem(int64_t a, int64_t b){ return b == -1 ? 0 : a % b; }\n"
-    "static uint64_t opo_udiv(uint64_t a, uint64_t b){ return a / b; }\n"
-    "static uint64_t opo_urem(uint64_t a, uint64_t b){ return a % b; }\n"
-    "static uint64_t opo_shl(uint64_t a, uint64_t n){ return n >= 64 ? 0 : a << n; }\n"
-    "static uint64_t opo_shr(uint64_t a, uint64_t n){ return n >= 64 ? 0 : a >> n; }\n"
-    "static int64_t opo_sar(int64_t a, uint64_t n){ return n >= 64 ? (a < 0 ? -1 : 0) : a >> n; }\n"
+    "static int opo_sfits(int64_t v, int bits){\n"
+    "  return bits >= 64 || (v >= -(((int64_t)1) << (bits - 1)) &&\n"
+    "                        v <   (((int64_t)1) << (bits - 1))); }\n"
+    "static int opo_ufits(uint64_t v, int bits){ return bits >= 64 || (v >> bits) == 0; }\n"
+    "static int64_t opo_sdiv(int64_t a, int64_t b, int bits, const char *ty, const char *at){\n"
+    "  if (b == 0) opo_trap_div0(\"/\", ty, at);\n"
+    "  if (b == -1){ int64_t r;\n"
+    "    if (__builtin_sub_overflow((int64_t)0, a, &r) || !opo_sfits(r, bits))\n"
+    "      opo_trap_ovf(\"/\", ty, at);\n"
+    "    return r; }\n"
+    "  return a / b; }\n"
+    "static int64_t opo_srem(int64_t a, int64_t b, const char *ty, const char *at){\n"
+    "  if (b == 0) opo_trap_div0(\"%\", ty, at);\n"
+    "  return b == -1 ? 0 : a % b; }\n"
+    "static uint64_t opo_udiv(uint64_t a, uint64_t b, const char *ty, const char *at){\n"
+    "  if (b == 0) opo_trap_div0(\"/\", ty, at);\n"
+    "  return a / b; }\n"
+    "static uint64_t opo_urem(uint64_t a, uint64_t b, const char *ty, const char *at){\n"
+    "  if (b == 0) opo_trap_div0(\"%\", ty, at);\n"
+    "  return a % b; }\n"
+    "static uint64_t opo_shl(uint64_t a, uint64_t n, int bits, const char *ty, const char *at){\n"
+    "  if (n >= (uint64_t)bits) opo_trap_shift((unsigned long long)n, bits, ty, at);\n"
+    "  return a << n; }\n"
+    "static uint64_t opo_shr(uint64_t a, uint64_t n, int bits, const char *ty, const char *at){\n"
+    "  if (n >= (uint64_t)bits) opo_trap_shift((unsigned long long)n, bits, ty, at);\n"
+    "  return a >> n; }\n"
+    "static int64_t opo_sar(int64_t a, uint64_t n, int bits, const char *ty, const char *at){\n"
+    "  if (n >= (uint64_t)bits) opo_trap_shift((unsigned long long)n, bits, ty, at);\n"
+    "  return a >> n; }\n"
     "static void opo_println_f64(double v){ printf(\"%g\\n\", v); }\n"
     "static void opo_print_f64(double v){ printf(\"%g\", v); }\n"
     "static void opo_println_bool(bool v){ printf(\"%s\\n\", v?\"true\":\"false\"); }\n"

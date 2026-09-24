@@ -1002,14 +1002,16 @@ if [ "$sgn" = "$sgexp" ]; then
 else
   printf "  FAIL  sized aggregates (native) printed: %s\n" "$sgn"; status=1
 fi
-# the corners where an x-register backend goes wrong quietly: a shift count at,
-# past or well beyond the width; the most negative value divided by -1; a value
+# the corners where an x-register backend goes wrong quietly: a shift count up
+# to one below the width; the most negative value taken modulo -1; a value
 # truncated by a conversion, by a call and by arithmetic; and an unsigned
 # comparison against an all-bits-set u32, which must read as 4294967295 and not
 # as -1. Expected values computed by hand. (The out-of-range spellings of these
 # corners -- `neg - 300` on a u8, `c > -1` on a u32 -- are error[E0044] now, so
 # the widths are exercised with values the types can hold; F26 covers the
-# refusals.)
+# refusals. A count at or past the width, and MIN / -1, now trap -- see the trap
+# section -- so the counts here stay inside the width, and the subtraction that
+# leaves a u8 asks for wrapping with -% instead of trapping -.)
 cat > $SCRATCH/opo_sized_edge.opo <<'SEEOF'
 profile app
 
@@ -1022,24 +1024,24 @@ func mku32() -> u32 { return 4294967295 }
 func main(ctx: Context) {
   let a: u8 = 200
   let b: i8 = -100
-  ctx.io.println(format("{} {} {} {} {} {}", a << 8, a >> 8, a << 64, a >> 64, a << 70, a >> 70))
-  ctx.io.println(format("{} {} {} {} {} {}", b << 8, b >> 8, b << 64, b >> 64, b << 70, b >> 70))
+  ctx.io.println(format("{} {} {} {}", a << 1, a >> 1, a << 7, a >> 7))
+  ctx.io.println(format("{} {} {} {}", b << 1, b >> 1, b << 7, b >> 7))
   let u: u64 = 18446744073709551615
-  ctx.io.println(format("{} {} {} {}", u >> 63, u >> 64, u << 63, u << 64))
+  ctx.io.println(format("{} {} {} {}", u >> 63, u << 63, u >> 1, u << 1))
   let s: i64 = -9223372036854775808
-  ctx.io.println(format("{} {} {} {}", s >> 63, s >> 64, s / 3, s % 3))
+  ctx.io.println(format("{} {} {} {}", s >> 63, s >> 1, s / 3, s % 3))
   let m1: i64 = -1
   let m8: i8 = -128
   let n1: i8 = -1
-  ctx.io.println(format("{} {} {} {}", s / m1, s % m1, m8 / n1, m8 % n1))
+  ctx.io.println(format("{} {} {} {}", s % m1, m8 % n1, s / 2, m8 / 2))
   let big = u8(300)
   let neg: u8 = 0
-  ctx.io.println(format("{} {}", big, neg - 44))
+  ctx.io.println(format("{} {}", big, neg -% 44))
   let z = mkusz()
   ctx.io.println(format("{} {} {}", z, z / 2, z > 1))
   ctx.io.println(idu(u8(511)))
   var bx = Box{ n: 4294967295 }
-  bx.n = bx.n + 5
+  bx.n = bx.n +% 5
   ctx.io.println(bx.n)
   bx.n = bx.n / 3
   ctx.io.println(bx.n)
@@ -1052,11 +1054,11 @@ func main(ctx: Context) {
 }
 SEEOF
 cat > $SCRATCH/opo_sized_edge.exp <<'SEEXP'
-0 0 0 0 0 0
-0 -1 0 -1 0 -1
-1 0 9223372036854775808 0
--1 -1 -3074457345618258602 -2
--9223372036854775808 0 -128 0
+144 100 0 1
+56 -50 0 -1
+1 9223372036854775808 9223372036854775807 18446744073709551614
+-1 -4611686018427387904 -3074457345618258602 -2
+0 0 -4611686018427387904 -64
 44 212
 18446744073709551615 9223372036854775807 true
 255
@@ -1069,7 +1071,7 @@ SEEXP
 ./build/opo native $SCRATCH/opo_sized_edge.opo > $SCRATCH/opo_sized_edge.n.out 2>/dev/null || true
 if diff $SCRATCH/opo_sized_edge.exp $SCRATCH/opo_sized_edge.c.out > $SCRATCH/opo_sized_edge.c.diff &&
    diff $SCRATCH/opo_sized_edge.exp $SCRATCH/opo_sized_edge.n.out > $SCRATCH/opo_sized_edge.n.diff; then
-  printf "  ok    huge shift counts, i64 min / -1, truncating conversions and calls: both backends\n"
+  printf "  ok    shift counts up to the width, i64 min %% -1, truncating conversions and calls: both backends\n"
 else
   printf "  FAIL  sized-integer corners differ (C then native):\n"
   head -6 $SCRATCH/opo_sized_edge.c.diff; head -6 $SCRATCH/opo_sized_edge.n.diff; status=1
@@ -1078,6 +1080,77 @@ if grep -q "warning" $SCRATCH/opo_sized_edge.c.err; then
   printf "  FAIL  the generated C draws a warning: %s\n" "$(head -1 $SCRATCH/opo_sized_edge.c.err)"; status=1
 else
   printf "  ok    the C the corners lower to compiles without a single warning\n"
+fi
+
+echo
+echo "== divide-by-zero and out-of-range shifts trap (SYNTAX.md 6, 17) =="
+# Nothing trapped: `10 / 0` printed -1 in the C backend and 0 natively, `10 % 0`
+# printed -1 and 10, i8 -128 / -1 printed -128, and a shift by the type's width
+# or more answered 0 (or the sign fill). A divide-by-zero from a logic error is a
+# bug, not a value (SYNTAX.md 17), so every one of these now aborts with a
+# diagnostic naming the opossum file:line:col and a non-zero exit. Traps are
+# unconditional — there is no release mode that removes them.
+# $1 = label, $2 = message fragment that must appear, $3 = the body
+num_trap() {
+  printf 'profile app\nfunc main(ctx: Context) {\n  %s\n}\n' "$3" > $SCRATCH/opo_ntrap.opo
+  for nb in run native; do
+    if ./build/opo $nb $SCRATCH/opo_ntrap.opo >$SCRATCH/nt.txt 2>&1; then
+      printf "  FAIL  %s did NOT trap in opo %s (printed: %s)\n" \
+        "$1" "$nb" "$(tr '\n' ' ' < $SCRATCH/nt.txt)"; status=1
+    elif grep -q "$2" $SCRATCH/nt.txt; then
+      printf "  ok    %s traps in opo %s\n" "$1" "$nb"
+    else
+      printf "  FAIL  %s failed in opo %s without the expected diagnostic: %s\n" \
+        "$1" "$nb" "$(tr '\n' ' ' < $SCRATCH/nt.txt)"; status=1
+    fi
+  done
+}
+num_trap "10 / 0 (untyped int)" 'divide by zero in `/` on i64' \
+  'let z = 0  ctx.io.println(10 / z)'
+num_trap "10 % 0 (untyped int)" 'divide by zero in `%` on i64' \
+  'let z = 0  ctx.io.println(10 % z)'
+num_trap "u8 / 0" 'divide by zero in `/` on u8' \
+  'let z: u8 = 0  let a: u8 = 10  ctx.io.println(a / z)'
+num_trap "i32 % 0" 'divide by zero in `%` on i32' \
+  'let z: i32 = 0  let a: i32 = 10  ctx.io.println(a % z)'
+num_trap "x /= 0 on a local" 'divide by zero in `/` on i32' \
+  'let z: i32 = 0  var a: i32 = 10  a /= z  ctx.io.println(a)'
+num_trap "i8 min / -1" 'integer overflow in `/` on i8' \
+  'let m: i8 = -128  let n: i8 = -1  ctx.io.println(m / n)'
+num_trap "i64 min / -1" 'integer overflow in `/` on i64' \
+  'let m: i64 = -9223372036854775808  let n: i64 = -1  ctx.io.println(m / n)'
+num_trap "u8 << 8 (count at the width)" 'out of range for u8 (width 8)' \
+  'let a: u8 = 200  let n = 8  ctx.io.println(a << n)'
+num_trap "u8 >> 8 (count at the width)" 'out of range for u8 (width 8)' \
+  'let a: u8 = 200  let n = 8  ctx.io.println(a >> n)'
+num_trap "i16 << 70 (count past the width)" 'out of range for i16 (width 16)' \
+  'let a: i16 = 3  let n = 70  ctx.io.println(a << n)'
+num_trap "i64 >> 64 (count at the width)" 'out of range for i64 (width 64)' \
+  'let a: i64 = -8  let n = 64  ctx.io.println(a >> n)'
+num_trap "u32 << -1 (negative count)" 'out of range for u32 (width 32)' \
+  'let a: u32 = 1  let n = 0 - 1  ctx.io.println(a << n)'
+num_trap "x <<= 32 on a local" 'out of range for u32 (width 32)' \
+  'var a: u32 = 1  let n = 32  a <<= n  ctx.io.println(a)'
+# i8 -128 % -1 is 0, not an overflow, and a divisor of 1 or 3 still divides
+cat > $SCRATCH/opo_ntrap_ok.opo <<'NTOEOF'
+profile app
+func main(ctx: Context) {
+  let m: i8 = -128
+  let n: i8 = -1
+  let one: i8 = 1
+  let three: i64 = 3
+  let sh: u8 = 7
+  let w: u8 = 200
+  ctx.io.println(format("{} {} {} {} {}", m % n, m / one, 100 / three, 100 % three, w >> sh))
+}
+NTOEOF
+ntoexp="0 -128 33 1 1"
+ntoc=$(./build/opo run $SCRATCH/opo_ntrap_ok.opo 2>&1)
+ntonat=$(./build/opo native $SCRATCH/opo_ntrap_ok.opo 2>&1)
+if [ "$ntoc" = "$ntoexp" ] && [ "$ntonat" = "$ntoexp" ]; then
+  printf "  ok    min %% -1, / 1, / 3, %% 3 and a shift one below the width do not trap (both backends)\n"
+else
+  printf "  FAIL  legal division/shifts trapped or printed wrong: C=%s native=%s\n" "$ntoc" "$ntonat"; status=1
 fi
 # a tagged-union payload carries its declared width too: the payload used to be
 # stored and read back as a raw 64-bit word, so a u8 255 + 1 was 256 and a u64
