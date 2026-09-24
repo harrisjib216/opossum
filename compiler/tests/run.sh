@@ -1118,6 +1118,43 @@ else
   printf "  FAIL  native payload-name clash was not reported: %s\n" "$(printf '%s' "$scout" | head -1)"; status=1
 fi
 
+# `x /= n` and `x %= n` on a local were not in the native backend's compound
+# assignment table at all — it reported E9001 — and a hex / binary literal with
+# a declared width, or a countdown loop on an unsigned counter, had nowhere to
+# get the width from. All three emitters must now agree with the C backend.
+cat > $SCRATCH/opo_sized_compound.opo <<'SXEOF'
+profile app
+func main(ctx: Context) {
+  let h: u8 = 0xFF
+  let o: u16 = 0b1111_1111_1111_1111
+  ctx.io.println(format("{} {} {} {}", h, h + 1, o, o + 1))
+  var m: u8 = 200
+  m %= 7
+  ctx.io.println(m)
+  var w: u32 = 4294967295
+  w /= 3
+  ctx.io.println(w)
+  var n: i8 = -128
+  n /= 1
+  ctx.io.println(n)
+  let u: usize = 0
+  var i: usize = 3
+  while i > u {
+    i -= 1
+  }
+  ctx.io.println(i)
+}
+SXEOF
+sxexp="255 0 65535 0 4 1431655765 -128 0 "
+sxc=$(./build/opo run $SCRATCH/opo_sized_compound.opo 2>/dev/null | tr '\n' ' ')
+sxn=$(./build/opo native $SCRATCH/opo_sized_compound.opo 2>/dev/null | tr '\n' ' ')
+sxo=$(./build/opo obj $SCRATCH/opo_sized_compound.opo 2>/dev/null | tr '\n' ' ')
+if [ "$sxc" = "$sxexp" ] && [ "$sxn" = "$sxexp" ] && [ "$sxo" = "$sxexp" ]; then
+  printf "  ok    /= and %%= on a sized local, 0x/0b literals and an unsigned countdown: all three emitters\n"
+else
+  printf "  FAIL  sized compound assigns: C '%s' native '%s' obj '%s' want '%s'\n" "$sxc" "$sxn" "$sxo" "$sxexp"; status=1
+fi
+
 echo
 echo "== §5: i128, u128 and f16 are refused, not quietly computed in 64 bits =="
 # opo native used to compute `let a: i128 = 5` as a plain 64-bit value and emit
