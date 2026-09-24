@@ -2671,7 +2671,7 @@ SBEOF
 if clang $SCRATCH/opo_shbad.s -o $SCRATCH/opo_shbad_bin 2>/dev/null; then
   if $SCRATCH/opo_shbad_bin > $SCRATCH/shbad.txt 2>&1; then
     printf "  FAIL  self-hosted out-of-range index did NOT trap\n"; status=1
-  elif grep -q "out of bounds" $SCRATCH/shbad.txt && ! grep -q 999 $SCRATCH/shbad.txt; then
+  elif grep -q "out of bounds" $SCRATCH/shbad.txt && ! grep -qx 999 $SCRATCH/shbad.txt; then
     printf "  ok    self-hosted aarch64: out-of-range index traps and halts\n"
   else
     printf "  FAIL  self-hosted bounds trap output: %s\n" "$(tr '\n' ' ' < $SCRATCH/shbad.txt)"; status=1
@@ -4033,6 +4033,8 @@ echo "== native try/catch on a method call is rejected, not mis-dispatched =="
 # Natively `p.get() catch 0` branched to `_get`: with a free function of that
 # name it silently called the wrong function (printed 42, C prints 7); with
 # none, `s.toFloat() catch 0.0` died in the linker with no source location.
+# ("printed 42" is matched as a whole line: an unanchored `grep 42` also matched
+# the $SCRATCH path whenever the run's pid happened to contain 42.)
 cat > $SCRATCH/opo_mtry.opo <<'MTEOF'
 profile app
 struct P {
@@ -4057,7 +4059,7 @@ else
   printf "  FAIL  C method catch printed: %s\n" "$cmt"; status=1
 fi
 if [ "$nmt" -ne 0 ] && grep -q "opo_mtry.opo:12:[0-9]*: error\[E9001\].*try/catch on a method call" $SCRATCH/mtry.txt \
-   && ! grep -q 42 $SCRATCH/mtry.txt; then
+   && ! grep -qx 42 $SCRATCH/mtry.txt; then
   printf "  ok    native catch on a method call is E9001, never a call to a same-named function\n"
 else
   printf "  FAIL  native method catch: rc=%s %s\n" "$nmt" "$(tr '\n' ' ' < $SCRATCH/mtry.txt)"; status=1
