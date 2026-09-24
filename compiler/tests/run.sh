@@ -4446,6 +4446,63 @@ else
 fi
 
 echo
+echo "== sub-slicing a List (C backend) =="
+# a List is {p,len,cap,esz} and a slice is {ptr,len}: `xs[1..<3]` emitted
+# `OpoSlice __sb = xs;`, which clang rejected as an incompatible type, with no
+# opossum diagnostic. §11's List holds `items: []T`, so a sub-slice is a view of
+# that buffer, as in Go.
+cat > $SCRATCH/opo_lslice.opo <<'LSEOF'
+profile app
+struct Rect {
+  width: f64 = 1.0
+  tag: i64 = 2
+}
+func main(ctx: Context) {
+  var ns = List<i64>{}
+  ns.append(10)
+  ns.append(20)
+  ns.append(30)
+  let a = ns[1..<3]
+  ctx.io.println(format("ints {} {} {}", a.len, a[0], a[1]))
+  var rs = List<Rect>{}
+  rs.append(Rect{ width: 5.0, tag: 9 })
+  rs.append(Rect{ width: 6.0 })
+  let b = rs[0..<2]
+  ctx.io.println(format("structs {} {} {} {}", b.len, b[0].tag, b[1].width, b[1].tag))
+  let c = ns[0..<1]
+  ctx.io.println(format("one {} {}", c.len, c[0]))
+}
+LSEOF
+lsexp="ints 2 20 30|structs 2 9 6 2|one 1 10|"
+ls1=$(./build/opo run $SCRATCH/opo_lslice.opo 2>&1 | tr '\n' '|' || true)
+if [ "$ls1" = "$lsexp" ]; then
+  printf "  ok    C: a List sub-slice views its buffer (i64 and struct elements)\n"
+else
+  printf "  FAIL  C List sub-slice printed: %s\n" "$ls1"; status=1
+fi
+# and the F20 bounds check still uses the List's length
+cat > $SCRATCH/opo_lslice_bad.opo <<'LSEOF'
+profile app
+func main(ctx: Context) {
+  var ns = List<i64>{}
+  ns.append(10)
+  ns.append(20)
+  let bad = ns[1..<99]
+  ctx.io.println(bad.len)
+}
+LSEOF
+set +e
+./build/opo run $SCRATCH/opo_lslice_bad.opo >$SCRATCH/lsb.txt 2>&1
+lsrc=$?
+set -e
+if [ "$lsrc" != "0" ] && grep -q "slice \[1..99\] out of bounds for length 2" $SCRATCH/lsb.txt; then
+  printf "  ok    C: slicing a List past its length traps (exit %s)\n" "$lsrc"
+else
+  printf "  FAIL  List slice out of bounds: exit %s, output: %s\n" "$lsrc" "$(tr '\n' ' ' < $SCRATCH/lsb.txt)"; status=1
+fi
+fdef_native_loud "a List sub-slice" "$lsexp" $SCRATCH/opo_lslice.opo
+
+echo
 echo "== identifiers that are C keywords (both backends) =="
 # `default`, `int`, `static`, `register`, `short` and the fixed-width typedefs
 # are ordinary identifiers in opossum. A field named `default` emitted

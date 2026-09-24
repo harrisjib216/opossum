@@ -2798,13 +2798,25 @@ static void gen_expr(Gen *g, Node *n) {
       if (idx->kind == ND_RANGE) {
         Token selem = slice_elem_of(g, base);
         if (!selem.len) { unsupported(g, n->tok, "slicing this value"); return; }
-        char sv[24], lo[24], hi[24];
+        char sv[24], lo[24], hi[24], lb[24];
         int id = g->tmp++;
         snprintf(sv, sizeof(sv), "__sb%d", id);
         snprintf(lo, sizeof(lo), "__sl%d", id);
         snprintf(hi, sizeof(hi), "__sh%d", id);
-        bemit(&g->out, "({ OpoSlice "); bemit(&g->out, sv); bemit(&g->out, " = ");
-        gen_expr(g, base);
+        snprintf(lb, sizeof(lb), "__lb%d", id);
+        bemit(&g->out, "({ ");
+        /* a List is {p,len,cap,esz}, not {ptr,len}: view its buffer as a slice
+         * (`OpoSlice __sb = xs;` used to be a clang type error) */
+        if (name_is(coll_name(g, base), "List")) {
+          bemit(&g->out, "OpoList "); bemit(&g->out, lb); bemit(&g->out, " = ");
+          gen_expr(g, base);
+          bemit(&g->out, "; OpoSlice "); bemit(&g->out, sv);
+          bemit(&g->out, " = (OpoSlice){ "); bemit(&g->out, lb);
+          bemit(&g->out, ".p, "); bemit(&g->out, lb); bemit(&g->out, ".len }");
+        } else {
+          bemit(&g->out, "OpoSlice "); bemit(&g->out, sv); bemit(&g->out, " = ");
+          gen_expr(g, base);
+        }
         bemit(&g->out, "; long long "); bemit(&g->out, lo); bemit(&g->out, " = ");
         gen_expr(g, idx->kids[0]);
         bemit(&g->out, "; long long "); bemit(&g->out, hi); bemit(&g->out, " = ");
