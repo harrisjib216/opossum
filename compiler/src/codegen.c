@@ -255,6 +255,10 @@ typedef struct {
   Ty gconst_ty[64];
   Token gconst_nty[64]; /* ...and their sized numeric type (len 0 if untyped) */
   int ngconst;
+  Binding gbind[64];    /* aggregate globals (arrays, structs) — seeded into
+                         * every function body so indexing, `.len`, `for`-in and
+                         * field access resolve the same way a local's do */
+  int ngbind;
   Node *root;           /* the program root — for comptime const/func lookup */
   Token lit_elem;       /* declared element type for the array literal about to be
                          * emitted (`let xs: []u8 = [..]`), consumed by it */
@@ -2567,6 +2571,35 @@ static long long array_type_len(Gen *g, Node *t) {
   if (!t || t->kind != ND_TYPE_ARRAY || t->nkids < 2) return 0;
   CTVal v = cteval(g->root, t->kids[0]);
   return (v.ok && v.v > 0) ? v.v : 0;
+}
+
+/* May this expression stand as the initializer of a top-level declaration? It
+ * becomes a C static initializer, which cannot run code and cannot read another
+ * object's value — not even a `const` one. A `const` is compile-time by
+ * definition (§3) and a top-level `var` gets the same storage, so both are held
+ * to it; an integer expression that merely names other consts is folded by the
+ * caller instead, and anything else is reported rather than handed to clang. */
+static int const_init_ok(Gen *g, Node *n, int depth) {
+  if (!n || depth > 8) return 0;
+  switch (n->kind) {
+    case ND_INT: case ND_FLOAT: case ND_STRING: case ND_RAWSTRING:
+    case ND_CHAR: case ND_BOOL:
+      return 1;
+    case ND_UNARY: return const_init_ok(g, n->kids[0], depth + 1);
+    case ND_BINARY:
+      return const_init_ok(g, n->kids[0], depth + 1) &&
+             const_init_ok(g, n->kids[1], depth + 1);
+    case ND_MEMBER: return expr_enum_name(g, n).len != 0; /* Color.red */
+    case ND_ARRAYLIT: case ND_STRUCTLIT:
+      /* a struct literal's first child is the type it names, not a value */
+      for (int i = (n->kind == ND_STRUCTLIT ? 1 : 0); i < n->nkids; i++) {
+        Node *k = n->kids[i];
+        Node *v = (k->kind == ND_FIELDINIT && k->nkids > 0) ? k->kids[0] : k;
+        if (!const_init_ok(g, v, depth + 1)) return 0;
+      }
+      return 1;
+    default: return 0;
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -5036,6 +5069,10 @@ static void seed_body(Gen *g, Node *fn, Token sname, int self_is_ptr) {
   g->nfreecoll = 0;
   g->nclos = 0;
   g->in_main = 0;
+  /* aggregate globals are in scope in every body; params and locals declared
+   * after them shadow them, since var_find searches backwards */
+  for (int i = 0; i < g->ngbind && g->nvars < 256; i++)
+    g->vars[g->nvars++] = g->gbind[i];
   Node *params = find_kid(fn, ND_PARAMS);
   if (!params) return;
   for (int i = 0; i < params->nkids; i++) {
@@ -5161,6 +5198,7 @@ static void compute_lambda_caps(Gen *g, int i) {
       continue;
     int is_const = 0;
     for (int c = 0; c < g->ngconst; c++) if (tok_eq(g->gconst[c], t)) { is_const = 1; break; }
+    for (int c = 0; c < g->ngbind; c++) if (tok_eq(g->gbind[c].name, t)) { is_const = 1; break; }
     if (is_const || struct_find(g, t)) continue;
     if (g->lamncap[i] < 8) g->lamcap[i][g->lamncap[i]++] = t;
   }
@@ -6292,7 +6330,10 @@ char *codegen_c(Node *root, Diagnostics *out) {
   gen_res_defs(g);
 
   /* top-level declarations: `const NAME: T = literal` → a file-scope C const;
-   * a top-level `var` is mutable, so it gets no const qualifier */
+   * a top-level `var` is mutable, so it gets no const qualifier. An array or a
+   * struct gets real storage (and, for an array, the {ptr,len} view over it) so
+   * that indexing, `.len`, `for`-in and field access work on it exactly as they
+   * do on a local — they used to be "a top-level const of this type". */
   for (int i = 0; i < root->nkids; i++) {
     Node *it = root->kids[i];
     if (it->kind != ND_VARDECL) continue;
@@ -6300,21 +6341,118 @@ char *codegen_c(Node *root, Diagnostics *out) {
     Node *type = NULL, *init = NULL;
     for (int j = 0; j < it->nkids; j++) {
       NodeKind k = it->kids[j]->kind;
-      if (k == ND_TYPE_NAME || k == ND_TYPE_PTR || k == ND_TYPE_OPTIONAL) type = it->kids[j];
+      if (k == ND_TYPE_NAME || k == ND_TYPE_PTR || k == ND_TYPE_OPTIONAL ||
+          k == ND_TYPE_SLICE || k == ND_TYPE_ARRAY || k == ND_TYPE_MANYPTR)
+        type = it->kids[j];
       else init = it->kids[j];
+    }
+    if (g->ngconst >= 64 || g->ngbind >= 64) {
+      unsupported(g, it->tok, "this many top-level declarations");
+      continue;
+    }
+    /* a C static initializer runs no code: a call, a collection constructor or
+     * a reference to another object's value cannot be one. An integer that only
+     * names other consts is folded below; everything else is reported. */
+    int foldable = init && !const_init_ok(g, init, 0);
+    CTVal folded = foldable ? cteval(g->root, init) : (CTVal){0, 0};
+    if (foldable && !folded.ok) {
+      unsupported(g, it->tok,
+                  "a top-level initializer that is not a compile-time constant");
+      continue;
+    }
+    /* `const TABLE = [1, 2, 3]` / `var buf: [8]u8` — N elements of storage plus
+     * a view over them. A `[]T` without a literal is an empty slice (§3). */
+    long long alen = array_type_len(g, type);
+    int is_seq = (type && (type->kind == ND_TYPE_ARRAY || type->kind == ND_TYPE_SLICE)) ||
+                 (!type && init && init->kind == ND_ARRAYLIT);
+    if (is_seq) {
+      if (type && type->kind == ND_TYPE_ARRAY && !alen) {
+        unsupported(g, it->tok, "a top-level array whose length is not a constant");
+        continue;
+      }
+      if (init && init->kind != ND_ARRAYLIT) {
+        unsupported(g, it->tok, "this value for a top-level array");
+        continue;
+      }
+      Node *et = seq_elem_type(type);
+      Token elem = (et && et->kind == ND_TYPE_NAME)
+                       ? et->tok
+                       : (init ? arraylit_elem(g, init) : (Token){0});
+      long long n = alen ? alen : (init ? init->nkids : 0);
+      if (init && n < init->nkids) {
+        unsupported(g, it->tok, "more values than this array holds");
+        continue;
+      }
+      if (n > 0) {
+        /* the backing array is never const-qualified: `(void*)` into OpoSlice
+         * would cast the qualifier away, and a `const`'s immutability is
+         * enforced in sema (E0002), not by the C type */
+        char st[48];
+        snprintf(st, sizeof(st), "__gb%d", g->tmp++);
+        bemit(&g->out, "static ");
+        emit_elem_ctype(g, elem);
+        bemit(&g->out, " ");
+        bemit(&g->out, st);
+        char nb[48];
+        snprintf(nb, sizeof(nb), "[%lld] = ", n);
+        bemit(&g->out, nb);
+        if (init && init->nkids > 0) {
+          bemit(&g->out, "{ ");
+          for (int k = 0; k < init->nkids; k++) {
+            if (k) bemit(&g->out, ", ");
+            gen_expr(g, init->kids[k]);
+          }
+          bemit(&g->out, " }"); /* C zeroes every element the literal omits */
+        } else {
+          bemit(&g->out, "{0}");
+        }
+        bemit(&g->out, ";\nstatic OpoSlice ");
+        bemit_tok(&g->out, it->tok);
+        bemit(&g->out, " = { (void*)");
+        bemit(&g->out, st);
+        snprintf(nb, sizeof(nb), ", %lld };\n", n);
+        bemit(&g->out, nb);
+      } else {
+        bemit(&g->out, "static OpoSlice ");
+        bemit_tok(&g->out, it->tok);
+        bemit(&g->out, " = {0};\n");
+      }
+      g->gbind[g->ngbind++] =
+          (Binding){it->tok, TY_UNK, (Token){0}, 0, (Token){0}, elem, 0, (Token){0}};
+      continue;
+    }
+    /* a struct-typed global: `const R = Rect{ width: 3.0 }` (a file-scope
+     * compound literal has static storage duration, so this is valid C) */
+    Token sname = (type && type->kind == ND_TYPE_NAME && struct_find(g, type->tok))
+                      ? type->tok
+                      : (!type && init ? expr_struct_name(g, init) : (Token){0});
+    if (sname.len && struct_find(g, sname)) {
+      if (!init) {
+        unsupported(g, it->tok, "a top-level struct declared without a value");
+        continue;
+      }
+      bemit(&g->out, "static ");
+      bemit_tok(&g->out, sname);
+      bemit(&g->out, " ");
+      bemit_tok(&g->out, it->tok);
+      bemit(&g->out, " = ");
+      gen_expr(g, init);
+      bemit(&g->out, ";\n");
+      g->gbind[g->ngbind++] =
+          (Binding){it->tok, TY_UNK, sname, 0, (Token){0}, (Token){0}, 0, (Token){0}};
+      continue;
     }
     /* the storage type: an annotation wins, else infer it from the value, so
      * `const F = 1.5` is a double and not a long long that truncates it to 1 */
     Ty cty = type ? ty_from_typename(type) : (init ? infer(g, init) : TY_INT);
     if (cty == TY_UNK) cty = TY_INT;
     const char *ct = (type && type->kind == ND_TYPE_NAME) ? c_prim(type->tok) : NULL;
-    /* an aggregate const has no scalar C type here and its uses cannot be
-     * typed — say so rather than emit `long long R = (Rect){...}` */
-    if (!ct && ((type && !c_prim(type->tok)) ||
+    /* a global of a type with no scalar C form here (a collection, an optional,
+     * a tagged union) — say so rather than emit `long long R = (Rect){...}` */
+    if (!ct && ((type && (type->kind != ND_TYPE_NAME || !c_prim(type->tok))) ||
                 (!type && init &&
-                 (init->kind == ND_STRUCTLIT || init->kind == ND_ARRAYLIT ||
-                  init->kind == ND_GENERIC)))) {
-      unsupported(g, it->tok, "a top-level `const` of this type");
+                 (init->kind == ND_STRUCTLIT || init->kind == ND_GENERIC)))) {
+      unsupported(g, it->tok, "a top-level declaration of this type");
       continue;
     }
     if (!ct) ct = c_from_ty(cty);
@@ -6326,16 +6464,23 @@ char *codegen_c(Node *root, Diagnostics *out) {
     bemit(&g->out, ct);
     bemit(&g->out, " ");
     bemit_tok(&g->out, it->tok);
-    if (init) { bemit(&g->out, " = "); gen_expr(g, init); }
+    if (folded.ok) { /* `const B = A * 2` — the value, not a reference to A */
+      char nb[32];
+      snprintf(nb, sizeof(nb), " = %lldLL", folded.v);
+      bemit(&g->out, nb);
+    } else if (init) {
+      bemit(&g->out, " = ");
+      gen_expr(g, init);
+    } else if (cty == TY_STR) {
+      bemit(&g->out, " = \"\""); /* zero-init (§3): the empty string, not NULL */
+    } else {
+      bemit(&g->out, " = 0");
+    }
     bemit(&g->out, ";\n");
     /* remember its type so references infer correctly (e.g. in format) */
-    if (g->ngconst >= 64) {
-      unsupported(g, it->tok, "this many top-level declarations");
-    } else {
-      g->gconst[g->ngconst] = it->tok;
-      g->gconst_nty[g->ngconst] = (type && type->kind == ND_TYPE_NAME) ? num_canon(type->tok) : (Token){0};
-      g->gconst_ty[g->ngconst++] = cty;
-    }
+    g->gconst[g->ngconst] = it->tok;
+    g->gconst_nty[g->ngconst] = (type && type->kind == ND_TYPE_NAME) ? num_canon(type->tok) : (Token){0};
+    g->gconst_ty[g->ngconst++] = cty;
   }
   bemit(&g->out, "\n");
 

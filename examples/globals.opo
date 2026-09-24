@@ -1,0 +1,41 @@
+// Top-level declarations (§3): a `const` is a compile-time constant, a `var` is
+// mutable program state. Both may hold an array or a struct, not just a scalar.
+profile app
+
+const SIZES = [1, 2, 4, 8]
+
+struct Limits {
+  maxJobs: i64
+  name: string = "default"
+}
+
+const LIMITS = Limits{ maxJobs: 3 }
+
+// mutable program state: `var` at the top level, written from a function
+var served: i64 = 0
+var lastSize: u8
+
+// declared without a value, so zero-initialized: four zero bytes (§3)
+var seen: [4]u8
+
+func serve(size: u8) {
+  served += 1
+  lastSize = size
+  seen[served - 1] = size
+}
+
+func total() -> i64 {
+  var sum: i64 = 0
+  for s in SIZES {
+    sum += s
+  }
+  return sum
+}
+
+func main(ctx: Context) {
+  serve(2)
+  serve(8)
+  ctx.io.println(format("sizes: {} of {}, total {}", SIZES.len, SIZES[3], total()))
+  ctx.io.println(format("limits: {} {}", LIMITS.maxJobs, LIMITS.name))
+  ctx.io.println(format("served {}, last {}, seen {} {} {}", served, lastSize, seen[0], seen[1], seen[2]))
+}

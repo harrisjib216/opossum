@@ -5323,23 +5323,127 @@ elif grep -q "opo_gvar_bad.opo:4:3: error\[E0002\]" $SCRATCH/gvb.txt; then
 else
   printf "  FAIL  const assignment: expected E0002 at 4:3, got: %s\n" "$(tr '\n' ' ' < $SCRATCH/gvb.txt)"; status=1
 fi
-cat > $SCRATCH/opo_gconst_bad.opo <<'GCEOF'
+
+echo
+echo "== top-level arrays and structs (C backend) =="
+# An aggregate global was "code generation does not support a top-level const of
+# this type": a struct-typed one would have emitted `long long R = (Rect){...}`,
+# and an array one left no storage behind, so indexing it, its .len and for-in
+# were each a separate E9001. Both now get real storage, and an array gets the
+# {ptr,len} view over it, so every use resolves the way a local's does.
+gex="sizes: 4 of 8, total 15|limits: 3 default|served 2, last 8, seen 2 8 0|"
+gout=$(./build/opo run ../examples/globals.opo 2>&1 | tr '\n' '|' || true)
+if [ "$gout" = "$gex" ]; then
+  printf "  ok    examples/globals.opo: const array, const struct, mutable vars\n"
+else
+  printf "  FAIL  globals.opo printed: %s (want %s)\n" "$gout" "$gex"; status=1
+fi
+fdef_native_loud "examples/globals.opo" "$gex" ../examples/globals.opo
+cat > $SCRATCH/opo_gagg.opo <<'GAEOF'
 profile app
 struct Rect {
   width: f64
   height: f64 = 2.0
 }
-const R: Rect = Rect{ width: 3.0 }
-func main(ctx: Context) {
-  ctx.io.println(R.width)
+struct P {
+  x: i64
+  y: i64 = 7
 }
-GCEOF
-if ./build/opo run $SCRATCH/opo_gconst_bad.opo >$SCRATCH/gcb.txt 2>&1; then
-  printf "  FAIL  a struct-typed top-level const was accepted\n"; status=1
-elif grep -q "opo_gconst_bad.opo:6:7: error\[E9001\]" $SCRATCH/gcb.txt; then
-  printf "  ok    C: a struct-typed top-level const is error[E9001], not invalid C\n"
+const TABLE = [1, 2, 3]
+const NAMES: [2]string = ["ab", "cd"]
+const R: Rect = Rect{ width: 3.0 }
+const PS = [P{ x: 1 }, P{ x: 2 }]
+var counter: i64 = 0
+var buf: [4]u8
+var here = Rect{ width: 1.0, height: 1.0 }
+func bump() {
+  counter += 1
+  buf[counter - 1] = u8(counter * 2)
+  here.width = here.width + 0.5
+}
+func sum() -> i64 {
+  var s: i64 = 0
+  for x in TABLE {
+    s += x
+  }
+  return s
+}
+func main(ctx: Context) {
+  bump()
+  bump()
+  ctx.io.println(format("{} {} {}", TABLE[0], TABLE.len, sum()))
+  ctx.io.println(format("{} {} {}", NAMES[1], NAMES.len, NAMES[0].len))
+  ctx.io.println(format("{} {} {}", R.width, R.height, R.width * R.height))
+  ctx.io.println(format("{} {} {} {}", PS.len, PS[0].x, PS[1].x, PS[1].y))
+  ctx.io.println(format("{} {} {} {}", counter, buf.len, buf[0], buf[3]))
+  ctx.io.println(format("{} {}", here.width, here.height))
+}
+GAEOF
+gaexp="1 3 6|cd 2 2|3 2 6|2 1 2 7|2 4 2 0|2 1|"
+ga=$(./build/opo run $SCRATCH/opo_gagg.opo 2>&1 | tr '\n' '|' || true)
+if [ "$ga" = "$gaexp" ]; then
+  printf "  ok    C: a top-level array and struct index, count, iterate and mutate\n"
 else
-  printf "  FAIL  struct-typed const: expected E9001 at 6:7, got: %s\n" "$(tr '\n' ' ' < $SCRATCH/gcb.txt)"; status=1
+  printf "  FAIL  aggregate globals printed: %s (want %s)\n" "$ga" "$gaexp"; status=1
+fi
+# the old bugs, precisely: each of these was its own E9001
+if ./build/opo run $SCRATCH/opo_gagg.opo 2>&1 | grep -q "E9001"; then
+  printf "  FAIL  an aggregate global is still reported as unsupported\n"; status=1
+else
+  printf "  ok    C: indexing, .len and for-in over a top-level array are no longer E9001\n"
+fi
+fdef_native_loud "aggregate globals" "$gaexp" $SCRATCH/opo_gagg.opo
+# a top-level initializer must be a compile-time constant: a C static
+# initializer runs no code. An integer one that names other consts is folded;
+# anything else is reported instead of handed to clang.
+cat > $SCRATCH/opo_gfold.opo <<'GAEOF'
+profile app
+const A = 3
+const B = A * 2 + 1
+func main(ctx: Context) {
+  ctx.io.println(format("{} {}", A, B))
+}
+GAEOF
+gf=$(./build/opo run $SCRATCH/opo_gfold.opo 2>&1 | tr '\n' '|' || true)
+if [ "$gf" = "3 7|" ]; then
+  printf "  ok    C: a const built from another const is folded to its value\n"
+else
+  printf "  FAIL  folded const printed: %s (want 3 7|)\n" "$gf"; status=1
+fi
+printf 'profile app\nfunc f() -> f64 { return 1.5 }\nvar X: f64 = f()\nfunc main(ctx: Context) {\n  ctx.io.println(X)\n}\n' \
+  > $SCRATCH/opo_gnc.opo
+if ./build/opo run $SCRATCH/opo_gnc.opo >$SCRATCH/gnc.txt 2>&1; then
+  printf "  FAIL  a top-level var initialized by a call was accepted\n"; status=1
+elif grep -q "opo_gnc.opo:3:5: error\[E9001\]" $SCRATCH/gnc.txt; then
+  printf "  ok    C: a non-constant top-level initializer is error[E9001] at 3:5\n"
+else
+  printf "  FAIL  non-constant global: expected E9001 at 3:5, got: %s\n" "$(tr '\n' ' ' < $SCRATCH/gnc.txt)"; status=1
+fi
+# a collection global has no constant form at all — it must say so
+printf 'profile app\nvar L = List<i64>{}\nfunc main(ctx: Context) {\n  ctx.io.println(L.len)\n}\n' \
+  > $SCRATCH/opo_glist.opo
+if ./build/opo run $SCRATCH/opo_glist.opo >$SCRATCH/gl.txt 2>&1; then
+  printf "  FAIL  a top-level List was accepted\n"; status=1
+elif grep -q "opo_glist.opo:2:5: error\[E9001\]" $SCRATCH/gl.txt; then
+  printf "  ok    C: a top-level List is error[E9001] at 2:5, not invalid C\n"
+else
+  printf "  FAIL  top-level List: expected E9001 at 2:5, got: %s\n" "$(tr '\n' ' ' < $SCRATCH/gl.txt)"; status=1
+fi
+# a local shadows a global of the same name
+cat > $SCRATCH/opo_gshadow.opo <<'GAEOF'
+profile app
+const TABLE = [1, 2, 3]
+func main(ctx: Context) {
+  ctx.io.println(format("{}", TABLE.len))
+  let TABLE = [9, 8]
+  ctx.io.println(format("{} {}", TABLE.len, TABLE[0]))
+}
+GAEOF
+gs=$(./build/opo run $SCRATCH/opo_gshadow.opo 2>&1 | tr '\n' '|' || true)
+if [ "$gs" = "3|2 9|" ]; then
+  printf "  ok    C: a local shadows a top-level array of the same name\n"
+else
+  printf "  FAIL  shadowed global printed: %s (want 3|2 9|)\n" "$gs"; status=1
 fi
 
 echo
