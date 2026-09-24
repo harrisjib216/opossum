@@ -3278,6 +3278,94 @@ for form in 'ctx.io.println(format("{}", half(8) catch null))' 'ctx.io.println(h
 done
 
 echo
+echo "== native throw/catch: error codes, f64 and string results =="
+# Four native silent wrong answers, all invisible without comparing to the C
+# backend: (a) `throw error.X` for a variant that was never listed in an
+# `error { }` set got code 0, and 0 means success, so the throw returned
+# normally and the caller's catch handler never ran; (b) a throwing function
+# returning f64 passed its value in x1 as if it were an integer — catch yielded
+# 0 or garbage; (c) a string result printed as the pointer's integer value;
+# (d) a throwing function with no return value that fell off the end left x0
+# alone, so a caller's `catch` fired after a call that never threw.
+cat > $SCRATCH/opo_nthrow.opo <<'NTEOF'
+profile app
+error Fail { Bad, Worse }
+func half(x: i64) throws -> i64 {
+  if x < 0 { throw error.Bad }
+  return x / 2
+}
+func ratio(x: i64) throws -> f64 {
+  if x < 0 { throw error.Odd }
+  return f64(x) / 4.0
+}
+func ok(x: i64) throws -> bool {
+  if x < 0 { throw error.Worse }
+  return x > 2
+}
+func name(x: i64) throws -> string {
+  if x < 0 { throw error.Odd }
+  return "yes"
+}
+func chain(x: i64) throws -> f64 {
+  let r = try ratio(x)
+  return r + 1.0
+}
+func tell(ctx: Context, x: i64) {
+  let v = ratio(x) catch (e) {
+    ctx.io.println(format("caught {}", e))
+    return
+  }
+  ctx.io.println(format("v {}", v))
+}
+func step(ctx: Context) throws { ctx.io.print("s") }
+func main(ctx: Context) {
+  ctx.io.println(format("{} {} {}", half(9) catch 0, half(-1) catch 0, ok(9) catch false))
+  ctx.io.println(format("{} {} {}", ok(1) catch true, ratio(9) catch 0.5, ratio(-1) catch 0.5))
+  ctx.io.println(format("{} {}", chain(8) catch 0.5, chain(-2) catch 0.5))
+  ctx.io.println(format("{} {}", name(1) catch "no", name(-1) catch "no"))
+  tell(ctx, 6)
+  tell(ctx, -3)
+  step(ctx) catch ctx.io.println("ERR")
+  ctx.io.println("|end")
+}
+NTEOF
+ntexp='4 0 true
+false 2.25 0.5
+3 0.5
+yes no
+v 1.5
+caught Odd
+s|end'
+cnt=$(./build/opo run $SCRATCH/opo_nthrow.opo 2>&1) || true
+nnt=$(./build/opo native $SCRATCH/opo_nthrow.opo 2>&1) || true
+if [ "$cnt" = "$ntexp" ]; then
+  printf "  ok    throw/catch over i64, f64, bool and string results (C backend)\n"
+else
+  printf '%s\n' "$ntexp" > $SCRATCH/opo_nthrow.exp
+  printf "  FAIL  C throw/catch differs:\n%s\n" "$(printf '%s\n' "$cnt" | diff $SCRATCH/opo_nthrow.exp - || true)"; status=1
+fi
+if [ "$nnt" = "$ntexp" ]; then
+  printf "  ok    native matches it: undeclared variants get a code, f64 in d0, no phantom error\n"
+else
+  printf '%s\n' "$ntexp" > $SCRATCH/opo_nthrow.exp
+  printf "  FAIL  native throw/catch differs:\n%s\n" "$(printf '%s\n' "$nnt" | diff $SCRATCH/opo_nthrow.exp - || true)"; status=1
+fi
+# the two wrong behaviours, isolated: an undeclared variant must reach its
+# handler, and a void throws that returns normally must not
+printf 'profile app\nfunc f() throws -> i64 { throw error.Nope }\nfunc g(ctx: Context) throws { ctx.io.print("ran ") }\nfunc main(ctx: Context) {\n  ctx.io.println(format("{}", f() catch 7))\n  g(ctx) catch ctx.io.print("PHANTOM ")\n  ctx.io.println("done")\n}\n' \
+  > $SCRATCH/opo_nthrow2.opo
+cn2=$(./build/opo run $SCRATCH/opo_nthrow2.opo 2>&1) || true
+nn2=$(./build/opo native $SCRATCH/opo_nthrow2.opo 2>&1) || true
+n2exp='7
+ran done'
+if [ "$cn2" = "$n2exp" ] && [ "$nn2" = "$n2exp" ]; then
+  printf "  ok    an undeclared error variant reaches its catch; a successful void throws does not\n"
+else
+  printf "  FAIL  undeclared throw / void throws: C=[%s] native=[%s]\n" \
+    "$(printf '%s' "$cn2" | tr '\n' '|')" "$(printf '%s' "$nn2" | tr '\n' '|')"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

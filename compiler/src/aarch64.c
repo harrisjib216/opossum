@@ -397,6 +397,14 @@ static int is_error_ref(Node *n) {
   return n->kind == ND_MEMBER && n->kids[0]->kind == ND_IDENT &&
          name_is(n->kids[0]->tok, "error");
 }
+/* every `error.X` in the program needs a code: a variant that never appeared in
+ * a declared `error { ... }` set used to get code 0, and 0 means "no error", so
+ * `throw error.Neg` returned success and the caller's catch never ran */
+static void collect_error_refs(Asm *a, Node *n) {
+  if (!n) return;
+  if (is_error_ref(n) && !err_code(a, n->tok) && a->nerr < 64) a->errs[a->nerr++] = n->tok;
+  for (int i = 0; i < n->nkids; i++) collect_error_refs(a, n->kids[i]);
+}
 
 /* if `Type.variant` names a known enum value, return 1 and set *out */
 static int enum_value(Asm *a, Node *member, long long *out) {
@@ -574,6 +582,12 @@ static Ty expr_type(Asm *a, Node *n) {
         if (n->kids[i]->kind == ND_ARM)
           return expr_type(a, n->kids[i]->kids[n->kids[i]->nkids - 1]);
       return T_INT;
+    case ND_TRY:   /* `try f()` has the guarded call's class... */
+    case ND_CATCH: /* ...and so does `f() catch v`, else the fallback's */
+      if (expr_type(a, n->kids[0]) == T_FLOAT) return T_FLOAT;
+      if (n->kind == ND_CATCH && n->kids[n->nkids - 1]->kind != ND_BLOCK)
+        return expr_type(a, n->kids[n->nkids - 1]);
+      return T_INT;
     default: return T_INT;
   }
 }
@@ -602,6 +616,12 @@ static int is_str_expr(Asm *a, Node *n) {
     int isf, iss;
     method_ret(a, expr_struct(a, n->kids[0]->kids[0]), n->kids[0]->tok, &isf, &iss);
     return iss;
+  }
+  /* `try f()` / `f() catch v` over a string-returning function is a string */
+  if (n->kind == ND_TRY || n->kind == ND_CATCH) {
+    if (is_str_expr(a, n->kids[0])) return 1;
+    return n->kind == ND_CATCH && n->kids[n->nkids - 1]->kind != ND_BLOCK &&
+           is_str_expr(a, n->kids[n->nkids - 1]);
   }
   return 0;
 }
@@ -828,6 +848,11 @@ static int is_bool_expr(Asm *a, Node *n) {
     StructI *s = st.len ? struct_find(a, st) : NULL;
     int k = s ? field_index(s, n->tok) : -1;
     return k >= 0 && type_is_bool(s->ftype[k]);
+  }
+  if (n->kind == ND_TRY || n->kind == ND_CATCH) {
+    if (is_bool_expr(a, n->kids[0])) return 1;
+    return n->kind == ND_CATCH && n->kids[n->nkids - 1]->kind != ND_BLOCK &&
+           is_bool_expr(a, n->kids[n->nkids - 1]);
   }
   return 0;
 }
@@ -1282,23 +1307,27 @@ static void gen_expr(Asm *a, Node *n) {
     }
     case ND_TRY: { /* try call → propagate error, else yield the value */
       int ok = a->label++;
-      gen_call_func(a, n->kids[0]); /* x0=err, x1=val */
+      int isf = expr_type(a, n) == T_FLOAT; /* an f64 result comes back in d0 */
+      gen_call_func(a, n->kids[0]); /* x0=err, x1=val (d0 if f64) */
       bfmt(&a->text, "\tcbz\tx0, Ltry%d\n", ok);
       bfmt(&a->text, "\tb\t%s\n", a->ret_label); /* propagate (x0=err) */
-      bfmt(&a->text, "Ltry%d:\n\tmov\tx0, x1\n", ok);
+      bfmt(&a->text, "Ltry%d:\n", ok);
+      if (!isf) bput(&a->text, "\tmov\tx0, x1\n");
       return;
     }
     case ND_CATCH: { /* call catch [(e)] handler → value, or handler on error */
       Node *cap = n->nkids == 3 ? n->kids[1] : NULL;
       Node *handler = n->kids[n->nkids - 1];
       int ok = a->label++, end = a->label++;
-      gen_call_func(a, n->kids[0]); /* x0=err, x1=val */
+      int isf = expr_type(a, n) == T_FLOAT;
+      gen_call_func(a, n->kids[0]); /* x0=err, x1=val (d0 if f64) */
       bfmt(&a->text, "\tcbz\tx0, Lcat%d\n", ok);
       if (cap) { int off = local_off(a, cap->tok); if (off >= 0) bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off); }
       if (handler->kind == ND_BLOCK) gen_block(a, handler); /* may `return` */
-      else gen_expr(a, handler);                            /* default value */
+      else gen_as(a, handler, isf ? T_FLOAT : T_INT);        /* default value */
       bfmt(&a->text, "\tb\tLcat%d\n", end);
-      bfmt(&a->text, "Lcat%d:\n\tmov\tx0, x1\n", ok);
+      bfmt(&a->text, "Lcat%d:\n", ok);
+      if (!isf) bput(&a->text, "\tmov\tx0, x1\n");
       bfmt(&a->text, "Lcat%d:\n", end);
       return;
     }
@@ -1615,8 +1644,11 @@ static void gen_stmt(Asm *a, Node *n) {
       }
       return;
     case ND_RETURN:
-      if (a->cur_throws) { /* throwing return: err=0 in x0, value in x1 */
-        if (n->nkids > 0) {
+      if (a->cur_throws) { /* throwing return: err=0 in x0, value in x1 (d0 if f64) */
+        if (n->nkids > 0 && a->cur_ret_float) {
+          gen_as(a, n->kids[0], T_FLOAT);
+          push_d0(a); emit_defers(a, 0); bput(&a->text, "\tldr\td0, [sp], #16\n");
+        } else if (n->nkids > 0) {
           gen_expr(a, n->kids[0]);
           push_x0(a); emit_defers(a, 0); bput(&a->text, "\tldr\tx0, [sp], #16\n");
           bput(&a->text, "\tmov\tx1, x0\n");
@@ -1955,6 +1987,10 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
 
   if (body) gen_block(a, body);
   emit_defers(a, 0); /* defers run on fall-through (success) exit */
+  /* a throwing function that falls off the end succeeded: say so in x0, or the
+   * caller's `catch` reads whatever the last statement left there and runs its
+   * handler after a call that never threw */
+  if (a->cur_throws) bput(&a->text, "\tmov\tx0, #0\n");
 
   /* epilogue */
   bfmt(&a->text, "%s:\n", retlbl);
@@ -1985,6 +2021,7 @@ char *codegen_asm(Node *root, Diagnostics *out) {
     if (root->kids[i]->kind == ND_STRUCT) record_struct(a, root->kids[i]);
   for (int i = 0; i < root->nkids; i++)
     if (root->kids[i]->kind == ND_ERRORSET) record_errorset(a, root->kids[i]);
+  collect_error_refs(a, root); /* variants thrown without a declared error set */
 
   for (int i = 0; i < root->nkids; i++) {
     Node *it = root->kids[i];
