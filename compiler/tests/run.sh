@@ -4387,6 +4387,50 @@ else
 fi
 
 echo
+echo "== member access auto-derefs through a pointer field =="
+# §8: `a.b` auto-derefs, Go-style. A pointer-typed *field* was missed: `h.next`
+# emitted `h.next.value` (clang: "is a pointer; did you mean to use '->'"), and
+# the field's type was unknown, so a linked structure could not be used at all.
+cat > $SCRATCH/opo_pfield.opo <<'PFEOF'
+profile app
+struct Cell {
+  value: i64 = 1
+  ratio: f64 = 0.5
+  label: string = "n"
+  next: *Cell
+}
+struct Wrap {
+  inner: *Cell
+  depth: i64 = 2
+}
+func main(ctx: Context) {
+  var c = Cell{ value: 3, ratio: 1.5, label: "tail" }
+  var h = Cell{ value: 7, next: &c }
+  ctx.io.println(format("{} {} {} {}", h.value, h.next.value, h.next.ratio, h.next.label))
+  h.next.value = 9
+  ctx.io.println(format("{} {}", c.value, h.next.value))
+  let w = Wrap{ inner: &h }
+  ctx.io.println(format("{} {} {}", w.inner.value, w.inner.next.value, w.depth))
+}
+PFEOF
+pfexp="7 3 1.5 tail|9 9|7 9 2|"
+pfc=$(./build/opo run $SCRATCH/opo_pfield.opo 2>&1 | tr '\n' '|' || true)
+if [ "$pfc" = "$pfexp" ]; then
+  printf "  ok    C: a pointer field reads, writes and chains (i64, f64 and string through it)\n"
+else
+  printf "  FAIL  C pointer field printed: %s\n" "$pfc"; status=1
+fi
+# the old failure was inside clang, with no opossum diagnostic — check that a
+# run either succeeds or reports an opossum error, never just a clang one
+if ! ./build/opo run $SCRATCH/opo_pfield.opo >$SCRATCH/pf.txt 2>&1 &&
+   ! grep -q "error\[E" $SCRATCH/pf.txt; then
+  printf "  FAIL  pointer field failed without an opossum diagnostic: %s\n" "$(head -2 $SCRATCH/pf.txt | tr '\n' ' ')"; status=1
+else
+  printf "  ok    C: no bare clang failure on a struct that points to a struct\n"
+fi
+fdef_native_loud "a pointer field" "$pfexp" $SCRATCH/opo_pfield.opo
+
+echo
 echo "== top-level consts keep their inferred type (C backend) =="
 # every `const` without an annotation was emitted as `static const long long`,
 # so `const F = 1.5` printed 1 (clang only warned) and `const S = "pre"` was a

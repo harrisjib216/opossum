@@ -599,6 +599,8 @@ static const char *unop_c(TokenKind k) {
 /* Inference                                                           */
 /* ------------------------------------------------------------------ */
 
+static Token expr_struct_name(Gen *g, Node *n);
+
 /* the struct that a receiver expression has (var of struct type, or a type
  * name used for an associated call). NULL if unknown. */
 static StructInfo *recv_struct(Gen *g, Node *recv) {
@@ -609,7 +611,10 @@ static StructInfo *recv_struct(Gen *g, Node *recv) {
     if (b && b->sname.len) return struct_find(g, b->sname);
     return struct_find(g, recv->tok); /* associated: Type.method(...) */
   }
-  return NULL;
+  /* a nested receiver — `a.b.c`, `xs[i].c`, `f().c` — resolves through the same
+   * inference as any other struct-valued expression */
+  Token sn = expr_struct_name(g, recv);
+  return sn.len ? struct_find(g, sn) : NULL;
 }
 
 /* the FieldInfo for a `recv.field` access, or NULL */
@@ -947,9 +952,12 @@ static Token expr_struct_name(Gen *g, Node *n) {
   }
   if (n->kind == ND_MEMBER) { /* a struct-typed field */
     FieldInfo *f = member_field(g, n);
-    if (f && f->type && f->type->kind == ND_TYPE_NAME &&
-        (struct_find(g, f->type->tok) || tagged_find(g, f->type->tok)))
-      return f->type->tok;
+    Node *ft = f ? f->type : NULL;
+    if (ft && ft->kind == ND_TYPE_PTR && ft->nkids > 0)
+      ft = ft->kids[0]; /* `p: *T` reads as a T — member access auto-derefs */
+    if (ft && ft->kind == ND_TYPE_NAME &&
+        (struct_find(g, ft->tok) || tagged_find(g, ft->tok)))
+      return ft->tok;
   }
   if (n->kind == ND_ORELSE) {
     Token e = opt_elem_of(g, n->kids[0]);
@@ -2078,6 +2086,10 @@ static void gen_member(Gen *g, Node *n) {
   else if (base->kind == ND_IDENT) {
     Binding *b = var_find(g, base->tok);
     if (b && b->is_ptr) deref = 1;
+  } else if (base->kind == ND_MEMBER) {
+    /* `a.p.x` where `p: *T` — member access auto-derefs, Go-style (§8) */
+    FieldInfo *bf = member_field(g, base);
+    if (bf && bf->type && bf->type->kind == ND_TYPE_PTR) deref = 1;
   }
   if (deref) { bemit(&g->out, "(*"); gen_expr(g, base); bemit(&g->out, ")"); }
   else gen_expr(g, base);
