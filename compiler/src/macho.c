@@ -93,6 +93,20 @@ static int cond_code(const char *c) {
   return -1;
 }
 
+/* The AND-immediate bits (N, immr, imms) for a mask of k consecutive low ones
+ * — 0xff, 0xffff, 0xffffffff …, which is every mask the backends emit (they
+ * narrow an unsigned value to its width). N=1 selects a 64-bit element, immr=0
+ * no rotation, imms=k-1 the run length. Any other bit pattern would need the
+ * general logical-immediate encoder, so it fails loudly instead. */
+static int low_ones_imm(unsigned long long v, uint32_t *bits) {
+  if (v == 0 || v == ~0ULL) return 0;
+  if ((v & (v + 1)) != 0) return 0; /* not 0b0…01…1 */
+  int k = 0;
+  while (v) { v >>= 1; k++; }
+  *bits = (1u << 22) | ((uint32_t)(k - 1) << 10);
+  return 1;
+}
+
 /* extract a @PAGE / @PAGEOFF label name from an operand string into `out` */
 static int page_label(const char *ops, char *out, size_t cap) {
   const char *at = strstr(ops, "@PAGE");
@@ -184,10 +198,22 @@ static void encode(Asm *a, const char *line) {
       long v = strtol(third + 1, NULL, 0);
       uint32_t base = isadd ? 0x91000000u : 0xD1000000u;
       w = base | ((uint32_t)(v & 0xfff) << 10) | ((uint32_t)rn << 5) | (uint32_t)rd;
-    } else if (third) { /* register form */
+    } else if (third) { /* shifted-register form: add Rd, Rn, Rm[, lsl #imm] */
       int rm = reg(third, NULL);
       uint32_t base = isadd ? 0x8B000000u : 0xCB000000u;
-      w = base | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)rd;
+      /* `add x0, x1, x0, lsl #3` scales a slice index. Dropping the shift used
+       * to leave the wrong address behind with no complaint. */
+      const char *sh = strstr(third, "lsl");
+      uint32_t imm6 = 0;
+      if (sh) {
+        const char *h = strchr(sh, '#');
+        if (!h) { fail(a, line); return; }
+        imm6 = (uint32_t)strtol(h + 1, NULL, 0) & 0x3f;
+      } else if (strstr(third, "lsr") || strstr(third, "asr") || strstr(third, "sxt") ||
+                 strstr(third, "uxt")) {
+        fail(a, line); return; /* other shifts/extends are not emitted */
+      }
+      w = base | ((uint32_t)rm << 16) | (imm6 << 10) | ((uint32_t)rn << 5) | (uint32_t)rd;
     } else { fail(a, line); return; }
     b32(&a->text, w); return;
   }
@@ -285,13 +311,27 @@ static void encode(Asm *a, const char *line) {
     w = 0x9B008000u | ((uint32_t)reg(m,NULL)<<16) | ((uint32_t)reg(ra,NULL)<<10) | ((uint32_t)reg(n,NULL)<<5) | (uint32_t)reg(d,NULL);
     b32(&a->text, w); return;
   }
-  if (!strcmp(mn, "sdiv")) {
+  if (!strcmp(mn, "sdiv") || !strcmp(mn, "udiv")) {
     char d[16]={0},n[16]={0},m[16]={0}; sscanf(ops,"%15[^,], %15[^,], %15s",d,n,m);
-    w = 0x9AC00C00u | ((uint32_t)reg(m,NULL)<<16) | ((uint32_t)reg(n,NULL)<<5) | (uint32_t)reg(d,NULL);
+    w = (mn[0]=='s' ? 0x9AC00C00u : 0x9AC00800u) |
+        ((uint32_t)reg(m,NULL)<<16) | ((uint32_t)reg(n,NULL)<<5) | (uint32_t)reg(d,NULL);
+    b32(&a->text, w); return;
+  }
+  /* sign-extend a narrow value to 64 bits: SXTB/SXTH/SXTW are SBFM Xd,Xn,#0,#N */
+  if (!strcmp(mn, "sxtb") || !strcmp(mn, "sxth") || !strcmp(mn, "sxtw")) {
+    char d[16]={0},n[16]={0}; sscanf(ops,"%15[^,], %15s",d,n);
+    uint32_t imms = mn[3]=='b' ? 7u : mn[3]=='h' ? 15u : 31u;
+    w = 0x93400000u | (imms<<10) | ((uint32_t)reg(n,NULL)<<5) | (uint32_t)reg(d,NULL);
     b32(&a->text, w); return;
   }
   if (!strcmp(mn, "and") || !strcmp(mn, "orr") || !strcmp(mn, "eor")) {
     char d[16]={0},n[16]={0},m[16]={0}; sscanf(ops,"%15[^,], %15[^,], %15s",d,n,m);
+    if (m[0] == '#') { /* and Xd, Xn, #mask — narrowing an unsigned value */
+      uint32_t enc;
+      if (strcmp(mn, "and") || !low_ones_imm(strtoull(m + 1, NULL, 0), &enc)) { fail(a, line); return; }
+      w = 0x92000000u | enc | ((uint32_t)reg(n,NULL)<<5) | (uint32_t)reg(d,NULL);
+      b32(&a->text, w); return;
+    }
     uint32_t base = 0xAA000000u;                      /* orr */
     if (!strcmp(mn, "and")) base = 0x8A000000u;
     else if (!strcmp(mn, "eor")) base = 0xCA000000u;

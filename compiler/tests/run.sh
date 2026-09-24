@@ -965,6 +965,111 @@ else
 fi
 
 echo
+echo "== F3 (native): opo native computes in the declared width too =="
+# opo native used to compute every integer as a signed 64-bit value: `let a:
+# u64 = 0` then `a - 1` printed -1 there, the largest i32 plus 1 was
+# 2147483648 (it is -2147483648 in C), a u8 255 + 1 was 256, and `>>` was
+# always arithmetic. The C backend is the oracle: the probes above run through
+# both backends and must print byte-identical output, and the native output is
+# also diffed against the same independently computed expected values.
+if ./build/opo native $sized_prog > $SCRATCH/opo_sized.n.out 2>$SCRATCH/opo_sized.n.err &&
+   diff $SCRATCH/opo_sized.exp $SCRATCH/opo_sized.n.out > $SCRATCH/opo_sized.n.diff; then
+  printf "  ok    i8..i64, isize, u8..u64, usize, byte at min/max: every operator matches (native)\n"
+else
+  printf "  FAIL  sized integers (native) differ from the expected values:\n"
+  head -8 $SCRATCH/opo_sized.n.diff; status=1
+fi
+if diff $SCRATCH/opo_sized.c.out $SCRATCH/opo_sized.n.out > /dev/null 2>&1; then
+  printf "  ok    the two backends agree line for line on all 11 sized types\n"
+else
+  printf "  FAIL  opo run and opo native disagree on the sized-integer probe\n"; status=1
+fi
+# the audit's exact reproductions again, this time natively
+san=$(./build/opo native $SCRATCH/opo_sized_audit.opo 2>/dev/null | tr '\n' ' ')
+if [ "$san" = "$saexp" ]; then
+  printf "  ok    u64 0 - 1 is 18446744073709551615 (was -1) and > 5; i32 max + 1 wraps; u8 255 + 1 is 0 (native)\n"
+else
+  printf "  FAIL  audit reproductions (native) printed: %s\n" "$san"; status=1
+fi
+sgn=$(./build/opo native $SCRATCH/opo_sized_agg.opo 2>/dev/null | tr '\n' ' ')
+if [ "$sgn" = "$sgexp" ]; then
+  printf "  ok    sized fields, method returns, []u8 / []i8 literals and conversions keep their width (native)\n"
+else
+  printf "  FAIL  sized aggregates (native) printed: %s\n" "$sgn"; status=1
+fi
+# the corners where an x-register backend goes wrong quietly: a shift count at,
+# past or well beyond the width; the most negative value divided by -1; a value
+# truncated by a conversion, by a call and by arithmetic; and an unsigned
+# comparison against a negative literal. Expected values computed by hand.
+cat > $SCRATCH/opo_sized_edge.opo <<'SEEOF'
+profile app
+
+struct Box { n: u32 }
+
+func idu(x: u8) -> u8 { return x }
+func mkusz() -> usize { return 18446744073709551615 }
+
+func main(ctx: Context) {
+  let a: u8 = 200
+  let b: i8 = -100
+  ctx.io.println(format("{} {} {} {} {} {}", a << 8, a >> 8, a << 64, a >> 64, a << 70, a >> 70))
+  ctx.io.println(format("{} {} {} {} {} {}", b << 8, b >> 8, b << 64, b >> 64, b << 70, b >> 70))
+  let u: u64 = 18446744073709551615
+  ctx.io.println(format("{} {} {} {}", u >> 63, u >> 64, u << 63, u << 64))
+  let s: i64 = -9223372036854775808
+  ctx.io.println(format("{} {} {} {}", s >> 63, s >> 64, s / 3, s % 3))
+  let m1: i64 = -1
+  let m8: i8 = -128
+  let n1: i8 = -1
+  ctx.io.println(format("{} {} {} {}", s / m1, s % m1, m8 / n1, m8 % n1))
+  let big = u8(300)
+  let neg: u8 = 0
+  ctx.io.println(format("{} {}", big, neg - 300))
+  let z = mkusz()
+  ctx.io.println(format("{} {} {}", z, z / 2, z > 1))
+  ctx.io.println(idu(u8(511)))
+  var bx = Box{ n: 4294967295 }
+  bx.n = bx.n + 5
+  ctx.io.println(bx.n)
+  bx.n = bx.n / 3
+  ctx.io.println(bx.n)
+  let p: i32 = -7
+  let q: i32 = 2
+  ctx.io.println(format("{} {} {} {}", p / q, p % q, -p / q, -p % q))
+  let c: u32 = 1
+  ctx.io.println(format("{} {} {}", c > -1, c < -1, c == 1))
+}
+SEEOF
+cat > $SCRATCH/opo_sized_edge.exp <<'SEEXP'
+0 0 0 0 0 0
+0 -1 0 -1 0 -1
+1 0 9223372036854775808 0
+-1 -1 -3074457345618258602 -2
+-9223372036854775808 0 -128 0
+44 212
+18446744073709551615 9223372036854775807 true
+255
+4
+1
+-3 -1 3 1
+false true true
+SEEXP
+./build/opo run $SCRATCH/opo_sized_edge.opo > $SCRATCH/opo_sized_edge.c.out 2>$SCRATCH/opo_sized_edge.c.err || true
+./build/opo native $SCRATCH/opo_sized_edge.opo > $SCRATCH/opo_sized_edge.n.out 2>/dev/null || true
+if diff $SCRATCH/opo_sized_edge.exp $SCRATCH/opo_sized_edge.c.out > $SCRATCH/opo_sized_edge.c.diff &&
+   diff $SCRATCH/opo_sized_edge.exp $SCRATCH/opo_sized_edge.n.out > $SCRATCH/opo_sized_edge.n.diff; then
+  printf "  ok    huge shift counts, i64 min / -1, truncating conversions and calls: both backends\n"
+else
+  printf "  FAIL  sized-integer corners differ (C then native):\n"
+  head -6 $SCRATCH/opo_sized_edge.c.diff; head -6 $SCRATCH/opo_sized_edge.n.diff; status=1
+fi
+if grep -q "warning" $SCRATCH/opo_sized_edge.c.err; then
+  printf "  FAIL  the generated C draws a warning: %s\n" "$(head -1 $SCRATCH/opo_sized_edge.c.err)"; status=1
+else
+  printf "  ok    the C the corners lower to compiles without a single warning\n"
+fi
+
+echo
 echo "== self-hosting: a compiler component written in opossum =="
 shlex=$(./build/opo test selfhost/lexer.opo 2>/dev/null | grep -c "^ok  ")
 if [ "$shlex" = "3" ]; then
@@ -1679,6 +1784,24 @@ if [ "$objbw" = "2 7 5 24 3 -7 -2 7 52 " ]; then
   printf "  ok    bitwise ops encode in our own Mach-O object (eor / lslv / asrv / mvn)\n"
 else
   printf "  FAIL  obj bitwise output was: %s\n" "$objbw"; status=1
+fi
+# sized integers reach our own encoder too: narrowing emits sxtb/sxth/sxtw and
+# AND-immediate, and an unsigned divide emits udiv — none of which it could
+# encode before (it stopped with "can't encode: sxtw x0, w0" and printed nothing)
+objsz=$(./build/opo obj $SCRATCH/opo_sized_agg.opo 2>/dev/null | tr '\n' ' ')
+if [ "$objsz" = "$sgexp" ]; then
+  printf "  ok    sized integers encode in our own Mach-O object (sxtb/sxth/sxtw, and-imm, udiv)\n"
+else
+  printf "  FAIL  obj sized-integer output was: %s\n" "$objsz"; status=1
+fi
+# `add Rd, Rn, Rm, lsl #3` scales a slice index; our encoder used to drop the
+# shift and write to the wrong element with no complaint, so a slice write past
+# index 0 read back a neighbouring word
+objsw=$(./build/opo obj $SCRATCH/opo_slicewrite_test.opo 2>/dev/null | tr '\n' ' ')
+if [ "$objsw" = "$swexp" ]; then
+  printf "  ok    slice element writes encode in our own Mach-O object (shifted-register add)\n"
+else
+  printf "  FAIL  obj slice-write output was: %s (want %s)\n" "$objsw" "$swexp"; status=1
 fi
 
 echo
