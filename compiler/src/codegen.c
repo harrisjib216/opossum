@@ -5660,10 +5660,12 @@ char *codegen_c(Node *root, Diagnostics *out) {
   gen_type_bodies(g, root);
   gen_res_defs(g);
 
-  /* top-level constants: `const NAME: T = literal` → file-scope C const */
+  /* top-level declarations: `const NAME: T = literal` → a file-scope C const;
+   * a top-level `var` is mutable, so it gets no const qualifier */
   for (int i = 0; i < root->nkids; i++) {
     Node *it = root->kids[i];
     if (it->kind != ND_VARDECL) continue;
+    int mutable_global = (it->flags & F_VAR) != 0;
     Node *type = NULL, *init = NULL;
     for (int j = 0; j < it->nkids; j++) {
       NodeKind k = it->kids[j]->kind;
@@ -5687,7 +5689,9 @@ char *codegen_c(Node *root, Diagnostics *out) {
     if (!ct) ct = c_from_ty(cty);
     if (!ct) ct = "long long";
     /* `const char*` is already const-qualified — don't emit `const const` */
-    bemit(&g->out, strncmp(ct, "const ", 6) == 0 ? "static " : "static const ");
+    bemit(&g->out, (mutable_global || strncmp(ct, "const ", 6) == 0)
+                       ? "static "
+                       : "static const ");
     bemit(&g->out, ct);
     bemit(&g->out, " ");
     bemit_tok(&g->out, it->tok);

@@ -4540,6 +4540,46 @@ elif grep -q "error\[E9001\]" $SCRATCH/gcn.txt; then
 else
   printf "  FAIL  native top-level const failed without E9001: %s\n" "$(tr '\n' ' ' < $SCRATCH/gcn.txt)"; status=1
 fi
+# a top-level `var` is mutable: it was emitted `static const`, so a function
+# that assigned to it failed in clang ("cannot assign to variable with
+# const-qualified type") with no opossum diagnostic
+cat > $SCRATCH/opo_gvar.opo <<'GCEOF'
+profile app
+var counter = 0
+var label = "a"
+var ratio = 0.5
+var on = false
+const LIMIT = 3
+func bump() {
+  counter = counter + 1
+  ratio = ratio * 2.0
+  label = "b"
+  on = true
+}
+func main(ctx: Context) {
+  bump()
+  bump()
+  ctx.io.println(format("{} {} {} {} {}", counter, ratio, label, on, LIMIT))
+}
+GCEOF
+gvexp="2 2 b true 3|"
+gv=$(./build/opo run $SCRATCH/opo_gvar.opo 2>&1 | tr '\n' '|' || true)
+if [ "$gv" = "$gvexp" ]; then
+  printf "  ok    C: a top-level \`var\` can be mutated from a function (int, float, string, bool)\n"
+else
+  printf "  FAIL  C top-level var printed: %s\n" "$gv"; status=1
+fi
+fdef_native_loud "a mutated top-level var" "$gvexp" $SCRATCH/opo_gvar.opo
+# but a `const` is still immutable, and that is an opossum error, not clang's
+printf 'profile app\nconst LIMIT = 3\nfunc main(ctx: Context) {\n  LIMIT = 4\n  ctx.io.println(LIMIT)\n}\n' \
+  > $SCRATCH/opo_gvar_bad.opo
+if ./build/opo run $SCRATCH/opo_gvar_bad.opo >$SCRATCH/gvb.txt 2>&1; then
+  printf "  FAIL  assigning to a top-level const was accepted\n"; status=1
+elif grep -q "opo_gvar_bad.opo:4:3: error\[E0002\]" $SCRATCH/gvb.txt; then
+  printf "  ok    assigning to a top-level const is error[E0002] at 4:3\n"
+else
+  printf "  FAIL  const assignment: expected E0002 at 4:3, got: %s\n" "$(tr '\n' ' ' < $SCRATCH/gvb.txt)"; status=1
+fi
 cat > $SCRATCH/opo_gconst_bad.opo <<'GCEOF'
 profile app
 struct Rect {
