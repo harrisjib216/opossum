@@ -1,0 +1,24 @@
+// A module with a real API boundary (§14) around a refinement type (§17).
+// `value` is not `pub`, so outside this file `NonZero{ value: 0 }` does not
+// compile and `NonZero.from` is the only way to build one — the invariant
+// "never zero" is carried by the type and never re-checked in the interior.
+profile app
+
+pub import { minI } from std.math   // re-exported: importers of this module see minI
+
+pub struct NonZero {
+  value: i32                             // module-private: the guarded payload
+  pub func from(v: i32) -> NonZero? {    // the ONLY way to construct one
+    if v == 0 { return null }
+    return NonZero{ value: v }
+  }
+  pub func get(self) -> i32 { return self.value }
+}
+
+// no `requires b != 0`, no runtime check: the type already proves it
+pub func divide(a: i32, b: NonZero) -> i32 { return a / b.value }
+
+// module-private helper: visible here, invisible to importers
+func twice(x: i32) -> i32 { return x * 2 }
+
+pub func doubleOf(n: NonZero) -> i32 { return twice(n.value) }

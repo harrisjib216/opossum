@@ -6077,6 +6077,80 @@ else
 fi
 
 echo
+echo "== §14 imports: whole module, 'as' alias, and 'pub import' re-export =="
+# Only selective `import { … } from a.b` was wired into the resolver: `import
+# std.math` then `std.math.absI(-3)`, `import std.math as m` then `m.maxI(1, 2)`
+# and `pub import { X } from a.b` parsed but did not resolve (F27).
+modout=$(./build/opo run ../examples/lib/modules.opo 2>/dev/null | tr '\n' ' ')
+if [ "$modout" = "abs = 3 max = 2 min = 4 20/4 = 5 double = 8 " ]; then
+  printf "  ok    modules.opo runs (import a.b, import a.b as m, selective, pub import re-export)\n"
+else
+  printf "  FAIL  modules.opo output was: %s\n" "$modout"; status=1
+fi
+modt=$(./build/opo test ../examples/lib/modules.opo 2>/dev/null | grep -c "^ok  " || true)
+if [ "$modt" = "2" ]; then
+  printf "  ok    modules.opo tests pass (qualified calls in test bodies; §17 refinement)\n"
+else
+  printf "  FAIL  modules.opo passed %s/2 tests\n" "$modt"; status=1
+fi
+
+# the same two forms, compiled by both backends
+cat > $SCRATCH/opo_whole_mod.opo <<'PROG'
+profile app
+pub func helper(x: i32) -> i32 { return x * 10 }
+func secret(x: i32) -> i32 { return x + 1 }
+pub func viaSecret(x: i32) -> i32 { return secret(x) }
+PROG
+cat > $SCRATCH/opo_whole_main.opo <<'PROG'
+profile app
+import opo_whole_mod
+import opo_whole_mod as h
+
+func main(ctx: Context) {
+  ctx.io.println(format("{} {} {}", opo_whole_mod.helper(5), h.helper(7),
+                        h.viaSecret(1)))
+}
+PROG
+wexp="50 70 2"
+wc_out=$(./build/opo run $SCRATCH/opo_whole_main.opo 2>&1 | tr -d '\n')
+wn_out=$(./build/opo native $SCRATCH/opo_whole_main.opo 2>&1 | tr -d '\n')
+if [ "$wc_out" = "$wexp" ] && [ "$wn_out" = "$wexp" ]; then
+  printf "  ok    import a.b and import a.b as m resolve in both backends (50 70 2)\n"
+else
+  printf "  FAIL  whole-module import: C=[%s] native=[%s]\n" "$wc_out" "$wn_out"; status=1
+fi
+# a qualifier is only in scope in the module that wrote the import
+printf 'profile app\nimport { helper } from opo_whole_mod\n\nfunc main(ctx: Context) {\n  ctx.io.println(format("{}", helper(1)))\n}\n' \
+  > $SCRATCH/opo_whole_noqual.opo
+set +e; ./build/opo check $SCRATCH/opo_whole_noqual.opo >/dev/null 2>&1; nqrc=$?; set -e
+if [ "$nqrc" = "0" ]; then
+  printf "  ok    a selective import still brings the bare name in\n"
+else
+  printf "  FAIL  selective import broke: rc=%s\n" "$nqrc"; status=1
+fi
+
+# a `pub import` re-exports; the re-exported name is usable one module further out
+cat > $SCRATCH/opo_reexp_mid.opo <<'PROG'
+profile app
+pub import { helper } from opo_whole_mod
+pub func twice(x: i32) -> i32 { return helper(x) * 2 }
+PROG
+cat > $SCRATCH/opo_reexp_main.opo <<'PROG'
+profile app
+import { twice, helper } from opo_reexp_mid
+
+func main(ctx: Context) {
+  ctx.io.println(format("{} {}", twice(3), helper(4)))
+}
+PROG
+rex=$(./build/opo run $SCRATCH/opo_reexp_main.opo 2>&1 | tr -d '\n')
+if [ "$rex" = "60 40" ]; then
+  printf "  ok    pub import { X } from a.b re-exports X to this module's importers\n"
+else
+  printf "  FAIL  pub import re-export printed: %s\n" "$rex"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

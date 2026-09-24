@@ -972,6 +972,7 @@ static void fmt_import(F *f, Node *n) {
     if (n->kids[i]->kind == ND_IMPORT_NAME) nname++;
   Node *path = kid_kind(n, ND_PATH);
   Node *alias = kid_kind(n, ND_ALIAS);
+  emit_visibility(f, n->flags); /* `pub import { … } from a.b` re-exports (§14) */
   emit(&f->out, "import ");
   if (nname) {
     emit(&f->out, "{ ");

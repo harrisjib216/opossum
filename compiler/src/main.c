@@ -168,21 +168,72 @@ static void check_imported_names(Node *imp, Node *modroot, const char *modfile,
   }
 }
 
+/* A qualifier a module may write in front of a whole-module import's names:
+   the dotted path itself (`std.math.absI`) or its alias (`m.absI`). */
+typedef struct {
+  char text[192];
+  const char *file; /* the importing module — only its code may use it */
+} ModQual;
+
+/* "a.b.C" for a chain of plain identifiers in expression or type position;
+   0 when the node is anything else. */
+static int dotted_spelling(Node *n, char *buf, size_t cap) {
+  if (!n) return 0;
+  if (n->kind == ND_IDENT || n->kind == ND_TYPE_NAME) {
+    if (n->nkids) return 0; /* `List<i32>` is not a module qualifier */
+    if ((size_t)n->tok.len + 1 > cap) return 0;
+    memcpy(buf, n->tok.start, (size_t)n->tok.len);
+    buf[n->tok.len] = '\0';
+    return 1;
+  }
+  if ((n->kind == ND_MEMBER || n->kind == ND_TYPE_MEMBER) && n->nkids == 1) {
+    if (!dotted_spelling(n->kids[0], buf, cap)) return 0;
+    size_t l = strlen(buf);
+    if (l + 1 + (size_t)n->tok.len + 1 > cap) return 0;
+    buf[l] = '.';
+    memcpy(buf + l + 1, n->tok.start, (size_t)n->tok.len);
+    buf[l + 1 + (size_t)n->tok.len] = '\0';
+    return 1;
+  }
+  return 0;
+}
+
 static int same_file(const char *a, const char *b) {
   if (a == b) return 1;
   if (!a || !b) return 0;
   return strcmp(a, b) == 0;
 }
 
-/* Resolve `import { … } from a.b` to a.b.opo and splice its top-level decls
-   into `root`. Search roots walk up from the main file's directory, so a repo
-   layout like a `<repo>/std/` folder is reachable from programs in examples/.
-   Imports with no matching .opo are left alone — those name builtin modules
-   (std.collections, std.io, …) the runtime already provides. Transitively
-   imported modules are appended too and picked up by the same loop (deduped),
-   so a module may import other modules. Each `{ … }` list is checked against
-   the module's `pub` declarations (§14), including for a module some other
-   import already loaded. */
+/* Turn `std.math.absI` / `m.absI` into plain `absI` for every module that
+   imported std.math as a whole (or under that alias). The declarations were
+   spliced into the one tree, so dropping the qualifier is all it takes. */
+static void strip_quals(Node *n, ModQual *q, int nq) {
+  if (!n) return;
+  for (int i = 0; i < n->nkids; i++) strip_quals(n->kids[i], q, nq);
+  if (n->kind != ND_MEMBER && n->kind != ND_TYPE_MEMBER) return;
+  if (n->nkids < 1) return;
+  char buf[192];
+  if (!dotted_spelling(n->kids[0], buf, sizeof buf)) return;
+  for (int k = 0; k < nq; k++) {
+    if (!same_file(n->file, q[k].file)) continue;
+    if (strcmp(buf, q[k].text) != 0) continue;
+    node_free(n->kids[0]);
+    for (int i = 1; i < n->nkids; i++) n->kids[i - 1] = n->kids[i]; /* keep <T> */
+    n->nkids--;
+    n->kind = (n->kind == ND_TYPE_MEMBER) ? ND_TYPE_NAME : ND_IDENT;
+    return;
+  }
+}
+
+/* Resolve `import a.b`, `import a.b as m` and `import { … } from a.b` to
+   a.b.opo and splice its top-level decls into `root`. Search roots walk up from
+   the main file's directory, so a repo layout like a `<repo>/std/` folder is
+   reachable from programs in examples/. Imports with no matching .opo are left
+   alone — those name builtin modules (std.collections, std.io, …) the runtime
+   already provides. Transitively imported modules are appended too and picked
+   up by the same loop (deduped), so a module may import other modules; a
+   `pub import` re-exports what it brings in, because a re-exported declaration
+   is `pub` in the module that declares it and stays visible downstream. */
 static void resolve_imports(Node *root, const char *mainpath, Diagnostics *d) {
   char base[1024];
   dir_of(mainpath, base, sizeof base);
@@ -190,6 +241,8 @@ static void resolve_imports(Node *root, const char *mainpath, Diagnostics *d) {
   char loaded[128][512];
   const char *loaded_file[128];
   int nloaded = 0;
+  ModQual quals[128];
+  int nquals = 0;
 
   for (int i = 0; i < root->nkids; i++) { /* root->nkids grows as we append */
     Node *imp = root->kids[i];
@@ -210,6 +263,28 @@ static void resolve_imports(Node *root, const char *mainpath, Diagnostics *d) {
         src = read_file_quiet(full);
       }
     if (dup < 0 && !src) { free(rel); continue; } /* builtin module → leave it */
+
+    /* `import a.b` / `import a.b as m`: the names are reached through a
+       qualifier, which this module's code may now drop. */
+    int named = 0;
+    for (int k = 0; k < imp->nkids; k++)
+      if (imp->kids[k]->kind == ND_IMPORT_NAME) named = 1;
+    if (!named && nquals < 128) {
+      Node *alias = NULL;
+      for (int k = 0; k < imp->nkids; k++)
+        if (imp->kids[k]->kind == ND_ALIAS) alias = imp->kids[k];
+      ModQual *q = &quals[nquals++];
+      q->file = imp->file;
+      if (alias) {
+        snprintf(q->text, sizeof q->text, "%.*s", alias->tok.len, alias->tok.start);
+      } else {
+        size_t p = 0;
+        for (int k = 0; k < path->nkids && p + 1 < sizeof q->text; k++)
+          p += (size_t)snprintf(q->text + p, sizeof q->text - p, "%s%.*s",
+                                k ? "." : "", path->kids[k]->tok.len,
+                                path->kids[k]->tok.start);
+      }
+    }
 
     const char *modfile;
     Node *modroot = NULL;
@@ -278,6 +353,7 @@ static void resolve_imports(Node *root, const char *mainpath, Diagnostics *d) {
     imp->kind = ND_PROFILE;
   }
 
+  if (nquals) strip_quals(root, quals, nquals);
 }
 
 /* Print a lexeme on one line, escaping control characters, capped in length. */

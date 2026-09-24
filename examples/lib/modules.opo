@@ -1,0 +1,36 @@
+// Modules and imports (§14), all four forms in one program:
+//   import std.math            — the whole module, named through its path
+//   import std.math as m       — the same module under a short alias
+//   import { … } from refined  — selectively, from a sibling module
+//   (refined.opo re-exports minI with `pub import`, so it arrives here too)
+// Visibility is the other half of §14: `refined.twice` is not `pub`, so this
+// file cannot call it, and `NonZero{ value: 0 }` does not compile here — only
+// `NonZero.from` can build one (§17).
+profile app
+
+import std.math
+import std.math as m
+import { NonZero, divide, doubleOf, minI } from refined
+
+func main(ctx: Context) {
+  ctx.io.println(format("abs = {}", std.math.absI(-3)))
+  ctx.io.println(format("max = {}", m.maxI(1, 2)))
+  ctx.io.println(format("min = {}", minI(4, 9)))
+  if let d = NonZero.from(4) {
+    ctx.io.println(format("20/4 = {}", divide(20, d)))
+    ctx.io.println(format("double = {}", doubleOf(d)))
+  }
+}
+
+test "a whole-module import and an alias name the same functions" {
+  assert(std.math.gcdI(48, 36) == 12)
+  assert(m.clampI(15, 0, 10) == 10)
+  assert(std.math.isEven(8))
+}
+
+test "a refinement type is only reachable through its constructor" {
+  var built = 0
+  if let z = NonZero.from(0) { built = z.get() + 1 }
+  assert(built == 0)                 // from(0) is null: the branch never ran
+  if let v = NonZero.from(7) { assert(divide(21, v) == 3) }
+}
