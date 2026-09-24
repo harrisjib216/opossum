@@ -3366,6 +3366,49 @@ else
 fi
 
 echo
+echo "== a NUL escape in a string literal is rejected, not silently truncating =="
+# "a\u{0}b".len was 1 and "a\0b".len was 1 in both backends: a string is a
+# NUL-terminated byte buffer, so everything from the NUL on disappeared without
+# a word — split, indexOf and the rest then worked on "a". The escape is now a
+# lexer error; '\0' and '\u{0}' are still fine in a char literal, where the
+# value is the byte 0, and a raw """ block keeps its backslash-zero as two
+# characters.
+cat > $SCRATCH/opo_nul.opo <<'NULEOF'
+profile app
+func main(ctx: Context) {
+  ctx.io.println(format("{} {} {}", i64('\0'), i64('\u{0}'), '\0' == '\u{0}'))
+  let raw = """
+a\0b
+"""
+  ctx.io.println(format("{}", raw.len))
+}
+NULEOF
+nulexp='0 0 true
+5'
+cnul=$(./build/opo run $SCRATCH/opo_nul.opo 2>&1) || true
+nnul=$(./build/opo native $SCRATCH/opo_nul.opo 2>&1) || true
+if [ "$cnul" = "$nulexp" ] && [ "$nnul" = "$nulexp" ]; then
+  printf "  ok    '\\\\0' and '\\\\u{0}' are the byte 0 in a char literal; a raw block keeps them literal\n"
+else
+  printf "  FAIL  NUL in char/raw literals: C=[%s] native=[%s]\n" \
+    "$(printf '%s' "$cnul" | tr '\n' '|')" "$(printf '%s' "$nnul" | tr '\n' '|')"; status=1
+fi
+for lit in '"a\u{0}b"' '"a\0b"' '"\0"'; do
+  printf 'profile app\nfunc main(ctx: Context) {\n  let x = %s\n  ctx.io.println("ran")\n}\n' "$lit" \
+    > $SCRATCH/opo_nulbad.opo
+  ncr=0; ./build/opo run $SCRATCH/opo_nulbad.opo >$SCRATCH/nulb_c.txt 2>&1 || ncr=$?
+  nnr=0; ./build/opo native $SCRATCH/opo_nulbad.opo >$SCRATCH/nulb_n.txt 2>&1 || nnr=$?
+  if [ "$ncr" -ne 0 ] && [ "$nnr" -ne 0 ] \
+     && grep -q "opo_nulbad.opo:3:1[0-9]: error\[E0101\].*NUL escape" $SCRATCH/nulb_c.txt \
+     && grep -q "error\[E0101\].*NUL escape" $SCRATCH/nulb_n.txt \
+     && ! grep -q ran $SCRATCH/nulb_c.txt $SCRATCH/nulb_n.txt; then
+    printf "  ok    %s is rejected with E0101 at the escape\n" "$lit"
+  else
+    printf "  FAIL  %s: C rc=%s (%s) native rc=%s\n" "$lit" "$ncr" "$(tr '\n' ' ' < $SCRATCH/nulb_c.txt)" "$nnr"; status=1
+  fi
+done
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

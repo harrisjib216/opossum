@@ -166,9 +166,15 @@ const char *lex_error_message(Token t, int *col, int *code) {
       if (*p != '\\') continue;
       uint32_t cp;
       int k = lex_escape(p, end, &cp);
-      if (k > 0) { p += k - 1; continue; }
+      if (k > 0 && !(c0 == '"' && cp == 0)) { p += k - 1; continue; }
       *col = t.col + (int)(p - s);
       *code = LEX_E_ESCAPE;
+      if (k > 0) { /* a valid escape for U+0000, inside a string */
+        snprintf(msg, sizeof(msg),
+                 "a NUL escape cannot appear in a string literal (a string ends "
+                 "at its first NUL byte); use it in a char literal");
+        return msg;
+      }
       if (p + 1 < end && p[1] == 'u') {
         int i = 2, digits = 0;
         uint32_t v = 0;
@@ -375,7 +381,8 @@ static Token scan_string(Lexer *L, const char *start, int line, int col) {
       uint32_t cp;
       int n = lex_escape(L->cur, NULL, &cp);
       if (n > 0) {
-        L->cur += n; /* an escape never spans a newline */
+        if (cp == 0) bad = 1; /* a NUL byte would truncate the string */
+        L->cur += n;          /* an escape never spans a newline */
         continue;
       }
       bad = 1; /* keep scanning to the closing quote so recovery stays sane */
