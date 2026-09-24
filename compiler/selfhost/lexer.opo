@@ -74,7 +74,9 @@ func opLen(src: string, i: i32) -> i32 {
 }
 
 // Tokenize `src` into a typed Token list, attributing every token to `file`.
-func lexIn(src: string, file: string) -> List<Token> {
+// `pub`: the parser's tests and the aarch64 backend's file merger both need the
+// file-attributing entry point, not just the `lex` wrapper below.
+pub func lexIn(src: string, file: string) -> List<Token> {
   var toks = List<Token>{}
   var i = 0
   var line = 1
