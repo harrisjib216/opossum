@@ -5911,6 +5911,46 @@ else
 fi
 
 echo
+echo "== §14 imports: every backend resolves them, not just opo run =="
+# `opo native`, `opo obj` and `opo elf` parsed and analyzed the main file alone,
+# so a program that imported a module was compiled with the module's functions
+# simply missing: `opo native examples/lib/stdlib.opo` failed to link `_clampI`
+# (F27). They now splice imported modules in exactly as `opo run` does.
+stdexp="2^10 = 1024 gcd(48,36) = 12 clamp(15,0,10) = 10 "
+for drv in run native obj; do
+  dout=$(./build/opo $drv ../examples/lib/stdlib.opo 2>/dev/null | tr '\n' ' ')
+  if [ "$dout" = "$stdexp" ]; then
+    printf "  ok    opo %s resolves std.math for stdlib.opo (was: undefined _clampI)\n" "$drv"
+  else
+    printf "  FAIL  opo %s stdlib.opo output was: %s\n" "$drv" "$dout"; status=1
+  fi
+done
+# and a bare-metal ELF carries the imported module's code too
+printf 'profile core\npub func greet() -> string { return "hello from an imported module" }\n' \
+  > $SCRATCH/opo_elfmod.opo
+printf 'profile core\nimport { greet } from opo_elfmod\n\nfunc main() {\n  println(greet())\n}\n' \
+  > $SCRATCH/opo_elfmain.opo
+if ./build/opo elf $SCRATCH/opo_elfmain.opo -o $SCRATCH/opo_elfmain.elf >/dev/null 2>&1 \
+   && file $SCRATCH/opo_elfmain.elf | grep -q "ELF 64-bit LSB executable, ARM aarch64"; then
+  if command -v qemu-system-aarch64 >/dev/null 2>&1; then
+    qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel $SCRATCH/opo_elfmain.elf \
+      >$SCRATCH/opo_elfq.txt 2>&1 &
+    eqpid=$!
+    sleep 3
+    kill "$eqpid" >/dev/null 2>&1; wait "$eqpid" 2>/dev/null
+    if grep -q "hello from an imported module" $SCRATCH/opo_elfq.txt; then
+      printf "  ok    opo elf resolves imports: the ELF boots and prints the module's string\n"
+    else
+      printf "  FAIL  imported-module ELF printed: %s\n" "$(tr '\n' ' ' < $SCRATCH/opo_elfq.txt)"; status=1
+    fi
+  else
+    printf "  skip  QEMU not installed — imported-module ELF boot not exercised\n"
+  fi
+else
+  printf "  FAIL  opo elf did not emit an aarch64 ELF for a program with an import\n"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

@@ -402,6 +402,8 @@ static int compile_native(const char *path, const char *out_bin) {
     fprintf(stderr, "%s: %d parse error(s)\n", path, r.error_count);
     node_free(r.root); free(src); return -1;
   }
+  resolve_imports(r.root, path); /* same modules `opo run` compiles in (§14) */
+
   Diagnostics d;
   diag_init(&d, path);
   sema_analyze(path, r.root, &d);
@@ -454,6 +456,8 @@ static int compile_obj(const char *path, const char *out_bin) {
     fprintf(stderr, "%s: %d parse error(s)\n", path, r.error_count);
     node_free(r.root); free(src); return -1;
   }
+  resolve_imports(r.root, path); /* same modules `opo run` compiles in (§14) */
+
   Diagnostics d;
   diag_init(&d, path);
   sema_analyze(path, r.root, &d);
@@ -498,6 +502,8 @@ static int compile_elf(const char *path, const char *out_bin) {
     fprintf(stderr, "%s: %d parse error(s)\n", path, r.error_count);
     node_free(r.root); free(src); return -1;
   }
+  resolve_imports(r.root, path); /* same modules `opo run` compiles in (§14) */
+
   Diagnostics d;
   diag_init(&d, path);
   sema_analyze(path, r.root, &d);
