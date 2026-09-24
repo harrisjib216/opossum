@@ -1,4 +1,5 @@
 #include "aarch64.h"
+#include "codegen.h"
 #include "lexer.h"
 #include "mono.h"
 
@@ -2371,6 +2372,9 @@ char *codegen_asm(Node *root, Diagnostics *out) {
   /* expand generics into concrete specializations before codegen (same as C) */
   monomorphize(root);
   fill_field_defaults(root); /* omitted struct fields → default / zero (F26) */
+
+  /* i128 / u128 / f16 have no 64-bit representation: refuse, never guess */
+  if (codegen_reject_wide_numerics(root, out)) { free(a); return NULL; }
 
   for (int i = 0; i < root->nkids; i++)
     if (root->kids[i]->kind == ND_ENUM) {

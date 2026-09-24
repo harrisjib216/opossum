@@ -21,6 +21,11 @@ char *codegen_c(Node *root, Diagnostics *out);
 /* when enabled, codegen emits a test-runner main instead of the user's main */
 void codegen_set_test_mode(int on);
 
+/* Report every use of a numeric type no backend can lower yet (i128, u128, f16
+ * — §5 lists them; neither backend can represent one). Returns 1 if any was
+ * found, in which case the caller must not emit code. Both backends call it. */
+int codegen_reject_wide_numerics(Node *root, Diagnostics *out);
+
 enum { CODEGEN_E_UNSUPPORTED = 9001 };
 
 #endif /* OPO_CODEGEN_H */

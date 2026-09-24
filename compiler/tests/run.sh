@@ -1119,6 +1119,57 @@ else
 fi
 
 echo
+echo "== §5: i128, u128 and f16 are refused, not quietly computed in 64 bits =="
+# opo native used to compute `let a: i128 = 5` as a plain 64-bit value and emit
+# a call to an undefined `_i128` for the conversion form (the link failed with
+# "Undefined symbols: _i128"); an `f16` 1.5 printed 1. The C backend flagged
+# only the `let`, letting a u128 parameter and return through as long long. Both
+# now report error[E9001] with a position for every use, before emitting a line.
+cat > $SCRATCH/opo_wide.opo <<'WDEOF'
+profile app
+struct S { v: i128 }
+func f(x: u128) -> i128 { return 1 }
+func main(ctx: Context) {
+  let a: i128 = 5
+  let b: f16 = 1.5
+  ctx.io.println(f(2))
+  ctx.io.println(i128(7))
+  ctx.io.println(a)
+  ctx.io.println(b)
+}
+WDEOF
+# 6 uses: the field, the param, the return, two lets, and the i128(7) conversion
+for be in run native obj; do
+  wout=$(./build/opo $be $SCRATCH/opo_wide.opo 2>&1 || true)
+  wn=$(printf '%s' "$wout" | grep -c "error\[E9001\]" || true)
+  if [ "$wn" -eq 6 ] && ! printf '%s' "$wout" | grep -q "^1$"; then
+    printf "  ok    opo %s reports all 6 i128/u128/f16 uses and emits nothing\n" "$be"
+  else
+    printf "  FAIL  opo %s on i128/u128/f16 gave %s diagnostics: %s\n" "$be" "$wn" \
+      "$(printf '%s' "$wout" | head -1)"; status=1
+  fi
+done
+if ./build/opo run $SCRATCH/opo_wide.opo 2>&1 | grep -q "opo_wide.opo:2:.*error\[E9001\]: i128 "; then
+  printf "  ok    the diagnostic names the type and points at file:line:col\n"
+else
+  printf "  FAIL  the i128 diagnostic does not name the type with a position\n"; status=1
+fi
+# the types stay part of the language: check accepts them and fmt round-trips
+if ./build/opo check $SCRATCH/opo_wide.opo >/dev/null 2>&1; then
+  printf "  ok    opo check still accepts i128/u128/f16 (a backend gap, not a type error)\n"
+else
+  printf "  FAIL  opo check rejects i128/u128/f16\n"; status=1
+fi
+./build/opo fmt $SCRATCH/opo_wide.opo > $SCRATCH/opo_wide.fmt.opo 2>/dev/null || true
+./build/opo ast $SCRATCH/opo_wide.opo > $SCRATCH/opo_wide.ast1 2>/dev/null || true
+./build/opo ast $SCRATCH/opo_wide.fmt.opo > $SCRATCH/opo_wide.ast2 2>/dev/null || true
+if diff $SCRATCH/opo_wide.ast1 $SCRATCH/opo_wide.ast2 >/dev/null; then
+  printf "  ok    i128/u128/f16 round-trip through opo fmt unchanged\n"
+else
+  printf "  FAIL  opo fmt does not round-trip i128/u128/f16\n"; status=1
+fi
+
+echo
 echo "== F3 (native): f32 is single precision, not a double in disguise =="
 # The native backend keeps floats in d-registers, so an f32 used to be computed
 # and stored as a double: `let a: f32 = 0.1; a == 0.1` was true there and false

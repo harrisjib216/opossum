@@ -272,6 +272,42 @@ static void unsupported(Gen *g, Token at, const char *what) {
            "code generation does not support %s yet", what);
 }
 
+/* §5 lists i128, u128 and f16, but no backend can represent one: the emitted C
+ * computes every sized integer through uint64_t and printf has no conversion
+ * for a 128-bit value, and the native backend holds every integer in a 64-bit
+ * x-register and every float in a d-register. Silently answering in 64 bits (or
+ * in double) is exactly the wrong-answer failure this project guards against,
+ * so every use is reported. Both backends call this — see codegen.h. */
+static const char *wide_num_name(Token t) {
+  if (name_is(t, "i128")) return "i128";
+  if (name_is(t, "u128")) return "u128";
+  if (name_is(t, "f16")) return "f16";
+  return NULL;
+}
+static int reject_wide(Node *n, Diagnostics *out) {
+  if (!n) return 0;
+  const char *w = NULL;
+  Token at = n->tok;
+  if (n->kind == ND_TYPE_NAME) {
+    w = wide_num_name(n->tok);
+  } else if (n->kind == ND_CALL && n->nkids > 0 && n->kids[0]->kind == ND_IDENT) {
+    w = wide_num_name(n->kids[0]->tok); /* the conversion form, i128(x) */
+    at = n->kids[0]->tok;
+  }
+  int bad = 0;
+  if (w) {
+    diag_add(out, DIAG_ERROR, CODEGEN_E_UNSUPPORTED, at,
+             "%s is not supported yet: no backend can represent it, and a "
+             "64-bit stand-in would answer wrongly without saying so", w);
+    bad = 1;
+  }
+  for (int i = 0; i < n->nkids; i++) bad |= reject_wide(n->kids[i], out);
+  return bad;
+}
+int codegen_reject_wide_numerics(Node *root, Diagnostics *out) {
+  return reject_wide(root, out);
+}
+
 static Binding *var_find(Gen *g, Token name) {
   for (int i = g->nvars - 1; i >= 0; i--)
     if (tok_eq(g->vars[i].name, name)) return &g->vars[i];
@@ -5437,6 +5473,9 @@ char *codegen_c(Node *root, Diagnostics *out) {
   lower_comptime(root);
   monomorphize(root);
   fill_field_defaults(root); /* omitted struct fields → default / zero (F26) */
+
+  /* i128 / u128 / f16 would be computed in 64 bits: refuse before emitting */
+  if (codegen_reject_wide_numerics(root, out)) { free(g); return NULL; }
 
   /* profile: `profile app` turns ARC on (§11a); default to app if unset */
   g->profile_app = 1;
