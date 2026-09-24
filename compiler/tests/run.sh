@@ -16,6 +16,11 @@ trap '[ "${OPO_KEEP_SCRATCH:-0}" = "1" ] || rm -rf "$SCRATCH"' EXIT
 # GEN pins the driver's intermediates (see OPO_TMP_PREFIX in src/main.c) so the
 # checks below can read back the C / assembly a backend actually emitted.
 GEN="$SCRATCH/gen"
+# This script runs under `set -e`, so a bare command that exits non-zero kills
+# the run mid-section with no FAIL line — indistinguishable from a crash. The
+# self-hosted compilers legitimately exit non-zero now (error[E9001] on a
+# construct they cannot lower), so every bare `./build/opo run|build selfhost/…`
+# ends in `|| true` and the check that follows it reports the empty output.
 
 echo "== lexer unit tests =="
 $CC $CFLAGS -o build/test_lexer src/token.c src/lexer.c tests/test_lexer.c
@@ -696,7 +701,7 @@ cat > $SCRATCH/opo_numlit_shrun.opo <<'NUMEOF'
 func main(ctx: Context) { ctx.io.println(1_000 + 0o755 + 0b1010 + 0xFF) }
 NUMEOF
 shnumwant=$(./build/opo run $SCRATCH/opo_numlit_shrun.opo 2>/dev/null)
-./build/opo run selfhost/codegen.opo $SCRATCH/opo_numlit_sh.opo > $SCRATCH/opo_numlit_sh.c 2>/dev/null
+./build/opo run selfhost/codegen.opo $SCRATCH/opo_numlit_sh.opo > $SCRATCH/opo_numlit_sh.c 2>/dev/null || true
 if cc $SCRATCH/opo_numlit_sh.c -o $SCRATCH/opo_numlit_shbin 2>/dev/null &&
    [ "$($SCRATCH/opo_numlit_shbin)" = "$shnumwant" ]; then
   printf "  ok    self-hosted C backend agrees on 1_000+0o755+0b1010+0xFF (%s)\n" "$shnumwant"
@@ -710,7 +715,7 @@ if command -v clang >/dev/null 2>&1; then
 profile app
 func run() { println(1_000 + 0o755 + 0b1010 + 0xFF) }
 NUMEOF
-  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_numlit_sharm.opo > $SCRATCH/opo_numlit_sh.s 2>/dev/null
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_numlit_sharm.opo > $SCRATCH/opo_numlit_sh.s 2>/dev/null || true
   clang $SCRATCH/opo_numlit_sh.s -o $SCRATCH/opo_numlit_shasm 2>/dev/null
   set +e; shnumgot=$($SCRATCH/opo_numlit_shasm 2>/dev/null); set -e
   if [ "$shnumgot" = "$shnumwant" ]; then
@@ -1295,7 +1300,7 @@ else
 fi
 # reads a real .opo file from disk and tokenizes it (FileSystem capability),
 # matching the C lexer's count exactly
-./build/opo build selfhost/lexer.opo -o $SCRATCH/opo_lexer >/dev/null 2>&1
+./build/opo build selfhost/lexer.opo -o $SCRATCH/opo_lexer >/dev/null 2>&1 || true
 filetoks=$($SCRATCH/opo_lexer ../examples/fib.opo 2>/dev/null | grep -cE "^(kw|ident|int|float|str|char|op)	")
 cfib=$(./build/opo tokens ../examples/fib.opo 2>/dev/null | grep -vE "EOF_|tokens," | grep -c .)
 if [ "$filetoks" = "$cfib" ]; then
@@ -1342,7 +1347,7 @@ func fib(n: i32) -> i32 { if n < 2 { return n }
   return fib(n - 1) + fib(n - 2) }
 func run() -> i32 { return fib(10) }
 PROG
-./build/opo run selfhost/codegen.opo $SCRATCH/opo_sh_prog.opo > $SCRATCH/opo_sh_out.c 2>/dev/null
+./build/opo run selfhost/codegen.opo $SCRATCH/opo_sh_prog.opo > $SCRATCH/opo_sh_out.c 2>/dev/null || true
 if cc $SCRATCH/opo_sh_out.c -o $SCRATCH/opo_sh_bin 2>/dev/null && [ "$($SCRATCH/opo_sh_bin)" = "55" ]; then
   printf "  ok    self-hosted compiler builds a working executable (fib(10)=55, C emitted by opossum)\n"
 else
@@ -1358,7 +1363,7 @@ struct Point { x: i32  y: i32
 func run() -> i32 { let p = Point{ x: 3, y: 4 }
   return p.sum() + p.scale(2) }
 PROG
-./build/opo run selfhost/codegen.opo $SCRATCH/opo_sh_pt.opo > $SCRATCH/opo_sh_pt.c 2>/dev/null
+./build/opo run selfhost/codegen.opo $SCRATCH/opo_sh_pt.opo > $SCRATCH/opo_sh_pt.c 2>/dev/null || true
 if cc $SCRATCH/opo_sh_pt.c -o $SCRATCH/opo_sh_ptbin 2>/dev/null && [ "$($SCRATCH/opo_sh_ptbin)" = "21" ]; then
   printf "  ok    self-hosted compiler builds a struct/method program (Point sum+scale = 21)\n"
 else
@@ -1369,7 +1374,7 @@ cat > $SCRATCH/opo_sh_hi.opo <<'PROG'
 profile app
 func run() { println("self-hosted-ok") }
 PROG
-./build/opo run selfhost/codegen.opo $SCRATCH/opo_sh_hi.opo > $SCRATCH/opo_sh_hi.c 2>/dev/null
+./build/opo run selfhost/codegen.opo $SCRATCH/opo_sh_hi.opo > $SCRATCH/opo_sh_hi.c 2>/dev/null || true
 if cc $SCRATCH/opo_sh_hi.c -o $SCRATCH/opo_sh_hibin 2>/dev/null && [ "$($SCRATCH/opo_sh_hibin)" = "self-hosted-ok" ]; then
   printf "  ok    self-hosted compiler builds a string/println program\n"
 else
@@ -1393,7 +1398,7 @@ func run() -> i32 {
   return total + gcd(48, 60)
 }
 PROG
-  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_prog.opo > $SCRATCH/opo_arm.s 2>/dev/null
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_prog.opo > $SCRATCH/opo_arm.s 2>/dev/null || true
   clang $SCRATCH/opo_arm.s -o $SCRATCH/opo_arm_bin 2>/dev/null
   set +e; $SCRATCH/opo_arm_bin; armrc=$?; set -e   # the exit code IS the result (55+12)
   if [ "$armrc" = "67" ]; then   # sum(1..10)=55 + gcd(48,60)=12 = 67 (exit code)
@@ -1406,7 +1411,7 @@ PROG
 profile app
 func run() { println("native-hello")  println(6 * 7) }
 PROG
-  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_hi.opo > $SCRATCH/opo_arm_hi.s 2>/dev/null
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_hi.opo > $SCRATCH/opo_arm_hi.s 2>/dev/null || true
   clang $SCRATCH/opo_arm_hi.s -o $SCRATCH/opo_arm_hibin 2>/dev/null
   hiout=$($SCRATCH/opo_arm_hibin)
   if [ "$hiout" = "$(printf 'native-hello\n42')" ]; then
@@ -1424,7 +1429,7 @@ struct Point { x: i32  y: i32
 func run() -> i32 { let p = Point{ x: 3, y: 4 }
   return p.sum() + p.scale(2) }
 PROG
-  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_pt.opo > $SCRATCH/opo_arm_pt.s 2>/dev/null
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_pt.opo > $SCRATCH/opo_arm_pt.s 2>/dev/null || true
   clang $SCRATCH/opo_arm_pt.s -o $SCRATCH/opo_arm_ptbin 2>/dev/null
   set +e; $SCRATCH/opo_arm_ptbin; ptrc=$?; set -e
   if [ "$ptrc" = "21" ]; then
@@ -1438,7 +1443,7 @@ profile app
 func c(n: i32) -> i32 { return switch n { 0 => 11  1 => 22  2 => 33  else => 99 } }
 func run() -> i32 { return c(2) + c(7) }
 PROG
-  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_sw.opo > $SCRATCH/opo_arm_sw.s 2>/dev/null
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_sw.opo > $SCRATCH/opo_arm_sw.s 2>/dev/null || true
   clang $SCRATCH/opo_arm_sw.s -o $SCRATCH/opo_arm_swbin 2>/dev/null
   set +e; $SCRATCH/opo_arm_swbin; swrc=$?; set -e
   if [ "$swrc" = "132" ]; then
@@ -1456,7 +1461,7 @@ func run() -> i32 {
   return s
 }
 PROG
-  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_for.opo > $SCRATCH/opo_arm_for.s 2>/dev/null
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_for.opo > $SCRATCH/opo_arm_for.s 2>/dev/null || true
   clang $SCRATCH/opo_arm_for.s -o $SCRATCH/opo_arm_forbin 2>/dev/null
   set +e; $SCRATCH/opo_arm_forbin; forrc=$?; set -e
   if [ "$forrc" = "20" ]; then
@@ -1474,7 +1479,7 @@ func apply(o: Op, a: i32, b: i32) -> i32 {
 func run() -> i32 { let plus = Op.add
   return apply(plus, 3, 4) + apply(Op.mul, 5, 6) }
 PROG
-  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_en.opo > $SCRATCH/opo_arm_en.s 2>/dev/null
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_en.opo > $SCRATCH/opo_arm_en.s 2>/dev/null || true
   clang $SCRATCH/opo_arm_en.s -o $SCRATCH/opo_arm_enbin 2>/dev/null
   set +e; $SCRATCH/opo_arm_enbin; enrc=$?; set -e
   if [ "$enrc" = "37" ]; then
@@ -1489,7 +1494,7 @@ func pick(a: i32, b: i32) -> i32 { return a orelse b }
 func run() -> i32 { let x: i32? = null
   return pick(0, 42) + pick(7, 99) + (x orelse 5) }
 PROG
-  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_opt.opo > $SCRATCH/opo_arm_opt.s 2>/dev/null
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_opt.opo > $SCRATCH/opo_arm_opt.s 2>/dev/null || true
   clang $SCRATCH/opo_arm_opt.s -o $SCRATCH/opo_arm_optbin 2>/dev/null
   set +e; $SCRATCH/opo_arm_optbin; optrc=$?; set -e
   if [ "$optrc" = "54" ]; then
@@ -1510,7 +1515,7 @@ func run() -> i32 {
   return s + xs.len + xs[1]
 }
 PROG
-  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_lst.opo > $SCRATCH/opo_arm_lst.s 2>/dev/null
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_lst.opo > $SCRATCH/opo_arm_lst.s 2>/dev/null || true
   clang $SCRATCH/opo_arm_lst.s -o $SCRATCH/opo_arm_lstbin 2>/dev/null
   set +e; $SCRATCH/opo_arm_lstbin; lstrc=$?; set -e
   if [ "$lstrc" = "83" ]; then
@@ -1531,7 +1536,7 @@ func run() -> i32 {
   return acc
 }
 PROG
-  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_str.opo > $SCRATCH/opo_arm_str.s 2>/dev/null
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_str.opo > $SCRATCH/opo_arm_str.s 2>/dev/null || true
   clang $SCRATCH/opo_arm_str.s -o $SCRATCH/opo_arm_strbin 2>/dev/null
   set +e; $SCRATCH/opo_arm_strbin; strrc=$?; set -e
   if [ "$strrc" = "105" ]; then
@@ -1549,7 +1554,7 @@ func main(ctx: Context) {
   ctx.io.println(content)
 }
 PROG
-  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_cap.opo > $SCRATCH/opo_arm_cap.s 2>/dev/null
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_cap.opo > $SCRATCH/opo_arm_cap.s 2>/dev/null || true
   clang $SCRATCH/opo_arm_cap.s -o $SCRATCH/opo_arm_capbin 2>/dev/null
   capout=$($SCRATCH/opo_arm_capbin $SCRATCH/opo_arm_capdata.txt)
   if [ "$capout" = "opossum-caps-ok" ]; then
@@ -1569,7 +1574,7 @@ func run() -> i32 {
   return a.get() + b.get() + rcOf(a) + arcLive()
 }
 PROG
-  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_arc.opo > $SCRATCH/opo_arm_arc.s 2>/dev/null
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_arc.opo > $SCRATCH/opo_arm_arc.s 2>/dev/null || true
   clang $SCRATCH/opo_arm_arc.s -o $SCRATCH/opo_arm_arcbin 2>/dev/null
   set +e; $SCRATCH/opo_arm_arcbin; arcrc=$?; set -e
   if [ "$arcrc" = "33" ]; then
@@ -1586,7 +1591,7 @@ func run() -> i32 {
   return inc(10) + dbl(20)
 }
 PROG
-  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_lam.opo > $SCRATCH/opo_arm_lam.s 2>/dev/null
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_lam.opo > $SCRATCH/opo_arm_lam.s 2>/dev/null || true
   clang $SCRATCH/opo_arm_lam.s -o $SCRATCH/opo_arm_lambin 2>/dev/null
   set +e; $SCRATCH/opo_arm_lambin; lamrc=$?; set -e
   if [ "$lamrc" = "51" ]; then
@@ -1597,7 +1602,7 @@ PROG
   # native multi-file compilation (two source files merged)
   printf 'profile app\nfunc helper(x: i32) -> i32 { return x * 10 }\n' > $SCRATCH/opo_arm_mod.opo
   printf 'profile app\nimport { helper } from mymod\nfunc run() -> i32 { return helper(5) + 2 }\n' > $SCRATCH/opo_arm_mn.opo
-  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_mn.opo $SCRATCH/opo_arm_mod.opo > $SCRATCH/opo_arm_mf.s 2>/dev/null
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_mn.opo $SCRATCH/opo_arm_mod.opo > $SCRATCH/opo_arm_mf.s 2>/dev/null || true
   clang $SCRATCH/opo_arm_mf.s -o $SCRATCH/opo_arm_mfbin 2>/dev/null
   set +e; $SCRATCH/opo_arm_mfbin; mfrc=$?; set -e
   if [ "$mfrc" = "52" ]; then
@@ -1613,7 +1618,7 @@ func main(ctx: Context) {
   ctx.io.println(format("hi {} {} {}", s, 7, 8 * 8))
 }
 PROG
-  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_fmt.opo > $SCRATCH/opo_arm_fmt.s 2>/dev/null
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_fmt.opo > $SCRATCH/opo_arm_fmt.s 2>/dev/null || true
   clang $SCRATCH/opo_arm_fmt.s -o $SCRATCH/opo_arm_fmtbin 2>/dev/null
   fmtout=$($SCRATCH/opo_arm_fmtbin)
   if [ "$fmtout" = "hi world 7 64" ]; then
@@ -1636,7 +1641,7 @@ func run() -> i32 {
   return a.x + b.y + sum + ps.len
 }
 PROG
-  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_los.opo > $SCRATCH/opo_arm_los.s 2>/dev/null
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_los.opo > $SCRATCH/opo_arm_los.s 2>/dev/null || true
   clang $SCRATCH/opo_arm_los.s -o $SCRATCH/opo_arm_losbin 2>/dev/null
   set +e; $SCRATCH/opo_arm_losbin; losrc=$?; set -e
   if [ "$losrc" = "62" ]; then
@@ -1658,7 +1663,7 @@ func run() -> i32 {
   return t
 }
 PROG
-  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_map.opo > $SCRATCH/opo_arm_map.s 2>/dev/null
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_map.opo > $SCRATCH/opo_arm_map.s 2>/dev/null || true
   clang $SCRATCH/opo_arm_map.s -o $SCRATCH/opo_arm_mapbin 2>/dev/null
   set +e; $SCRATCH/opo_arm_mapbin; maprc=$?; set -e
   if [ "$maprc" = "127" ]; then
@@ -1683,7 +1688,7 @@ func run() -> i32 {
   return t + hits
 }
 PROG
-  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_sc.opo > $SCRATCH/opo_arm_sc.s 2>/dev/null
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_sc.opo > $SCRATCH/opo_arm_sc.s 2>/dev/null || true
   clang $SCRATCH/opo_arm_sc.s -o $SCRATCH/opo_arm_scbin 2>/dev/null
   set +e; $SCRATCH/opo_arm_scbin; screc=$?; set -e
   if [ "$screc" = "41" ]; then
@@ -1704,7 +1709,7 @@ func main(ctx: Context) {
   ctx.io.println(format("{}", ctx.fs.writeBytes("$SCRATCH/opo_wb_test.bin", b)))
 }
 PROG
-  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_wb.opo > $SCRATCH/opo_arm_wb.s 2>/dev/null
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_wb.opo > $SCRATCH/opo_arm_wb.s 2>/dev/null || true
   clang $SCRATCH/opo_arm_wb.s -o $SCRATCH/opo_arm_wbbin 2>/dev/null
   rm -f $SCRATCH/opo_wb_test.bin
   wbn=$($SCRATCH/opo_arm_wbbin)
@@ -1729,7 +1734,7 @@ func main(ctx: Context) {
   ctx.io.println("body")
 }
 PROG
-  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_df.opo > $SCRATCH/opo_arm_df.s 2>/dev/null
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_df.opo > $SCRATCH/opo_arm_df.s 2>/dev/null || true
   clang $SCRATCH/opo_arm_df.s -o $SCRATCH/opo_arm_dfbin 2>/dev/null
   dfout=$($SCRATCH/opo_arm_dfbin | tr '\n' ' ')
   if [ "$dfout" = "B A 20 body M " ]; then
@@ -1740,7 +1745,7 @@ PROG
   # the canonical error-handling and defer examples, compiled by the SELF-HOSTED
   # backend, must produce exactly what the C compiler produces
   for ex in hello fib rect colors optionals errors defer geometry; do
-    ./build/opo run selfhost/codegen_arm.opo "../examples/$ex.opo" > "$SCRATCH/opo_arm_ex.s" 2>/dev/null
+    ./build/opo run selfhost/codegen_arm.opo "../examples/$ex.opo" > "$SCRATCH/opo_arm_ex.s" 2>/dev/null || true
     clang $SCRATCH/opo_arm_ex.s -o $SCRATCH/opo_arm_exbin 2>/dev/null
     set +e
     $SCRATCH/opo_arm_exbin > $SCRATCH/opo_arm_ex.got 2>&1
@@ -1763,7 +1768,7 @@ func main(ctx: Context) {
   ctx.io.println(10.0 / 4.0)
 }
 PROG
-  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_fl.opo > $SCRATCH/opo_arm_fl.s 2>/dev/null
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_fl.opo > $SCRATCH/opo_arm_fl.s 2>/dev/null || true
   clang $SCRATCH/opo_arm_fl.s -o $SCRATCH/opo_arm_flbin 2>/dev/null
   flout=$($SCRATCH/opo_arm_flbin | tr '\n' ' ')
   flwant=$(./build/opo run $SCRATCH/opo_arm_fl.opo 2>/dev/null | tr '\n' ' ')
@@ -1792,7 +1797,7 @@ func run() -> i32 {
   return t + i
 }
 PROG
-  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_bc.opo > $SCRATCH/opo_arm_bc.s 2>/dev/null
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_bc.opo > $SCRATCH/opo_arm_bc.s 2>/dev/null || true
   clang $SCRATCH/opo_arm_bc.s -o $SCRATCH/opo_arm_bcbin 2>/dev/null
   set +e; $SCRATCH/opo_arm_bcbin; bcrc=$?; set -e
   if [ "$bcrc" = "86" ]; then
@@ -1820,7 +1825,7 @@ func main(ctx: Context) {
   ctx.io.println(format("{}", m))
 }
 PROG
-  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_bw.opo > $SCRATCH/opo_arm_bw.s 2>/dev/null
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_bw.opo > $SCRATCH/opo_arm_bw.s 2>/dev/null || true
   clang $SCRATCH/opo_arm_bw.s -o $SCRATCH/opo_arm_bwbin 2>/dev/null
   set +e; $SCRATCH/opo_arm_bwbin > $SCRATCH/opo_arm_bw.got 2>&1; set -e
   ./build/opo run $SCRATCH/opo_arm_bw.opo > $SCRATCH/opo_arm_bw.want 2>/dev/null
@@ -1846,8 +1851,8 @@ else
 fi
 if command -v clang >/dev/null 2>&1 && command -v otool >/dev/null 2>&1; then
   for comp in lexer parser sema codegen_arm; do
-    ./build/opo run selfhost/codegen_arm.opo "selfhost/$comp.opo" > $SCRATCH/opo_as.s 2>/dev/null
-    ./build/opo run selfhost/assembler.opo $SCRATCH/opo_as.s $SCRATCH/opo_as.bin >/dev/null 2>&1
+    ./build/opo run selfhost/codegen_arm.opo "selfhost/$comp.opo" > $SCRATCH/opo_as.s 2>/dev/null || true
+    ./build/opo run selfhost/assembler.opo $SCRATCH/opo_as.s $SCRATCH/opo_as.bin >/dev/null 2>&1 || true
     clang -c $SCRATCH/opo_as.s -o $SCRATCH/opo_as.o 2>/dev/null
     od -An -tx4 -v $SCRATCH/opo_as.bin | tr -s ' ' '\n' | grep -v '^$' > $SCRATCH/opo_as_ours.txt
     otool -s __TEXT __text $SCRATCH/opo_as.o | tail -n +3 | awk '{for(i=2;i<=NF;i++) print $i}' > $SCRATCH/opo_as_clang.txt
@@ -1874,8 +1879,8 @@ if [ "$elft" = "4" ]; then
 else
   printf "  FAIL  selfhost/elf.opo tests: %s/4 passed\n" "$elft"; status=1
 fi
-./build/opo run selfhost/codegen_arm.opo ../examples/kernel/hello_bare.opo > $SCRATCH/opo_free.s 2>/dev/null
-./build/opo run selfhost/elf.opo $SCRATCH/opo_free.s $SCRATCH/opo_free.elf >/dev/null 2>&1
+./build/opo run selfhost/codegen_arm.opo ../examples/kernel/hello_bare.opo > $SCRATCH/opo_free.s 2>/dev/null || true
+./build/opo run selfhost/elf.opo $SCRATCH/opo_free.s $SCRATCH/opo_free.elf >/dev/null 2>&1 || true
 if [ -s $SCRATCH/opo_free.elf ] && file $SCRATCH/opo_free.elf | grep -q "ELF 64-bit LSB executable, ARM aarch64"; then
   printf "  ok    hello_bare.opo → ELF with no C toolchain (our codegen, assembler, linker)\n"
 else
@@ -1905,7 +1910,7 @@ if command -v clang >/dev/null 2>&1; then
   fxs=0
   # 1. each self-hosted component compiles natively and behaves identically
   for comp in lexer parser sema; do
-    ./build/opo run selfhost/codegen_arm.opo "selfhost/$comp.opo" > "$SCRATCH/opo_fx_$comp.s" 2>/dev/null
+    ./build/opo run selfhost/codegen_arm.opo "selfhost/$comp.opo" > "$SCRATCH/opo_fx_$comp.s" 2>/dev/null || true
     clang "$SCRATCH/opo_fx_$comp.s" -o "$SCRATCH/opo_fx_$comp" 2>/dev/null
     set +e
     "$SCRATCH/opo_fx_$comp" > "$SCRATCH/opo_fx_$comp.out" 2>&1
@@ -1919,7 +1924,7 @@ if command -v clang >/dev/null 2>&1; then
   done
   # 2. stage2 = the backend compiled by itself; stage3 = what stage2 emits for
   #    that same source. Byte equality is the fixpoint.
-  ./build/opo run selfhost/codegen_arm.opo selfhost/codegen_arm.opo > $SCRATCH/opo_stage2.s 2>/dev/null
+  ./build/opo run selfhost/codegen_arm.opo selfhost/codegen_arm.opo > $SCRATCH/opo_stage2.s 2>/dev/null || true
   clang $SCRATCH/opo_stage2.s -o $SCRATCH/opo_stage2 2>/dev/null
   set +e; $SCRATCH/opo_stage2 selfhost/codegen_arm.opo > $SCRATCH/opo_stage3.s 2>/dev/null; fxrc=$?; set -e
   if [ "$fxrc" = "0" ] && [ -s $SCRATCH/opo_stage3.s ] && diff -q $SCRATCH/opo_stage2.s $SCRATCH/opo_stage3.s >/dev/null 2>&1; then
@@ -2305,7 +2310,7 @@ func run() -> i32 {
   return 0
 }
 SAEOF
-./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_sharr.opo > $SCRATCH/opo_sharr.s 2>/dev/null
+./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_sharr.opo > $SCRATCH/opo_sharr.s 2>/dev/null || true
 if clang $SCRATCH/opo_sharr.s -o $SCRATCH/opo_sharr_bin 2>/dev/null; then
   shar=$($SCRATCH/opo_sharr_bin | tr '\n' ' ')
   if [ "$shar" = "30 4 100 q " ]; then
@@ -2329,7 +2334,7 @@ func run() -> i32 {
   return 0
 }
 SSEOF
-./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_shsl.opo > $SCRATCH/opo_shsl.s 2>/dev/null
+./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_shsl.opo > $SCRATCH/opo_shsl.s 2>/dev/null || true
 if clang $SCRATCH/opo_shsl.s -o $SCRATCH/opo_shsl_bin 2>/dev/null; then
   shsl=$($SCRATCH/opo_shsl_bin | tr '\n' ' ')
   if [ "$shsl" = "3 20 40 2 " ]; then
@@ -2357,7 +2362,7 @@ func run() -> i32 {
   return 0
 }
 SEEOF
-./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_shse.opo > $SCRATCH/opo_shse.s 2>/dev/null
+./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_shse.opo > $SCRATCH/opo_shse.s 2>/dev/null || true
 if clang $SCRATCH/opo_shse.s -o $SCRATCH/opo_shse_bin 2>/dev/null; then
   shse=$($SCRATCH/opo_shse_bin | tr '\n' ' ')
   if [ "$shse" = "true false true " ]; then
@@ -2379,7 +2384,7 @@ func run() -> i32 {
   return 0
 }
 SBEOF
-./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_shbad.opo > $SCRATCH/opo_shbad.s 2>/dev/null
+./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_shbad.opo > $SCRATCH/opo_shbad.s 2>/dev/null || true
 if clang $SCRATCH/opo_shbad.s -o $SCRATCH/opo_shbad_bin 2>/dev/null; then
   if $SCRATCH/opo_shbad_bin > $SCRATCH/shbad.txt 2>&1; then
     printf "  FAIL  self-hosted out-of-range index did NOT trap\n"; status=1
@@ -4182,7 +4187,7 @@ func main(ctx: Context) {
   eprintln("on stderr")
 }
 PROG
-./build/opo run selfhost/codegen_arm.opo $SCRATCH/f28_eprint.opo > $SCRATCH/f28_eprint.s 2>/dev/null
+./build/opo run selfhost/codegen_arm.opo $SCRATCH/f28_eprint.opo > $SCRATCH/f28_eprint.s 2>/dev/null || true
 if clang $SCRATCH/f28_eprint.s -o $SCRATCH/f28_eprint_bin 2>/dev/null; then
   set +e
   $SCRATCH/f28_eprint_bin > $SCRATCH/f28_eprint.out 2> $SCRATCH/f28_eprint.errout
@@ -4210,7 +4215,7 @@ func main(ctx: Context) throws {
   throw error.bad
 }
 PROG
-./build/opo run selfhost/codegen_arm.opo $SCRATCH/f28_throwmain.opo > $SCRATCH/f28_tm.s 2>/dev/null
+./build/opo run selfhost/codegen_arm.opo $SCRATCH/f28_throwmain.opo > $SCRATCH/f28_tm.s 2>/dev/null || true
 if clang $SCRATCH/f28_tm.s -o $SCRATCH/f28_tm_bin 2>/dev/null; then
   set +e
   $SCRATCH/f28_tm_bin > $SCRATCH/f28_tm.out 2> $SCRATCH/f28_tm.err
@@ -4255,7 +4260,7 @@ func main(ctx: Context) {
   ctx.io.println(format("{} {} {} {}", nameOf(Shape.box), q.x, q.y, sum(xs)))
 }
 PROG
-./build/opo run selfhost/codegen_arm.opo $SCRATCH/f28_good.opo > $SCRATCH/f28_good.s 2>$SCRATCH/f28_good.err
+./build/opo run selfhost/codegen_arm.opo $SCRATCH/f28_good.opo > $SCRATCH/f28_good.s 2>$SCRATCH/f28_good.err || true
 if clang $SCRATCH/f28_good.s -o $SCRATCH/f28_good_bin 2>/dev/null; then
   gotg=$($SCRATCH/f28_good_bin 2>&1 | tr '\n' ' ')
   wantg=$(./build/opo run $SCRATCH/f28_good.opo 2>/dev/null | tr '\n' ' ')
