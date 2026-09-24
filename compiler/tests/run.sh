@@ -4628,6 +4628,25 @@ if ./build/opo run $SCRATCH/opo_ckw.opo 2>&1 | grep -q '^3 default_'; then
 else
   printf "  ok    C: the escape touches identifiers only, not string literals\n"
 fi
+# structural `==` builds its field paths as text, so it needs the same escape
+cat > $SCRATCH/opo_ckw_eq.opo <<'CKEOF'
+profile app
+struct S {
+  default: i64 = 1
+  int: string = "a"
+}
+func main(ctx: Context) {
+  let a = S{}
+  let b = S{ default: 1 }
+  ctx.io.println(format("{} {}", a == b, a == S{ default: 2 }))
+}
+CKEOF
+cke=$(./build/opo run $SCRATCH/opo_ckw_eq.opo 2>&1 | tr '\n' '|' || true)
+if [ "$cke" = "true false|" ]; then
+  printf "  ok    C: structural == works on fields named after C keywords\n"
+else
+  printf "  FAIL  C keyword-field equality printed: %s\n" "$cke"; status=1
+fi
 
 echo
 echo "== Map operations the C backend lacks are rejected, not miscompiled =="

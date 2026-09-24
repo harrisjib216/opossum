@@ -2437,8 +2437,11 @@ static void emit_struct_eq(Gen *g, StructInfo *s, const char *pa, const char *pb
   for (int i = 0; i < s->nfields; i++) {
     if (i) bemit(&g->out, " && ");
     Token f = s->fields[i].name;
-    snprintf(la, sizeof(la), "%s.%.*s", pa, f.len, f.start);
-    snprintf(lb, sizeof(lb), "%s.%.*s", pb, f.len, f.start);
+    /* these paths are built as text, so they need the same escape bemit_tok
+     * applies to a field named after a C keyword */
+    const char *esc = c_reserved_word(f) ? "_" : "";
+    snprintf(la, sizeof(la), "%s.%.*s%s", pa, f.len, f.start, esc);
+    snprintf(lb, sizeof(lb), "%s.%.*s%s", pb, f.len, f.start, esc);
     Node *t = s->fields[i].type;
     StructInfo *nested = t && t->kind == ND_TYPE_NAME ? struct_find(g, t->tok) : NULL;
     if (nested && depth < 8) {
