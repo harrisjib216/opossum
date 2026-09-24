@@ -2599,7 +2599,7 @@ test "emits string literals and printf-based println" {
 
 test "emits struct field access and method calls" {
   var io = FakeConsole{}
-  emitAsm("struct P { x: i32  y: i32\n func sum(self: *P) -> i32 { return self.x + self.y } }\nfunc run() -> i32 { let p = P{ x: 3, y: 4 }\n return p.sum() }", io)
+  emitAsm("struct P { x: i32  y: i32\n func sum(self: *P) -> i32 { return self.x + self.y } }\nfunc run() -> i32 { var p = P{ x: 3, y: 4 }\n return p.sum() }", io)
   assert(io.out.contains("_P_sum:"))                // mangled method symbol
   assert(io.out.contains("bl\t_P_sum"))             // method call
   assert(io.out.contains("Lret_P_sum:"))            // method epilogue label

@@ -488,7 +488,7 @@ test "emits control flow with parenthesized conditions" {
 
 test "emits struct typedefs, literals, field access, and methods" {
   var io = FakeConsole{}
-  emit("struct Point { x: i32  y: i32\n func sum(self: *Point) -> i32 { return self.x + self.y } }\nfunc run() -> i32 { let p = Point{ x: 3, y: 4 }\n return p.sum() }", io)
+  emit("struct Point { x: i32  y: i32\n func sum(self: *Point) -> i32 { return self.x + self.y } }\nfunc run() -> i32 { var p = Point{ x: 3, y: 4 }\n return p.sum() }", io)
   assert(io.out.contains("typedef struct Point {"))
   assert(io.out.contains("long long Point_sum(Point* self)"))
   assert(io.out.contains("return (self->x + self->y);"))
