@@ -74,13 +74,13 @@ typedef struct {
   int fstr[32];   /* 1 if the field is a string */
   Node *ftype[32]; /* the field's declared type node (NULL if none) */
   int nf;
-  Token methods[24];
-  int mret_float[24]; /* method returns f32/f64 */
-  int mret_str[24];   /* method returns string */
-  int mret_bool[24];  /* method returns bool */
-  Token mret_nty[24]; /* method's sized numeric return type ({0} if none) */
-  int mnp[24];              /* param count (incl. self) */
-  unsigned char mpf[24][8]; /* per-param: 1 if float */
+  Token methods[256];
+  int mret_float[256]; /* method returns f32/f64 */
+  int mret_str[256];   /* method returns string */
+  int mret_bool[256];  /* method returns bool */
+  Token mret_nty[256]; /* method's sized numeric return type ({0} if none) */
+  int mnp[256];              /* param count (incl. self) */
+  unsigned char mpf[256][8]; /* per-param: 1 if float */
   int nm;
 } StructI;
 
@@ -431,6 +431,7 @@ static void record_struct(Asm *a, Node *st) {
       s->ftype[s->nf] = decl_type(m);
       s->fields[s->nf++] = m->tok;
     } else if (m->kind == ND_FUNC && s->nm < 24) {
+      if (s->nm >= 256) continue;   /* the table was written unbounded before */
       Node *ret = find_kid(m, ND_RET);
       s->mret_float[s->nm] = ret && type_is_float(ret->kids[0]);
       s->mret_str[s->nm] = ret && type_is_string(ret->kids[0]);

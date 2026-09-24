@@ -9,6 +9,10 @@ profile app
 
 import { newParser, Parser, Node, NK } from parser   // brings the lexer too
 
+// raised when the program uses a construct this backend cannot lower; `main`
+// turns it into a non-zero exit status after the diagnostics are on stderr
+error ArmError { unsupported }
+
 struct Arm {
   scopeNames: List<string>   // local/param name → frame offset + type + kind (parallel)
   scopeOffs: List<i32>
@@ -51,6 +55,7 @@ struct Arm {
   curStruct: string          // owning struct of the current method ("" for free fns) — stable
   fnName: string             // current function/method name (stable AST text)
   lbl: i32                   // label counter
+  errs: List<string>         // E9001 diagnostics from verify() — empty = safe to emit
 
   func nextLbl(self: *Arm) -> i32 { self.lbl = self.lbl + 1  return self.lbl }
   func off(self: *Arm, name: string) -> i32 {
@@ -184,6 +189,16 @@ struct Arm {
       i = i + 1
     }
     return n
+  }
+  // fieldIndex() answers 0 for a field the struct does not declare — offset 0,
+  // indistinguishable from the FIRST field — so membership needs its own test
+  func hasField(self: *Arm, sn: string, fn: string) -> bool {
+    var i = 0
+    while i < self.sfStruct.len {
+      if self.sfStruct[i] == sn && self.sfField[i] == fn { return true }
+      i = i + 1
+    }
+    return false
   }
   func fieldIndex(self: *Arm, sn: string, fn: string) -> i32 {
     var i = 0
@@ -480,13 +495,17 @@ struct Arm {
   // print detection: bare `println(x)` or `ctx.io.println(x)`
   func printKind(self: *Arm, p: *Parser, i: i32) -> string {
     let n = p.nodes[i]
-    if n.text == "print" || n.text == "println" { return n.text }
+    if n.text == "print" || n.text == "println" ||
+       n.text == "eprint" || n.text == "eprintln" { return n.text }
     if n.text == "" && n.first != -1 {
       let c = p.nodes[n.first]
-      if c.kind == NK.member && (c.text == "print" || c.text == "println") { return c.text }
+      if c.kind == NK.member && (c.text == "print" || c.text == "println" ||
+                                 c.text == "eprint" || c.text == "eprintln") { return c.text }
     }
     return ""
   }
+  // is this print builtin the stderr form?
+  func isErrPrint(self: *Arm, pk: string) -> bool { return pk == "eprint" || pk == "eprintln" }
   func printArg(self: *Arm, p: *Parser, i: i32) -> i32 {
     if p.nodes[i].text != "" { return p.kid(i, 0) }
     return p.kid(i, 1)
@@ -943,6 +962,18 @@ struct Arm {
           io.println("\tmovz\tw2, #10")
           io.println("\tstrb\tw2, [x1]")
         }
+        return
+      }
+      if self.isErrPrint(pk) {
+        // stderr, via write(2): diagnostics must never land on stdout, which is
+        // where the emitted assembly goes. Strings, bools and error names only.
+        let earg = self.printArg(p, i)
+        let eat = self.exprType(p, earg)
+        self.genExpr(p, earg, io)
+        if eat == "bool" { io.println("\tbl\t_opo_boolstr") }
+        if eat == "error" { io.println("\tbl\t_opo_errname") }
+        if pk == "eprintln" { io.println("\tmov\tx1, #1") } else { io.println("\tmov\tx1, #0") }
+        io.println("\tbl\t_opo_eputs")
         return
       }
       if pk != "" {
@@ -1891,6 +1922,7 @@ struct Arm {
     self.emitMapRuntime(io)
     self.emitErrRuntime(io)
     self.emitWriteRuntime(io)
+    self.emitStderrRuntime(io)
     // substring: (x0=s, x1=lo, x2=hi) -> malloc'd nul-terminated s[lo,hi)
     io.println("\t.p2align 2")
     io.println("_opo_str_slice:")
@@ -1922,6 +1954,37 @@ struct Arm {
     io.println("\tstrb\twzr, [x9, x5]")         // dst[n] = 0
     io.println("\tldr\tx0, [x29, #48]")         // return dst
     io.println("\tldp\tx29, x30, [sp], #64")
+    io.println("\tret")
+  }
+
+  // eprint/eprintln: write(2, s, strlen(s)) and, for the ln form, a newline.
+  // Deliberately write(2) and not fprintf(stderr, …): it needs no new operand
+  // form (no @GOTPAGE), so selfhost/assembler.opo still encodes every word.
+  func emitStderrRuntime(self: *Arm, io: Console) {
+    io.println("\t.section __TEXT,__cstring,cstring_literals")
+    io.println("Lnlchar:")
+    io.println("\t.asciz \"\\n\"")
+    io.println("\t.text")
+    io.println("\t.p2align 2")
+    io.println("_opo_eputs:")                    // (x0 = s, x1 = 1 to add a newline)
+    io.println("\tstp\tx29, x30, [sp, #-32]!")
+    io.println("\tmov\tx29, sp")
+    io.println("\tstr\tx0, [x29, #16]")
+    io.println("\tstr\tx1, [x29, #24]")
+    io.println("\tbl\t_strlen")
+    io.println("\tmov\tx2, x0")                  // len
+    io.println("\tldr\tx1, [x29, #16]")          // s
+    io.println("\tmov\tx0, #2")                  // fd 2
+    io.println("\tbl\t_write")
+    io.println("\tldr\tx9, [x29, #24]")
+    io.println("\tcbz\tx9, Leputs_done")
+    io.println("\tadrp\tx1, Lnlchar@PAGE")
+    io.println("\tadd\tx1, x1, Lnlchar@PAGEOFF")
+    io.println("\tmov\tx0, #2")
+    io.println("\tmov\tx2, #1")
+    io.println("\tbl\t_write")
+    io.println("Leputs_done:")
+    io.println("\tldp\tx29, x30, [sp], #32")
     io.println("\tret")
   }
 
@@ -1994,6 +2057,585 @@ struct Arm {
   // structName = owning struct for a method ("" for a free function); both it and
   // n.text are STABLE AST strings — never store a format() result long-term (the
   // runtime's format buffer is an 8-slot ring and would be overwritten).
+  // ==== verification ==========================================================
+  // The C backend is the reference implementation. This one covers a subset, so
+  // every place the generator dispatches on node kind / operator / type /
+  // builtin name / method name has a matching arm here, and every fallthrough
+  // becomes error[E9001] with a file:line:col. verify() runs BEFORE genProgram
+  // writes anything, so an unsupported program produces diagnostics and no
+  // assembly at all — never a program that quietly computes the wrong answer.
+  func bad(self: *Arm, p: *Parser, i: i32, what: string) {
+    var f = "<input>"
+    var ln = 0
+    var cl = 0
+    if i >= 0 {
+      let n = p.nodes[i]
+      if n.file.len > 0 { f = n.file }
+      ln = n.line
+      cl = n.col
+    }
+    self.errs.append(format("{}:{}:{}: error[E9001]: self-hosted backend does not support {} yet", f, ln, cl, what))
+  }
+  func hasErrVariant(self: *Arm, name: string) -> bool {
+    var i = 0
+    while i < self.errNames.len {
+      if self.errNames[i] == name { return true }
+      i = i + 1
+    }
+    return false
+  }
+  func isDeclaredFn(self: *Arm, name: string) -> bool {
+    var i = 0
+    while i < self.fnNames.len {
+      if self.fnNames[i] == name { return true }
+      i = i + 1
+    }
+    return false
+  }
+  // free functions the emitted runtime provides
+  func isBuiltinFn(self: *Arm, name: string) -> bool {
+    return name == "format" || name == "print" || name == "println" ||
+           name == "eprint" || name == "eprintln" || name == "arcLive" || name == "rcOf"
+  }
+  func enumVariantCount(self: *Arm, en: string) -> i32 {
+    var c = 0
+    var i = 0
+    while i < self.evEnum.len {
+      if self.evEnum[i] == en { c = c + 1 }
+      i = i + 1
+    }
+    return c
+  }
+  // a plain decimal literal — the only thing a switch pattern's `mov x1, #…` takes
+  func isIntLit(self: *Arm, t: string) -> bool {
+    if t.len == 0 { return false }
+    var i = 0
+    if t[0] == '-' { i = 1 }
+    if i >= t.len { return false }
+    while i < t.len {
+      if t[i] < '0' || t[i] > '9' { return false }
+      i = i + 1
+    }
+    return true
+  }
+  func isIntBinOp(self: *Arm, op: string) -> bool {
+    return op == "+" || op == "-" || op == "*" || op == "/" || op == "%" ||
+           op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" ||
+           op == "&&" || op == "||" || op == "==" || op == "!=" ||
+           op == "<" || op == "<=" || op == ">" || op == ">="
+  }
+  func isFloatBinOp(self: *Arm, op: string) -> bool {
+    return op == "+" || op == "-" || op == "*" || op == "/" || op == "==" ||
+           op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">="
+  }
+  func isAugOp(self: *Arm, op: string) -> bool {
+    return op == "+=" || op == "-=" || op == "*=" || op == "/=" || op == "%=" ||
+           op == "&=" || op == "|=" || op == "^=" || op == "<<=" || op == ">>="
+  }
+  func resetFrame(self: *Arm) {
+    self.scopeNames = List<string>{}
+    self.scopeOffs = List<i32>{}
+    self.scopeTypes = List<string>{}
+    self.scopeKinds = List<i32>{}
+    self.scopeElem = List<string>{}
+    self.tmpNodes = List<i32>{}
+    self.tmpOffs = List<i32>{}
+    self.defNodes = List<i32>{}
+    self.defOffs = List<i32>{}
+    self.cursor = 16
+  }
+
+  func verify(self: *Arm, p: *Parser, root: i32) {
+    var c = p.nodes[root].first
+    while c != -1 {
+      let n = p.nodes[c]
+      if n.kind == NK.fn {
+        self.vFunc(p, c, "")
+      } else if n.kind == NK.structd {
+        var m = n.first
+        while m != -1 {
+          if p.nodes[m].kind == NK.fn { self.vFunc(p, m, n.text) }
+          if p.nodes[m].kind == NK.unsup {
+            self.bad(p, c, format("the generic struct `{}` (type parameters need monomorphization)", n.text))
+          }
+          m = p.nodes[m].next
+        }
+      } else if n.kind == NK.unsup {
+        self.bad(p, c, format("a top-level `{}` declaration", n.text))
+      } else if n.kind != NK.enumd && n.kind != NK.errd {
+        self.bad(p, c, "this top-level declaration")
+      }
+      c = p.nodes[c].next
+    }
+    // hoisted lambda bodies get their OWN frame, exactly as genLambda emits
+    // them — so a lambda that reads an enclosing local is caught here
+    self.collectLambdas(p, root)
+    var lk = 0
+    while lk < self.lamNodes.len {
+      let lam = self.lamNodes[lk]
+      self.curStruct = ""
+      self.fnName = ""
+      self.resetFrame()
+      self.collect(p, lam)
+      self.vBlockOrExpr(p, p.kid(lam, p.kidCount(lam) - 1))
+      lk = lk + 1
+    }
+  }
+  func vFunc(self: *Arm, p: *Parser, i: i32, structName: string) {
+    let n = p.nodes[i]
+    self.curStruct = structName
+    if structName == "" && n.text == "main" { self.fnName = "opo_usermain" } else { self.fnName = n.text }
+    self.resetFrame()
+    self.collect(p, i)
+    var np = 0
+    var c = n.first
+    while c != -1 {
+      if p.nodes[c].kind == NK.param { np = np + 1 }
+      c = p.nodes[c].next
+    }
+    if np > 8 {
+      self.bad(p, i, format("a function with {} parameters (only 8 arrive in registers)", np))
+    }
+    var g = n.first                            // `func f<T>(…)`: recorded by the parser
+    while g != -1 {
+      if p.nodes[g].kind == NK.unsup {
+        self.bad(p, g, format("the generic function `{}` (type parameters need monomorphization)", n.text))
+      }
+      g = p.nodes[g].next
+    }
+    let body = p.kid(i, p.kidCount(i) - 1)
+    if body >= 0 && p.nodes[body].kind == NK.block { self.vBlock(p, body) }
+  }
+  func vBlock(self: *Arm, p: *Parser, i: i32) {
+    var c = p.nodes[i].first
+    while c != -1 {
+      self.vStmt(p, c)
+      c = p.nodes[c].next
+    }
+  }
+  func vBlockOrStmt(self: *Arm, p: *Parser, i: i32) {
+    if i < 0 { return }
+    if p.nodes[i].kind == NK.block { self.vBlock(p, i) } else { self.vStmt(p, i) }
+  }
+  func vBlockOrExpr(self: *Arm, p: *Parser, i: i32) {
+    if i < 0 { return }
+    if p.nodes[i].kind == NK.block { self.vBlock(p, i) } else { self.vExpr(p, i) }
+  }
+  // mirrors genStmt
+  func vStmt(self: *Arm, p: *Parser, i: i32) {
+    if i < 0 { return }
+    let n = p.nodes[i]
+    if n.kind == NK.letd {
+      if self.off(n.text) < 0 { self.bad(p, i, format("the binding `{}`", n.text)) }
+      self.vExpr(p, p.kid(i, 0))
+    } else if n.kind == NK.assign {
+      let lv = p.kid(i, 0)
+      if n.text != "=" && !self.isAugOp(n.text) {
+        self.bad(p, i, format("the `{}` assignment operator", n.text))
+      }
+      if p.nodes[lv].kind == NK.name {
+        if self.off(p.nodes[lv].text) < 0 {
+          self.bad(p, i, format("assignment to `{}` (module-level `var` has no storage here)", p.nodes[lv].text))
+        }
+      } else {
+        self.vAddr(p, lv)
+      }
+      self.vExpr(p, p.kid(i, 1))
+    } else if n.kind == NK.ret {
+      if p.kidCount(i) > 0 { self.vExpr(p, p.kid(i, 0)) }
+    } else if n.kind == NK.ifst {
+      self.vExpr(p, p.kid(i, 0))
+      if n.text != "" && self.off(n.text) < 0 { self.bad(p, i, format("the if-let binding `{}`", n.text)) }
+      self.vBlockOrStmt(p, p.kid(i, 1))
+      if p.kidCount(i) >= 3 { self.vBlockOrStmt(p, p.kid(i, 2)) }
+    } else if n.kind == NK.whilest {
+      let sk = self.loopKind
+      self.loopKind = 1
+      self.vExpr(p, p.kid(i, 0))
+      self.vBlockOrStmt(p, p.kid(i, 1))
+      self.loopKind = sk
+    } else if n.kind == NK.switchst {
+      self.vSwitch(p, i)
+    } else if n.kind == NK.forst {
+      self.vFor(p, i)
+    } else if n.kind == NK.throwst {
+      let v = p.kid(i, 0)
+      if v < 0 || !self.hasErrVariant(p.nodes[v].text) {
+        self.bad(p, i, "throwing a value that is not a declared error variant")
+      }
+    } else if n.kind == NK.defr {
+      if self.defOff(i) < 0 { self.bad(p, i, "this defer") }
+      self.vBlockOrStmt(p, p.kid(i, 0))
+    } else if n.kind == NK.brk || n.kind == NK.cont {
+      if self.loopKind == 0 { self.bad(p, i, "`break`/`continue` outside a loop") }
+    } else if n.kind == NK.estmt {
+      self.vExpr(p, p.kid(i, 0))
+    } else if n.kind == NK.unsup {
+      self.bad(p, i, format("`{}` here", n.text))
+    } else {
+      self.bad(p, i, "this statement")
+    }
+  }
+  // mirrors genAddr: the assignable locations it can compute an address for
+  func vAddr(self: *Arm, p: *Parser, i: i32) {
+    if i < 0 { return }
+    let n = p.nodes[i]
+    if n.kind == NK.name {
+      if self.off(n.text) < 0 { self.bad(p, i, format("the address of `{}`", n.text)) }
+    } else if n.kind == NK.member {
+      let base = p.kid(i, 0)
+      let st = self.exprType(p, base)
+      self.vExpr(p, base)
+      if !self.isStructName(st) {
+        self.bad(p, i, format("assigning to field `{}` of a value of type `{}`", n.text, st))
+      } else if !self.hasField(st, n.text) {
+        self.bad(p, i, format("the field `{}`, which struct `{}` does not declare", n.text, st))
+      }
+    } else if n.kind == NK.index {
+      let base = p.kid(i, 0)
+      let idx = p.kid(i, 1)
+      self.vExpr(p, base)
+      let bt = self.exprType(p, base)
+      if p.nodes[idx].kind == NK.range {
+        self.bad(p, i, "assigning through a slice")
+      } else {
+        self.vExpr(p, idx)
+        if bt == "string" { self.bad(p, i, "assigning to a byte of a string") }
+        else if bt == "Map" { self.bad(p, i, "assigning through `m[k]` (use m.set(k, v))") }
+        else if self.isStructName(bt) { self.bad(p, i, format("indexing a value of struct type `{}`", bt)) }
+      }
+    } else {
+      self.bad(p, i, "this assignment target (only names, fields and elements)")
+    }
+  }
+  // mirrors genSwitch, including exhaustiveness: a switch over an enum with no
+  // `else` that misses a variant used to fall out having emitted nothing
+  func vSwitch(self: *Arm, p: *Parser, i: i32) {
+    let nk = p.kidCount(i)
+    let subj = p.kid(i, 0)
+    self.vExpr(p, subj)
+    let st = self.exprType(p, subj)
+    let isEnum = self.isEnumName(st)
+    var covered = 0
+    var hasElse = false
+    var a = 1
+    while a < nk {
+      let arm = p.kid(i, a)
+      if p.nodes[arm].text == "else" {
+        hasElse = true
+      } else {
+        let pc = p.kidCount(arm) - 1
+        var q = 0
+        while q < pc {
+          let pat = p.kid(arm, q)
+          if p.nodes[pat].kind == NK.range {
+            if !self.isIntLit(p.nodes[p.kid(pat, 0)].text) ||
+               !self.isIntLit(p.nodes[p.kid(pat, 1)].text) {
+              self.bad(p, pat, "a range pattern whose bounds are not plain integer literals")
+            }
+          } else {
+            let pt = p.nodes[pat].text
+            if self.variantOrd(pt) >= 0 {
+              if self.variantEnum(pt) == st { covered = covered + 1 }
+              else { self.bad(p, pat, format("the pattern `{}`, which is not a variant of `{}`", pt, st)) }
+            } else if self.isIntLit(pt) {
+              if isEnum { self.bad(p, pat, format("the integer pattern `{}` in a switch over enum `{}`", pt, st)) }
+            } else {
+              self.bad(p, pat, format("the pattern `{}`", pt))
+            }
+          }
+          q = q + 1
+        }
+      }
+      a = a + 1
+    }
+    if isEnum && !hasElse && covered < self.enumVariantCount(st) {
+      self.bad(p, i, format("a switch over enum `{}` that matches {} of its {} variants and has no `else` arm", st, covered, self.enumVariantCount(st)))
+    }
+    a = 1
+    while a < nk {
+      let arm = p.kid(i, a)
+      self.vBlockOrExpr(p, p.kid(arm, p.kidCount(arm) - 1))
+      a = a + 1
+    }
+  }
+  // mirrors genFor: integer ranges and Lists — anything else emitted NO loop
+  func vFor(self: *Arm, p: *Parser, i: i32) {
+    let iter = p.kid(i, 0)
+    if self.off(p.nodes[i].text) < 0 { self.bad(p, i, format("the loop variable `{}`", p.nodes[i].text)) }
+    let sk = self.loopKind
+    self.loopKind = 2
+    if p.nodes[iter].kind == NK.range {
+      self.vExpr(p, p.kid(iter, 0))
+      self.vExpr(p, p.kid(iter, 1))
+    } else if self.exprType(p, iter) == "List" {
+      self.vExpr(p, iter)
+    } else {
+      self.bad(p, i, format("iterating a value of type `{}` (only integer ranges and List)", self.exprType(p, iter)))
+    }
+    self.vBlockOrStmt(p, p.kid(i, 1))
+    self.loopKind = sk
+  }
+  // mirrors genExpr
+  func vExpr(self: *Arm, p: *Parser, i: i32) {
+    if i < 0 { return }
+    let n = p.nodes[i]
+    if n.kind == NK.unsup {
+      self.bad(p, i, format("`{}` in expression position (only `!` `-` `&` `~` are prefix operators)", n.text))
+    } else if n.kind == NK.num || n.kind == NK.str_ {
+      // integer, char and float literals are all lowered
+    } else if n.kind == NK.name {
+      if n.text != "true" && n.text != "false" && n.text != "null" && self.off(n.text) < 0 {
+        self.bad(p, i, format("the name `{}` (no parameter or local of that name; module-level `var`/`let` has no storage here)", n.text))
+      }
+    } else if n.kind == NK.member {
+      self.vMember(p, i)
+    } else if n.kind == NK.arraylit {
+      var el = n.first
+      while el != -1 {
+        self.vExpr(p, el)
+        el = p.nodes[el].next
+      }
+    } else if n.kind == NK.structlit {
+      if n.text == "List" || n.text == "Map" {
+        // container literals take no field initialisers
+      } else if self.isStructName(n.text) {
+        var fc = n.first
+        while fc != -1 {
+          if !self.hasField(n.text, p.nodes[fc].text) {
+            self.bad(p, fc, format("the field `{}`, which struct `{}` does not declare", p.nodes[fc].text, n.text))
+          }
+          if p.nodes[fc].first != -1 { self.vExpr(p, p.nodes[fc].first) }
+          fc = p.nodes[fc].next
+        }
+      } else {
+        self.bad(p, i, format("a literal of type `{}` (no struct of that name)", n.text))
+      }
+    } else if n.kind == NK.lambda {
+      // hoisted and verified separately, with its own frame
+    } else if n.kind == NK.index {
+      let base = p.kid(i, 0)
+      let idx = p.kid(i, 1)
+      self.vExpr(p, base)
+      let bt = self.exprType(p, base)
+      if p.nodes[idx].kind == NK.range {
+        if p.nodes[idx].text != "..<" && p.nodes[idx].text != "..=" {
+          self.bad(p, idx, format("the `{}` range operator", p.nodes[idx].text))
+        }
+        self.vExpr(p, p.kid(idx, 0))
+        self.vExpr(p, p.kid(idx, 1))
+      } else {
+        self.vExpr(p, idx)
+      }
+      if bt == "Map" { self.bad(p, i, "indexing a Map with `[…]` (use m.get(k))") }
+      else if self.isStructName(bt) { self.bad(p, i, format("indexing a value of struct type `{}`", bt)) }
+    } else if n.kind == NK.unop {
+      if n.text == "&" {
+        self.vAddr(p, p.kid(i, 0))
+      } else if n.text == "!" || n.text == "~" || n.text == "-" {
+        self.vExpr(p, p.kid(i, 0))
+        if n.text != "!" && self.isFloat(self.exprType(p, p.kid(i, 0))) {
+          self.bad(p, i, format("the prefix `{}` operator on a floating-point value", n.text))
+        }
+      } else {
+        self.bad(p, i, format("the prefix operator `{}`", n.text))
+      }
+    } else if n.kind == NK.tryx {
+      self.vExpr(p, p.kid(i, 0))
+    } else if n.kind == NK.ifst {
+      self.vStmt(p, i)
+    } else if n.kind == NK.switchst {
+      self.vSwitch(p, i)
+    } else if n.kind == NK.binop {
+      self.vBinop(p, i)
+    } else if n.kind == NK.call {
+      self.vCall(p, i)
+    } else if n.kind == NK.range {
+      self.bad(p, i, "a range outside a `for` header, a slice, or a switch pattern")
+    } else {
+      self.bad(p, i, "this expression")
+    }
+  }
+  func vMember(self: *Arm, p: *Parser, i: i32) {
+    let n = p.nodes[i]
+    let base = p.kid(i, 0)
+    if p.nodes[base].kind == NK.name && self.isEnumName(p.nodes[base].text) {
+      if self.variantOrd(n.text) < 0 {
+        self.bad(p, i, format("`{}.{}` (enum `{}` has no such variant)", p.nodes[base].text, n.text, p.nodes[base].text))
+      } else if self.variantArity(n.text) > 0 {
+        self.bad(p, i, format("the payload variant `{}` used without its payload", n.text))
+      }
+      return
+    }
+    let bt = self.exprType(p, base)
+    if n.text == "len" && (bt == "List" || bt == "Map" || bt == "string") {
+      self.vExpr(p, base)
+      return
+    }
+    if bt == "Context" { return }              // ctx.io / ctx.fs / ctx.args handles
+    self.vExpr(p, base)
+    if !self.isStructName(bt) {
+      self.bad(p, i, format("reading field `{}` off a value of type `{}`", n.text, bt))
+    } else if !self.hasField(bt, n.text) {
+      self.bad(p, i, format("the field `{}`, which struct `{}` does not declare", n.text, bt))
+    }
+  }
+  func vBinop(self: *Arm, p: *Parser, i: i32) {
+    let n = p.nodes[i]
+    let op = n.text
+    if op == "catch" {
+      self.vExpr(p, p.kid(i, 0))
+      if n.typ != "" && self.off(n.typ) < 0 { self.bad(p, i, format("the catch binding `{}`", n.typ)) }
+      self.vBlockOrExpr(p, p.kid(i, 1))
+      return
+    }
+    if op == "orelse" {
+      self.vExpr(p, p.kid(i, 0))
+      self.vBlockOrExpr(p, p.kid(i, 1))
+      return
+    }
+    self.vExpr(p, p.kid(i, 0))
+    self.vExpr(p, p.kid(i, 1))
+    let lt = self.exprType(p, p.kid(i, 0))
+    let rt = self.exprType(p, p.kid(i, 1))
+    if op == "==" || op == "!=" {
+      if self.isStructName(lt) && self.fieldCount(lt) == 0 {
+        self.bad(p, i, format("comparing `{}` values (the struct has no fields to compare)", lt))
+      }
+      return
+    }
+    // a string LITERAL in arithmetic is unambiguously wrong (binOp would emit
+    // `add` on two char pointers). Inferred string-ness is not trusted here:
+    // a Map's value type is currently read as its key type, so `m.get(k) + 1`
+    // looks like string arithmetic when it is not.
+    if p.nodes[p.kid(i, 0)].kind == NK.str_ || p.nodes[p.kid(i, 1)].kind == NK.str_ {
+      self.bad(p, i, format("the `{}` operator on a string literal (only `==` and `!=`)", op))
+      return
+    }
+    if self.isFloat(lt) || self.isFloat(rt) {
+      if !self.isFloatBinOp(op) {
+        self.bad(p, i, format("the `{}` operator on floating-point values", op))
+      }
+    } else if !self.isIntBinOp(op) {
+      self.bad(p, i, format("the `{}` operator", op))
+    }
+  }
+  func vCall(self: *Arm, p: *Parser, i: i32) {
+    let n = p.nodes[i]
+    if n.text == "format" {
+      let f0 = p.kid(i, 0)
+      if f0 < 0 || p.nodes[f0].kind != NK.str_ {
+        self.bad(p, i, "format() with a format string that is not a literal")
+      }
+      if p.kidCount(i) - 1 > 6 {
+        self.bad(p, i, format("format() with {} value arguments (6 is the limit)", p.kidCount(i) - 1))
+      }
+      var fa = 1
+      while fa < p.kidCount(i) {
+        self.vExpr(p, p.kid(i, fa))
+        fa = fa + 1
+      }
+      return
+    }
+    let pk = self.printKind(p, i)
+    if pk != "" {
+      let parg = self.printArg(p, i)
+      self.vExpr(p, parg)
+      let pat = self.exprType(p, parg)
+      if self.freestanding && pat != "string" {
+        self.bad(p, i, format("printing a `{}` without libc (`profile core` writes strings to the UART)", pat))
+      }
+      if !self.freestanding && self.isErrPrint(pk) &&
+         pat != "string" && pat != "bool" && pat != "error" {
+        self.bad(p, i, format("{}() of a `{}` (strings, bools and error names only)", pk, pat))
+      }
+      return
+    }
+    if n.text == "arcLive" { return }
+    if n.text == "rcOf" {
+      self.vExpr(p, n.first)
+      return
+    }
+    if n.text.len > 0 {
+      if !self.isDeclaredFn(n.text) && !self.isBuiltinFn(n.text) && self.localType(n.text) != "fn" {
+        self.bad(p, i, format("a call to `{}`, which is defined nowhere", n.text))
+      }
+      var argc = 0
+      var ac = n.first
+      while ac != -1 {
+        self.vExpr(p, ac)
+        argc = argc + 1
+        ac = p.nodes[ac].next
+      }
+      if argc > 8 { self.bad(p, i, format("a call with {} arguments (only 8 fit in registers)", argc)) }
+      return
+    }
+    let callee = n.first
+    if callee < 0 || p.nodes[callee].kind != NK.member {
+      self.bad(p, i, "a call through a computed callee")
+      return
+    }
+    let recv = p.kid(callee, 0)
+    let mname = p.nodes[callee].text
+    let a0 = p.nodes[callee].next                 // first argument, -1 if none
+    // the receiver-specific forms come first, exactly as genExpr dispatches them:
+    // some of them do NOT evaluate every argument (Arena.alloc's first argument
+    // is a type), so a blanket walk of the arguments would be wrong
+    if p.nodes[recv].kind == NK.name && self.isEnumName(p.nodes[recv].text) {
+      if self.variantArity(mname) <= 0 {
+        self.bad(p, i, format("`{}.{}(…)` (enum `{}` has no such payload variant)", p.nodes[recv].text, mname, p.nodes[recv].text))
+      }
+      let na = self.vArgs(p, a0)
+      if na != self.variantArity(mname) {
+        self.bad(p, i, format("`{}` with {} payload arguments (it declares {})", mname, na, self.variantArity(mname)))
+      }
+      return
+    }
+    if p.nodes[recv].kind == NK.name && p.nodes[recv].text == "Box" && mname == "new" {
+      let nb = self.vArgs(p, a0)
+      return
+    }
+    if p.nodes[recv].kind == NK.name && p.nodes[recv].text == "Arena" && mname == "init" { return }
+    if mname == "writeBytes" || (mname == "get" && p.nodes[recv].kind == NK.member && p.nodes[recv].text == "args") ||
+       (mname == "readAll" && p.nodes[recv].kind == NK.member && p.nodes[recv].text == "fs") {
+      let nc = self.vArgs(p, a0)
+      return
+    }
+    let st = self.exprType(p, recv)
+    if st == "Box" && mname == "get" { self.vExpr(p, recv)  return }
+    if st == "Arena" && mname == "alloc" {
+      if a0 < 0 || p.nodes[a0].next < 0 { self.bad(p, i, "Arena.alloc without a type and a count") }
+      else { self.vExpr(p, p.nodes[a0].next) }    // the FIRST argument is a type
+      return
+    }
+    if st == "Arena" && mname == "deinit" { return }
+    if (st == "List" && (mname == "append" || mname == "get")) ||
+       (st == "Map" && (mname == "set" || mname == "get" || mname == "has")) {
+      self.vExpr(p, recv)
+      let nd = self.vArgs(p, a0)
+      return
+    }
+    self.vExpr(p, recv)
+    let margc = self.vArgs(p, a0) + 1             // +1 for the implicit self
+    if margc > 8 { self.bad(p, i, format("a call with {} arguments (only 8 fit in registers)", margc)) }
+    if !self.isStructName(st) {
+      self.bad(p, i, format("the method call `{}` on a value of type `{}`", mname, st))
+    } else if !self.isDeclaredFn(mname) {
+      self.bad(p, i, format("a call to method `{}`, which is defined nowhere", mname))
+    }
+  }
+  // verify an argument list, returning how many arguments it holds
+  func vArgs(self: *Arm, p: *Parser, first: i32) -> i32 {
+    var k = 0
+    var a = first
+    while a != -1 {
+      self.vExpr(p, a)
+      k = k + 1
+      a = p.nodes[a].next
+    }
+    return k
+  }
+
   func genFunc(self: *Arm, p: *Parser, i: i32, structName: string, io: Console) {
     let n = p.nodes[i]
     self.curStruct = structName
@@ -2109,8 +2751,10 @@ struct Arm {
     io.println("\tret")
   }
 
-  func genProgram(self: *Arm, p: *Parser, root: i32, io: Console) {
-    // pass 1: struct layouts, function + method return types (for exprType)
+  // pass 1: struct layouts, function + method return types (for exprType).
+  // Split out of genProgram so verify() can build the same tables WITHOUT
+  // emitting a byte — nothing reaches stdout until the program is known good.
+  func declare(self: *Arm, p: *Parser, root: i32) {
     var c = p.nodes[root].first
     while c != -1 {
       let n = p.nodes[c]
@@ -2176,6 +2820,11 @@ struct Arm {
       }
       c = p.nodes[c].next
     }
+  }
+
+  func genProgram(self: *Arm, p: *Parser, root: i32, io: Console) {
+    self.declare(p, root)
+    var c = 0 - 1
     // read-only data: printf formats + every string literal
     self.collectStrs(p, root)
     self.collectLambdas(p, root)
@@ -2262,7 +2911,10 @@ struct Arm {
       if hasMain {
         io.println("\tmov\tx0, #0")                 // ctx (dummy; caps are globals)
         io.println("\tbl\t_opo_usermain")
-        io.println("\tmov\tw0, #0")
+        // a `throws` main that threw must exit non-zero, like the C backend's
+        io.println("\tadrp\tx9, _opo_err@PAGE")
+        io.println("\tadd\tx9, x9, _opo_err@PAGEOFF")
+        io.println("\tldr\tx0, [x9]")     // w0 is its low half — the exit status
       } else {
         io.println("\tbl\t_run")
         if runVoid { io.println("\tmov\tw0, #0") }
@@ -2406,7 +3058,8 @@ func newArm() -> Arm {
     enumNames: List<string>{}, evEnum: List<string>{}, evName: List<string>{}, evOrd: List<i32>{}, evArity: List<i32>{},
     vfVar: List<string>{}, vfIdx: List<i32>{}, vfType: List<string>{},
     fltNodes: List<i32>{}, strNodes: List<i32>{}, lamNodes: List<i32>{},
-    freestanding: false, loopId: 0, loopKind: 0, curStruct: "", fnName: "", lbl: 0
+    freestanding: false, loopId: 0, loopKind: 0, curStruct: "", fnName: "", lbl: 0,
+    errs: List<string>{}
   }
 }
 
@@ -2421,9 +3074,33 @@ func isCoreProfile(src: string) -> bool {
   return false
 }
 
+// Verify before emitting. Diagnostics are collected on a throwaway Arm so the
+// tables are built without a byte reaching stdout: an unsupported program gets
+// error[E9001] on stderr and NO assembly, never a wrong program.
+func checkProgram(p: *Parser, root: i32, freestanding: bool) -> List<string> {
+  var v = newArm()
+  v.freestanding = freestanding
+  v.declare(p, root)
+  v.verify(p, root)
+  return v.errs
+}
+
+func reportErrs(errs: List<string>) {
+  var k = 0
+  while k < errs.len {
+    eprintln(errs[k])
+    k = k + 1
+  }
+}
+
 func emitAsm(src: string, io: Console) {
   var p = newParser(src)
   let root = p.program()
+  let errs = checkProgram(&p, root, isCoreProfile(src))
+  if errs.len > 0 {
+    reportErrs(errs)
+    return
+  }
   var a = newArm()
   a.freestanding = isCoreProfile(src)
   a.genProgram(&p, root, io)
@@ -2441,8 +3118,13 @@ func emitTwo(modSrc: string, mainSrc: string, io: Console) {
     toks.append(mt[i])
     i = i + 1
   }
-  var p = Parser{ toks: toks, pos: 0, nodes: List<Node>{}, nsl: false }
+  var p = Parser{ toks: toks, pos: 0, nodes: List<Node>{}, nsl: false, lastTypeArg: "" }
   let root = p.program()
+  let errs = checkProgram(&p, root, false)
+  if errs.len > 0 {
+    reportErrs(errs)
+    return
+  }
   var a = newArm()
   a.genProgram(&p, root, io)
 }
@@ -2494,8 +3176,8 @@ struct Merger {
   }
   // append a file's tokens; `strip` drops its `func main` and `test` blocks so
   // only the root file contributes an entry point
-  func addTokens(self: *Merger, src: string, strip: bool) {
-    let ts = lex(src)
+  func addTokens(self: *Merger, src: string, strip: bool, file: string) {
+    let ts = lexIn(src, file)
     var i = 0
     while i < ts.len {
       var skip = false
@@ -2527,11 +3209,11 @@ struct Merger {
     let src = ctx.fs.readAll(path) catch ""
     if src.len == 0 { return }                  // unresolvable import: skip it
     for d in importsOf(src) { self.addModule(d, ctx) }
-    self.addTokens(src, true)
+    self.addTokens(src, true, path)
   }
 }
 
-func main(ctx: Context) {
+func main(ctx: Context) throws {
   var src = "func fib(n: i32) -> i32 { if n < 2 { return n }\n return fib(n - 1) + fib(n - 2) }\nfunc run() -> i32 { return fib(10) }"
   let path = ctx.args.get(1) orelse ""
   if path.len > 0 { src = ctx.fs.readAll(path) catch src }
@@ -2544,9 +3226,14 @@ func main(ctx: Context) {
   // resolve this file's imports and compile the whole program together
   var m = Merger{ seen: List<string>{}, toks: List<Token>{}, dir: dirOf(path) }
   for d in importsOf(src) { m.addModule(d, ctx) }
-  m.addTokens(src, false)                        // the root keeps its main/tests
+  m.addTokens(src, false, path)                  // the root keeps its main/tests
   var p = Parser{ toks: m.toks, pos: 0, nodes: List<Node>{}, nsl: false, lastTypeArg: "" }
   let root = p.program()
+  let errs = checkProgram(&p, root, isCoreProfile(src))
+  if errs.len > 0 {
+    reportErrs(errs)                  // stderr, so stdout stays empty
+    throw error.unsupported            // …and the exit status is non-zero
+  }
   var a = newArm()
   a.freestanding = isCoreProfile(src)
   a.genProgram(&p, root, ctx.io)

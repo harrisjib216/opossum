@@ -139,7 +139,7 @@ typedef struct {
   Token name;
   FieldInfo fields[64];
   int nfields;
-  MethodInfo methods[64];
+  MethodInfo methods[256];
   int nmethods;
 } StructInfo;
 
@@ -4989,7 +4989,7 @@ static void record_tagged(Gen *g, Node *en) {
 }
 
 static void record_method(Gen *g, StructInfo *si, Node *m) {
-  if (si->nmethods >= 64) return;
+  if (si->nmethods >= 256) return;
   MethodInfo *mi = &si->methods[si->nmethods++];
   mi->name = m->tok;
   Node *ret = find_kid(m, ND_RET);

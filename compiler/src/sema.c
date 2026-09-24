@@ -116,7 +116,7 @@ typedef struct {
   struct { Token name; Type type; Node *tnode; } fields[48];
   int nfields;
   /* `mut_recv`: the receiver is a mutable `self: *T` — a mutating method */
-  struct { Token name; Type ret; Node *decl; int mut_recv; } methods[48];
+  struct { Token name; Type ret; Node *decl; int mut_recv; } methods[256];
   int nmethods;
 } StructSig;
 
@@ -314,7 +314,7 @@ static void collect_signatures(Ctx *c, Node *root) {
           s->fields[s->nfields].tnode = decl_type_node(m);
           s->fields[s->nfields].type = type_of_typenode(decl_type_node(m));
           s->nfields++;
-        } else if (m->kind == ND_FUNC && s->nmethods < 48) {
+        } else if (m->kind == ND_FUNC && s->nmethods < 256) {
           Node *recv = self_param(m);
           s->methods[s->nmethods].name = m->tok;
           s->methods[s->nmethods].ret = fn_return_type(m);

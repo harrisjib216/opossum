@@ -4034,6 +4034,241 @@ if [ "$pvbad" = "5" ]; then
 fi
 
 echo
+echo "== F28: the self-hosted backend reports what it cannot lower (E9001) =="
+# Every probe below used to COMPILE AND RUN under selfhost/codegen_arm.opo, quietly
+# giving the wrong answer: a pointer deref dropped the store (x 41 0 where the C
+# backend prints x 42 42), a `union` and a generic function vanished leaving a
+# program that printed nothing and exited 0, a module-level `var` mutated by a
+# function read back 0, a non-exhaustive enum switch fell out of the bottom having
+# emitted nothing, and a call to a function defined nowhere became an unresolved
+# `bl _name` at link time. Each must now produce file:line:col + error[E9001] on
+# stderr, exit non-zero, and write NOT ONE BYTE of assembly to stdout.
+f28_rejects() {   # $1 = probe name, $2 = fragment the diagnostic must contain
+  set +e
+  ./build/opo run selfhost/codegen_arm.opo "$SCRATCH/f28_$1.opo" \
+      > "$SCRATCH/f28_$1.s" 2> "$SCRATCH/f28_$1.err"
+  f28rc=$?
+  set -e
+  if [ "$f28rc" = "0" ]; then
+    printf "  FAIL  self-hosted backend accepted the %s probe (exit 0)\n" "$1"; status=1
+  elif [ -s "$SCRATCH/f28_$1.s" ]; then
+    printf "  FAIL  self-hosted backend wrote assembly for the %s probe\n" "$1"; status=1
+  elif ! grep -qE "f28_$1\.opo:[0-9]+:[0-9]+: error\[E9001\]: self-hosted backend does not support " \
+          "$SCRATCH/f28_$1.err"; then
+    printf "  FAIL  %s probe: no file:line:col E9001 (%s)\n" "$1" \
+           "$(tr '\n' ' ' < "$SCRATCH/f28_$1.err")"; status=1
+  elif ! grep -qF "$2" "$SCRATCH/f28_$1.err"; then
+    printf "  FAIL  %s probe: diagnostic never mentions '%s' (%s)\n" "$1" "$2" \
+           "$(tr '\n' ' ' < "$SCRATCH/f28_$1.err")"; status=1
+  else
+    printf "  ok    self-hosted aarch64 rejects %s loudly and emits nothing\n" "$1"
+  fi
+}
+
+# 1. a pointer parameter written through — the C backend is the oracle
+cat > $SCRATCH/f28_deref.opo <<'PROG'
+profile app
+func bump(p: *i64) { *p = *p + 1 }
+func main(ctx: Context) {
+  var x: i64 = 41
+  bump(&x)
+  ctx.io.println(format("x {} {}", x, x))
+}
+PROG
+f28_rejects deref 'in expression position'
+cbump=$(./build/opo run $SCRATCH/f28_deref.opo 2>/dev/null | tr '\n' ' ')
+if [ "$cbump" = "x 42 42 " ]; then
+  printf "  ok    C backend (the reference) still writes through the pointer: x 42 42\n"
+else
+  printf "  FAIL  C backend pointer write gave '%s', want 'x 42 42 '\n" "$cbump"; status=1
+fi
+
+# 2. an untagged union declaration
+cat > $SCRATCH/f28_union.opo <<'PROG'
+profile app
+union Word {
+  u: u32
+  bytes: [4]byte
+}
+func run() -> i32 { return 7 }
+PROG
+f28_rejects union 'top-level `union` declaration'
+
+# 3. a generic function
+cat > $SCRATCH/f28_generic.opo <<'PROG'
+profile app
+func unwrap<T>(b: Box<T>) -> T { return b.get() }
+func main(ctx: Context) {
+  ctx.io.println(format("v {}", unwrap(Box.new(7))))
+}
+PROG
+f28_rejects generic 'generic function `unwrap`'
+
+# 4. a module-level var mutated by a function (it used to read back 0)
+cat > $SCRATCH/f28_global.opo <<'PROG'
+profile app
+var counter: i64 = 0
+func bump() { counter = counter + 1 }
+func main(ctx: Context) {
+  bump()
+  bump()
+  ctx.io.println(format("counter {}", counter))
+}
+PROG
+f28_rejects global 'top-level `var` declaration'
+# the declaration, the assignment and every read are all named, not just the first
+gsites=$(grep -c 'error\[E9001\]' $SCRATCH/f28_global.err || true)
+if [ "$gsites" -ge 3 ]; then
+  printf "  ok    every use of the module-level var is named (%s diagnostics)\n" "$gsites"
+else
+  printf "  FAIL  module-level var produced only %s diagnostics\n" "$gsites"; status=1
+fi
+
+# 5. an enum switch missing an arm, with no else
+cat > $SCRATCH/f28_exh.opo <<'PROG'
+profile app
+enum Color { red, green, blue }
+func nameOf(c: Color) -> string {
+  return switch c {
+    Color.red => "red"
+    Color.green => "green"
+  }
+}
+func main(ctx: Context) {
+  ctx.io.println(nameOf(Color.blue))
+}
+PROG
+f28_rejects exh 'matches 2 of its 3 variants'
+
+# 6. a call to a function defined nowhere (it used to be a link error)
+cat > $SCRATCH/f28_nofn.opo <<'PROG'
+profile app
+func main(ctx: Context) {
+  ctx.io.println(format("v {}", mystery(1)))
+}
+PROG
+f28_rejects nofn 'defined nowhere'
+
+# 7. …and a method that no struct declares
+cat > $SCRATCH/f28_nometh.opo <<'PROG'
+profile app
+struct Pt { x: i64, y: i64 }
+func main(ctx: Context) {
+  var q = Pt{ x: 1, y: 2 }
+  ctx.io.println(format("d {}", q.distance()))
+}
+PROG
+f28_rejects nometh 'defined nowhere'
+
+# 8. a field the struct does not declare (it used to store at offset -8)
+cat > $SCRATCH/f28_nofield.opo <<'PROG'
+profile app
+struct Pt { x: i64, y: i64 }
+func main(ctx: Context) {
+  var q = Pt{ x: 1, y: 2 }
+  q.z = 9
+  ctx.io.println(format("z {}", q.z))
+}
+PROG
+f28_rejects nofield 'struct `Pt` does not declare'
+
+# The diagnostics themselves need eprintln, which the backend now lowers: a
+# program that writes to stderr must keep stdout clean under BOTH backends.
+cat > $SCRATCH/f28_eprint.opo <<'PROG'
+profile app
+func main(ctx: Context) {
+  println("to stdout")
+  eprint("diag ")
+  eprintln("on stderr")
+}
+PROG
+./build/opo run selfhost/codegen_arm.opo $SCRATCH/f28_eprint.opo > $SCRATCH/f28_eprint.s 2>/dev/null
+if clang $SCRATCH/f28_eprint.s -o $SCRATCH/f28_eprint_bin 2>/dev/null; then
+  set +e
+  $SCRATCH/f28_eprint_bin > $SCRATCH/f28_eprint.out 2> $SCRATCH/f28_eprint.errout
+  set -e
+  eo=$(tr '\n' ' ' < $SCRATCH/f28_eprint.out)
+  ee=$(tr '\n' ' ' < $SCRATCH/f28_eprint.errout)
+  co=$(./build/opo run $SCRATCH/f28_eprint.opo 2>/dev/null | tr '\n' ' ')
+  ce=$(./build/opo run $SCRATCH/f28_eprint.opo 2>&1 >/dev/null | tr '\n' ' ')
+  if [ "$eo" = "to stdout " ] && [ "$ee" = "diag on stderr " ] && [ "$eo" = "$co" ] && [ "$ee" = "$ce" ]; then
+    printf "  ok    self-hosted aarch64 eprint/eprintln go to stderr, stdout matches the C backend\n"
+  else
+    printf "  FAIL  self-hosted eprintln: out '%s' err '%s' (C: out '%s' err '%s')\n" "$eo" "$ee" "$co" "$ce"; status=1
+  fi
+else
+  printf "  FAIL  self-hosted eprintln program did not assemble\n"; status=1
+fi
+
+# A `throws` main that throws must exit non-zero natively too — that is how the
+# backend's own driver reports E9001 when it compiles itself.
+cat > $SCRATCH/f28_throwmain.opo <<'PROG'
+profile app
+error Boom { bad }
+func main(ctx: Context) throws {
+  eprintln("about to throw")
+  throw error.bad
+}
+PROG
+./build/opo run selfhost/codegen_arm.opo $SCRATCH/f28_throwmain.opo > $SCRATCH/f28_tm.s 2>/dev/null
+if clang $SCRATCH/f28_tm.s -o $SCRATCH/f28_tm_bin 2>/dev/null; then
+  set +e
+  $SCRATCH/f28_tm_bin > $SCRATCH/f28_tm.out 2> $SCRATCH/f28_tm.err
+  tmrc=$?
+  ./build/opo run $SCRATCH/f28_throwmain.opo >/dev/null 2>&1
+  ctmrc=$?
+  set -e
+  if [ "$tmrc" != "0" ] && [ "$ctmrc" != "0" ] && ! [ -s $SCRATCH/f28_tm.out ] && \
+     grep -q "about to throw" $SCRATCH/f28_tm.err; then
+    printf "  ok    a throwing main exits non-zero under both backends (native %s, C %s)\n" "$tmrc" "$ctmrc"
+  else
+    printf "  FAIL  throwing main: native rc %s, C rc %s, stdout '%s'\n" "$tmrc" "$ctmrc" "$(cat $SCRATCH/f28_tm.out)"; status=1
+  fi
+else
+  printf "  FAIL  self-hosted throwing-main program did not assemble\n"; status=1
+fi
+
+# A supported program must still sail through unchanged — the verifier is a gate,
+# not a wall: this exercises every construct the checks above reject a cousin of.
+cat > $SCRATCH/f28_good.opo <<'PROG'
+profile app
+enum Shape { dot, line, box }
+struct Pt { x: i64, y: i64 }
+func nameOf(s: Shape) -> string {
+  return switch s {
+    Shape.dot => "dot"
+    Shape.line => "line"
+    Shape.box => "box"
+  }
+}
+func sum(xs: List<i64>) -> i64 {
+  var t: i64 = 0
+  for v in xs { t += v }
+  return t
+}
+func main(ctx: Context) {
+  var q = Pt{ x: 3, y: 4 }
+  q.y = q.y + 1
+  var xs = List<i64>{}
+  xs.append(10)
+  xs.append(32)
+  ctx.io.println(format("{} {} {} {}", nameOf(Shape.box), q.x, q.y, sum(xs)))
+}
+PROG
+./build/opo run selfhost/codegen_arm.opo $SCRATCH/f28_good.opo > $SCRATCH/f28_good.s 2>$SCRATCH/f28_good.err
+if clang $SCRATCH/f28_good.s -o $SCRATCH/f28_good_bin 2>/dev/null; then
+  gotg=$($SCRATCH/f28_good_bin 2>&1 | tr '\n' ' ')
+  wantg=$(./build/opo run $SCRATCH/f28_good.opo 2>/dev/null | tr '\n' ' ')
+  if [ "$gotg" = "box 3 5 42 " ] && [ "$gotg" = "$wantg" ]; then
+    printf "  ok    a fully supported program still compiles and runs: %s\n" "$gotg"
+  else
+    printf "  FAIL  supported program gave '%s' (C backend: '%s'), want 'box 3 5 42 '\n" "$gotg" "$wantg"; status=1
+  fi
+else
+  printf "  FAIL  supported program did not assemble (%s)\n" "$(tr '\n' ' ' < $SCRATCH/f28_good.err)"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

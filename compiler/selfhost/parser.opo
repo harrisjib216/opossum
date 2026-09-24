@@ -268,6 +268,13 @@ struct Parser {
       }
       return self.mk(NK.name, t)
     }
+    // an operator where a value belongs (`*p`, `?`): not a name — record it as
+    // unsupported so a backend reports it instead of reading a bogus local
+    if k == TokKind.op {
+      let u = self.mk(NK.unsup, t)
+      self.advance()
+      return u
+    }
     self.advance()                         // error recovery: skip one token
     return self.mk(NK.name, t)
   }
@@ -593,7 +600,9 @@ struct Parser {
     let save = self.nsl
     self.nsl = false                       // struct literals are allowed inside a block
     while self.curText() != "}" && self.curText() != "" {
-      self.addKid(b, self.stmt())
+      // `;` is an optional statement separator (SYNTAX.md §3): it used to fall
+      // through to atom() and become a bogus name-node statement
+      if self.curText() == ";" { self.advance() } else { self.addKid(b, self.stmt()) }
     }
     self.nsl = save
     self.advance()                         // '}'
@@ -606,6 +615,12 @@ struct Parser {
     let nm = self.curText()
     self.advance()                         // name
     let f = self.mk(NK.fn, nm)
+    if self.curText() == "<" {
+      // `func f<T>(…)`: the type parameters are consumed so the value params
+      // still parse, but recorded — lowering them needs monomorphization
+      self.addKid(f, self.mk(NK.unsup, "generic"))
+      let gok = self.skipTypeArgs()
+    }
     self.advance()                         // '('
     while self.curText() != ")" && self.curText() != "" {
       let pn = self.mk(NK.param, self.curText())
@@ -633,6 +648,7 @@ struct Parser {
     let nm = self.curText()
     self.advance()                         // name
     let s = self.mk(NK.structd, nm)
+    if self.curText() == "<" { self.addKid(s, self.mk(NK.unsup, "generic")) }
     while self.curText() != "{" && self.curText() != "" { self.advance() }  // skip <T>/conforms
     self.advance()                         // '{'
     while self.curText() != "}" && self.curText() != "" {
