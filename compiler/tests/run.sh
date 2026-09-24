@@ -1000,7 +1000,11 @@ fi
 # the corners where an x-register backend goes wrong quietly: a shift count at,
 # past or well beyond the width; the most negative value divided by -1; a value
 # truncated by a conversion, by a call and by arithmetic; and an unsigned
-# comparison against a negative literal. Expected values computed by hand.
+# comparison against an all-bits-set u32, which must read as 4294967295 and not
+# as -1. Expected values computed by hand. (The out-of-range spellings of these
+# corners -- `neg - 300` on a u8, `c > -1` on a u32 -- are error[E0044] now, so
+# the widths are exercised with values the types can hold; F26 covers the
+# refusals.)
 cat > $SCRATCH/opo_sized_edge.opo <<'SEEOF'
 profile app
 
@@ -1008,6 +1012,7 @@ struct Box { n: u32 }
 
 func idu(x: u8) -> u8 { return x }
 func mkusz() -> usize { return 18446744073709551615 }
+func mku32() -> u32 { return 4294967295 }
 
 func main(ctx: Context) {
   let a: u8 = 200
@@ -1024,7 +1029,7 @@ func main(ctx: Context) {
   ctx.io.println(format("{} {} {} {}", s / m1, s % m1, m8 / n1, m8 % n1))
   let big = u8(300)
   let neg: u8 = 0
-  ctx.io.println(format("{} {}", big, neg - 300))
+  ctx.io.println(format("{} {}", big, neg - 44))
   let z = mkusz()
   ctx.io.println(format("{} {} {}", z, z / 2, z > 1))
   ctx.io.println(idu(u8(511)))
@@ -1037,7 +1042,8 @@ func main(ctx: Context) {
   let q: i32 = 2
   ctx.io.println(format("{} {} {} {}", p / q, p % q, -p / q, -p % q))
   let c: u32 = 1
-  ctx.io.println(format("{} {} {}", c > -1, c < -1, c == 1))
+  let d = mku32()
+  ctx.io.println(format("{} {} {}", c > d, c < d, c == 1))
 }
 SEEOF
 cat > $SCRATCH/opo_sized_edge.exp <<'SEEXP'
