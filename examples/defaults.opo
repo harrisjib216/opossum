@@ -1,0 +1,39 @@
+// Struct field defaults (§9): a field may declare `= <constant expression>`,
+// and a struct literal that leaves the field out takes that value. A field with
+// no default is zero-initialized — 0, false, "", an empty List/Map, null, or a
+// nested struct filled in with its own defaults.
+profile app
+
+const MARGIN = 4
+const SCALE: f32 = 1.5
+
+struct Style {
+  name: string = "plain"
+  weight: i64 = MARGIN * 2
+  ratio: f32 = SCALE
+  visible: bool = true
+}
+
+struct Panel {
+  style: Style
+  title: string
+  rows: i64 = 3
+}
+
+func describe(p: Panel) -> string {
+  return format("{} {} {} {} {}", p.title, p.rows, p.style.name, p.style.weight, p.style.visible)
+}
+
+func main(ctx: Context) {
+  // a literal may name fields in any order, and set only some of them
+  let bold = Style{ weight: 12, name: "bold" }
+  ctx.io.println(format("{} {} {} {}", bold.name, bold.weight, bold.ratio, bold.visible))
+
+  // every omitted field takes its default, the nested struct's included
+  let p = Panel{ title: "main" }
+  ctx.io.println(describe(p))
+
+  // `title` has no default, so it is the zero value of a string: ""
+  let bare = Panel{ rows: 1 }
+  ctx.io.println(format("[{}] {} {}", bare.title, bare.title.len, bare.style.ratio))
+}

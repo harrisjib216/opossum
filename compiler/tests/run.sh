@@ -4309,6 +4309,65 @@ else
 fi
 
 echo
+echo "== F26: field defaults in every literal position (examples/defaults.opo) =="
+# the example documents §9 and keeps the syntax inside the fmt round-trip check
+dfex="bold 12 1.5 true|main 3 plain 8 true|[] 0 1.5|"
+dfe=$(./build/opo run ../examples/defaults.opo 2>&1 | tr '\n' '|' || true)
+if [ "$dfe" = "$dfex" ]; then
+  printf "  ok    defaults.opo runs (defaults, a nested struct's defaults, zero-init)\n"
+else
+  printf "  FAIL  defaults.opo printed: %s\n" "$dfe"; status=1
+fi
+fdef_native_loud "examples/defaults.opo" "$dfex" ../examples/defaults.opo
+# a default may itself be a struct literal, and it is completed in turn; named
+# fields may come in any order; and a literal keeps working in a loop body, a
+# generic instantiation and a returned value
+cat > $SCRATCH/opo_fdef_pos.opo <<'FPEOF'
+profile app
+struct Rect {
+  width: f64 = 1.0
+  height: f64 = 2.0
+  tag: i64 = 7
+}
+struct Frame {
+  inner: Rect = Rect{ width: 5.0 }
+  depth: i64 = 3
+}
+struct Deep {
+  f: Frame
+  n: i64 = 9
+}
+struct Pair<T> {
+  v: T
+  n: i64 = 42
+}
+func mk() -> Frame { return Frame{ depth: 8 } }
+func main(ctx: Context) {
+  let a = Rect{ height: 10.0, width: 20.0 }
+  ctx.io.println(format("reversed {} {} {}", a.width, a.height, a.tag))
+  let d = Deep{}
+  ctx.io.println(format("deep {} {} {} {}", d.f.inner.width, d.f.inner.height, d.f.depth, d.n))
+  let b = Pair<Rect>{ v: Rect{ tag: 3 } }
+  ctx.io.println(format("gen {} {} {}", b.v.width, b.v.tag, b.n))
+  var xs = List<Rect>{}
+  for i in 0..<3 {
+    xs.append(Rect{ tag: i })
+  }
+  ctx.io.println(format("loop {} {} {}", xs.len, xs[2].tag, xs[2].height))
+  let r = mk()
+  ctx.io.println(format("ret {} {} {}", r.inner.width, r.inner.height, r.depth))
+}
+FPEOF
+fpexp="reversed 20 10 7|deep 5 2 3 9|gen 1 3 42|loop 3 2 2|ret 5 2 8|"
+fpc=$(./build/opo run $SCRATCH/opo_fdef_pos.opo 2>&1 | tr '\n' '|' || true)
+if [ "$fpc" = "$fpexp" ]; then
+  printf "  ok    C: a struct-literal default is filled in turn; named fields in any order\n"
+else
+  printf "  FAIL  C field-default positions printed: %s\n" "$fpc"; status=1
+fi
+fdef_native_loud "a struct-literal default" "$fpexp" $SCRATCH/opo_fdef_pos.opo
+
+echo
 echo "== C type definitions come out in dependency order =="
 # structs were emitted after tagged unions and before the Opt_<T> typedefs, so
 # `one(r: Rect)` emitted `struct { Rect f0; }` before Rect existed and a field
