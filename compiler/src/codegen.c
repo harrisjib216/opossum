@@ -5536,17 +5536,31 @@ char *codegen_c(Node *root, Diagnostics *out) {
       if (k == ND_TYPE_NAME || k == ND_TYPE_PTR || k == ND_TYPE_OPTIONAL) type = it->kids[j];
       else init = it->kids[j];
     }
-    bemit(&g->out, "static const ");
+    /* the storage type: an annotation wins, else infer it from the value, so
+     * `const F = 1.5` is a double and not a long long that truncates it to 1 */
+    Ty cty = type ? ty_from_typename(type) : (init ? infer(g, init) : TY_INT);
+    if (cty == TY_UNK) cty = TY_INT;
     const char *ct = (type && type->kind == ND_TYPE_NAME) ? c_prim(type->tok) : NULL;
-    bemit(&g->out, ct ? ct : "long long");
+    /* an aggregate const has no scalar C type here and its uses cannot be
+     * typed — say so rather than emit `long long R = (Rect){...}` */
+    if (!ct && ((type && !c_prim(type->tok)) ||
+                (!type && init &&
+                 (init->kind == ND_STRUCTLIT || init->kind == ND_ARRAYLIT ||
+                  init->kind == ND_GENERIC)))) {
+      unsupported(g, it->tok, "a top-level `const` of this type");
+      continue;
+    }
+    if (!ct) ct = c_from_ty(cty);
+    if (!ct) ct = "long long";
+    /* `const char*` is already const-qualified — don't emit `const const` */
+    bemit(&g->out, strncmp(ct, "const ", 6) == 0 ? "static " : "static const ");
+    bemit(&g->out, ct);
     bemit(&g->out, " ");
     bemit_tok(&g->out, it->tok);
     if (init) { bemit(&g->out, " = "); gen_expr(g, init); }
     bemit(&g->out, ";\n");
     /* remember its type so references infer correctly (e.g. in format) */
     if (g->ngconst < 64) {
-      Ty cty = type ? ty_from_typename(type) : (init ? infer(g, init) : TY_INT);
-      if (cty == TY_UNK) cty = TY_INT;
       g->gconst[g->ngconst] = it->tok;
       g->gconst_nty[g->ngconst] = (type && type->kind == ND_TYPE_NAME) ? num_canon(type->tok) : (Token){0};
       g->gconst_ty[g->ngconst++] = cty;

@@ -4309,6 +4309,76 @@ else
 fi
 
 echo
+echo "== top-level consts keep their inferred type (C backend) =="
+# every `const` without an annotation was emitted as `static const long long`,
+# so `const F = 1.5` printed 1 (clang only warned) and `const S = "pre"` was a
+# pointer-to-integer error. A struct-typed const emitted `long long R = (Rect){…}`.
+cat > $SCRATCH/opo_gconst.opo <<'GCEOF'
+profile app
+const F1 = 1.5
+const S1 = "pre"
+const B1 = true
+const N1 = 7
+const D1 = 2.5 * 2.0
+const PI: f32 = 3.5
+const T1: string = "typed"
+struct Cfg {
+  ratio: f64 = F1
+  name: string = S1
+  on: bool = B1
+}
+func main(ctx: Context) {
+  let c = Cfg{}
+  ctx.io.println(format("{} {} {} {} {} {} {}", F1, S1, B1, N1, D1, PI, T1))
+  ctx.io.println(format("{} {} {} {}", c.ratio, c.name, c.name.len, c.on))
+}
+GCEOF
+gcexp="1.5 pre true 7 5 3.5 typed|1.5 pre 3 true|"
+gcc_out=$(./build/opo run $SCRATCH/opo_gconst.opo 2>&1 | tr '\n' '|' || true)
+if [ "$gcc_out" = "$gcexp" ]; then
+  printf "  ok    C: an unannotated const is a double / string / bool, not a long long\n"
+else
+  printf "  FAIL  C top-level consts printed: %s\n" "$gcc_out"; status=1
+fi
+# the old bug, precisely: 1.5 stored in a long long reads back as 1
+if ./build/opo run $SCRATCH/opo_gconst.opo 2>&1 | grep -q '^1 pre'; then
+  printf "  FAIL  a float const is still truncated to an integer\n"; status=1
+else
+  printf "  ok    C: a float const is no longer truncated to 1\n"
+fi
+# native has no top-level consts in expressions — it must say so, not guess
+# (the same consts used as field defaults are inlined, and do work: see F26)
+if ./build/opo native $SCRATCH/opo_gconst.opo >$SCRATCH/gcn.txt 2>&1; then
+  if [ "$(tr '\n' '|' < $SCRATCH/gcn.txt)" = "$gcexp" ]; then
+    printf "  ok    native: top-level consts in expressions agree with the C backend\n"
+  else
+    printf "  FAIL  native top-level consts printed: %s\n" "$(tr '\n' ' ' < $SCRATCH/gcn.txt)"; status=1
+  fi
+elif grep -q "error\[E9001\]" $SCRATCH/gcn.txt; then
+  printf "  ok    native: a top-level const in an expression is rejected with E9001\n"
+else
+  printf "  FAIL  native top-level const failed without E9001: %s\n" "$(tr '\n' ' ' < $SCRATCH/gcn.txt)"; status=1
+fi
+cat > $SCRATCH/opo_gconst_bad.opo <<'GCEOF'
+profile app
+struct Rect {
+  width: f64
+  height: f64 = 2.0
+}
+const R: Rect = Rect{ width: 3.0 }
+func main(ctx: Context) {
+  ctx.io.println(R.width)
+}
+GCEOF
+if ./build/opo run $SCRATCH/opo_gconst_bad.opo >$SCRATCH/gcb.txt 2>&1; then
+  printf "  FAIL  a struct-typed top-level const was accepted\n"; status=1
+elif grep -q "opo_gconst_bad.opo:6:7: error\[E9001\]" $SCRATCH/gcb.txt; then
+  printf "  ok    C: a struct-typed top-level const is error[E9001], not invalid C\n"
+else
+  printf "  FAIL  struct-typed const: expected E9001 at 6:7, got: %s\n" "$(tr '\n' ' ' < $SCRATCH/gcb.txt)"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else
