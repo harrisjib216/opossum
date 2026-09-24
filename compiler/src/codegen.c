@@ -4859,8 +4859,21 @@ static void gen_test_func(Gen *g, Node *t, int idx) {
   bemit(&g->out, "return 0;\n}\n\n");
 }
 
+/* `typedef struct Rect Rect;` — declared for every struct and tagged union
+ * before any body, so a pointer field may name a type defined later (or its
+ * own: `next: *Cell`). */
+static void gen_type_fwd(Gen *g, Token name) {
+  bemit(&g->out, "typedef struct ");
+  bemit_tok(&g->out, name);
+  bemit(&g->out, " ");
+  bemit_tok(&g->out, name);
+  bemit(&g->out, ";\n");
+}
+
 static void gen_struct_def(Gen *g, Node *st) {
-  bemit(&g->out, "typedef struct {\n");
+  bemit(&g->out, "struct ");
+  bemit_tok(&g->out, st->tok);
+  bemit(&g->out, " {\n");
   for (int i = 0; i < st->nkids; i++) {
     Node *m = st->kids[i];
     if (m->kind != ND_FIELD) continue;
@@ -4870,9 +4883,7 @@ static void gen_struct_def(Gen *g, Node *st) {
     bemit_tok(&g->out, m->tok);
     bemit(&g->out, ";\n");
   }
-  bemit(&g->out, "} ");
-  bemit_tok(&g->out, st->tok);
-  bemit(&g->out, ";\n\n");
+  bemit(&g->out, "};\n\n");
 }
 
 /* a variant's explicit value (`= expr`), or NULL */
@@ -4918,8 +4929,9 @@ static void gen_enum_def(Gen *g, Node *en) {
   bemit(&g->out, ";\n\n");
 }
 
-/* tagged union → tag enum + struct { tag; union { per-variant payload } u; } */
-static void gen_tagged_def(Gen *g, TaggedInfo *ti) {
+/* a tagged union's tag enum — no dependencies, so it comes out with the plain
+ * enums, ahead of every struct body */
+static void gen_tagged_tag(Gen *g, TaggedInfo *ti) {
   bemit(&g->out, "typedef enum {");
   for (int i = 0; i < ti->nvariants; i++) {
     bemit(&g->out, i ? ", " : " ");
@@ -4930,8 +4942,13 @@ static void gen_tagged_def(Gen *g, TaggedInfo *ti) {
   bemit(&g->out, " } ");
   bemit_tok(&g->out, ti->name);
   bemit(&g->out, "Tag;\n");
+}
 
-  bemit(&g->out, "typedef struct {\n  ");
+/* tagged union body → struct { tag; union { per-variant payload } u; } */
+static void gen_tagged_def(Gen *g, TaggedInfo *ti) {
+  bemit(&g->out, "struct ");
+  bemit_tok(&g->out, ti->name);
+  bemit(&g->out, " {\n  ");
   bemit_tok(&g->out, ti->name);
   bemit(&g->out, "Tag tag;\n  union {\n");
   for (int i = 0; i < ti->nvariants; i++) {
@@ -4947,9 +4964,7 @@ static void gen_tagged_def(Gen *g, TaggedInfo *ti) {
     bemit_tok(&g->out, ti->variants[i]);
     bemit(&g->out, ";\n");
   }
-  bemit(&g->out, "  } u;\n} ");
-  bemit_tok(&g->out, ti->name);
-  bemit(&g->out, ";\n\n");
+  bemit(&g->out, "  } u;\n};\n\n");
 }
 
 /* ------------------------------------------------------------------ */
@@ -5068,17 +5083,122 @@ static void collect_optionals(Gen *g, Node *n) {
   }
   for (int i = 0; i < n->nkids; i++) collect_optionals(g, n->kids[i]);
 }
-static void gen_opt_defs(Gen *g) {
-  for (int i = 0; i < g->nopt; i++) {
-    bemit(&g->out, "typedef struct { bool has; ");
-    const char *c = c_prim(g->opt_elems[i]);
-    if (c) bemit(&g->out, c);
-    else bemit_tok(&g->out, g->opt_elems[i]); /* struct/enum element */
-    bemit(&g->out, " val; } Opt_");
-    bemit_tok(&g->out, g->opt_elems[i]);
-    bemit(&g->out, ";\n");
+/* one `Opt_<T>`; it holds a T by value, so T's body must already be out */
+static void gen_opt_def(Gen *g, Token elem) {
+  bemit(&g->out, "typedef struct { bool has; ");
+  const char *c = c_prim(elem);
+  if (c) bemit(&g->out, c);
+  else bemit_tok(&g->out, elem); /* struct/enum element */
+  bemit(&g->out, " val; } Opt_");
+  bemit_tok(&g->out, elem);
+  bemit(&g->out, ";\n");
+}
+
+/* ------------------------------------------------------------------ */
+/* Type bodies in dependency order                                     */
+/* ------------------------------------------------------------------ */
+
+/* one aggregate whose C body has yet to be emitted */
+enum { TI_STRUCT, TI_TAGGED, TI_OPT };
+typedef struct {
+  int kind;       /* TI_STRUCT / TI_TAGGED / TI_OPT */
+  Node *st;       /* the struct declaration (TI_STRUCT) */
+  TaggedInfo *ti; /* the tagged union (TI_TAGGED) */
+  Token name;     /* struct/union name, or the element type of an Opt_<T> */
+  int done;
+} TypeItem;
+
+/* is a body for `kind name` still waiting to be emitted? */
+static int ti_pending(TypeItem *items, int n, int kind, Token name) {
+  for (int i = 0; i < n; i++)
+    if (!items[i].done && items[i].kind == kind && tok_eq(items[i].name, name))
+      return 1;
+  return 0;
+}
+
+/* can a field/payload of this type be written now? A pointer only needs the
+ * forward typedef; a value needs the complete body. */
+static int ti_type_ready(TypeItem *items, int n, Node *ty) {
+  if (!ty) return 1;
+  if (ty->kind == ND_TYPE_OPTIONAL && ty->nkids > 0 &&
+      ty->kids[0]->kind == ND_TYPE_NAME)
+    return !ti_pending(items, n, TI_OPT, ty->kids[0]->tok);
+  if (ty->kind == ND_TYPE_NAME)
+    return !ti_pending(items, n, TI_STRUCT, ty->tok) &&
+           !ti_pending(items, n, TI_TAGGED, ty->tok);
+  return 1; /* pointers, slices/arrays (OpoSlice), funcs, collections */
+}
+
+static int ti_ready(TypeItem *items, int n, TypeItem *it) {
+  if (it->kind == TI_STRUCT) {
+    for (int i = 0; i < it->st->nkids; i++)
+      if (it->st->kids[i]->kind == ND_FIELD &&
+          !ti_type_ready(items, n, param_type(it->st->kids[i])))
+        return 0;
+    return 1;
   }
-  if (g->nopt) bemit(&g->out, "\n");
+  if (it->kind == TI_TAGGED) {
+    for (int v = 0; v < it->ti->nvariants; v++)
+      for (int f = 0; f < it->ti->arity[v]; f++)
+        if (!ti_type_ready(items, n, it->ti->ftype[v][f])) return 0;
+    return 1;
+  }
+  /* Opt_<T> holds a T by value */
+  return !ti_pending(items, n, TI_STRUCT, it->name) &&
+         !ti_pending(items, n, TI_TAGGED, it->name);
+}
+
+/* Forward-declare every struct and tagged union, then emit their bodies (and
+ * the Opt_<T> typedefs) in an order where every by-value member is already
+ * complete. */
+static void gen_type_bodies(Gen *g, Node *root) {
+  int cap = 0;
+  for (int i = 0; i < root->nkids; i++)
+    if (root->kids[i]->kind == ND_STRUCT) cap++;
+  cap += g->ntagged + g->nopt;
+  if (cap == 0) return;
+  TypeItem *items = calloc((size_t)cap, sizeof(TypeItem));
+  int n = 0;
+  for (int i = 0; i < root->nkids; i++)
+    if (root->kids[i]->kind == ND_STRUCT) {
+      items[n].kind = TI_STRUCT;
+      items[n].st = root->kids[i];
+      items[n++].name = root->kids[i]->tok;
+    }
+  for (int i = 0; i < g->ntagged; i++) {
+    items[n].kind = TI_TAGGED;
+    items[n].ti = &g->tagged[i];
+    items[n++].name = g->tagged[i].name;
+  }
+  for (int i = 0; i < g->nopt; i++) {
+    items[n].kind = TI_OPT;
+    items[n++].name = g->opt_elems[i];
+  }
+
+  for (int i = 0; i < n; i++)
+    if (items[i].kind != TI_OPT) gen_type_fwd(g, items[i].name);
+  bemit(&g->out, "\n");
+
+  int left = n, progress = 1;
+  while (left > 0 && progress) {
+    progress = 0;
+    for (int i = 0; i < n; i++) {
+      if (items[i].done || !ti_ready(items, n, &items[i])) continue;
+      if (items[i].kind == TI_STRUCT) gen_struct_def(g, items[i].st);
+      else if (items[i].kind == TI_TAGGED) gen_tagged_def(g, items[i].ti);
+      else gen_opt_def(g, items[i].name);
+      items[i].done = 1;
+      left--;
+      progress = 1;
+    }
+  }
+  /* whatever is left contains itself by value, at any depth — an infinitely
+   * sized type. Say so instead of emitting C that cannot compile. */
+  for (int i = 0; i < n; i++)
+    if (!items[i].done)
+      unsupported(g, items[i].name, "a type that contains itself by value");
+  bemit(&g->out, "\n");
+  free(items);
 }
 
 /* gather error variant names from error sets and `error.X` references */
@@ -5514,16 +5634,18 @@ char *codegen_c(Node *root, Diagnostics *out) {
 
   bemit(&g->out, RUNTIME);
 
-  /* error, enum, tagged-union, struct, then optional & result typedefs.
-   * Optionals come after structs because Opt_<Struct> holds one by value. */
+  /* errors, plain enums and tag enums first — none of them holds another type.
+   * Then struct, tagged-union and Opt_<T> bodies in dependency order: a struct
+   * may hold a tagged union or an Opt_<T> by value, a payload may be a struct,
+   * and Opt_<T> holds a T, so no fixed order works (a struct payload used to
+   * emit `struct { Rect f0; }` before Rect existed). Result typedefs come last;
+   * only function signatures name them. */
   gen_err_defs(g);
   for (int i = 0; i < root->nkids; i++)
     if (root->kids[i]->kind == ND_ENUM && is_plain_enum(root->kids[i]))
       gen_enum_def(g, root->kids[i]);
-  for (int i = 0; i < g->ntagged; i++) gen_tagged_def(g, &g->tagged[i]);
-  for (int i = 0; i < root->nkids; i++)
-    if (root->kids[i]->kind == ND_STRUCT) gen_struct_def(g, root->kids[i]);
-  gen_opt_defs(g);
+  for (int i = 0; i < g->ntagged; i++) gen_tagged_tag(g, &g->tagged[i]);
+  gen_type_bodies(g, root);
   gen_res_defs(g);
 
   /* top-level constants: `const NAME: T = literal` → file-scope C const */

@@ -4309,6 +4309,84 @@ else
 fi
 
 echo
+echo "== C type definitions come out in dependency order =="
+# structs were emitted after tagged unions and before the Opt_<T> typedefs, so
+# `one(r: Rect)` emitted `struct { Rect f0; }` before Rect existed and a field
+# `inner: Rect?` emitted `Opt_Rect inner;` before Opt_Rect existed: both failed
+# in clang with no opossum diagnostic. (fdef_native_loud: correct, or E9001.)
+cat > $SCRATCH/opo_tord_pay.opo <<'TOEOF'
+profile app
+struct Rect {
+  width: f64 = 1.0
+  height: f64 = 2.0
+}
+enum Shape { nothing, one(r: Rect) }
+func widthOf(g: Shape) -> f64 {
+  return switch g {
+    nothing => 0.0
+    one(r)  => r.width + r.height
+  }
+}
+func main(ctx: Context) {
+  ctx.io.println(format("{} {}", widthOf(Shape.one(r: Rect{ width: 4.0 })), widthOf(Shape.nothing)))
+}
+TOEOF
+topay=$(./build/opo run $SCRATCH/opo_tord_pay.opo 2>&1 | tr '\n' '|' || true)
+if [ "$topay" = "6 0|" ]; then
+  printf "  ok    C: a tagged-union variant can carry a struct payload (defaults filled)\n"
+else
+  printf "  FAIL  C struct payload printed: %s\n" "$topay"; status=1
+fi
+fdef_native_loud "a struct payload in a tagged union" "6 0|" $SCRATCH/opo_tord_pay.opo
+cat > $SCRATCH/opo_tord_opt.opo <<'TOEOF'
+profile app
+struct Rect {
+  width: f64 = 1.0
+  height: f64 = 2.0
+}
+struct Holder {
+  inner: Rect?
+  n: i64 = 5
+}
+func main(ctx: Context) {
+  let h = Holder{}
+  let r = h.inner orelse Rect{ width: 9.0 }
+  ctx.io.println(format("{} {} {}", r.width, r.height, h.n))
+}
+TOEOF
+toopt=$(./build/opo run $SCRATCH/opo_tord_opt.opo 2>&1 | tr '\n' '|' || true)
+if [ "$toopt" = "9 2 5|" ]; then
+  printf "  ok    C: a struct may hold an optional struct field (null by default)\n"
+else
+  printf "  FAIL  C optional struct field printed: %s\n" "$toopt"; status=1
+fi
+fdef_native_loud "an optional struct field" "9 2 5|" $SCRATCH/opo_tord_opt.opo
+# a type that contains itself by value has no size — say so, don't emit bad C
+cat > $SCRATCH/opo_tord_cyc.opo <<'TOEOF'
+profile app
+struct A {
+  b: B
+}
+struct B {
+  a: A
+}
+func take(x: A) -> i64 { return 1 }
+func main(ctx: Context) {
+  var x: A
+  ctx.io.println(take(x))
+}
+TOEOF
+if ./build/opo run $SCRATCH/opo_tord_cyc.opo >$SCRATCH/toc.txt 2>&1; then
+  printf "  FAIL  a struct that contains itself by value was accepted\n"; status=1
+elif grep -q "error\[E9001\]: code generation does not support a type that contains itself" $SCRATCH/toc.txt; then
+  printf "  ok    C: a type that contains itself by value is error[E9001]\n"
+elif grep -q "error\[E0" $SCRATCH/toc.txt; then
+  printf "  ok    C: a type that contains itself by value is rejected by sema\n"
+else
+  printf "  FAIL  recursive struct: expected a diagnostic, got: %s\n" "$(head -2 $SCRATCH/toc.txt | tr '\n' ' ')"; status=1
+fi
+
+echo
 echo "== top-level consts keep their inferred type (C backend) =="
 # every `const` without an annotation was emitted as `static const long long`,
 # so `const F = 1.5` printed 1 (clang only warned) and `const S = "pre"` was a
