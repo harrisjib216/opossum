@@ -3643,7 +3643,7 @@ func twice(s: string) throws -> f64 {
   return v * 2.0
 }
 struct Names {
-  items: []string
+  items: [2]string
   func csv(self) -> string { return self.items.join(",") }
 }
 func main(ctx: Context) {
