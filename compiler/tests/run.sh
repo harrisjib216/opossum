@@ -4368,6 +4368,91 @@ fi
 fdef_native_loud "a struct-literal default" "$fpexp" $SCRATCH/opo_fdef_pos.opo
 
 echo
+echo "== F26: what a field default may be, and fmt keeps it =="
+# a default is a constant expression: a literal (including a negative or hex
+# one), an operator over constants, a conversion, an enum case, a top-level
+# const, an array or struct literal, an empty List/Map, or `null`. Anything
+# else is error[E0043] (checked above). codegen reads the AST, so every shape
+# also has to survive `opo fmt` — the example files alone do not cover them.
+cat > $SCRATCH/opo_fdef_shapes.opo <<'FSEOF'
+profile app
+
+enum Color { red, green, blue }
+
+const SCALE: f64 = 2
+const NAME = "cfg"
+
+struct Cfg {
+  neg: i64 = -5
+  on: bool = !false
+  color: Color = Color.blue
+  ratio: f64 = SCALE / 4
+  title: string = NAME
+  quoted: string = "a\tb\"c"
+  cells: [3]i64 = [1, 2, 3]
+  inner: Inner = Inner{ k: 4 }
+  items: List<i64> = List<i64>{}
+  wide: u64 = 0xFF_FF
+  conv: f32 = f32(2)
+  maybe: i64? = null
+  set: i64? = 8
+}
+
+struct Inner {
+  k: i64 = 1
+}
+
+func main(ctx: Context) {
+  let c = Cfg{}
+  ctx.io.println(format("{} {} {} {} {} {}", c.neg, c.on, c.ratio, c.title, c.wide, c.conv))
+  ctx.io.println(format("{} {} {} {}", c.inner.k, c.items.len, c.maybe orelse 0, c.set orelse 0))
+}
+FSEOF
+fsexp="-5 true 0.5 cfg 65535 2|4 0 0 8|"
+fs=$(./build/opo run $SCRATCH/opo_fdef_shapes.opo 2>&1 | tr '\n' '|' || true)
+if [ "$fs" = "$fsexp" ]; then
+  printf "  ok    C: negative, hex, enum-case, const, conversion, array, struct, empty-List and null defaults\n"
+else
+  printf "  FAIL  C default shapes printed: %s\n" "$fs"; status=1
+fi
+./build/opo fmt $SCRATCH/opo_fdef_shapes.opo > $SCRATCH/fs1.opo 2>/dev/null
+./build/opo fmt $SCRATCH/fs1.opo > $SCRATCH/fs2.opo 2>/dev/null
+./build/opo ast $SCRATCH/opo_fdef_shapes.opo > $SCRATCH/fsa0 2>/dev/null
+./build/opo ast $SCRATCH/fs1.opo > $SCRATCH/fsa1 2>/dev/null
+fsad=$(diff $SCRATCH/fsa0 $SCRATCH/fsa1 | grep -c '^[<>]' || true)
+if diff -q $SCRATCH/fs1.opo $SCRATCH/fs2.opo >/dev/null 2>&1 && [ "$fsad" = "0" ]; then
+  printf "  ok    fmt: every default shape round-trips with an unchanged AST\n"
+else
+  printf "  FAIL  fmt changed the defaults (ast diff %s lines)\n" "$fsad"; status=1
+fi
+# and the same rules hold under `profile core` and inside a `test` block
+cat > $SCRATCH/opo_fdef_core.opo <<'FSEOF'
+profile core
+
+struct Reg {
+  base: usize = 0x0900_0000
+  shift: u32 = 3
+  label: string = "uart"
+}
+
+func value(r: Reg) -> usize { return r.base + usize(r.shift) }
+
+test "field defaults under profile core" {
+  let r = Reg{}
+  assert(r.base == 0x0900_0000)
+  assert(value(r) == 0x0900_0003)
+  assert(r.label == "uart")
+  let s = Reg{ shift: 1 }
+  assert(value(s) == 0x0900_0001)
+}
+FSEOF
+if ./build/opo test $SCRATCH/opo_fdef_core.opo 2>&1 | grep -q "all 1 tests passed"; then
+  printf "  ok    defaults apply under \`profile core\` and inside a \`test\` block\n"
+else
+  printf "  FAIL  core-profile defaults: %s\n" "$(./build/opo test $SCRATCH/opo_fdef_core.opo 2>&1 | tr '\n' ' ' | head -c 160)"; status=1
+fi
+
+echo
 echo "== C type definitions come out in dependency order =="
 # structs were emitted after tagged unions and before the Opt_<T> typedefs, so
 # `one(r: Rect)` emitted `struct { Rect f0; }` before Rect existed and a field
