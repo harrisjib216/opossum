@@ -135,9 +135,14 @@ typedef struct {
   Token res_name; /* success type name for Res_<name> (len 0 if none) */
 } MethodInfo;
 
+/* A dropped declaration means later inference silently guesses: a field past
+ * the end of this table printed as an empty string instead of its value. Every
+ * table that fills up now reports E9001 instead (see the record_* functions). */
+#define GEN_MAX_FIELDS 256
+
 typedef struct {
   Token name;
-  FieldInfo fields[64];
+  FieldInfo fields[GEN_MAX_FIELDS];
   int nfields;
   MethodInfo methods[256];
   int nmethods;
@@ -369,13 +374,15 @@ static int err_code(Gen *g, Token name) {
 }
 static void err_add(Gen *g, Token name) {
   if (err_code(g, name)) return;
-  if (g->nerr < 128) g->errs[g->nerr++] = name;
+  if (g->nerr >= 128) { unsupported(g, name, "this many error variants"); return; }
+  g->errs[g->nerr++] = name;
 }
 static void res_add(Gen *g, Token name, Node *type) {
   if (name_is(name, "string")) return; /* Res_string is predefined in the runtime */
   for (int i = 0; i < g->nres; i++)
     if (tok_eq(g->res[i].name, name)) return;
-  if (g->nres < 64) g->res[g->nres++] = (ResInfo){name, type};
+  if (g->nres >= 64) { unsupported(g, name, "this many distinct throwing return types"); return; }
+  g->res[g->nres++] = (ResInfo){name, type};
 }
 static StructInfo *struct_find(Gen *g, Token name) {
   for (int i = 0; i < g->nstructs; i++)
@@ -4665,14 +4672,19 @@ static void compute_lambda_caps(Gen *g, int i) {
 /* register every `let x = (params) => body` lambda for hoisting */
 static void collect_lambdas(Gen *g, Node *n) {
   if (!n) return;
-  if (n->kind == ND_VARDECL)
-    for (int i = 0; i < n->nkids; i++)
-      if (n->kids[i]->kind == ND_LAMBDA && g->nlam < 64) {
-        snprintf(g->lamname[g->nlam], 24, "__lam%d", g->nlam);
-        g->lambdas[g->nlam] = n->kids[i];
-        compute_lambda_caps(g, g->nlam);
-        g->nlam++;
+  if (n->kind == ND_VARDECL) {
+    for (int i = 0; i < n->nkids; i++) {
+      if (n->kids[i]->kind != ND_LAMBDA) continue;
+      if (g->nlam >= 64) {
+        unsupported(g, n->tok, "this many lambdas in one program");
+        continue;
       }
+      snprintf(g->lamname[g->nlam], 24, "__lam%d", g->nlam);
+      g->lambdas[g->nlam] = n->kids[i];
+      compute_lambda_caps(g, g->nlam);
+      g->nlam++;
+    }
+  }
   for (int i = 0; i < n->nkids; i++) collect_lambdas(g, n->kids[i]);
 }
 /* emit each collected lambda as a top-level static function. A capturing lambda
@@ -4984,13 +4996,17 @@ static void gen_tagged_def(Gen *g, TaggedInfo *ti) {
 /* ------------------------------------------------------------------ */
 
 static void record_enum(Gen *g, Node *en) {
-  if (g->nenums >= 64) return;
+  if (g->nenums >= 64) {
+    unsupported(g, en->tok, "this many enum types in one program");
+    return;
+  }
   EnumInfo *ei = &g->enums[g->nenums++];
   ei->name = en->tok;
   ei->nvariants = 0;
   for (int i = 0; i < en->nkids; i++)
-    if (en->kids[i]->kind == ND_VARIANT && ei->nvariants < 128)
-      ei->variants[ei->nvariants++] = en->kids[i]->tok;
+    if (en->kids[i]->kind != ND_VARIANT) continue;
+    else if (ei->nvariants >= 128) unsupported(g, en->kids[i]->tok, "this many enum variants");
+    else ei->variants[ei->nvariants++] = en->kids[i]->tok;
 }
 
 static int type_node(NodeKind k) {
@@ -4999,7 +5015,10 @@ static int type_node(NodeKind k) {
 }
 
 static void record_tagged(Gen *g, Node *en) {
-  if (g->ntagged >= 32) return;
+  if (g->ntagged >= 32) {
+    unsupported(g, en->tok, "this many tagged-union types in one program");
+    return;
+  }
   TaggedInfo *ti = &g->tagged[g->ntagged++];
   ti->name = en->tok;
   ti->nvariants = 0;
@@ -5016,7 +5035,10 @@ static void record_tagged(Gen *g, Node *en) {
 }
 
 static void record_method(Gen *g, StructInfo *si, Node *m) {
-  if (si->nmethods >= 256) return;
+  if (si->nmethods >= 256) {
+    unsupported(g, m->tok, "this many methods on one type");
+    return;
+  }
   MethodInfo *mi = &si->methods[si->nmethods++];
   mi->name = m->tok;
   Node *ret = find_kid(m, ND_RET);
@@ -5039,13 +5061,18 @@ static void record_method(Gen *g, StructInfo *si, Node *m) {
 }
 
 static void record_struct(Gen *g, Node *st) {
-  if (g->nstructs >= 64) return;
+  if (g->nstructs >= 64) {
+    unsupported(g, st->tok, "this many struct types in one program");
+    return;
+  }
   StructInfo *si = &g->structs[g->nstructs++];
   memset(si, 0, sizeof(*si));
   si->name = st->tok;
   for (int i = 0; i < st->nkids; i++) {
     Node *m = st->kids[i];
-    if (m->kind == ND_FIELD && si->nfields < 64) {
+    if (m->kind == ND_FIELD && si->nfields >= GEN_MAX_FIELDS) {
+      unsupported(g, m->tok, "this many fields in one struct");
+    } else if (m->kind == ND_FIELD) {
       Node *ft = param_type(m);
       si->fields[si->nfields].name = m->tok;
       si->fields[si->nfields].ty = ty_from_typename(ft);
@@ -5081,7 +5108,8 @@ static void opt_add(Gen *g, Token elem) {
     return; /* pre-defined in the runtime */
   for (int i = 0; i < g->nopt; i++)
     if (tok_eq(g->opt_elems[i], elem)) return;
-  if (g->nopt < 64) g->opt_elems[g->nopt++] = elem;
+  if (g->nopt >= 64) { unsupported(g, elem, "this many distinct optional types"); return; }
+  g->opt_elems[g->nopt++] = elem;
 }
 static void collect_optionals(Gen *g, Node *n) {
   if (!n) return;
@@ -5618,7 +5646,9 @@ char *codegen_c(Node *root, Diagnostics *out) {
   /* pre-pass: tables */
   for (int i = 0; i < root->nkids; i++) {
     Node *it = root->kids[i];
-    if (it->kind == ND_FUNC && g->nfuncs < 256) {
+    if (it->kind == ND_FUNC && g->nfuncs >= 256) {
+      unsupported(g, it->tok, "this many functions in one program");
+    } else if (it->kind == ND_FUNC) {
       Node *ret = find_kid(it, ND_RET);
       FuncInfo *fi = &g->funcs[g->nfuncs++];
       fi->name = it->tok;
@@ -5698,7 +5728,9 @@ char *codegen_c(Node *root, Diagnostics *out) {
     if (init) { bemit(&g->out, " = "); gen_expr(g, init); }
     bemit(&g->out, ";\n");
     /* remember its type so references infer correctly (e.g. in format) */
-    if (g->ngconst < 64) {
+    if (g->ngconst >= 64) {
+      unsupported(g, it->tok, "this many top-level declarations");
+    } else {
       g->gconst[g->ngconst] = it->tok;
       g->gconst_nty[g->ngconst] = (type && type->kind == ND_TYPE_NAME) ? num_canon(type->tok) : (Token){0};
       g->gconst_ty[g->ngconst++] = cty;

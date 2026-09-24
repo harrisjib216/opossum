@@ -4446,6 +4446,51 @@ else
 fi
 
 echo
+echo "== a wide struct keeps every field (C backend) =="
+# the field table held 64 entries and silently dropped the rest, so the type of
+# field 65 was unknown: `format("{}", b.f65)` printed an empty string instead of
+# 65 (and `println(b.f65)` failed inside clang). The self-hosted compiler's
+# largest struct is already at 41 fields.
+{
+  echo "profile app"
+  echo "struct Big {"
+  i=1
+  while [ $i -le 100 ]; do echo "  f$i: i64 = $i"; i=$((i + 1)); done
+  echo '  tail: string = "end"'
+  echo "}"
+  echo "func main(ctx: Context) {"
+  echo "  let b = Big{ f1: 100 }"
+  echo '  ctx.io.println(format("{} {} {} {}", b.f1, b.f65, b.f100, b.tail))'
+  echo "}"
+} > $SCRATCH/opo_wide.opo
+wd=$(./build/opo run $SCRATCH/opo_wide.opo 2>&1 | tr '\n' '|' || true)
+if [ "$wd" = "100 65 100 end|" ]; then
+  printf "  ok    C: a struct with 101 fields prints fields past the 64th correctly\n"
+else
+  printf "  FAIL  C wide struct printed: %s\n" "$wd"; status=1
+fi
+# past the raised limit it must say so, not drop the field silently
+{
+  echo "profile app"
+  echo "struct Huge {"
+  i=1
+  while [ $i -le 300 ]; do echo "  f$i: i64 = $i"; i=$((i + 1)); done
+  echo "}"
+  echo "func main(ctx: Context) {"
+  echo "  let b = Huge{ f1: 1 }"
+  echo "  ctx.io.println(b.f300)"
+  echo "}"
+} > $SCRATCH/opo_huge.opo
+if ./build/opo run $SCRATCH/opo_huge.opo >$SCRATCH/hg.txt 2>&1; then
+  printf "  FAIL  a struct past the field limit was accepted\n"; status=1
+elif grep -q "error\[E9001\]: code generation does not support this many fields" $SCRATCH/hg.txt; then
+  printf "  ok    C: a struct past the field limit is error[E9001], not a dropped field\n"
+else
+  printf "  FAIL  huge struct: expected E9001, got: %s\n" "$(head -2 $SCRATCH/hg.txt | tr '\n' ' ')"; status=1
+fi
+fdef_native_loud "a struct with 101 fields" "100 65 100 end|" $SCRATCH/opo_wide.opo
+
+echo
 echo "== member access auto-derefs through a pointer field =="
 # §8: `a.b` auto-derefs, Go-style. A pointer-typed *field* was missed: `h.next`
 # emitted `h.next.value` (clang: "is a pointer; did you mean to use '->'"), and
