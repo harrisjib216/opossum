@@ -16,6 +16,7 @@ typedef struct {
   int code; /* stable diagnostic code, printed as E#### / W#### */
   int line;
   int col;
+  const char *file; /* NULL → the compilation's main path */
   char msg[256];
 } Diagnostic;
 
@@ -26,6 +27,13 @@ typedef struct {
   int error_count;
   const char *path;
 } Diagnostics;
+
+/* Remember that [src, src+strlen(src)] is the text of `path`. An import splices
+ * several modules into one tree (§14), so a diagnostic inside an imported
+ * module has to name that module's file and not the program the user asked to
+ * compile; every token points into the buffer it was lexed from, which is
+ * exactly the information needed. The parser registers each file it reads. */
+void diag_register_source(const char *path, const char *src);
 
 void diag_init(Diagnostics *d, const char *path);
 void diag_add(Diagnostics *d, DiagSeverity sev, int code, Token at,

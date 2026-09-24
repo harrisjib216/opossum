@@ -1185,6 +1185,7 @@ ParseResult parse(const char *path, const char *src) {
   P p = {0};
   p.toks = lex(src);
   p.path = path;
+  node_set_file(path); /* every node remembers the module it came from (§14) */
   /* lexer errors (bad escapes, malformed literals, stray characters) first,
    * each with its own code and the column of the offending part */
   for (int i = 0; i < p.toks.count; i++) {

@@ -54,6 +54,9 @@ typedef struct {
   int flags; /* binding flags: F_VAR means mutable; otherwise immutable */
   Type type;
   Node *tnode; /* declared type node (`*T`, `[]T`, `[N]T`, …), or NULL */
+  /* the module a top-level declaration came from, for `pub` visibility (§14);
+   * NULL for locals and parameters, which are never cross-module */
+  const char *file;
 } Sym;
 
 typedef struct Scope {
@@ -94,6 +97,7 @@ static void scope_add(Scope *s, Token t, int flags, Type type, Node *tnode) {
   s->syms[s->n].flags = flags;
   s->syms[s->n].type = type;
   s->syms[s->n].tnode = tnode;
+  s->syms[s->n].file = NULL;
   s->n++;
 }
 
@@ -113,10 +117,12 @@ typedef struct {
 
 typedef struct {
   Token name;
-  struct { Token name; Type type; Node *tnode; } fields[48];
+  struct { Token name; Type type; Node *tnode; int flags; const char *file; }
+      fields[48];
   int nfields;
   /* `mut_recv`: the receiver is a mutable `self: *T` — a mutating method */
-  struct { Token name; Type ret; Node *decl; int mut_recv; } methods[256];
+  struct { Token name; Type ret; Node *decl; int mut_recv; int flags;
+           const char *file; } methods[256];
   int nmethods;
 } StructSig;
 
@@ -157,6 +163,7 @@ typedef struct {
   Node *fn_ret_tnode; /* its declared return type node, for `return <const>` */
   int in_lambda;  /* inside a lambda body (relax throw/try checks) */
   Token self_type; /* the struct/enum whose members are being checked (for `self`) */
+  const char *cur_file; /* the module whose declaration is being checked (§14) */
 } Ctx;
 
 #define ERR(c, code, tok, ...)                                                  \
@@ -175,6 +182,47 @@ static void define_typed(Ctx *c, Token t, int flags, int dup_code, Type type) {
 }
 static void define(Ctx *c, Token t, int flags, int dup_code) {
   define_typed(c, t, flags, dup_code, t_of(T_UNKNOWN));
+}
+
+/* ------------------------------------------------------------------ */
+/* Visibility (§14: `pub` crosses a module boundary, nothing else does) */
+/* ------------------------------------------------------------------ */
+
+/* Two declarations are in the same module when they were parsed from the same
+ * file — one file is one module (§14). The import resolver splices every
+ * imported module into a single tree, so the file each node remembers is the
+ * only module boundary left by the time sema runs. */
+static int same_module(const char *a, const char *b) {
+  if (a == b) return 1;
+  if (!a || !b) return 0;
+  return strcmp(a, b) == 0;
+}
+
+/* Is a declaration made in `file` with `flags` hidden from the code currently
+ * being checked? Inside one module everything is visible; across a module
+ * boundary only `pub` is. */
+static int hidden(Ctx *c, const char *file, int flags) {
+  if (flags & F_PUB) return 0;
+  if (!file || !c->cur_file) return 0; /* unknown provenance: stay quiet */
+  return !same_module(file, c->cur_file);
+}
+
+/* `what` is "function", "field", … — the word that precedes `pub` in the fix */
+static void err_private(Ctx *c, int code, Token at, Token name,
+                        const char *file, const char *what) {
+  ERR(c, code, at,
+      "`%.*s` is private to module `%s`; mark the %s `pub` to use it from "
+      "another module",
+      name.len, name.start, file ? file : "?", what);
+}
+
+/* a member names its owner, so the declaration to mark `pub` is unambiguous */
+static void err_private_member(Ctx *c, Token at, Token owner, Token name,
+                               const char *file, const char *what) {
+  ERR(c, SEMA_E_PRIVATE_MEMBER, at,
+      "`%.*s.%.*s` is private to module `%s`; mark the %s `pub` to use it from "
+      "another module",
+      owner.len, owner.start, name.len, name.start, file ? file : "?", what);
 }
 
 /* ------------------------------------------------------------------ */
@@ -324,6 +372,8 @@ static void collect_signatures(Ctx *c, Node *root) {
           s->fields[s->nfields].name = m->tok;
           s->fields[s->nfields].tnode = decl_type_node(m);
           s->fields[s->nfields].type = type_of_typenode(decl_type_node(m));
+          s->fields[s->nfields].flags = m->flags;
+          s->fields[s->nfields].file = m->file;
           s->nfields++;
         } else if (m->kind == ND_FUNC && s->nmethods < 256) {
           Node *recv = self_param(m);
@@ -332,6 +382,8 @@ static void collect_signatures(Ctx *c, Node *root) {
           s->methods[s->nmethods].decl = m;
           s->methods[s->nmethods].mut_recv =
               recv && is_mut_ptr_tnode(decl_type_node(recv));
+          s->methods[s->nmethods].flags = m->flags;
+          s->methods[s->nmethods].file = m->file;
           s->nmethods++;
         }
       }
@@ -1216,6 +1268,7 @@ static void check_mut_structlit(Ctx *c, Node *n) {
 
 static void check(Ctx *c, Node *n);
 static void check_func(Ctx *c, Node *fn);
+static void check_item_inner(Ctx *c, Node *item);
 
 static void check_kids(Ctx *c, Node *n) {
   for (int i = 0; i < n->nkids; i++) check(c, n->kids[i]);
@@ -1565,6 +1618,67 @@ static int is_const_expr(Ctx *c, Node *n, int depth) {
   }
 }
 
+/* the word for a top-level declaration, used in the visibility message */
+static const char *decl_word(Ctx *c, Token name) {
+  Node *root = c->t->root;
+  if (root)
+    for (int i = 0; i < root->nkids; i++) {
+      Node *d = root->kids[i];
+      if (!tok_eq(d->tok, name)) continue;
+      switch (d->kind) {
+        case ND_FUNC: return "function";
+        case ND_STRUCT: return "struct";
+        case ND_ENUM: return "enum";
+        case ND_UNION: return "union";
+        case ND_PROTOCOL: return "protocol";
+        case ND_ERRORSET: return "error set";
+        case ND_VARDECL: return (d->flags & F_CONST) ? "const" : "binding";
+        default: break;
+      }
+    }
+  return "declaration";
+}
+
+/* A name that resolves to another module's non-`pub` top-level declaration. */
+static void check_name_visible(Ctx *c, Token at) {
+  Sym *s = scope_lookup(c->scope, at);
+  if (!s || !s->file) return; /* a local, a parameter, or not resolvable */
+  if (!hidden(c, s->file, s->flags)) return;
+  err_private(c, SEMA_E_PRIVATE, at, at, s->file, decl_word(c, at));
+}
+
+/* Type annotations: `let x: Secret` reaches for a name just like an
+ * expression does, and generic arguments (`List<Secret>`) do too. */
+static void check_type_visible(Ctx *c, Node *t, int depth) {
+  if (!t || depth > 16) return;
+  if (t->kind == ND_TYPE_NAME) check_name_visible(c, t->tok);
+  for (int i = 0; i < t->nkids; i++)
+    if (is_type_kind(t->kids[i]->kind) || t->kids[i]->kind == ND_TYPE_ARGS)
+      check_type_visible(c, t->kids[i], depth + 1);
+}
+
+/* `recv.name`: a field or method of a struct declared in another module has to
+ * be `pub` too — otherwise the API boundary would only be skin deep. */
+static void check_member_visible(Ctx *c, Node *n) {
+  if (!n->nkids) return;
+  StructSig *st = struct_of_expr(c, n->kids[0]);
+  if (!st) return;
+  for (int f = 0; f < st->nfields; f++)
+    if (tok_eq(st->fields[f].name, n->tok)) {
+      if (hidden(c, st->fields[f].file, st->fields[f].flags))
+        err_private_member(c, n->tok, st->name, n->tok, st->fields[f].file,
+                           "field");
+      return;
+    }
+  for (int m = 0; m < st->nmethods; m++)
+    if (tok_eq(st->methods[m].name, n->tok)) {
+      if (hidden(c, st->methods[m].file, st->methods[m].flags))
+        err_private_member(c, n->tok, st->name, n->tok, st->methods[m].file,
+                           "method");
+      return;
+    }
+}
+
 /* the leftmost token of an expression (a call's callee, a binary's lhs) */
 static Token first_tok(Node *n) {
   while ((n->kind == ND_CALL || n->kind == ND_BINARY || n->kind == ND_MEMBER ||
@@ -1626,6 +1740,9 @@ static void check_structlit(Ctx *c, Node *n) {
             tn.start, nf, nf == 1 ? "" : "s");
       else {
         set[pos] = 1;
+        if (hidden(c, fields[pos]->file, fields[pos]->flags))
+          err_private_member(c, first_tok(f), tn, fields[pos]->tok,
+                             fields[pos]->file, "field");
         check_const_range(c, decl_type_node(fields[pos]), f);
       }
       pos++;
@@ -1644,6 +1761,10 @@ static void check_structlit(Ctx *c, Node *n) {
           f->tok.len, f->tok.start, tn.len, tn.start);
     else {
       set[idx] = 1;
+      /* §17: outside its module `NonZero{ value: 0 }` must be rejected, so the
+       * refinement's `from` constructor is the only way to build one */
+      if (hidden(c, fields[idx]->file, fields[idx]->flags))
+        err_private_member(c, f->tok, tn, f->tok, fields[idx]->file, "field");
       /* `S{ a: 200 }` where `a: i8` */
       if (f->nkids) check_const_range(c, decl_type_node(fields[idx]), f->kids[0]);
     }
@@ -1745,6 +1866,14 @@ static void check_loopctl(Ctx *c, Node *n) {
 static void check(Ctx *c, Node *n) {
   if (!n) return;
   switch (n->kind) {
+    case ND_IDENT:
+      check_name_visible(c, n->tok);
+      return;
+    case ND_MEMBER:
+    case ND_OPTMEMBER:
+      check_kids(c, n);
+      check_member_visible(c, n);
+      return;
     case ND_STRUCTLIT:
       /* field names/duplicates/order first, then `&x` borrows in the values */
       if (n->nkids > 0) check_structlit(c, n);
@@ -1969,7 +2098,8 @@ static void check(Ctx *c, Node *n) {
       for (int i = 0; i < n->nkids; i++) check_stmt(c, n->kids[i]);
       return;
 
-    /* type nodes carry no value-expressions to analyze (array sizes excepted) */
+    /* type nodes carry no value-expressions to analyze (array sizes excepted),
+     * but the names they mention still have to be visible here (§14) */
     case ND_TYPE_NAME:
     case ND_TYPE_OPTIONAL:
     case ND_TYPE_PTR:
@@ -1979,8 +2109,10 @@ static void check(Ctx *c, Node *n) {
     case ND_TYPE_MEMBER:
     case ND_TYPE_ARGS:
     case ND_RET:
+      check_type_visible(c, n, 0);
       return;
     case ND_TYPE_ARRAY:
+      check_type_visible(c, n, 0);
       if (n->nkids > 0) check(c, n->kids[0]); /* the length expression */
       return;
 
@@ -2009,6 +2141,15 @@ static void check_func(Ctx *c, Node *fn) {
   for (int i = 0; i < fn->nkids; i++)
     if (fn->kids[i]->kind == ND_PARAMS) define_params(&fc, fn->kids[i]);
 
+  /* a signature reaches for type names as much as a body does (§14) */
+  for (int i = 0; i < fn->nkids; i++) {
+    if (fn->kids[i]->kind == ND_RET) check_type_visible(&fc, fn->kids[i], 0);
+    if (fn->kids[i]->kind != ND_PARAMS) continue;
+    Node *ps = fn->kids[i];
+    for (int j = 0; j < ps->nkids; j++)
+      check_type_visible(&fc, decl_type_node(ps->kids[j]), 0);
+  }
+
   for (int i = 0; i < fn->nkids; i++) {
     NodeKind k = fn->kids[i]->kind;
     if (k == ND_REQUIRES || k == ND_ENSURES || k == ND_BLOCK)
@@ -2021,7 +2162,15 @@ static void check_func(Ctx *c, Node *fn) {
 /* Top level                                                           */
 /* ------------------------------------------------------------------ */
 
+/* Record the module a just-defined top-level name belongs to. Called right
+ * after a define*(): on a redefinition nothing was added and the first
+ * declaration keeps its module. */
+static void note_module(Ctx *c, Node *item, int before) {
+  if (c->scope->n > before) c->scope->syms[c->scope->n - 1].file = item->file;
+}
+
 static void register_toplevel(Ctx *c, Node *item) {
+  int before = c->scope->n;
   switch (item->kind) {
     case ND_FUNC:
     case ND_STRUCT:
@@ -2030,12 +2179,14 @@ static void register_toplevel(Ctx *c, Node *item) {
     case ND_PROTOCOL:
     case ND_ERRORSET:
       define(c, item->tok, item->flags, SEMA_E_DUP);
+      note_module(c, item, before);
       return;
     case ND_VARDECL:
       /* keep the annotation (`[4]i32`, `*T`, …) so the mutation rules can see
        * through a module-level binding; its Type stays unknown on purpose */
       define_full(c, item->tok, item->flags, SEMA_E_DUP, t_of(T_UNKNOWN),
                   decl_type_node(item));
+      note_module(c, item, before);
       return;
     case ND_IMPORT: {
       int named = 0, aliased = 0;
@@ -2085,6 +2236,13 @@ static void check_test(Ctx *c, Node *t) {
 }
 
 static void check_item(Ctx *c, Node *item) {
+  const char *saved_file = c->cur_file;
+  if (item->file) c->cur_file = item->file;
+  check_item_inner(c, item);
+  c->cur_file = saved_file;
+}
+
+static void check_item_inner(Ctx *c, Node *item) {
   switch (item->kind) {
     case ND_FUNC: check_func(c, item); break;
     case ND_STRUCT:
@@ -2110,6 +2268,8 @@ int sema_analyze(const char *path, Node *root, Diagnostics *out) {
   tables.root = root;
   Ctx c = {.d = out, .scope = &module, .t = &tables};
   (void)path;
+
+  c.cur_file = root->file;
 
   collect_signatures(&c, root); /* slice 3: signatures first, for cross-item flow */
   for (int i = 0; i < root->nkids; i++) register_toplevel(&c, root->kids[i]);

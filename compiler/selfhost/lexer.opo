@@ -9,11 +9,11 @@ profile app
 
 import { List } from std.collections
 
-enum TokKind { kw, ident, intlit, floatlit, strlit, charlit, op }
+pub enum TokKind { kw, ident, intlit, floatlit, strlit, charlit, op }
 
 // A token remembers WHERE it came from: diagnostics downstream (the parser and
 // the aarch64 backend) quote file:line:col, so every token carries its origin.
-struct Token {
+pub struct Token {
   kind: TokKind
   text: string
   file: string
@@ -157,7 +157,7 @@ func lexIn(src: string, file: string) -> List<Token> {
 }
 
 // the file-less form used by tests and the token-count cross-check
-func lex(src: string) -> List<Token> { return lexIn(src, "") }
+pub func lex(src: string) -> List<Token> { return lexIn(src, "") }
 
 func main(ctx: Context) {
   var src = "func add(a: i32, b: i32) -> i32 { return a + b }"

@@ -1,8 +1,34 @@
 #include "diag.h"
 
 #include <stdarg.h>
+#include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+
+/* the source buffers seen so far, so a token resolves to its own file */
+#define DIAG_MAX_SOURCES 256
+static struct {
+  const char *start, *end, *path;
+} g_sources[DIAG_MAX_SOURCES];
+static int g_nsources;
+
+void diag_register_source(const char *path, const char *src) {
+  if (!path || !src || g_nsources >= DIAG_MAX_SOURCES) return;
+  for (int i = 0; i < g_nsources; i++)
+    if (g_sources[i].start == src) return;
+  g_sources[g_nsources].start = src;
+  g_sources[g_nsources].end = src + strlen(src);
+  g_sources[g_nsources].path = path;
+  g_nsources++;
+}
+
+/* the file a token's text lives in, or NULL for a synthesized token */
+static const char *file_of(const char *p) {
+  if (!p) return NULL;
+  for (int i = 0; i < g_nsources; i++)
+    if (p >= g_sources[i].start && p <= g_sources[i].end) return g_sources[i].path;
+  return NULL;
+}
 
 void diag_init(Diagnostics *d, const char *path) {
   d->data = NULL;
@@ -21,6 +47,7 @@ void diag_add(Diagnostics *d, DiagSeverity sev, int code, Token at,
   dg->code = code;
   dg->line = at.line;
   dg->col = at.col;
+  dg->file = file_of(at.start);
 
   va_list ap;
   va_start(ap, fmt);
@@ -49,7 +76,8 @@ static char sev_letter(DiagSeverity s) {
 void diag_print(const Diagnostics *d) {
   for (int i = 0; i < d->count; i++) {
     const Diagnostic *dg = &d->data[i];
-    fprintf(stderr, "%s:%d:%d: %s[%c%04d]: %s\n", d->path, dg->line, dg->col,
+    fprintf(stderr, "%s:%d:%d: %s[%c%04d]: %s\n",
+            dg->file ? dg->file : d->path, dg->line, dg->col,
             sev_word(dg->sev), sev_letter(dg->sev), dg->code, dg->msg);
   }
 }

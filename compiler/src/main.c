@@ -83,6 +83,8 @@ static char *read_file(const char *path) {
   size_t got = fread(buf, 1, (size_t)size, f);
   fclose(f);
   buf[got] = '\0';
+  /* tokens from this buffer resolve back to this file in diagnostics */
+  diag_register_source(path, buf);
   return buf;
 }
 
@@ -134,18 +136,59 @@ static char *import_relpath(Node *path) {
   return out;
 }
 
+/* Does this top-level node declare the name `t`? */
+static int declares(Node *d, Token t) {
+  switch (d->kind) {
+    /* not ND_EXTEND: an `extend` block adds members to a name declared
+       elsewhere, it does not declare the name (and so cannot hide it) */
+    case ND_FUNC: case ND_STRUCT: case ND_ENUM: case ND_UNION:
+    case ND_PROTOCOL: case ND_ERRORSET: case ND_VARDECL:
+      break;
+    default: return 0;
+  }
+  return d->tok.len == t.len && memcmp(d->tok.start, t.start, (size_t)t.len) == 0;
+}
+
+/* `import { secret } from a.b` where a.b declares `secret` without `pub`:
+   §14 makes that the import's error, reported where the import is written. */
+static void check_imported_names(Node *imp, Node *modroot, const char *modfile,
+                                 Diagnostics *d) {
+  for (int i = 0; i < imp->nkids; i++) {
+    Node *name = imp->kids[i];
+    if (name->kind != ND_IMPORT_NAME) continue;
+    for (int j = 0; j < modroot->nkids; j++) {
+      Node *decl = modroot->kids[j];
+      if (!declares(decl, name->tok) || (decl->flags & F_PUB)) continue;
+      diag_add(d, DIAG_ERROR, SEMA_E_PRIVATE, name->tok,
+               "`%.*s` is private to module `%s`; mark the declaration `pub` to "
+               "import it",
+               name->tok.len, name->tok.start, modfile);
+      break;
+    }
+  }
+}
+
+static int same_file(const char *a, const char *b) {
+  if (a == b) return 1;
+  if (!a || !b) return 0;
+  return strcmp(a, b) == 0;
+}
+
 /* Resolve `import { … } from a.b` to a.b.opo and splice its top-level decls
    into `root`. Search roots walk up from the main file's directory, so a repo
    layout like a `<repo>/std/` folder is reachable from programs in examples/.
    Imports with no matching .opo are left alone — those name builtin modules
    (std.collections, std.io, …) the runtime already provides. Transitively
    imported modules are appended too and picked up by the same loop (deduped),
-   so a module may import other modules. */
-static void resolve_imports(Node *root, const char *mainpath) {
+   so a module may import other modules. Each `{ … }` list is checked against
+   the module's `pub` declarations (§14), including for a module some other
+   import already loaded. */
+static void resolve_imports(Node *root, const char *mainpath, Diagnostics *d) {
   char base[1024];
   dir_of(mainpath, base, sizeof base);
   const char *suffixes[] = {"", "/..", "/../..", "/../../.."};
   char loaded[128][512];
+  const char *loaded_file[128];
   int nloaded = 0;
 
   for (int i = 0; i < root->nkids; i++) { /* root->nkids grows as we append */
@@ -155,53 +198,86 @@ static void resolve_imports(Node *root, const char *mainpath) {
     if (!path || path->nkids == 0) continue;
     char *rel = import_relpath(path);
 
-    int dup = 0;
+    int dup = -1;
     for (int k = 0; k < nloaded; k++)
-      if (strcmp(loaded[k], rel) == 0) { dup = 1; break; }
-    if (dup) { free(rel); continue; }
+      if (strcmp(loaded[k], rel) == 0) { dup = k; break; }
 
     char full[1200];
     char *src = NULL;
-    for (size_t s = 0; s < sizeof suffixes / sizeof suffixes[0] && !src; s++) {
-      snprintf(full, sizeof full, "%s%s/%s", base, suffixes[s], rel);
-      src = read_file_quiet(full);
-    }
-    if (!src) { free(rel); continue; } /* builtin/missing module → leave as-is */
+    if (dup < 0)
+      for (size_t s = 0; s < sizeof suffixes / sizeof suffixes[0] && !src; s++) {
+        snprintf(full, sizeof full, "%s%s/%s", base, suffixes[s], rel);
+        src = read_file_quiet(full);
+      }
+    if (dup < 0 && !src) { free(rel); continue; } /* builtin module → leave it */
 
-    if (nloaded < 128) {
-      strncpy(loaded[nloaded], rel, 511);
-      loaded[nloaded][511] = '\0';
-      nloaded++;
+    const char *modfile;
+    Node *modroot = NULL;
+    ParseResult mr = {0};
+    if (dup >= 0) {
+      modfile = loaded_file[dup]; /* already spliced: only re-check the names */
+    } else {
+      /* Module tokens point into `src`, and the spliced Nodes outlive this
+         call, so `src` is deliberately not freed (the process is short-lived).
+         The path is strdup'd because every node remembers it. */
+      modfile = strdup(full);
+      diag_register_source(modfile, src); /* its errors name the module */
+      mr = parse(modfile, src);
+      node_set_file(mainpath); /* back to the main file for later node_new */
+      if (mr.error_count > 0) {
+        fprintf(stderr, "%s: %d parse error(s) in imported module\n", full,
+                mr.error_count);
+        node_free(mr.root);
+        free(rel);
+        continue;
+      }
+      modroot = mr.root;
+      if (nloaded < 128) {
+        strncpy(loaded[nloaded], rel, 511);
+        loaded[nloaded][511] = '\0';
+        loaded_file[nloaded] = modfile;
+        nloaded++;
+      }
     }
     free(rel);
 
-    /* Module tokens point into `src`, and the spliced Nodes outlive this call,
-       so `src` is deliberately not freed (compiler process is short-lived). */
-    ParseResult mr = parse(full, src);
-    if (mr.error_count > 0) {
-      fprintf(stderr, "%s: %d parse error(s) in imported module\n", full,
-              mr.error_count);
-      node_free(mr.root);
-      continue;
+    if (modroot) {
+      if (d) check_imported_names(imp, modroot, modfile, d);
+      for (int j = 0; j < modroot->nkids; j++) {
+        Node *decl = modroot->kids[j];
+        if (decl->kind == ND_PROFILE) continue; /* module's own `profile` line */
+        /* a module contributes its declarations, not its entry point or tests */
+        if (decl->kind == ND_TEST || decl->kind == ND_FUZZ) continue;
+        if (decl->kind == ND_FUNC && decl->tok.len == 4 &&
+            memcmp(decl->tok.start, "main", 4) == 0)
+          continue;
+        node_add(root, decl);
+      }
+      modroot->nkids = 0; /* detach so node_free doesn't free spliced kids */
+      node_free(modroot);
+    } else if (d) {
+      /* the module is loaded; re-check this importer's `{ … }` list against it */
+      for (int j = 0; j < root->nkids; j++) {
+        Node *decl = root->kids[j];
+        if (!same_file(decl->file, modfile)) continue;
+        for (int k = 0; k < imp->nkids; k++) {
+          Node *name = imp->kids[k];
+          if (name->kind != ND_IMPORT_NAME) continue;
+          if (!declares(decl, name->tok) || (decl->flags & F_PUB)) continue;
+          diag_add(d, DIAG_ERROR, SEMA_E_PRIVATE, name->tok,
+                   "`%.*s` is private to module `%s`; mark the declaration "
+                   "`pub` to import it",
+                   name->tok.len, name->tok.start, modfile);
+        }
+      }
     }
-    for (int j = 0; j < mr.root->nkids; j++) {
-      Node *d = mr.root->kids[j];
-      if (d->kind == ND_PROFILE) continue; /* module's own `profile` line */
-      /* a module contributes its declarations, not its entry point or tests */
-      if (d->kind == ND_TEST || d->kind == ND_FUZZ) continue;
-      if (d->kind == ND_FUNC && d->tok.len == 4 &&
-          memcmp(d->tok.start, "main", 4) == 0)
-        continue;
-      node_add(root, d);
-    }
-    mr.root->nkids = 0; /* detach so node_free doesn't free spliced kids */
-    node_free(mr.root);
 
     /* The real definitions are now present, so neutralize this import: keeping
        it would make sema register the imported names a second time (a spurious
        redefinition). Downgrade to a benign top-level node codegen ignores. */
     imp->kind = ND_PROFILE;
   }
+
 }
 
 /* Print a lexeme on one line, escaping control characters, capped in length. */
@@ -262,9 +338,9 @@ static int cmd_check(const char *path) {
     fprintf(stderr, "%s: %d parse error(s)\n", path, r.error_count);
     rc = 1;
   } else {
-    resolve_imports(r.root, path);
     Diagnostics d;
     diag_init(&d, path);
+    resolve_imports(r.root, path, &d);
     sema_analyze(path, r.root, &d);
     diag_print(&d);
     if (d.error_count > 0) {
@@ -320,10 +396,9 @@ static int compile_file(const char *path, const char *out_bin) {
     free(src);
     return -1;
   }
-  resolve_imports(r.root, path);
-
   Diagnostics d;
   diag_init(&d, path);
+  resolve_imports(r.root, path, &d);
   sema_analyze(path, r.root, &d);
   char *c = (d.error_count == 0) ? codegen_c(r.root, &d) : NULL;
   if (!c) {
@@ -402,10 +477,9 @@ static int compile_native(const char *path, const char *out_bin) {
     fprintf(stderr, "%s: %d parse error(s)\n", path, r.error_count);
     node_free(r.root); free(src); return -1;
   }
-  resolve_imports(r.root, path); /* same modules `opo run` compiles in (§14) */
-
   Diagnostics d;
   diag_init(&d, path);
+  resolve_imports(r.root, path, &d);
   sema_analyze(path, r.root, &d);
   char *asmtext = (d.error_count == 0) ? codegen_asm(r.root, &d) : NULL;
   if (!asmtext) {
@@ -456,10 +530,9 @@ static int compile_obj(const char *path, const char *out_bin) {
     fprintf(stderr, "%s: %d parse error(s)\n", path, r.error_count);
     node_free(r.root); free(src); return -1;
   }
-  resolve_imports(r.root, path); /* same modules `opo run` compiles in (§14) */
-
   Diagnostics d;
   diag_init(&d, path);
+  resolve_imports(r.root, path, &d);
   sema_analyze(path, r.root, &d);
   char *asmtext = (d.error_count == 0) ? codegen_asm(r.root, &d) : NULL;
   if (!asmtext) {
@@ -502,10 +575,9 @@ static int compile_elf(const char *path, const char *out_bin) {
     fprintf(stderr, "%s: %d parse error(s)\n", path, r.error_count);
     node_free(r.root); free(src); return -1;
   }
-  resolve_imports(r.root, path); /* same modules `opo run` compiles in (§14) */
-
   Diagnostics d;
   diag_init(&d, path);
+  resolve_imports(r.root, path, &d);
   sema_analyze(path, r.root, &d);
   codegen_set_freestanding(1);
   char *asmtext = (d.error_count == 0) ? codegen_asm(r.root, &d) : NULL;

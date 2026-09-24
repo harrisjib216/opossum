@@ -15,10 +15,15 @@ const char *node_kind_name(NodeKind kind) {
   return kNames[kind];
 }
 
+static const char *g_file; /* the file currently being parsed */
+
+void node_set_file(const char *path) { g_file = path; }
+
 Node *node_new(NodeKind kind, Token tok) {
   Node *n = calloc(1, sizeof(Node));
   n->kind = kind;
   n->tok = tok;
+  n->file = g_file;
   return n;
 }
 

@@ -5951,6 +5951,130 @@ else
 fi
 
 echo
+echo "== §14 visibility: pub crosses a module boundary, nothing else does =="
+# `pub` makes a declaration visible outside its module and the default is
+# module-private, but a selective import of a NON-pub function used to succeed
+# (F26) and another module's private fields and methods were freely reachable —
+# which is what makes the §17 refinement pattern work: outside its module
+# `NonZero{ value: 0 }` must be rejected so `NonZero.from` is the only way in.
+cat > $SCRATCH/opo_vis_mod.opo <<'PROG'
+profile app
+pub func helper(x: i32) -> i32 { return x * 10 }
+func secret(x: i32) -> i32 { return x + 1 }
+pub func viaSecret(x: i32) -> i32 { return secret(x) }
+PROG
+# a second module for the struct rules (`Counter.make` is more than opo native
+# lowers today, and a module is spliced in whole even when only part is used)
+cat > $SCRATCH/opo_vis_str.opo <<'PROG'
+profile app
+pub struct Counter {
+  n: i32
+  pub func make(v: i32) -> Counter { return Counter{ n: v } }
+  pub func get(self) -> i32 { return self.n }
+  func bump(self) -> i32 { return self.n + 1 }
+}
+PROG
+
+# every driver agrees: the rule lives in sema, so `check`, `run`, `build` and
+# `native` all report it and all exit non-zero
+vis_rejects() {   # $1 = label, $2 = program, $3 = code, $4 = line, $5 = name
+  vn=0
+  for spec in "check" "run" "native" "build -o $SCRATCH/opo_vis_bin"; do
+    set +e; ./build/opo $spec "$2" > $SCRATCH/opo_vis_out.txt 2>&1; vrc=$?; set -e
+    if [ "$vrc" -ne 0 ] && \
+       grep -q "$2:$4:[0-9]*: error\[$3\]: .$5. is private to module" $SCRATCH/opo_vis_out.txt; then
+      vn=$((vn + 1))
+    else
+      printf "  FAIL  %s: opo %s rc=%s out=%s\n" "$1" "$spec" "$vrc" \
+        "$(tr '\n' ' ' < $SCRATCH/opo_vis_out.txt)"; status=1
+    fi
+  done
+  if [ "$vn" = "4" ]; then
+    printf "  ok    %s (%s at line %s, all four drivers)\n" "$1" "$3" "$4"
+  fi
+}
+
+printf 'profile app\nimport { secret } from opo_vis_mod\n\nfunc main(ctx: Context) {\n  ctx.io.println(format("{}", secret(4)))\n}\n' \
+  > $SCRATCH/opo_vis_imp.opo
+vis_rejects "importing a non-pub function is rejected" $SCRATCH/opo_vis_imp.opo E0046 2 secret
+
+printf 'profile app\nimport { helper } from opo_vis_mod\n\nfunc main(ctx: Context) {\n  ctx.io.println(format("{}", secret(4) + helper(1)))\n}\n' \
+  > $SCRATCH/opo_vis_use.opo
+vis_rejects "calling another module's non-pub function is rejected" $SCRATCH/opo_vis_use.opo E0046 5 secret
+
+printf 'profile app\nimport { Counter } from opo_vis_str\n\nfunc main(ctx: Context) {\n  let c = Counter{ n: 3 }\n  ctx.io.println(format("{}", c.get()))\n}\n' \
+  > $SCRATCH/opo_vis_lit.opo
+vis_rejects "naming a non-pub field in a struct literal is rejected (§17)" \
+  $SCRATCH/opo_vis_lit.opo E0047 5 'Counter.n'
+
+printf 'profile app\nimport { Counter } from opo_vis_str\n\nfunc main(ctx: Context) {\n  let c = Counter{ 3 }\n  ctx.io.println(format("{}", c.get()))\n}\n' \
+  > $SCRATCH/opo_vis_pos.opo
+vis_rejects "filling a non-pub field positionally is rejected too (§17)" \
+  $SCRATCH/opo_vis_pos.opo E0047 5 'Counter.n'
+
+printf 'profile app\nimport { Counter } from opo_vis_str\n\nfunc peek(c: Counter) -> i32 { return c.n }\n\nfunc main(ctx: Context) {\n  ctx.io.println(format("{}", peek(Counter.make(3))))\n}\n' \
+  > $SCRATCH/opo_vis_fld.opo
+vis_rejects "reading another module's non-pub field is rejected" \
+  $SCRATCH/opo_vis_fld.opo E0047 4 'Counter.n'
+
+printf 'profile app\nimport { Counter } from opo_vis_str\n\nfunc peek(c: Counter) -> i32 { return c.bump() }\n\nfunc main(ctx: Context) {\n  ctx.io.println(format("{}", peek(Counter.make(3))))\n}\n' \
+  > $SCRATCH/opo_vis_meth.opo
+vis_rejects "calling another module's non-pub method is rejected" \
+  $SCRATCH/opo_vis_meth.opo E0047 4 'Counter.bump'
+
+# the other side of the rule: what is pub still crosses, and a pub function may
+# use its own module's private helper
+printf 'profile app\nimport { Counter } from opo_vis_str\n\nfunc peek(c: Counter) -> i32 { return c.get() }\nfunc main(ctx: Context) {\n  ctx.io.println(format("{}", peek(Counter.make(1))))\n}\n' \
+  > $SCRATCH/opo_vis_ok.opo
+set +e; ./build/opo check $SCRATCH/opo_vis_ok.opo >/dev/null 2>&1; okrc=$?; set -e
+printf 'profile app\nimport { viaSecret } from opo_vis_mod\n\nfunc main(ctx: Context) {\n  ctx.io.println(format("{}", viaSecret(1)))\n}\n' \
+  > $SCRATCH/opo_vis_ok2.opo
+ok2=$(./build/opo run $SCRATCH/opo_vis_ok2.opo 2>&1 | tr -d '\n')
+if [ "$okrc" = "0" ] && [ "$ok2" = "2" ]; then
+  printf "  ok    pub declarations cross the boundary, and a pub function may call its module's private helper\n"
+else
+  printf "  FAIL  pub across modules: check rc=%s viaSecret printed '%s'\n" "$okrc" "$ok2"; status=1
+fi
+
+# within one module everything stays visible: the same shapes, one file
+cat > $SCRATCH/opo_vis_one.opo <<'PROG'
+profile app
+struct Counter {
+  n: i32
+  func bump(self) -> i32 { return self.n + 1 }
+}
+func secret(x: i32) -> i32 { return x + 1 }
+func main(ctx: Context) {
+  let c = Counter{ n: 3 }
+  ctx.io.println(format("{} {} {}", c.n, c.bump(), secret(9)))
+}
+PROG
+oneout=$(./build/opo run $SCRATCH/opo_vis_one.opo 2>&1 | tr -d '\n')
+if [ "$oneout" = "3 4 10" ]; then
+  printf "  ok    inside one module a non-pub field, method and function stay visible\n"
+else
+  printf "  FAIL  single-module visibility printed: %s\n" "$oneout"; status=1
+fi
+
+# a diagnostic raised inside an imported module names that module's file, not
+# the program being compiled (every token knows the buffer it was lexed from)
+cat > $SCRATCH/opo_vis_badmod.opo <<'PROG'
+profile app
+pub func bad() -> i32 {
+  let x: i8 = 300
+  return x
+}
+PROG
+printf 'profile app\nimport { bad } from opo_vis_badmod\n\nfunc main(ctx: Context) {\n  ctx.io.println(format("{}", bad()))\n}\n' \
+  > $SCRATCH/opo_vis_badmain.opo
+set +e; ./build/opo check $SCRATCH/opo_vis_badmain.opo > $SCRATCH/opo_vis_badout.txt 2>&1; brc=$?; set -e
+if [ "$brc" -ne 0 ] && grep -q "opo_vis_badmod.opo:3:15: error\[E0044\]" $SCRATCH/opo_vis_badout.txt; then
+  printf "  ok    an error inside an imported module is reported against that module's file\n"
+else
+  printf "  FAIL  imported-module diagnostic was: %s\n" "$(tr '\n' ' ' < $SCRATCH/opo_vis_badout.txt)"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

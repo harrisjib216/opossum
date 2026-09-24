@@ -67,12 +67,20 @@ struct Node {
    * node still points at its own keyword for diagnostics. */
   Token label;
   int flags;
+  /* the file this node was parsed from, i.e. the module it belongs to. Set by
+   * node_new from node_set_file(); the import resolver splices several modules
+   * into one tree, and `pub` visibility (§14) compares these. */
+  const char *file;
   Node **kids;
   int nkids;
   int kid_cap;
 };
 
 const char *node_kind_name(NodeKind kind);
+
+/* The path every subsequent node_new() records. The parser sets it per file;
+ * the string must outlive the tree (main.c strdup's module paths). */
+void node_set_file(const char *path);
 
 Node *node_new(NodeKind kind, Token tok);
 void node_add(Node *parent, Node *kid); /* ignores NULL kids */

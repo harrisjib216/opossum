@@ -61,6 +61,11 @@ enum {
   SEMA_E_BREAK_VALUE = 62,   /* `break v` where the loop yields no value */
   SEMA_E_BREAK_TYPE = 63,    /* two `break` values of one loop disagree */
   SEMA_E_LOOP_NO_VALUE = 64, /* a loop used as a value never breaks with one */
+  /* module visibility (§14) */
+  SEMA_E_PRIVATE = 46,        /* a non-`pub` top-level declaration used/imported
+                               * from another module */
+  SEMA_E_PRIVATE_MEMBER = 47, /* a non-`pub` field or method of another module's
+                               * struct (also in a struct literal, §17) */
 };
 
 #endif /* OPO_SEMA_H */

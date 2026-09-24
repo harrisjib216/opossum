@@ -31,6 +31,7 @@ static Node *node_clone(const Node *n) {
   if (!n) return NULL;
   Node *c = node_new(n->kind, n->tok);
   c->flags = n->flags;
+  c->file = n->file;
   for (int i = 0; i < n->nkids; i++) node_add(c, node_clone(n->kids[i]));
   return c;
 }
@@ -738,6 +739,7 @@ static Node *clone_default(Fill *f, Node *n, int depth) {
   }
   Node *c = node_new(n->kind, n->tok);
   c->flags = n->flags;
+  c->file = n->file;
   for (int i = 0; i < n->nkids; i++) node_add(c, clone_default(f, n->kids[i], depth));
   return c;
 }

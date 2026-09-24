@@ -13,28 +13,28 @@ profile app
 // section ids
 // 1 = __text, 2 = __cstring, 3 = __data
 
-struct Asm {
-  text: List<i64>          // emitted bytes per section
-  cstr: List<i64>
-  data: List<i64>
+pub struct Asm {
+  pub text: List<i64>          // emitted bytes per section
+  pub cstr: List<i64>
+  pub data: List<i64>
   labName: List<string>    // label → (section, offset) and whether it is global
-  labSect: List<i64>
-  labOff: List<i64>
+  pub labSect: List<i64>
+  pub labOff: List<i64>
   labGlobal: List<i64>
-  relAddr: List<i64>       // __text relocations against symbols
-  relSym: List<string>
-  relType: List<i64>       // 2 = BRANCH26, 3 = ADRP page, 4 = ADD pageoff
-  drelAddr: List<i64>      // __data .quad pointers to labels
-  drelSym: List<string>
+  pub relAddr: List<i64>       // __text relocations against symbols
+  pub relSym: List<string>
+  pub relType: List<i64>       // 2 = BRANCH26, 3 = ADRP page, 4 = ADD pageoff
+  pub drelAddr: List<i64>      // __data .quad pointers to labels
+  pub drelSym: List<string>
   brAddr: List<i64>        // local branches, patched once every label is known
   brMn: List<string>
   brTgt: List<string>
   brRt: List<i64>
   brW: List<i64>           // 1 when cbz/cbnz names a 32-bit W register
-  failed: bool
-  failLine: string
+  pub failed: bool
+  pub failLine: string
 
-  func labIndex(self: *Asm, n: string) -> i64 {
+  pub func labIndex(self: *Asm, n: string) -> i64 {
     var i = 0
     while i < self.labName.len {
       if self.labName[i] == n { return i }
@@ -74,7 +74,7 @@ struct Asm {
   func emit(self: *Asm, w: i64) { self.put32(1, w) }
 
   // overwrite a previously emitted word (branch fixups)
-  func patch(self: *Asm, at: i64, w: i64) {
+  pub func patch(self: *Asm, at: i64, w: i64) {
     self.text[at] = maskN(w, 256)
     self.text[at + 1] = maskN(w / 256, 256)
     self.text[at + 2] = maskN(w / 65536, 256)
@@ -90,7 +90,7 @@ struct Asm {
 // ---- small string helpers (no bitwise ops, no stdlib dependency) ----
 
 // v modulo m, always non-negative — two's complement truncation to a field
-func maskN(v: i64, m: i64) -> i64 { return ((v % m) + m) % m }
+pub func maskN(v: i64, m: i64) -> i64 { return ((v % m) + m) % m }
 
 func isWs(c: i64) -> bool { return c == ' ' || c == '\t' || c == '\r' }
 
@@ -696,7 +696,7 @@ func newAsm() -> Asm {
 }
 
 // assemble `src` into sections, labels and relocations
-func assemble(src: string) -> Asm {
+pub func assemble(src: string) -> Asm {
   var a = newAsm()
   let lines = splitLines(src)
 
