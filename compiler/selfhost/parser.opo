@@ -13,7 +13,7 @@ enum NK {
   prog, fn, param, letd, ret, estmt, call, binop, num, name, str_, block,
   ifst, whilest, forst, switchst, arm, structd, field, enumd, variant, brk, cont, assign,
   member, index, structlit, fieldinit, range, lambda, unop, defr, errd, throwst, tryx,
-  arraylit
+  arraylit, unsup
 }
 
 // child/sibling arena node: `first` = first child, `next` = next sibling (-1 = none)
@@ -24,6 +24,9 @@ struct Node {
   typ2: string      // its first type argument: List<Token> → "Token" ("" if none)
   first: i32
   next: i32
+  file: string      // origin of the token this node starts at — diagnostics
+  line: i32
+  col: i32
 }
 
 func nkName(k: NK) -> string {
@@ -62,6 +65,7 @@ func nkName(k: NK) -> string {
     NK.errd     => "error"
     NK.throwst  => "throw"
     NK.tryx     => "try"
+    NK.unsup    => "unsupported"
     else        => "fieldinit"
   }
 }
@@ -104,6 +108,11 @@ struct Parser {
     if self.pos >= self.toks.len { return TokKind.op }
     return self.toks[self.pos].kind
   }
+  func peekKind(self: *Parser, k: i32) -> TokKind {
+    let j = self.pos + k
+    if j >= self.toks.len { return TokKind.op }
+    return self.toks[j].kind
+  }
   func peekText(self: *Parser, k: i32) -> string {
     let j = self.pos + k
     if j >= self.toks.len { return "" }
@@ -112,8 +121,26 @@ struct Parser {
   func advance(self: *Parser) { self.pos = self.pos + 1 }
 
   // ---- arena + child links ----
+  // where the cursor currently is — a node is stamped with the position of the
+  // token it starts at, so a backend can point at the construct it cannot lower
+  func curLine(self: *Parser) -> i32 {
+    if self.pos < self.toks.len { return self.toks[self.pos].line }
+    if self.toks.len > 0 { return self.toks[self.toks.len - 1].line }
+    return 1
+  }
+  func curCol(self: *Parser) -> i32 {
+    if self.pos < self.toks.len { return self.toks[self.pos].col }
+    if self.toks.len > 0 { return self.toks[self.toks.len - 1].col }
+    return 1
+  }
+  func curFile(self: *Parser) -> string {
+    if self.pos < self.toks.len { return self.toks[self.pos].file }
+    if self.toks.len > 0 { return self.toks[self.toks.len - 1].file }
+    return ""
+  }
   func mk(self: *Parser, k: NK, text: string) -> i32 {
-    self.nodes.append(Node{ kind: k, text: text, typ: "", typ2: "", first: -1, next: -1 })
+    self.nodes.append(Node{ kind: k, text: text, typ: "", typ2: "", first: -1, next: -1,
+                            file: self.curFile(), line: self.curLine(), col: self.curCol() })
     return self.nodes.len - 1
   }
   // consume a type, returning its base name (skips *, and <…> generic args).
@@ -685,6 +712,26 @@ struct Parser {
     self.advance()                           // '}'
     return e
   }
+  // skip a braced construct: its header, then the balanced { … } that follows
+  func skipBraced(self: *Parser) {
+    while self.curText() != "{" && self.curText() != "" { self.advance() }
+    if self.curText() == "" { return }
+    var d = 0
+    while self.curText() != "" {
+      if self.curText() == "{" { d = d + 1 }
+      if self.curText() == "}" {
+        d = d - 1
+        if d == 0 { self.advance()  return }
+      }
+      self.advance()
+    }
+  }
+  // skip the rest of the line the cursor sits on (a one-line declaration)
+  func skipLine(self: *Parser) {
+    let ln = self.curLine()
+    self.advance()
+    while self.curText() != "" && self.curLine() == ln { self.advance() }
+  }
   func program(self: *Parser) -> i32 {
     let prog = self.mk(NK.prog, "")
     while self.curText() != "" {
@@ -697,10 +744,21 @@ struct Parser {
         self.addKid(prog, self.enumDecl())
       } else if t == "error" && self.peekText(2) == "{" {
         self.addKid(prog, self.errorDecl())
+      } else if t == "test" {
+        self.skipBraced()                  // a test block is not part of the program
       } else if t == "pub" && (self.peekText(1) == "func" || self.peekText(1) == "struct" || self.peekText(1) == "enum") {
         self.advance()                     // `pub` on a top-level decl
+      } else if t == "union" || t == "extend" || t == "protocol" || t == "comp" {
+        // recorded, not silently dropped: a backend that cannot lower these
+        // must say so instead of emitting a program that does nothing
+        self.addKid(prog, self.mk(NK.unsup, t))
+        self.skipBraced()
+      } else if t == "type" || ((t == "var" || t == "let" || t == "const") &&
+                                self.peekKind(1) == TokKind.ident) {
+        self.addKid(prog, self.mk(NK.unsup, t))   // a top-level (global) binding
+        self.skipLine()
       } else {
-        self.advance()                     // skip `profile`, `import`, consts, etc.
+        self.advance()                     // skip `profile`, `import`, etc.
       }
     }
     return prog
@@ -725,7 +783,7 @@ struct Parser {
 }
 
 func newParser(src: string) -> Parser {
-  return Parser{ toks: lex(src), pos: 0, nodes: List<Node>{}, nsl: false }
+  return Parser{ toks: lex(src), pos: 0, nodes: List<Node>{}, nsl: false, lastTypeArg: "" }
 }
 
 func main(ctx: Context) {
@@ -877,4 +935,28 @@ test "parses a switch expression with arms" {
   // subject + 3 arms
   assert(p.kidCount(sw) == 4)
   assert(p.nodes[p.kid(sw, 3)].kind == NK.arm && p.nodes[p.kid(sw, 3)].text == "else")
+}
+
+test "AST nodes carry a source position, and skipped top-level decls are recorded" {
+  var p = Parser{ toks: lexIn("profile app\n\nfunc f() -> i32 {\n  return 7\n}\n", "a.opo"),
+                  pos: 0, nodes: List<Node>{}, nsl: false, lastTypeArg: "" }
+  let root = p.program()
+  let fn = p.kid(root, 0)
+  assert(p.nodes[fn].file == "a.opo" && p.nodes[fn].line == 3 && p.nodes[fn].col == 7)
+  let body = p.kid(fn, p.kidCount(fn) - 1)
+  let ret = p.kid(body, 0)
+  assert(p.nodes[ret].line == 4 && p.nodes[ret].col == 10)
+
+  // a union / a global binding / a generic-looking alias are not silently dropped
+  var q = newParser("union U { a: i64 }\nvar g = 1\nfunc run() -> i32 { return 0 }")
+  let r2 = q.program()
+  assert(q.nodes[q.kid(r2, 0)].kind == NK.unsup && q.nodes[q.kid(r2, 0)].text == "union")
+  assert(q.nodes[q.kid(r2, 1)].kind == NK.unsup && q.nodes[q.kid(r2, 1)].text == "var")
+  assert(q.nodes[q.kid(r2, 2)].kind == NK.fn && q.nodes[q.kid(r2, 2)].text == "run")
+  assert(q.kidCount(r2) == 3)              // the union body did not leak extra decls
+
+  // a `test` block is skipped whole — its body must not become top-level decls
+  var t = newParser("test \"x\" { let a = 1 }\nfunc run() -> i32 { return 0 }")
+  let r3 = t.program()
+  assert(t.kidCount(r3) == 1 && t.nodes[t.kid(r3, 0)].text == "run")
 }

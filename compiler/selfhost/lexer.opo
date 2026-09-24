@@ -11,9 +11,14 @@ import { List } from std.collections
 
 enum TokKind { kw, ident, intlit, floatlit, strlit, charlit, op }
 
+// A token remembers WHERE it came from: diagnostics downstream (the parser and
+// the aarch64 backend) quote file:line:col, so every token carries its origin.
 struct Token {
   kind: TokKind
   text: string
+  file: string
+  line: i32
+  col: i32
 }
 
 func kindName(k: TokKind) -> string {
@@ -67,11 +72,22 @@ func opLen(src: string, i: i32) -> i32 {
   return 1
 }
 
-// Tokenize `src` into a typed Token list.
-func lex(src: string) -> List<Token> {
+// Tokenize `src` into a typed Token list, attributing every token to `file`.
+func lexIn(src: string, file: string) -> List<Token> {
   var toks = List<Token>{}
   var i = 0
+  var line = 1
+  var lineStart = 0
+  var scanned = 0
   while i < src.len {
+    // walk the line counter forward to this token's first byte (tokens are
+    // produced left to right, so `scanned` only ever moves forward: O(n))
+    while scanned < i {
+      if src[scanned] == '\n' { line = line + 1  lineStart = scanned + 1 }
+      scanned = scanned + 1
+    }
+    let tl = line
+    let tc = i - lineStart + 1
     let c = src[i]
     if isSpace(c) {
       i += 1
@@ -84,7 +100,7 @@ func lex(src: string) -> List<Token> {
           src[i + 1] == 'O' || src[i + 1] == 'b' || src[i + 1] == 'B') {
         i += 2                                                       // 0x / 0o / 0b
         while i < src.len && (isAlnum(src[i]) || src[i] == '_') { i += 1 }
-        toks.append(Token{ kind: TokKind.intlit, text: src[start..<i] })
+        toks.append(Token{ kind: TokKind.intlit, text: src[start..<i], file: file, line: tl, col: tc })
       } else {
         while i < src.len && (isDigit(src[i]) || src[i] == '_') { i += 1 }
         var isFloat = false
@@ -94,14 +110,14 @@ func lex(src: string) -> List<Token> {
           while i < src.len && (isDigit(src[i]) || src[i] == '_') { i += 1 }
         }
         let k = if isFloat { TokKind.floatlit } else { TokKind.intlit }
-        toks.append(Token{ kind: k, text: src[start..<i] })
+        toks.append(Token{ kind: k, text: src[start..<i], file: file, line: tl, col: tc })
       }
     } else if isAlpha(c) {
       let start = i
       while i < src.len && isAlnum(src[i]) { i += 1 }
       let w = src[start..<i]
       let k = if isKeyword(w) { TokKind.kw } else { TokKind.ident }
-      toks.append(Token{ kind: k, text: w })
+      toks.append(Token{ kind: k, text: w, file: file, line: tl, col: tc })
     } else if c == '"' {
       let start = i
       if i + 2 < src.len && src[i + 1] == '"' && src[i + 2] == '"' {  // """ ... """
@@ -116,11 +132,11 @@ func lex(src: string) -> List<Token> {
         }
         i += 1
       }
-      toks.append(Token{ kind: TokKind.strlit, text: src[start..<i] })
+      toks.append(Token{ kind: TokKind.strlit, text: src[start..<i], file: file, line: tl, col: tc })
     } else if c == '\\' && i + 1 < src.len && src[i + 1] == '\\' {
       let start = i                                                 // Zig-style raw
       while i < src.len && src[i] != '\n' { i += 1 }                // string line: \\ …
-      toks.append(Token{ kind: TokKind.strlit, text: src[start..<i] })
+      toks.append(Token{ kind: TokKind.strlit, text: src[start..<i], file: file, line: tl, col: tc })
     } else if c == '\'' {
       let start = i
       i += 1
@@ -129,15 +145,18 @@ func lex(src: string) -> List<Token> {
         i += 1
       }
       i += 1
-      toks.append(Token{ kind: TokKind.charlit, text: src[start..<i] })
+      toks.append(Token{ kind: TokKind.charlit, text: src[start..<i], file: file, line: tl, col: tc })
     } else {
       let n = opLen(src, i)
-      toks.append(Token{ kind: TokKind.op, text: src[i..<i + n] })
+      toks.append(Token{ kind: TokKind.op, text: src[i..<i + n], file: file, line: tl, col: tc })
       i += n
     }
   }
   return toks
 }
+
+// the file-less form used by tests and the token-count cross-check
+func lex(src: string) -> List<Token> { return lexIn(src, "") }
 
 func main(ctx: Context) {
   var src = "func add(a: i32, b: i32) -> i32 { return a + b }"
@@ -185,4 +204,18 @@ test "lexer recognizes multi-character operators" {
   assert(toks[7].text == "&&")
   assert(toks[9].text == "..<")
   assert(toks[11].text == "+=")
+}
+
+test "every token records its file, line, and column" {
+  let toks = lexIn("let x = 1\n// note\nvar yy = 22\n", "demo.opo")
+  assert(toks.len == 8)
+  assert(toks[0].file == "demo.opo" && toks[0].line == 1 && toks[0].col == 1)
+  assert(toks[1].text == "x" && toks[1].line == 1 && toks[1].col == 5)
+  assert(toks[3].text == "1" && toks[3].line == 1 && toks[3].col == 9)
+  // the comment line is skipped, but the counter still advanced over it
+  assert(toks[4].text == "var" && toks[4].line == 3 && toks[4].col == 1)
+  assert(toks[5].text == "yy" && toks[5].line == 3 && toks[5].col == 5)
+  assert(toks[7].text == "22" && toks[7].line == 3 && toks[7].col == 10)
+  // lex() keeps working for callers that have no file name
+  assert(lex("a")[0].file == "" && lex("a")[0].line == 1)
 }

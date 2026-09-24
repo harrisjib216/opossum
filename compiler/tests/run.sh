@@ -1288,10 +1288,10 @@ fi
 echo
 echo "== self-hosting: a compiler component written in opossum =="
 shlex=$(./build/opo test selfhost/lexer.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shlex" = "3" ]; then
-  printf "  ok    selfhost/lexer.opo — full opossum tokenizer (multi-char ops, floats/hex, chars, raw asm)\n"
+if [ "$shlex" = "4" ]; then
+  printf "  ok    selfhost/lexer.opo — full opossum tokenizer (multi-char ops, floats/hex, chars, raw asm, file:line:col)\n"
 else
-  printf "  FAIL  selfhost/lexer.opo tests: %s/3 passed\n" "$shlex"; status=1
+  printf "  FAIL  selfhost/lexer.opo tests: %s/4 passed\n" "$shlex"; status=1
 fi
 # reads a real .opo file from disk and tokenizes it (FileSystem capability),
 # matching the C lexer's count exactly
@@ -1304,10 +1304,10 @@ else
   printf "  FAIL  lexer on fib.opo produced %s tokens (C lexer: %s)\n" "$filetoks" "$cfib"; status=1
 fi
 shpar=$(./build/opo test selfhost/parser.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shpar" = "9" ]; then
-  printf "  ok    selfhost/parser.opo — real AST: control flow, struct/enum, struct literals, member/index\n"
+if [ "$shpar" = "10" ]; then
+  printf "  ok    selfhost/parser.opo — real AST: control flow, struct/enum, struct literals, member/index, positions\n"
 else
-  printf "  FAIL  selfhost/parser.opo tests: %s/9 passed\n" "$shpar"; status=1
+  printf "  FAIL  selfhost/parser.opo tests: %s/10 passed\n" "$shpar"; status=1
 fi
 # lexer → parser is a real self-hosted front-end pipeline (imports the lexer)
 ppipe=$(./build/opo run selfhost/parser.opo ../examples/fib.opo 2>/dev/null | grep -c "AST nodes")
