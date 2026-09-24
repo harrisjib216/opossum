@@ -718,6 +718,9 @@ static Token ty_token(Ty t) {
 static int is_string_join(Gen *g, Node *call);
 static Token coll_name(Gen *g, Node *n);
 
+/* the Ty of a `loop`'s break value (§8) — see loop_value_ty below */
+static Ty loop_value_ty(Gen *g, Node *n);
+
 static Ty infer(Gen *g, Node *n) {
   switch (n->kind) {
     case ND_INT: case ND_CHAR: return TY_INT;
@@ -828,18 +831,8 @@ static Ty infer(Gen *g, Node *n) {
     }
     case ND_IF: /* if-expression: type of the then-branch value */
       return n->nkids > 1 ? infer(g, block_value(n->kids[1])) : TY_UNK;
-    case ND_LOOP: { /* loop-expression: the type of its `break` value (§8) */
-      /* every break of one loop shares a type, so take the first the streaming
-       * emitter can already resolve — a later one may name a loop variable that
-       * is only bound once the body is emitted */
-      Node *bvs[32];
-      int nb = ast_loop_break_values(n, bvs, 32);
-      for (int i = 0; i < nb; i++) {
-        Ty t = infer(g, bvs[i]);
-        if (t != TY_UNK) return t;
-      }
-      return TY_UNK;
-    }
+    case ND_LOOP: /* loop-expression: the type of its `break` value (§8) */
+      return loop_value_ty(g, n);
     case ND_TRY: /* `try f()` has the call's success type */
       return infer(g, n->kids[0]);
     case ND_CATCH: { /* `f() catch v`: the success value, or the fallback's */
@@ -863,6 +856,60 @@ static Ty infer(Gen *g, Node *n) {
 
 static Ty infer(Gen *g, Node *n);
 static int is_string(Gen *g, Node *n) { return infer(g, n) == TY_STR; }
+
+/* The initializer of the `let`/`var` declaring `name` somewhere in `scope`. The
+ * walk stops at a lambda, whose locals are another function's. */
+static Node *decl_init_in(Node *scope, Token name) {
+  if (!scope || scope->kind == ND_LAMBDA) return NULL;
+  if (scope->kind == ND_VARDECL && tok_eq(scope->tok, name)) {
+    for (int i = 0; i < scope->nkids; i++) {
+      NodeKind k = scope->kids[i]->kind;
+      if (k != ND_TYPE_NAME && k != ND_TYPE_OPTIONAL && k != ND_TYPE_PTR &&
+          k != ND_TYPE_SLICE && k != ND_TYPE_ARRAY)
+        return scope->kids[i];
+    }
+    return NULL;
+  }
+  for (int i = 0; i < scope->nkids; i++) {
+    Node *r = decl_init_in(scope->kids[i], name);
+    if (r) return r;
+  }
+  return NULL;
+}
+
+/* The type of one `break` value. A value loop is typed before its body is
+ * emitted, so a name declared *inside* the body is not a binding yet; resolve
+ * such a name against its declaration in `body` instead of giving up. */
+static Ty break_value_ty(Gen *g, Node *v, Node *body, int depth) {
+  if (!v || depth > 4) return TY_UNK;
+  Ty t = infer(g, v);
+  if (t != TY_UNK) return t;
+  if (v->kind == ND_IDENT)
+    return break_value_ty(g, decl_init_in(body, v->tok), body, depth + 1);
+  if (v->kind == ND_LOOP)
+    return break_value_ty(g, ast_loop_break_value(v), ast_loop_body(v), depth + 1);
+  if (v->kind == ND_BINARY && !is_cmp_or_logical(v->tok.kind)) {
+    Ty a = break_value_ty(g, v->kids[0], body, depth + 1);
+    Ty b = break_value_ty(g, v->kids[1], body, depth + 1);
+    if (a == TY_FLOAT || b == TY_FLOAT) return TY_FLOAT;
+    if (a == TY_INT && b == TY_INT) return TY_INT;
+    return TY_UNK;
+  }
+  return TY_UNK;
+}
+
+/* Every `break` out of one loop carries the same type (sema checks it), so the
+ * first value whose type resolves decides. */
+static Ty loop_value_ty(Gen *g, Node *n) {
+  Node *bvs[32];
+  Node *body = ast_loop_body(n);
+  int nb = ast_loop_break_values(n, bvs, 32);
+  for (int i = 0; i < nb; i++) {
+    Ty t = break_value_ty(g, bvs[i], body, 0);
+    if (t != TY_UNK) return t;
+  }
+  return TY_UNK;
+}
 
 /* emit the C type for a slice/array element named by `elem` */
 static void emit_elem_ctype(Gen *g, Token elem) {

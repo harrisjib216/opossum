@@ -5830,6 +5830,75 @@ else
   printf "  FAIL  selfhost plain break/continue returned %s (expected 48)\n" "$shbcrc"; status=1
 fi
 
+# A value loop is typed before its body is emitted, so a `break` value naming a
+# local declared inside that body had no type yet and the C backend refused a
+# program the native one compiled. Both must now agree.
+cat > $SCRATCH/opo_lnest.opo <<'LNEOF'
+profile app
+func nested() -> i64 {
+  let x = loop {
+    let y = loop { break 2 }
+    break y * 20
+  }
+  return x
+}
+func main(ctx: Context) throws {
+  ctx.io.println(format("{}", nested()))
+}
+test "labels and loop values inside a test block" {
+  var t = 0
+  a: for i in 0..<4 {
+    for j in 0..<4 {
+      if j == 1 { continue :a }
+      if i == 3 { break :a }
+      t += 1
+    }
+  }
+  assert(t == 3)
+  var n = 0
+  let v = loop {
+    n += 1
+    if n == 3 { break n * 7 }
+  }
+  assert(v == 21)
+}
+LNEOF
+cln=$(./build/opo run $SCRATCH/opo_lnest.opo 2>&1) || true
+nln=$(./build/opo native $SCRATCH/opo_lnest.opo 2>&1) || true
+lntest=$(./build/opo test $SCRATCH/opo_lnest.opo 2>&1 | tail -1) || true
+if [ "$cln" = "40" ] && [ "$nln" = "40" ] && [ "$lntest" = "all 1 tests passed" ]; then
+  printf "  ok    a value loop nested in a value loop, and labels inside a test block\n"
+else
+  printf "  FAIL  nested loop values: C=[%s] native=[%s] test=[%s]\n" "$cln" "$nln" "$lntest"; status=1
+fi
+
+# the frame stack is 32 deep: exactly 32 levels work, deeper is refused with a
+# location rather than emitted with the wrong branch target
+lbdeep() { # <levels> -> writes $SCRATCH/opo_ldeep.opo
+  { printf 'profile app\nfunc main(ctx: Context) throws {\n  var hits = 0\n'
+    i=0
+    while [ "$i" -lt "$1" ]; do printf '  l%s: for i%s in 0..<2 {\n' "$i" "$i"; i=$((i + 1)); done
+    printf '  hits += 1\n  break :l0\n'
+    i=0
+    while [ "$i" -lt "$1" ]; do printf '  }\n'; i=$((i + 1)); done
+    printf '  ctx.io.println(format("hits {}", hits))\n}\n'
+  } > $SCRATCH/opo_ldeep.opo
+}
+lbdeep 32
+c32=$(./build/opo run $SCRATCH/opo_ldeep.opo 2>&1) || true
+n32=$(./build/opo native $SCRATCH/opo_ldeep.opo 2>&1) || true
+lbdeep 40
+d40c=0; ./build/opo run $SCRATCH/opo_ldeep.opo >$SCRATCH/ldeep_c.txt 2>&1 || d40c=$?
+d40n=0; ./build/opo native $SCRATCH/opo_ldeep.opo >$SCRATCH/ldeep_n.txt 2>&1 || d40n=$?
+if [ "$c32" = "hits 1" ] && [ "$n32" = "hits 1" ] && [ "$d40c" -ne 0 ] && [ "$d40n" -ne 0 ] \
+   && grep -q "opo_ldeep.opo:[0-9]*:[0-9]*: error\[E9001\]: .*nested this deeply" $SCRATCH/ldeep_c.txt \
+   && grep -q "opo_ldeep.opo:[0-9]*:[0-9]*: error\[E9001\]: .*nested this deeply" $SCRATCH/ldeep_n.txt; then
+  printf "  ok    32 nesting levels work in both backends; deeper is E9001 with a location\n"
+else
+  printf "  FAIL  deep nesting: 32 C=[%s] native=[%s]; 40 rc C=%s native=%s\n" \
+    "$c32" "$n32" "$d40c" "$d40n"; status=1
+fi
+
 echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
