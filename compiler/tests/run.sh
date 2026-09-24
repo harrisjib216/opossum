@@ -3172,6 +3172,47 @@ if [ "$slnat" = "10" ]; then
 fi
 
 echo
+echo "== native try/catch on a method call is rejected, not mis-dispatched =="
+# Natively `p.get() catch 0` branched to `_get`: with a free function of that
+# name it silently called the wrong function (printed 42, C prints 7); with
+# none, `s.toFloat() catch 0.0` died in the linker with no source location.
+cat > $SCRATCH/opo_mtry.opo <<'MTEOF'
+profile app
+struct P {
+  n: i64
+  func get(self) throws -> i64 {
+    if self.n < 0 { throw error.Neg }
+    return self.n
+  }
+}
+func get() throws -> i64 { return 42 }
+func main(ctx: Context) {
+  let p = P{ n: 7 }
+  let v = p.get() catch 0
+  ctx.io.println(format("{}", v))
+}
+MTEOF
+cmt=$(./build/opo run $SCRATCH/opo_mtry.opo 2>/dev/null || true)
+nmt=0; ./build/opo native $SCRATCH/opo_mtry.opo >$SCRATCH/mtry.txt 2>&1 || nmt=$?
+if [ "$cmt" = "7" ]; then
+  printf "  ok    catch on a throwing method calls the method (C backend)\n"
+else
+  printf "  FAIL  C method catch printed: %s\n" "$cmt"; status=1
+fi
+if [ "$nmt" -ne 0 ] && grep -q "opo_mtry.opo:12:[0-9]*: error\[E9001\].*try/catch on a method call" $SCRATCH/mtry.txt \
+   && ! grep -q 42 $SCRATCH/mtry.txt; then
+  printf "  ok    native catch on a method call is E9001, never a call to a same-named function\n"
+else
+  printf "  FAIL  native method catch: rc=%s %s\n" "$nmt" "$(tr '\n' ' ' < $SCRATCH/mtry.txt)"; status=1
+fi
+printf 'profile app\nfunc main(ctx: Context) {\n  let r = "2.5".toFloat() catch 0.0\n  ctx.io.println(format("{}", r))\n}\n' > $SCRATCH/opo_mtry2.opo
+if ./build/opo native $SCRATCH/opo_mtry2.opo 2>&1 | grep -q "opo_mtry2.opo:3:[0-9]*: error\[E9001\]"; then
+  printf "  ok    native s.toFloat() catch is E9001 with a location, not a link failure\n"
+else
+  printf "  FAIL  native toFloat catch was not reported as E9001\n"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

@@ -1006,6 +1006,13 @@ static int gen_print(Asm *a, Node *call) {
 /* a call to a free function: f(args...) — args go to x0.. (int) / d0.. (float)
  * by class, coerced to each parameter's declared type. */
 static void gen_call_func(Asm *a, Node *call) {
+  /* only a direct call to a named function lowers to `bl _name`; a method call
+   * here (try s.toFloat(), catch on p.area()) used to branch to an unrelated
+   * or undefined symbol */
+  if (call->kind != ND_CALL || call->nkids == 0 || call->kids[0]->kind != ND_IDENT) {
+    unsupported(a, call->tok, "try/catch on a method call");
+    return;
+  }
   Node *callee = call->kids[0];
   unsigned char *pf = NULL;
   int nfp = 0;
