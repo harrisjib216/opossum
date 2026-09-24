@@ -3213,6 +3213,71 @@ else
 fi
 
 echo
+echo "== try/catch in a printed position renders its value (C backend) =="
+# format("{}", f() catch 0) gave the catch expression no type, so format chose
+# %s and handed printf an integer as a pointer: the program died before its
+# buffered output was flushed and printed *nothing at all*, exit 1, no
+# diagnostic. Same for `try f()`, for f64 results, and for ctx.io.println of
+# one. `f() catch null` is an optional and printed the Opt struct's bytes.
+cat > $SCRATCH/opo_catchfmt.opo <<'CFEOF'
+profile app
+func half(x: i64) throws -> i64 {
+  if x < 0 { throw error.Neg }
+  return x / 2
+}
+func ratio(x: i64) throws -> f64 {
+  if x < 0 { throw error.Neg }
+  return 1.5
+}
+func label(x: i64) throws -> string {
+  if x < 0 { throw error.Neg }
+  return "ok"
+}
+func chain(ctx: Context) throws {
+  ctx.io.println(format("{} {}", try half(8), try ratio(1)))
+}
+func main(ctx: Context) {
+  ctx.io.println(format("{} {}", half(8) catch 0, half(-1) catch 0))
+  ctx.io.println(format("{} {}", ratio(1) catch 0.0, ratio(-1) catch 0.0))
+  ctx.io.println(format("{} {}", label(1) catch "no", label(-1) catch "no"))
+  ctx.io.println(format("{} {}", "2.5".toFloat() catch 0.0, "x".toFloat() catch 9.5))
+  ctx.io.println(format("{} {}", "7".toInt() catch 0, "x".toInt() catch 5))
+  ctx.io.println(half(8) catch 0)
+  ctx.io.print(format("{}|", ratio(1) catch 0.0))
+  ctx.io.println("")
+  chain(ctx) catch ctx.io.println("threw")
+}
+CFEOF
+cfexp='4 0
+1.5 0
+ok no
+2.5 9.5
+7 5
+4
+1.5|
+4 1.5'
+ccf=$(./build/opo run $SCRATCH/opo_catchfmt.opo 2>&1) || true
+if [ "$ccf" = "$cfexp" ]; then
+  printf "  ok    a catch or try value formats as an int, f64 or string, on both paths\n"
+  printf "  ok    ctx.io.println/print of a catch value prints the number, not a pointer\n"
+else
+  printf '%s\n' "$cfexp" > $SCRATCH/opo_catchfmt.exp
+  printf "  FAIL  try/catch formatting differs:\n%s\n" \
+    "$(printf '%s\n' "$ccf" | diff $SCRATCH/opo_catchfmt.exp - || true)"; status=1
+fi
+# printing `catch null` (an optional) is reported, never rendered as bytes
+for form in 'ctx.io.println(format("{}", half(8) catch null))' 'ctx.io.println(half(8) catch null)'; do
+  printf 'profile app\nfunc half(x: i64) throws -> i64 { return x / 2 }\nfunc main(ctx: Context) {\n  %s\n}\n' "$form" \
+    > $SCRATCH/opo_catchnull.opo
+  ocn=0; ./build/opo run $SCRATCH/opo_catchnull.opo >$SCRATCH/catchnull.txt 2>&1 || ocn=$?
+  if [ "$ocn" -ne 0 ] && grep -q "opo_catchnull.opo:4:[0-9]*: error\[E9001\].*printing an optional" $SCRATCH/catchnull.txt; then
+    printf "  ok    printing an optional (catch null) is E9001 at the catch\n"
+  else
+    printf "  FAIL  catch null in a printed position: rc=%s %s\n" "$ocn" "$(tr '\n' ' ' < $SCRATCH/catchnull.txt)"; status=1
+  fi
+done
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

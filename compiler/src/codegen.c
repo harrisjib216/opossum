@@ -727,6 +727,14 @@ static Ty infer(Gen *g, Node *n) {
     }
     case ND_IF: /* if-expression: type of the then-branch value */
       return n->nkids > 1 ? infer(g, block_value(n->kids[1])) : TY_UNK;
+    case ND_TRY: /* `try f()` has the call's success type */
+      return infer(g, n->kids[0]);
+    case ND_CATCH: { /* `f() catch v`: the success value, or the fallback's */
+      Node *h = n->kids[n->nkids - 1];
+      if (h->kind == ND_NULLLIT) return TY_UNK; /* an optional, not a scalar */
+      Ty t = infer(g, n->kids[0]);
+      return t != TY_UNK ? t : infer(g, h);
+    }
     case ND_UNARY:
       return n->tok.kind == TOK_BANG ? TY_BOOL : infer(g, n->kids[0]);
     case ND_BINARY: {
@@ -1220,6 +1228,16 @@ static int is_unsigned_arg(Gen *g, Node *n) {
   return k && !k->is_float && !k->is_signed;
 }
 
+/* `f() catch null` is an optional, not a value: neither format() nor any of the
+ * print family can render one, and passing the Opt struct to %s printed
+ * garbage. Say so at the `catch` instead. */
+static int reject_opt_catch(Gen *g, Node *a) {
+  if (!a || a->kind != ND_CATCH || a->nkids == 0) return 0;
+  if (a->kids[a->nkids - 1]->kind != ND_NULLLIT) return 0;
+  unsupported(g, a->tok, "printing an optional (`catch null`)");
+  return 1;
+}
+
 /* format("..{}..", a, b) -> opo_format("..%lld..", (long long)a, ...) */
 static void gen_format(Gen *g, Node *n) {
   Node *args[64];
@@ -1230,6 +1248,8 @@ static void gen_format(Gen *g, Node *n) {
     unsupported(g, n->tok, "format() with a non-literal format string");
     return;
   }
+  for (int i = 1; i < na; i++)
+    if (reject_opt_catch(g, args[i])) return;
   int flen;
   char *fb = lex_string_bytes(args[0]->tok, &flen); /* escapes decoded */
   bemit(&g->out, "opo_format(\"");
@@ -1539,6 +1559,7 @@ static void gen_call(Gen *g, Node *n) {
     Node *arg = NULL;
     for (int i = 1; i < n->nkids; i++)
       if (n->kids[i]->kind == ND_ARG) { arg = arg_value(n->kids[i]); break; }
+    if (reject_opt_catch(g, arg)) return;
     bemit(&g->out, "opo_console_write(");
     gen_expr(g, recv);
     bemit(&g->out, ", ");
@@ -1636,6 +1657,7 @@ static void gen_call(Gen *g, Node *n) {
       Node *arg = NULL;
       for (int i = 1; i < n->nkids; i++)
         if (n->kids[i]->kind == ND_ARG) { arg = arg_value(n->kids[i]); break; }
+      if (reject_opt_catch(g, arg)) return;
       Ty t = arg ? infer(g, arg) : TY_STR;
       const NumInfo *nk = arg ? num_of(g, arg) : NULL;
       const char *suffix = "";
