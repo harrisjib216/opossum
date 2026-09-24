@@ -3742,9 +3742,47 @@ static void gen_stmt(Gen *g, Node *n) {
       if ((type && (type->kind == ND_TYPE_SLICE || type->kind == ND_TYPE_ARRAY)) ||
           (init && init->kind == ND_ARRAYLIT) ||
           (init && slice_elem_of(g, init).len)) {
-        Token elem = (type && type->nkids > 0 && type->kids[0]->kind == ND_TYPE_NAME)
-                         ? type->kids[0]->tok
+        Node *et = seq_elem_type(type); /* `[N]T` holds its length first */
+        Token elem = (et && et->kind == ND_TYPE_NAME)
+                         ? et->tok
                          : (init ? slice_elem_of(g, init) : (Token){0});
+        /* `var buf: [8]u8` is N elements of storage, zeroed (§17) — not an
+         * empty {0} slice whose first index dereferences NULL. The storage is
+         * declared alongside the view, and a literal that sets fewer than N
+         * elements leaves the rest zero, so `buf.len` is always N. */
+        long long alen = array_type_len(g, type);
+        if (alen && elem.len && (!init || init->kind == ND_ARRAYLIT)) {
+          char st[32], nb[40];
+          snprintf(st, sizeof(st), "__ab%d", g->tmp++);
+          emit_elem_ctype(g, elem);
+          bemit(&g->out, " ");
+          bemit(&g->out, st);
+          snprintf(nb, sizeof(nb), "[%lld] = ", alen);
+          bemit(&g->out, nb);
+          if (init && init->nkids > 0) {
+            if (init->nkids > alen) {
+              unsupported(g, n->tok, "more values than this array holds");
+              return;
+            }
+            bemit(&g->out, "{ ");
+            for (int k = 0; k < init->nkids; k++) {
+              if (k) bemit(&g->out, ", ");
+              gen_expr(g, init->kids[k]);
+            }
+            bemit(&g->out, " }");
+          } else {
+            bemit(&g->out, "{0}");
+          }
+          bemit(&g->out, ";\n");
+          bemit(&g->out, "OpoSlice ");
+          bemit_tok(&g->out, n->tok);
+          bemit(&g->out, " = { (void*)");
+          bemit(&g->out, st);
+          snprintf(nb, sizeof(nb), ", %lld };\n", alen);
+          bemit(&g->out, nb);
+          var_set_slice(g, n->tok, elem);
+          return;
+        }
         bemit(&g->out, "OpoSlice ");
         bemit_tok(&g->out, n->tok);
         if (init && init->kind == ND_ARRAYLIT && type && elem.len) g->lit_elem = elem;
@@ -4658,8 +4696,11 @@ static void seed_body(Gen *g, Node *fn, Token sname, int self_is_ptr) {
       continue;
     }
     if (pt && (pt->kind == ND_TYPE_SLICE || pt->kind == ND_TYPE_ARRAY)) {
-      Token elem = (pt->nkids > 0 && pt->kids[0]->kind == ND_TYPE_NAME)
-                       ? pt->kids[0]->tok : (Token){0};
+      /* `[N]T` holds its length first, so take the element from the last child;
+       * a `[3]i64` parameter used to bind no element type at all, and indexing
+       * it was E9001 */
+      Node *pet = seq_elem_type(pt);
+      Token elem = (pet && pet->kind == ND_TYPE_NAME) ? pet->tok : (Token){0};
       var_set_slice(g, p->tok, elem);
       continue;
     }
@@ -5291,7 +5332,15 @@ static int ti_type_ready(TypeItem *items, int n, Node *ty) {
   if (ty->kind == ND_TYPE_NAME)
     return !ti_pending(items, n, TI_STRUCT, ty->tok) &&
            !ti_pending(items, n, TI_TAGGED, ty->tok);
-  return 1; /* pointers, slices/arrays (OpoSlice), funcs, collections */
+  /* a `[N]T` field holds its elements inline, so T's body must be out first */
+  if (ty->kind == ND_TYPE_ARRAY) {
+    Node *et = seq_elem_type(ty);
+    if (et && et->kind == ND_TYPE_NAME)
+      return !ti_pending(items, n, TI_STRUCT, et->tok) &&
+             !ti_pending(items, n, TI_TAGGED, et->tok);
+    return 1;
+  }
+  return 1; /* pointers, slices ({ptr,len}), funcs, collections */
 }
 
 static int ti_ready(TypeItem *items, int n, TypeItem *it) {

@@ -4602,6 +4602,106 @@ afield_rejects "an array-of-arrays field" '  cells: [2][2]i64' '' 'g.tag'
 fdef_native_loud "a fixed-size array field" "$afexp" $SCRATCH/opo_afield.opo
 
 echo
+echo "== fixed-size array locals, parameters and element defaults =="
+# `var buf: [8]u8` emitted `OpoSlice buf = {0}` — a NULL pointer with length 0,
+# so the first `buf[0] = …` wrote through NULL; `var part: [4]i64 = [1, 2]` had
+# length 2, not 4; a `[3]i64` parameter bound no element type, so indexing it was
+# E9001; and `[2]Holder` left every element's bits zero, so a string field in it
+# was NULL and reading `.len` crashed with no output at all.
+cat > $SCRATCH/opo_aloc.opo <<'ALEOF'
+profile app
+struct Rect { width: f64 = 1.5 }
+func sumArr(xs: [3]i64) -> i64 { return xs[0] + xs[1] + xs[2] }
+func main(ctx: Context) {
+  var buf: [4]u8
+  buf[0] = 7
+  buf[3] = 9
+  ctx.io.println(format("zeroed {} {} {} {} {}", buf.len, buf[0], buf[1], buf[3], buf[2]))
+  var part: [4]i64 = [1, 2]
+  ctx.io.println(format("short {} {} {} {}", part.len, part[0], part[1], part[3]))
+  let full: [3]i64 = [4, 5, 6]
+  ctx.io.println(format("param {} {}", sumArr(full), full.len))
+  var rs: [2]Rect
+  ctx.io.println(format("structs {} {}", rs.len, rs[0].width))
+  var fs: [2]f64 = [0.5]
+  ctx.io.println(format("floats {} {}", fs[0], fs[1]))
+}
+ALEOF
+alexp="zeroed 4 7 0 9 0|short 4 1 2 0|param 15 3|structs 2 1.5|floats 0.5 0|"
+al=$(./build/opo run $SCRATCH/opo_aloc.opo 2>&1 | tr '\n' '|' || true)
+if [ "$al" = "$alexp" ]; then
+  printf "  ok    C: an array local has storage and length N; an array parameter indexes\n"
+else
+  printf "  FAIL  C array locals printed: %s\n" "$al"; status=1
+fi
+cat > $SCRATCH/opo_astr.opo <<'ALEOF'
+profile app
+struct Holder {
+  name: string = "h"
+  n: i64 = 3
+}
+struct Bag {
+  items: [2]Holder
+}
+func main(ctx: Context) {
+  var rs: [2]Holder
+  ctx.io.println(format("local [{}] {} {}", rs[0].name, rs[0].name.len, rs[1].n))
+  let b = Bag{}
+  ctx.io.println(format("field [{}] {} {}", b.items[0].name, b.items[0].name.len, b.items[1].n))
+}
+ALEOF
+set +e
+./build/opo run $SCRATCH/opo_astr.opo >$SCRATCH/astr.txt 2>&1
+asrc=$?
+set -e
+if [ "$asrc" = "0" ] && [ "$(tr '\n' '|' < $SCRATCH/astr.txt)" = "local [h] 1 3|field [h] 1 3|" ]; then
+  printf "  ok    C: every element of an array of structs takes that struct's defaults\n"
+else
+  printf "  FAIL  array of structs: exit %s, output: %s\n" "$asrc" "$(tr '\n' ' ' < $SCRATCH/astr.txt)"; status=1
+fi
+printf 'profile app\nfunc main(ctx: Context) {\n  var xs: [2]i64 = [1, 2, 3]\n  ctx.io.println(xs[0])\n}\n' \
+  > $SCRATCH/opo_aloc_bad.opo
+if ./build/opo run $SCRATCH/opo_aloc_bad.opo >$SCRATCH/alb.txt 2>&1; then
+  printf "  FAIL  more values than the array holds was accepted\n"; status=1
+elif grep -q "error\[E9001\]\|error\[E0" $SCRATCH/alb.txt; then
+  printf "  ok    C: more values than an array local holds is reported\n"
+else
+  printf "  FAIL  oversized array local: %s\n" "$(head -2 $SCRATCH/alb.txt | tr '\n' ' ')"; status=1
+fi
+fdef_native_loud "array locals and parameters" "$alexp" $SCRATCH/opo_aloc.opo
+# an inline array of structs is a by-value dependency like a struct field: the
+# element's body has to come out first, and an array of itself has no size
+cat > $SCRATCH/opo_afwd.opo <<'ALEOF'
+profile app
+struct Table {
+  rows: [2]Row
+  tag: i64 = 5
+}
+struct Row {
+  n: i64 = 3
+}
+func main(ctx: Context) {
+  let t = Table{}
+  ctx.io.println(format("{} {} {}", t.rows[0].n, t.rows[1].n, t.tag))
+}
+ALEOF
+afw=$(./build/opo run $SCRATCH/opo_afwd.opo 2>&1 | tr '\n' '|' || true)
+if [ "$afw" = "3 3 5|" ]; then
+  printf "  ok    C: an array field may name a struct declared further down\n"
+else
+  printf "  FAIL  C forward array element printed: %s\n" "$afw"; status=1
+fi
+printf 'profile app\nstruct A {\n  as: [2]A\n  n: i64 = 1\n}\nfunc main(ctx: Context) {\n  var a: A\n  ctx.io.println(a.n)\n}\n' \
+  > $SCRATCH/opo_acyc.opo
+if ./build/opo run $SCRATCH/opo_acyc.opo >$SCRATCH/acyc.txt 2>&1; then
+  printf "  FAIL  a struct holding an array of itself was accepted\n"; status=1
+elif grep -q "error\[E9001\]: code generation does not support a type that contains itself" $SCRATCH/acyc.txt; then
+  printf "  ok    C: a struct holding an array of itself is error[E9001]\n"
+else
+  printf "  FAIL  recursive array field: %s\n" "$(head -2 $SCRATCH/acyc.txt | tr '\n' ' ')"; status=1
+fi
+
+echo
 echo "== sub-slicing a List (C backend) =="
 # a List is {p,len,cap,esz} and a slice is {ptr,len}: `xs[1..<3]` emitted
 # `OpoSlice __sb = xs;`, which clang rejected as an incompatible type, with no

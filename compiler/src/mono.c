@@ -742,8 +742,40 @@ static Node *clone_default(Fill *f, Node *n, int depth) {
   return c;
 }
 
+/* the length of `[N]T` when N is a plain integer literal; 0 otherwise */
+static long long fill_arr_len(Node *n) {
+  if (!n || n->kind != ND_INT) return 0;
+  long long v = 0;
+  for (int i = 0; i < n->tok.len; i++) {
+    char c = n->tok.start[i];
+    if (c == '_') continue;
+    if (c < '0' || c > '9') return 0; /* hex/octal: leave it to the backend */
+    v = v * 10 + (c - '0');
+    if (v > 4096) return 0;
+  }
+  return v;
+}
+
+static Node *zero_value(Fill *f, Node *t, Token at);
+
+/* the zero value of `[N]T`: N copies of T's zero value, but only when zero
+ * bits are not a valid T. `[2]Holder` used to leave every element zeroed, so a
+ * string field in it was NULL and reading `.len` crashed with no diagnostic. */
+static Node *zero_array(Fill *f, Node *t, Token at) {
+  long long n = fill_arr_len(t->kids[0]);
+  Node *et = t->kids[t->nkids - 1];
+  if (n <= 0) return NULL;
+  Node *first = zero_value(f, et, at);
+  if (!first) return NULL; /* scalar elements: all-zero bits is the zero value */
+  Node *lit = node_new(ND_ARRAYLIT, at);
+  node_add(lit, first);
+  for (long long i = 1; i < n; i++) node_add(lit, zero_value(f, et, at));
+  return lit;
+}
+
 /* the zero value of a field type, when zero bits would not be a valid value */
 static Node *zero_value(Fill *f, Node *t, Token at) {
+  if (t && t->kind == ND_TYPE_ARRAY && t->nkids >= 2) return zero_array(f, t, at);
   if (!t || t->kind != ND_TYPE_NAME) return NULL;
   Node *targs = find_child(t, ND_TYPE_ARGS);
   if (!targs && tok_is(t->tok, "string")) {
