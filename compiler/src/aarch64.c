@@ -895,6 +895,22 @@ static int emit_format_string(Asm *a, Token f, int *kinds, int na) {
   return id;
 }
 
+/* format() and the print family render integers, floats, bools, strings, enums
+ * (their backing integer) and error names. An aggregate has no rendering: a
+ * struct printed its first field and a slice printed its pointer as a number,
+ * with nothing to say a value had been lost. */
+static int reject_unprintable(Asm *a, Node *n) {
+  if (!n) return 0;
+  Token st = expr_struct(a, n);
+  if (st.len && struct_find(a, st)) { unsupported(a, n->tok, "printing a struct value"); return 1; }
+  if (st.len && tagged_find(a, st)) { unsupported(a, n->tok, "printing a union value"); return 1; }
+  if (!is_str_expr(a, n) && is_slice_expr(a, n, NULL, NULL)) {
+    unsupported(a, n->tok, "printing a slice or collection");
+    return 1;
+  }
+  return 0;
+}
+
 /* format("..{}..", a, b) → snprintf into a shared buffer; result ptr in x0 */
 static void gen_format(Asm *a, Node *call) {
   a->used_format = 1;
@@ -905,6 +921,7 @@ static void gen_format(Asm *a, Node *call) {
     if (call->kids[i]->kind != ND_ARG) continue;
     Node *v = call->kids[i]->kids[call->kids[i]->nkids - 1];
     if (!fmtlit) { fmtlit = v; continue; }
+    if (reject_unprintable(a, v)) return;
     if (na < 32) { args[na] = v; kinds[na] = format_kind(a, v); na++; }
   }
   if (!fmtlit || fmtlit->kind != ND_STRING) { unsupported(a, call->tok, "format() with a non-literal format string"); return; }
@@ -1011,6 +1028,7 @@ static int gen_print(Asm *a, Node *call) {
   Node *arg = NULL;
   for (int i = 1; i < call->nkids; i++)
     if (call->kids[i]->kind == ND_ARG) { arg = call->kids[i]->kids[call->kids[i]->nkids - 1]; break; }
+  if (reject_unprintable(a, arg)) return 1;
   int is_str = arg && is_str_expr(a, arg);
   int is_bool = arg && !is_str && is_bool_expr(a, arg);
   int is_flt = arg && !is_str && !is_bool && expr_type(a, arg) == T_FLOAT;

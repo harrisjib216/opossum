@@ -3409,6 +3409,62 @@ for lit in '"a\u{0}b"' '"a\0b"' '"\0"'; do
 done
 
 echo
+echo "== printing a value: enums render, aggregates are refused (both backends) =="
+# format("{}", someEnum) printed "(null)" in the C backend (the variant's integer
+# handed to %s) while the native backend printed the number; format("{}", aStruct)
+# crashed the C program before its output was flushed — no output, exit 1, no
+# diagnostic — while native printed the struct's first field; a slice printed
+# nothing (C) or its address (native). An enum value now renders as its backing
+# integer in both, and an aggregate is error[E9001] at the argument.
+cat > $SCRATCH/opo_prval.opo <<'PVEOF'
+profile app
+enum Color { red, green, blue }
+enum Reg: u32 {
+  ctrl = 0x10
+  data = 0x20
+}
+struct P { x: i64 }
+func main(ctx: Context) {
+  let c = Color.green
+  let p = P{ x: 5 }
+  let xs: []i64 = [1, 2]
+  ctx.io.println(format("{} {} {} {}", c, Color.blue, Reg.data, Color.red))
+  ctx.io.println(format("{} {} {}", p.x, xs[1], xs.len))
+  ctx.io.println(c)
+}
+PVEOF
+pvexp='1 2 32 0
+5 2 2
+1'
+cpv=$(./build/opo run $SCRATCH/opo_prval.opo 2>&1) || true
+npv=$(./build/opo native $SCRATCH/opo_prval.opo 2>&1) || true
+if [ "$cpv" = "$pvexp" ] && [ "$npv" = "$pvexp" ]; then
+  printf "  ok    an enum value prints as its backing integer, in both backends\n"
+else
+  printf "  FAIL  enum printing: C=[%s] native=[%s]\n" \
+    "$(printf '%s' "$cpv" | tr '\n' '|')" "$(printf '%s' "$npv" | tr '\n' '|')"; status=1
+fi
+pvbad=0
+for form in 'ctx.io.println(format("{}", p))' 'ctx.io.println(format("{}", xs))' \
+            'ctx.io.println(p)' 'ctx.io.println(xs)' 'ctx.io.print(format("{} {}", 1, p))'; do
+  printf 'profile app\nstruct P { x: i64 }\nfunc main(ctx: Context) {\n  let p = P{ x: 5 }\n  let xs: []i64 = [1, 2]\n  %s\n}\n' "$form" \
+    > $SCRATCH/opo_prbad.opo
+  pcr=0; ./build/opo run $SCRATCH/opo_prbad.opo >$SCRATCH/prbad_c.txt 2>&1 || pcr=$?
+  pnr=0; ./build/opo native $SCRATCH/opo_prbad.opo >$SCRATCH/prbad_n.txt 2>&1 || pnr=$?
+  if [ "$pcr" -ne 0 ] && [ "$pnr" -ne 0 ] \
+     && grep -q "opo_prbad.opo:6:[0-9]*: error\[E9001\]: .*printing a \(struct value\|slice or collection\)" $SCRATCH/prbad_c.txt \
+     && grep -q "error\[E9001\]: .*printing a \(struct value\|slice or collection\)" $SCRATCH/prbad_n.txt; then
+    pvbad=$((pvbad + 1))
+  else
+    printf "  FAIL  %s: C rc=%s (%s) native rc=%s (%s)\n" "$form" "$pcr" \
+      "$(tr '\n' ' ' < $SCRATCH/prbad_c.txt)" "$pnr" "$(tr '\n' ' ' < $SCRATCH/prbad_n.txt)"; status=1
+  fi
+done
+if [ "$pvbad" = "5" ]; then
+  printf "  ok    printing a struct or a slice is E9001 with a location in both backends\n"
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

@@ -601,6 +601,7 @@ static Node *param_type(Node *param);
 static const char *lambda_name(Gen *g, Node *lam);
 static Token coll_elem_of(Gen *g, Node *n);
 static Token expr_struct_name(Gen *g, Node *n);
+static Token expr_enum_name(Gen *g, Node *n);
 static Node *field_type_node(Gen *g, Node *member);
 static Token map_result_elem(Gen *g, Node *call);
 static Node *find_kid(Node *n, NodeKind k);
@@ -632,6 +633,8 @@ static Ty infer(Gen *g, Node *n) {
       if (t == TY_UNK) /* maybe a top-level const */
         for (int i = 0; i < g->ngconst; i++)
           if (tok_eq(g->gconst[i], n->tok)) return g->gconst_ty[i];
+      /* an enum value is its backing integer (§7 gives enums one) */
+      if (t == TY_UNK && expr_enum_name(g, n).len) return TY_INT;
       return t;
     }
     case ND_ORELSE: { /* type of the unwrapped optional, else the default's */
@@ -701,6 +704,8 @@ static Ty infer(Gen *g, Node *n) {
         Binding *cb = var_find(g, n->kids[0]->tok);
         if (cb && name_is(cb->sname, "Console")) return TY_STR;
       }
+      /* Enum.variant is its backing integer */
+      if (expr_enum_name(g, n).len) return TY_INT;
       /* struct field: resolve the base's struct, then look up the field type */
       Node *base = n->kids[0];
       Token sn = (Token){0};
@@ -1228,13 +1233,28 @@ static int is_unsigned_arg(Gen *g, Node *n) {
   return k && !k->is_float && !k->is_signed;
 }
 
-/* `f() catch null` is an optional, not a value: neither format() nor any of the
- * print family can render one, and passing the Opt struct to %s printed
- * garbage. Say so at the `catch` instead. */
-static int reject_opt_catch(Gen *g, Node *a) {
-  if (!a || a->kind != ND_CATCH || a->nkids == 0) return 0;
-  if (a->kids[a->nkids - 1]->kind != ND_NULLLIT) return 0;
-  unsupported(g, a->tok, "printing an optional (`catch null`)");
+/* format() and the print family render integers, floats, bools, strings, enums
+ * (as their backing integer) and error values. Anything aggregate reached the
+ * "%s" fallback and was handed to printf as a pointer: a struct or a slice
+ * crashed the program before its output was flushed (so `opo run` printed
+ * nothing at all and exited 1, with no diagnostic) and `f() catch null` — an
+ * optional — rendered the Opt struct's bytes. Report it at the argument. */
+static int reject_unprintable(Gen *g, Node *a) {
+  if (!a) return 0;
+  if (a->kind == ND_CATCH && a->nkids > 0 &&
+      a->kids[a->nkids - 1]->kind == ND_NULLLIT) {
+    unsupported(g, a->tok, "printing an optional (`catch null`)");
+    return 1;
+  }
+  if (is_err_arg(g, a)) return 0; /* an error value prints as its name */
+  const char *what = NULL;
+  Token sn = expr_struct_name(g, a);
+  if (sn.len && struct_find(g, sn)) what = "printing a struct value";
+  else if (sn.len && tagged_find(g, sn)) what = "printing a union value";
+  else if (!is_string(g, a) && (coll_elem_of(g, a).len || slice_elem_of(g, a).len))
+    what = "printing a slice or collection";
+  if (!what) return 0;
+  unsupported(g, a->tok, what);
   return 1;
 }
 
@@ -1249,7 +1269,7 @@ static void gen_format(Gen *g, Node *n) {
     return;
   }
   for (int i = 1; i < na; i++)
-    if (reject_opt_catch(g, args[i])) return;
+    if (reject_unprintable(g, args[i])) return;
   int flen;
   char *fb = lex_string_bytes(args[0]->tok, &flen); /* escapes decoded */
   bemit(&g->out, "opo_format(\"");
@@ -1559,7 +1579,7 @@ static void gen_call(Gen *g, Node *n) {
     Node *arg = NULL;
     for (int i = 1; i < n->nkids; i++)
       if (n->kids[i]->kind == ND_ARG) { arg = arg_value(n->kids[i]); break; }
-    if (reject_opt_catch(g, arg)) return;
+    if (reject_unprintable(g, arg)) return;
     bemit(&g->out, "opo_console_write(");
     gen_expr(g, recv);
     bemit(&g->out, ", ");
@@ -1657,7 +1677,7 @@ static void gen_call(Gen *g, Node *n) {
       Node *arg = NULL;
       for (int i = 1; i < n->nkids; i++)
         if (n->kids[i]->kind == ND_ARG) { arg = arg_value(n->kids[i]); break; }
-      if (reject_opt_catch(g, arg)) return;
+      if (reject_unprintable(g, arg)) return;
       Ty t = arg ? infer(g, arg) : TY_STR;
       const NumInfo *nk = arg ? num_of(g, arg) : NULL;
       const char *suffix = "";
