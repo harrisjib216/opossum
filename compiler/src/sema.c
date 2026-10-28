@@ -169,6 +169,7 @@ typedef struct {
   Token self_type; /* the struct/enum whose members are being checked (for `self`) */
   const char *cur_file; /* the module whose declaration is being checked (§14) */
   Token fn_name;   /* the function whose body is being checked, for messages */
+  int fn_never;    /* it is declared `-> never`: it may not return (F34) */
   Node *fn_gens;   /* its ND_GENERICS (`<T: P>`), or NULL */
 } Ctx;
 
@@ -2172,8 +2173,9 @@ static int missing_variants(Node *sw, EnumSig *e, char *buf, size_t cap) {
  * is exhaustive with both `true` and `false`). The subject's type comes from
  * inference when it is known; otherwise from the arms: a qualified pattern
  * (`Color.red`) names the enum, and bare patterns (`red`, `circle(r)`) are
- * resolved against every enum that declares all of them. */
-static void check_switch_exhaustive(Ctx *c, Node *sw, int is_expr) {
+ * resolved against every enum that declares all of them. Returns 1 when some
+ * arm is certain to match — the missing-return check (F34) needs to know. */
+static int check_switch_exhaustive(Ctx *c, Node *sw, int is_expr) {
   enum { SK_UNKNOWN, SK_ENUM, SK_BOOL, SK_OTHER } kind = SK_UNKNOWN;
   int has_else = 0, npats = 0;
   for (int i = 1; i < sw->nkids; i++) {
@@ -2182,7 +2184,7 @@ static void check_switch_exhaustive(Ctx *c, Node *sw, int is_expr) {
     if (arm->flags & F_ELSE) has_else = 1;
     else npats += arm->nkids - 1;
   }
-  if (has_else) return;
+  if (has_else) return 1;
 
   EnumSig *cands[128];
   int ncand = 0;
@@ -2212,7 +2214,7 @@ static void check_switch_exhaustive(Ctx *c, Node *sw, int is_expr) {
         all_bare = 0;
         if (name_is(qual, "error")) { not_enum = 1; continue; } /* an error value */
         if (!enum_lookup(c, qual)) continue; /* qualified by something sema can't see */
-        if (qual_enum.len && !tok_eq(qual_enum, qual)) return; /* two enums: unclear */
+        if (qual_enum.len && !tok_eq(qual_enum, qual)) return 0; /* two enums: unclear */
         qual_enum = qual;
       }
     }
@@ -2250,17 +2252,16 @@ static void check_switch_exhaustive(Ctx *c, Node *sw, int is_expr) {
       for (int i = 0; i < ncand; i++) {
         char buf[140];
         int m = missing_variants(sw, cands[i], buf, sizeof buf);
-        if (m == 0) return; /* exhaustive for this enum */
+        if (m == 0) return 1; /* exhaustive for this enum */
         if (i == 0) { nmissing = m; memcpy(first, buf, sizeof first); }
       }
       ERR(c, SEMA_E_NONEXHAUSTIVE, sw->tok,
           "`switch` on `%.*s` is not exhaustive: missing %s (add %s or an `else` arm)",
           cands[0]->name.len, cands[0]->name.start, first,
           nmissing == 1 ? "an arm for it" : "arms for them");
-      return;
+      return 0;
     }
     case SK_BOOL: {
-      if (!is_expr) return;
       Token tt = {.start = "true", .len = 4}, ff = {.start = "false", .len = 5};
       int has_t = 0, has_f = 0;
       for (int i = 1; i < sw->nkids; i++) {
@@ -2272,21 +2273,22 @@ static void check_switch_exhaustive(Ctx *c, Node *sw, int is_expr) {
           if (tok_eq(arm->kids[p]->tok, ff)) has_f = 1;
         }
       }
-      if (has_t && has_f) return;
+      if (has_t && has_f) return 1;
+      if (!is_expr) return 0;
       ERR(c, SEMA_E_NONEXHAUSTIVE, sw->tok,
           "`switch` expression on a `bool` is not exhaustive: missing %s (add %s or an `else` arm)",
           !has_t && !has_f ? "`true`, `false`" : has_t ? "`false`" : "`true`",
           !has_t && !has_f ? "arms for them" : "an arm for it");
-      return;
+      return 0;
     }
     case SK_OTHER:
-      if (!is_expr) return;
+      if (!is_expr) return 0;
       ERR(c, SEMA_E_NONEXHAUSTIVE, sw->tok,
           "`switch` expression needs an `else` arm: its subject is not an enum, "
           "so when no arm matches there is no value to produce");
-      return;
+      return 0;
     default:
-      return;
+      return 0;
   }
 }
 
@@ -2811,6 +2813,170 @@ static void check_loopctl(Ctx *c, Node *n) {
   f->nbval++;
 }
 
+/* ---- every path returns (F34) ----------------------------------------- */
+
+static int has_attr(Node *fn, const char *name) {
+  for (int i = 0; i < fn->nkids; i++)
+    if (fn->kids[i]->kind == ND_ATTR && name_is(fn->kids[i]->tok, name)) return 1;
+  return 0;
+}
+
+/* the declared result type of a function, or NULL for `-> void`/none */
+static Node *ret_tnode(Node *fn) {
+  for (int i = 0; i < fn->nkids; i++)
+    if (fn->kids[i]->kind == ND_RET && fn->kids[i]->nkids) return fn->kids[i]->kids[0];
+  return NULL;
+}
+static int is_never_fn(Node *fn) {
+  Node *t = fn ? ret_tnode(fn) : NULL;
+  return t && t->kind == ND_TYPE_NAME && name_is(t->tok, "never");
+}
+
+/* Does a `break` inside `n` leave the loop declared with `label`? An
+ * unlabeled one does while it is not inside a nested loop (`nested`); a
+ * lambda's body is a function of its own. */
+static int breaks_out(Node *n, Token label, int nested, int depth) {
+  if (!n || depth > 256) return 0;
+  switch (n->kind) {
+    case ND_BREAK:
+      return n->label.len ? label_same(n->label, label) : !nested;
+    case ND_WHILE:
+    case ND_FOR:
+    case ND_LOOP:
+      nested = 1;
+      break;
+    case ND_LAMBDA:
+    case ND_FUNC:
+      return 0;
+    default:
+      break;
+  }
+  for (int i = 0; i < n->nkids; i++)
+    if (breaks_out(n->kids[i], label, nested, depth + 1)) return 1;
+  return 0;
+}
+
+/* a call to a `-> never` function. A method is matched by name, and only
+ * when no struct has a method of that name that does return. */
+static int calls_never(Ctx *c, Node *e) {
+  if (!e || e->kind != ND_CALL || !e->nkids) return 0;
+  Node *callee = e->kids[0];
+  if (callee->kind == ND_IDENT || callee->kind == ND_GENERIC) {
+    FnSig *f = fn_lookup(c, callee->tok);
+    return f && is_never_fn(f->decl);
+  }
+  if (callee->kind != ND_MEMBER) return 0;
+  int never = 0;
+  for (int i = 0; i < c->t->nstructs; i++)
+    for (int m = 0; m < c->t->structs[i].nmethods; m++) {
+      if (!tok_eq(c->t->structs[i].methods[m].name, callee->tok)) continue;
+      if (!is_never_fn(c->t->structs[i].methods[m].decl)) return 0;
+      never = 1;
+    }
+  return never;
+}
+
+static int stmt_exits(Ctx *c, Node *n, int depth);
+
+/* control cannot reach the end of a block once one of its statements exits */
+static int block_exits(Ctx *c, Node *b, int depth) {
+  for (int i = 0; b && i < b->nkids; i++)
+    if (stmt_exits(c, b->kids[i], depth + 1)) return 1;
+  return 0;
+}
+
+/* Is the point just after statement `n` unreachable? `return`, `throw`,
+ * `unreachable` and a call to a `-> never` function leave; so do an `if` and
+ * an `else` that both leave, a `loop` (or `while true`) that no `break`
+ * leaves, and a switch some arm of which always matches, every arm leaving. */
+static int stmt_exits(Ctx *c, Node *n, int depth) {
+  if (!n || depth > 256) return 0;
+  switch (n->kind) {
+    case ND_RETURN:
+    case ND_THROW:
+    case ND_UNREACHABLE:
+      return 1;
+    case ND_EXPRSTMT:
+      return n->nkids && stmt_exits(c, n->kids[0], depth + 1);
+    case ND_CALL:
+      return calls_never(c, n);
+    case ND_BLOCK:
+      return block_exits(c, n, depth);
+    case ND_IF:
+    case ND_IFLET:
+      return n->nkids > 2 && stmt_exits(c, n->kids[1], depth + 1) &&
+             stmt_exits(c, n->kids[2], depth + 1);
+    case ND_LOOP:
+      return !breaks_out(ast_loop_body(n), n->label, 0, 0);
+    case ND_WHILE:
+      return n->nkids > 1 && n->kids[0]->kind == ND_BOOL &&
+             name_is(n->kids[0]->tok, "true") &&
+             !breaks_out(n->kids[1], n->label, 0, 0);
+    case ND_SWITCH: {
+      int arms = 0;
+      for (int i = 1; i < n->nkids; i++) {
+        Node *arm = n->kids[i];
+        if (arm->kind != ND_ARM) continue;
+        arms++;
+        if (!arm->nkids || !stmt_exits(c, arm->kids[arm->nkids - 1], depth + 1)) return 0;
+      }
+      if (!arms) return 0;
+      Diagnostics quiet;
+      diag_init(&quiet, c->d->path);
+      Diagnostics *saved = c->d;
+      c->d = &quiet;
+      int all = check_switch_exhaustive(c, n, 0);
+      c->d = saved;
+      diag_free(&quiet);
+      return all;
+    }
+    default:
+      return 0;
+  }
+}
+
+/* After a function's body is checked: a function that declares a result must
+ * produce it on every path — falling off the end returned whatever the
+ * register held (`f(-3)` printed 8475408512 in C and 0 natively) — and a
+ * `-> never` function must not reach its end at all. */
+static void check_fn_end(Ctx *c, Node *fn) {
+  Node *body = find_kid_kind(fn, ND_BLOCK);
+  Node *rt = ret_tnode(fn);
+  if (!body || !rt) return;
+  if (is_never_fn(fn)) {
+    if (!block_exits(c, body, 0))
+      ERR(c, SEMA_E_NEVER_RETURNS, fn->tok,
+          "`%.*s` is declared `-> never`, but can reach the end of its body "
+          "(end every path in `throw`, a `loop` that never breaks, or a call "
+          "to another `-> never` function)",
+          fn->tok.len, fn->tok.start);
+    return;
+  }
+  if (rt->kind == ND_TYPE_NAME && name_is(rt->tok, "void")) return;
+  if (rt->kind == ND_TYPE_NAME && name_is(rt->tok, "type")) return; /* a type function */
+  if (!block_exits(c, body, 0))
+    ERR(c, SEMA_E_RET_MISSING, fn->tok,
+        "`%.*s` can reach the end of its body without returning a value "
+        "(§7: every path of a function with a result type ends in `return` "
+        "or `throw`)",
+        fn->tok.len, fn->tok.start);
+}
+
+/* A function written without a body. Only an `@extern` declaration may do
+ * that: it names a symbol defined outside the program. Anything else used to
+ * compile as an empty function that returned garbage. */
+static void check_fn_body(Ctx *c, Node *fn, int is_method) {
+  if (find_kid_kind(fn, ND_BLOCK) || (!is_method && has_attr(fn, "extern"))) return;
+  if (is_method)
+    ERR(c, SEMA_E_NO_BODY, fn->tok, "method `%.*s` has no body", fn->tok.len,
+        fn->tok.start);
+  else
+    ERR(c, SEMA_E_NO_BODY, fn->tok,
+        "`%.*s` has no body (give it one, or declare it `@extern func` to call "
+        "a function defined outside the program)",
+        fn->tok.len, fn->tok.start);
+}
+
 static void check(Ctx *c, Node *n) {
   if (!n) return;
   switch (n->kind) {
@@ -2836,13 +3002,16 @@ static void check(Ctx *c, Node *n) {
       /* a `comp { … }` execution block is its own value-returning scope */
       int saved_ret = c->fn_has_ret;
       Node *saved_rtn = c->fn_ret_tnode;
+      int saved_never = c->fn_never;
       if (n->flags & F_COMP) {
         c->fn_has_ret = 1;
         c->fn_ret_tnode = NULL; /* its `return` is the block's value, untyped */
+        c->fn_never = 0;
       }
       for (int i = 0; i < n->nkids; i++) check_stmt(c, n->kids[i]);
       c->fn_has_ret = saved_ret;
       c->fn_ret_tnode = saved_rtn;
+      c->fn_never = saved_never;
       c->scope = saved;
       scope_free(&s);
       return;
@@ -3040,6 +3209,14 @@ static void check(Ctx *c, Node *n) {
       return;
     }
     case ND_RETURN: {
+      if (c->fn_never) {
+        ERR(c, SEMA_E_NEVER_RETURNS, n->tok,
+            "`%.*s` is declared `-> never`, so it cannot `return` (its callers "
+            "go on as if it never comes back)",
+            c->fn_name.len, c->fn_name.start);
+        check_kids(c, n);
+        return;
+      }
       if (n->nkids > 0 && !c->fn_has_ret)
         ERR(c, SEMA_E_RET_VALUE, n->tok,
             "returning a value from a function with no return type");
@@ -3090,6 +3267,7 @@ static void check(Ctx *c, Node *n) {
       lc.loop_depth = 0;
       lc.in_lambda = 1;
       lc.fn_ret_tnode = NULL; /* a lambda's `return` is its own */
+      lc.fn_never = 0;
       define_params(&lc, n->kids[0]);
       check(&lc, n->kids[1]); /* body */
       scope_free(&s);
@@ -3158,6 +3336,7 @@ static void check_func(Ctx *c, Node *fn) {
   fc.fn_ret_tnode = NULL;
   fc.fn_name = fn->tok;
   fc.fn_gens = find_kid_kind(fn, ND_GENERICS);
+  fc.fn_never = is_never_fn(fn);
   for (int i = 0; i < fn->nkids; i++)
     if (fn->kids[i]->kind == ND_RET) {
       fc.fn_has_ret = 1;
@@ -3190,6 +3369,7 @@ static void check_func(Ctx *c, Node *fn) {
     if (k == ND_REQUIRES || k == ND_ENSURES || k == ND_BLOCK)
       check(&fc, fn->kids[i]);
   }
+  check_fn_end(&fc, fn);
   scope_free(&s);
 }
 
@@ -3248,6 +3428,8 @@ static void register_toplevel(Ctx *c, Node *item) {
 static void check_type_members(Ctx *c, Node *type) {
   for (int i = 0; i < type->nkids; i++) {
     Node *m = type->kids[i];
+    /* a protocol's methods are requirements, with no body of their own */
+    if (m->kind == ND_FUNC && type->kind != ND_PROTOCOL) check_fn_body(c, m, 1);
     if (m->kind == ND_FUNC) check_func(c, m);
     else if (m->kind == ND_VARDECL || m->kind == ND_FIELD) check_kids(c, m);
     if (m->kind == ND_FIELD && type->kind == ND_STRUCT) check_field_default(c, type, m);
@@ -3279,7 +3461,10 @@ static void check_item(Ctx *c, Node *item) {
 
 static void check_item_inner(Ctx *c, Node *item) {
   switch (item->kind) {
-    case ND_FUNC: check_func(c, item); break;
+    case ND_FUNC:
+      check_fn_body(c, item, 0);
+      check_func(c, item);
+      break;
     case ND_STRUCT:
     case ND_EXTEND:
     case ND_PROTOCOL: {

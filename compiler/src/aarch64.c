@@ -1632,6 +1632,74 @@ static int call_arity_ok(Asm *a, Node *call, Token name, int want) {
   return 0;
 }
 
+/* ---- calls to `@extern func` (F34) ------------------------------------- */
+
+/* the body-less `@extern` declaration a direct call names, or NULL; a local
+ * of the same name hides it */
+static Node *extern_decl_of(Asm *a, Token name) {
+  if (local_idx(a, name) >= 0 || !a->root) return NULL;
+  for (int i = 0; i < a->root->nkids; i++) {
+    Node *it = a->root->kids[i];
+    if (it->kind == ND_FUNC && tok_eq(it->tok, name) && codegen_is_extern_decl(it))
+      return it;
+  }
+  return NULL;
+}
+
+/* Does a value of type `t` cross into C code in the register the C calling
+ * convention puts it in? An integer of any width, a bool, an f64, a string (a
+ * NUL-terminated byte pointer here) and a pointer do. An f32 travels in an
+ * s-register and a struct by value, both of which this backend never does. */
+static int extern_type_ok(Node *t, int is_ret) {
+  if (!t) return is_ret; /* void */
+  if (t->kind == ND_TYPE_PTR) return 1;
+  if (t->kind != ND_TYPE_NAME || t->nkids) return 0;
+  if (int_k(t->tok) || type_is_bool(t) || type_is_string(t) || name_is(t->tok, "f64"))
+    return 1;
+  return is_ret && (name_is(t->tok, "void") || name_is(t->tok, "never"));
+}
+
+/* a call to an `@extern` function: refuse what cannot be passed the C way */
+static int extern_call_ok(Asm *a, Node *call, Node *ext) {
+  if (g_freestanding) {
+    unsupported(a, call->kids[0]->tok, "a call to an @extern function in a "
+                                       "bare-metal image (no linker resolves its "
+                                       "symbol)");
+    return 0;
+  }
+  Node *ps = find_kid(ext, ND_PARAMS);
+  int np = 0;
+  for (int i = 0; ps && i < ps->nkids; i++) {
+    np++;
+    if (!extern_type_ok(decl_type(ps->kids[i]), 0)) {
+      unsupported(a, ps->kids[i]->tok,
+                  "an @extern parameter of this type (only integers, bool, f64, "
+                  "strings and pointers are passed to outside code natively)");
+      return 0;
+    }
+  }
+  Node *ret = find_kid(ext, ND_RET);
+  if (np > 8 || !extern_type_ok(ret && ret->nkids ? ret->kids[0] : NULL, 1)) {
+    unsupported(a, ext->tok,
+                np > 8 ? "an @extern function of more than 8 parameters"
+                       : "an @extern result of this type (only integers, bool, "
+                         "f64, strings and pointers come back from outside code "
+                         "natively)");
+    return 0;
+  }
+  return 1;
+}
+
+/* C leaves the bits above a narrow result undefined; this backend holds every
+ * value in its canonical 64-bit form, so extend it (a bool is its low byte) */
+static void extern_result(Asm *a, Node *ext) {
+  Node *ret = find_kid(ext, ND_RET);
+  Node *rt = ret && ret->nkids ? ret->kids[0] : NULL;
+  if (!rt) return;
+  if (type_is_bool(rt)) bput(&a->text, "\tand\tx0, x0, #0xff\n");
+  else emit_narrow(a, type_nty(rt));
+}
+
 static void gen_call_func(Asm *a, Node *call) {
   /* only a direct call to a named function lowers to `bl _name`; a method call
    * here (try s.toFloat(), catch on p.area()) used to branch to an unrelated
@@ -1648,6 +1716,8 @@ static void gen_call_func(Asm *a, Node *call) {
   /* a local of the same name hides the function */
   if (known && local_off(a, callee->tok) < 0 && !call_arity_ok(a, call, callee->tok, nfp))
     return;
+  Node *ext = extern_decl_of(a, callee->tok);
+  if (ext && !extern_call_ok(a, call, ext)) return;
   /* flat list of pushed words, each with its destination register + class */
   int wreg[32], wf[32], nw = 0, ii = 0, fi = 0, argn = 0;
   for (int i = 1; i < call->nkids; i++) {
@@ -1670,6 +1740,7 @@ static void gen_call_func(Asm *a, Node *call) {
   for (int i = nw - 1; i >= 0; i--)
     bfmt(&a->text, "\tldr\t%c%d, [sp], #16\n", wf[i] ? 'd' : 'x', wreg[i]);
   bfmt(&a->text, "\tbl\t_%.*s\n", callee->tok.len, callee->tok.start);
+  if (ext) extern_result(a, ext);
 }
 
 /* a method call: recv.method(args) — self address in x0, then args by class */
@@ -2960,7 +3031,8 @@ char *codegen_asm(Node *root, Diagnostics *out) {
   }
   /* free functions, main last */
   for (int i = 0; i < root->nkids; i++)
-    if (root->kids[i]->kind == ND_FUNC && !name_is(root->kids[i]->tok, "main"))
+    if (root->kids[i]->kind == ND_FUNC && !name_is(root->kids[i]->tok, "main") &&
+        !codegen_is_extern_decl(root->kids[i])) /* defined outside (F34) */
       gen_function(a, root->kids[i], (Token){0});
   for (int i = 0; i < root->nkids; i++)
     if (root->kids[i]->kind == ND_FUNC && name_is(root->kids[i]->tok, "main"))

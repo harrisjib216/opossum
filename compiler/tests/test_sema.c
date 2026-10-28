@@ -335,6 +335,27 @@ int main(void) {
   expect("a generic body right for its instance ok",
          "func h<T>(x: T) -> i32 { return x }\nfunc f(n: i32) { h(n) }", 0);
 
+  /* F34: every path of a function with a result returns one */
+  expect("falls off the end", "func f(n: i64) -> i64 { if n > 0 { return 1 } }",
+         SEMA_E_RET_MISSING);
+  expect("if and else both return ok",
+         "func f(n: i64) -> i64 { if n > 0 { return 1 } else { return 2 } }", 0);
+  expect("a loop that never breaks ok", "func f(n: i64) -> i64 { loop { } }", 0);
+  expect("a loop that breaks", "func f(n: i64) -> i64 { loop { break } }",
+         SEMA_E_RET_MISSING);
+  expect("a call to a never function ok",
+         "func d() -> never { loop { } }\nfunc f(n: i64) -> i64 { d() }", 0);
+  expect("a switch without else", "func f(n: i64) -> i64 { switch n { 1 => { return 1 } } }",
+         SEMA_E_RET_MISSING);
+  expect("an enum switch covering every case ok",
+         "enum C { a, b }\nfunc f(c: C) -> i64 { switch c { C.a => { return 1 }\n"
+         " C.b => { return 2 } } }", 0);
+  expect("no body", "func f(n: i64) -> i64", SEMA_E_NO_BODY);
+  expect("an @extern without a body ok", "@extern func f(n: i64) -> i64", 0);
+  expect("a never function that returns", "func d() -> never { return }",
+         SEMA_E_NEVER_RETURNS);
+  expect("a never function that ends", "func d() -> never { }", SEMA_E_NEVER_RETURNS);
+
   if (failures == 0) {
     printf("  all sema unit tests passed\n");
     return 0;

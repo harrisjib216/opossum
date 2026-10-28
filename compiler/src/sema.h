@@ -7,6 +7,7 @@
  *   - break / continue outside a loop
  *   - throw / try outside a `throws` function
  *   - return-value presence vs. the declared return type
+ *   - every path of a function with a result returns one; `-> never` never does
  *
  * Slice 2 — the flagship "no-magic" type rules:
  *   - conditions must be `bool` (no truthiness)
@@ -60,6 +61,9 @@ enum {
   SEMA_E_DUP_ARG = 51,       /* a call binds the same parameter twice */
   SEMA_E_ARG_ORDER = 52,     /* a positional argument after a named one */
   SEMA_E_PARAM_DEFAULT = 53, /* a parameter default is not a constant expression */
+  /* every path returns (F34) */
+  SEMA_E_NO_BODY = 54,       /* a function with no body that is not `@extern` */
+  SEMA_E_NEVER_RETURNS = 55, /* a `-> never` function that returns or reaches its end */
   /* loop labels and `loop` as a value (§8) */
   SEMA_E_NO_LABEL = 60,      /* break/continue names no enclosing loop */
   SEMA_E_DUP_LABEL = 61,     /* a loop label shadows an enclosing loop's label */

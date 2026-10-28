@@ -324,6 +324,18 @@ static void unsupported(Gen *g, Token at, const char *what) {
            "code generation does not support %s yet", what);
 }
 
+int codegen_is_extern_decl(Node *fn) {
+  if (!fn || fn->kind != ND_FUNC) return 0;
+  int ext = 0;
+  for (int i = 0; i < fn->nkids; i++) {
+    if (fn->kids[i]->kind == ND_BLOCK) return 0;
+    if (fn->kids[i]->kind == ND_ATTR && fn->kids[i]->tok.len == 6 &&
+        memcmp(fn->kids[i]->tok.start, "extern", 6) == 0)
+      ext = 1;
+  }
+  return ext;
+}
+
 /* §5 lists i128, u128 and f16, but no backend can represent one: the emitted C
  * computes every sized integer through uint64_t and printf has no conversion
  * for a 128-bit value, and the native backend holds every integer in a 64-bit
@@ -5229,6 +5241,34 @@ static void gen_func_sig(Gen *g, Node *fn) {
   bemit(&g->out, ")");
 }
 
+/* `@extern func labs(n: i64) -> i64` (F34): a call has to reach the outside
+ * symbol, not an empty function of the same name. The declaration takes a
+ * private C name bound to the real symbol by an asm label, so a libc header
+ * that already declares `labs` with C's own types (`long`) does not conflict;
+ * the `#define` routes every later use of the name to it. `#name` does not
+ * expand macros, so the label is the name as written. */
+static void gen_extern_decl(Gen *g, Node *fn) {
+  if (fn->flags & F_THROWS) {
+    unsupported(g, fn->tok, "a `throws` @extern function (code outside the "
+                            "program cannot throw an opossum error)");
+    return;
+  }
+  bemit(&g->out, "#ifndef OPO_XSTR\n#define OPO_XSTR2(x) #x\n"
+                 "#define OPO_XSTR(x) OPO_XSTR2(x)\n#endif\n#define ");
+  bemit_tok(&g->out, fn->tok);
+  bemit(&g->out, " opo_extern_");
+  bemit_tok(&g->out, fn->tok);
+  bemit(&g->out, "\n");
+  Node *ret = find_kid(fn, ND_RET);
+  if (ret && ret->nkids && ret->kids[0]->kind == ND_TYPE_NAME &&
+      name_is(ret->kids[0]->tok, "never"))
+    bemit(&g->out, "_Noreturn "); /* so C knows a call to it ends the path */
+  gen_func_sig(g, fn);
+  bemit(&g->out, " __asm__(OPO_XSTR(__USER_LABEL_PREFIX__) \"");
+  bemit_tok(&g->out, fn->tok);
+  bemit(&g->out, "\");\n");
+}
+
 /* method signature: `Ret Struct_method(Struct[*] self, ...)` */
 static void gen_method_sig(Gen *g, Token sname, Node *fn) {
   Node *ret = find_kid(fn, ND_RET);
@@ -6828,6 +6868,10 @@ char *codegen_c(Node *root, Diagnostics *out) {
   }
   bemit(&g->out, "\n");
 
+  /* `@extern func` declarations (F34), ahead of anything that may call them */
+  for (int i = 0; i < root->nkids; i++)
+    if (codegen_is_extern_decl(root->kids[i])) gen_extern_decl(g, root->kids[i]);
+
   /* hoist lambdas assigned to locals into top-level static functions */
   {
     LamScope ls = {.n = 0, .in_body = 0};
@@ -6838,7 +6882,7 @@ char *codegen_c(Node *root, Diagnostics *out) {
   /* forward declarations: free funcs (non-main) + methods */
   for (int i = 0; i < root->nkids; i++) {
     Node *it = root->kids[i];
-    if (it->kind == ND_FUNC && !name_is(it->tok, "main")) {
+    if (it->kind == ND_FUNC && !name_is(it->tok, "main") && !codegen_is_extern_decl(it)) {
       gen_func_sig(g, it);
       bemit(&g->out, ";\n");
     } else if (it->kind == ND_STRUCT || it->kind == ND_EXTEND) {
@@ -6873,9 +6917,10 @@ char *codegen_c(Node *root, Diagnostics *out) {
     }
   }
 
-  /* free function definitions */
+  /* free function definitions (an `@extern` one is defined elsewhere) */
   for (int i = 0; i < root->nkids; i++)
-    if (root->kids[i]->kind == ND_FUNC && !name_is(root->kids[i]->tok, "main"))
+    if (root->kids[i]->kind == ND_FUNC && !name_is(root->kids[i]->tok, "main") &&
+        !codegen_is_extern_decl(root->kids[i]))
       gen_free_func(g, root->kids[i]);
 
   /* test blocks → test functions */

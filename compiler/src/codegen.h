@@ -26,6 +26,10 @@ void codegen_set_test_mode(int on);
  * found, in which case the caller must not emit code. Both backends call it. */
 int codegen_reject_wide_numerics(Node *root, Diagnostics *out);
 
+/* `@extern func f(…)` written without a body: a function defined outside the
+ * program, which a call reaches by its own symbol (F34). Both backends ask. */
+int codegen_is_extern_decl(Node *fn);
+
 enum { CODEGEN_E_UNSUPPORTED = 9001 };
 
 #endif /* OPO_CODEGEN_H */

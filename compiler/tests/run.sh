@@ -8429,6 +8429,214 @@ else
 fi
 
 echo
+echo "== F34: every path of a function with a result returns one; @extern calls out =="
+# There was no missing-return check: `f(n: i64) -> i64 { if n > 0 { return 1 } }`
+# returned whatever the register held for f(-3) (C 8475408512, native 0). A
+# body-less `func g(n: i64) -> i64` compiled as an empty function, and so did a
+# body-less `@extern func`, which shadowed the outside symbol it names. A
+# `-> never` function that returned let its caller carry on.
+f34_rejects() {  # $1 = label, $2 = error code, $3 = line:col, $4 = program
+  printf '%s\n' "$4" > $SCRATCH/opo_f34.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_f34.opo >$SCRATCH/f34.txt 2>&1; fc=$?
+  ./build/opo run $SCRATCH/opo_f34.opo >/dev/null 2>&1; fr=$?
+  ./build/opo native $SCRATCH/opo_f34.opo >/dev/null 2>&1; fn=$?
+  set -e
+  if [ "$fc" -eq 0 ]; then
+    printf "  FAIL  %s was accepted\n" "$1"; status=1
+  elif ! grep -q "opo_f34.opo:$3: error\[$2\]" $SCRATCH/f34.txt; then
+    printf "  FAIL  %s: expected error[%s] at %s, got: %s\n" "$1" "$2" "$3" "$(tr '\n' ' ' < $SCRATCH/f34.txt)"; status=1
+  elif [ "$fr" -eq 0 ] || [ "$fn" -eq 0 ]; then
+    printf "  FAIL  %s was accepted by opo run or opo native\n" "$1"; status=1
+  else
+    printf "  ok    %s is error[%s] at %s\n" "$1" "$2" "$3"
+  fi
+}
+f34_rejects "an if without an else" E0007 1:6 'func f(n: i64) -> i64 { if n > 0 { return 1 } }
+func main() { println(f(-3)) }'
+f34_rejects "a switch with no arm for every value" E0007 1:6 'func f(n: i64) -> i64 {
+  switch n {
+    1 => { return 10 }
+    2 => { return 20 }
+  }
+}
+func main() { println(f(3)) }'
+f34_rejects "a loop that breaks" E0007 1:6 'func f(n: i64) -> i64 {
+  loop { if n > 0 { break } }
+}
+func main() { println(f(3)) }'
+f34_rejects "a loop left by a labeled break" E0007 1:6 'func f(n: i64) -> i64 {
+  outer: loop { loop { break :outer } }
+}
+func main() { println(f(3)) }'
+f34_rejects "a while loop" E0007 1:6 'func f(n: i64) -> i64 {
+  while n > 0 { return 1 }
+}
+func main() { println(f(-3)) }'
+f34_rejects "an empty body" E0007 1:6 'func f() -> i64 { }
+func main() { println(f()) }'
+f34_rejects "a method" E0007 3:8 'struct P {
+  x: i64
+  func get(self) -> i64 { if self.x > 0 { return self.x } }
+}
+func main() { println(P{ x: -1 }.get()) }'
+f34_rejects "a function with no body" E0054 1:6 'func g(n: i64) -> i64
+func main() { println(g(4)) }'
+f34_rejects "a method with no body" E0054 3:8 'struct P {
+  x: i64
+  func get(self) -> i64
+}
+func main() { println(P{ x: 1 }.get()) }'
+f34_rejects "a -> never function that returns" E0055 2:14 'func die(n: i64) -> never {
+  if n > 0 { return }
+  loop { }
+}
+func main() { die(1)  println("after") }'
+f34_rejects "a -> never function that can reach its end" E0055 1:6 'func die() -> never { println("x") }
+func main() { die()  println("after") }'
+# every way a path can end stays legal, and both backends agree on the values
+cat > $SCRATCH/opo_f34ok.opo <<'PROG'
+func die(msg: string) -> never {
+  println(msg)
+  loop { }
+}
+func a(n: i64) -> i64 {
+  if n > 0 { return 1 } else if n < 0 { return -1 } else { return 0 }
+}
+func c(n: i64) -> i64 {
+  var i = 0
+  while true {
+    i += 1
+    if i > n { return i }
+  }
+}
+func d(n: i64) -> i64 {
+  loop {
+    if n > 0 { return n }
+    die("negative")
+  }
+}
+func f(n: i64) -> i64 {
+  if n > 0 { return n }
+  die("f")
+}
+func m(n: i64) -> i64 {
+  outer: loop {
+    loop {
+      if n > 0 { break }
+      return 0
+    }
+    return n
+  }
+}
+func main() {
+  println(a(5))
+  println(a(-5))
+  println(c(3))
+  println(d(4))
+  println(f(7))
+  println(m(11))
+  println(m(-1))
+}
+PROG
+for drv in run native; do
+  fo=$(./build/opo $drv $SCRATCH/opo_f34ok.opo 2>/dev/null | tr '\n' ' ')
+  if [ "$fo" = "1 -1 4 4 7 11 0 " ]; then
+    printf "  ok    opo %s: if/else, while true, loop, -> never and labeled loops end every path\n" "$drv"
+  else
+    printf "  FAIL  opo %s: F34 accept probe printed: %s\n" "$drv" "$fo"; status=1
+  fi
+done
+cat > $SCRATCH/opo_f34okc.opo <<'PROG'
+enum Color { red, green, blue }
+error Bad { negative }
+func b(c: Color) -> i64 {
+  switch c {
+    Color.red => { return 1 }
+    Color.green => { return 2 }
+    Color.blue => { return 3 }
+  }
+}
+func b2(n: i64) -> i64 {
+  switch n {
+    1 => { return 10 }
+    else => { return 20 }
+  }
+}
+func e(n: i64) throws -> i64 {
+  if n >= 0 { return n }
+  throw error.negative
+}
+func h(x: i64?) -> i64 {
+  if let v = x { return v } else { return -1 }
+}
+func g(n: i64) -> i64 {
+  if n > 0 { return n }
+  unreachable
+}
+func main() {
+  println(b(Color.green))
+  println(b2(1))
+  println(b2(5))
+  println(e(2) catch -1)
+  println(e(-2) catch -1)
+  println(h(9))
+  println(g(8))
+}
+PROG
+fo=$(./build/opo run $SCRATCH/opo_f34okc.opo 2>/dev/null | tr '\n' ' ')
+if [ "$fo" = "2 10 20 2 -1 9 8 " ]; then
+  printf "  ok    C: exhaustive switches, throw, if-let/else and unreachable end every path\n"
+else
+  printf "  FAIL  C: F34 accept probe printed: %s\n" "$fo"; status=1
+fi
+# a body-less `@extern func` calls the outside symbol: C declares it under an
+# asm label (a libc header's own `long labs(long)` does not conflict), native
+# branches to it and extends a narrow result, and `-> never` ends a path
+cat > $SCRATCH/opo_f34ext.opo <<'PROG'
+@extern func labs(n: i64) -> i64
+@extern func abs(n: i32) -> i32
+@extern func atoi(s: string) -> i32
+@extern func exit(code: i32) -> never
+func check(n: i64) -> i64 {
+  if n > 0 { return n * 2 }
+  exit(3)
+}
+func main() {
+  println(labs(-7000000000))
+  let k: i32 = -5
+  println(abs(k))
+  println(atoi("-42") * 2)
+  println(atoi("-42") < 0)
+  println(check(21))
+  println(check(-1))
+  println("not reached")
+}
+PROG
+for drv in run native; do
+  set +e; fo=$(./build/opo $drv $SCRATCH/opo_f34ext.opo 2>&1 | tr '\n' ' '); set -e
+  set +e; ./build/opo $drv $SCRATCH/opo_f34ext.opo >/dev/null 2>&1; frc=$?; set -e
+  if [ "$fo" = "7000000000 5 -84 true 42 " ] && [ "$frc" = "3" ]; then
+    printf "  ok    opo %s: @extern labs/abs/atoi/exit reach libc (exit status 3)\n" "$drv"
+  else
+    printf "  FAIL  opo %s: @extern probe printed [%s], exit %s\n" "$drv" "$fo" "$frc"; status=1
+  fi
+done
+# a bare-metal image has no linker to resolve an outside symbol: refuse it
+cat > $SCRATCH/opo_f34elf.opo <<'PROG'
+@extern func ackInterrupt(irq: u32)
+func main() {
+  ackInterrupt(3)
+}
+PROG
+set +e; ./build/opo elf $SCRATCH/opo_f34elf.opo -o $SCRATCH/opo_f34.elf >$SCRATCH/f34elf.txt 2>&1; fe=$?; set -e
+if [ "$fe" -ne 0 ] && grep -q "opo_f34elf.opo:3:3: error\[E9001\].*@extern" $SCRATCH/f34elf.txt; then
+  printf "  ok    opo elf: an @extern call in a bare-metal image is E9001, not a branch to nothing\n"
+else
+  printf "  FAIL  opo elf: @extern call gave rc %s: %s\n" "$fe" "$(tr '\n' ' ' < $SCRATCH/f34elf.txt)"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else
