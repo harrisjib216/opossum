@@ -520,6 +520,7 @@ struct Arm {
     if n.kind == NK.structlit { return n.text }
     if n.kind == NK.arraylit { return "List" }
     if n.kind == NK.lambda { return "fn" }
+    if n.kind == NK.tryx { return self.exprType(p, p.kid(i, 0)) }   // the call's success type
     if n.kind == NK.unop {
       if n.text == "!" { return "bool" }
       if n.text == "&" { return self.exprType(p, p.kid(i, 0)) }

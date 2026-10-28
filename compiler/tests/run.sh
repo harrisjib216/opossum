@@ -10320,6 +10320,58 @@ if command -v clang >/dev/null 2>&1; then
 fi
 
 echo
+echo "== self-hosted: a throwing function keeps its return type =="
+# The self-hosted parser captured a return type only right after `)`, so
+# `throws -> string` lost it: `let s = fs(-1) catch "fb"` printed a pointer,
+# an f64 one printed its bits, and so did `try` inside another throwing
+# function. C and native already printed the values.
+cat > $SCRATCH/opo_thrret.opo <<'PROG'
+profile app
+error E { Bad }
+func fs(n: i64) throws -> string {
+  if n < 0 { throw error.Bad }
+  return "fine"
+}
+func ff(n: i64) throws -> f64 {
+  if n < 0 { throw error.Bad }
+  return 1.5
+}
+func twice(n: i64) throws -> string {
+  let s = try fs(n)
+  return format("{}{}", s, s)
+}
+func main(ctx: Context) {
+  let s1 = fs(-1) catch "fb1"
+  let s2 = fs(1) catch "fb2"
+  let x1 = ff(-1) catch 2.5
+  let x2 = ff(1) catch 2.5
+  ctx.io.println(format("{} {} {} {}", s1, s2, x1, x2))
+  ctx.io.println(s2)
+  let t = twice(1) catch "none"
+  ctx.io.println(t)
+  ctx.io.println(x2 * 2.0)
+}
+PROG
+thexp="fb1 fine 2.5 1.5|fine|finefine|3|"
+for b in run native; do
+  bl=C; [ "$b" = native ] && bl=native
+  tho=$(./build/opo $b $SCRATCH/opo_thrret.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$tho" != "$thexp" ]; then
+    printf "  FAIL  %s throwing string/f64 returns: %s (want %s)\n" "$bl" "$tho" "$thexp"; status=1
+  fi
+done
+if command -v clang >/dev/null 2>&1; then
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_thrret.opo > $SCRATCH/thrret.s 2>$SCRATCH/thrret.err || true
+  clang $SCRATCH/thrret.s -o $SCRATCH/thrret_bin 2>/dev/null || true
+  tho=$($SCRATCH/thrret_bin 2>&1 | tr '\n' '|' || true)
+  if [ "$tho" = "$thexp" ]; then
+    printf "  ok    self-hosted: string and f64 results of throwing calls, through catch and try\n"
+  else
+    printf "  FAIL  self-hosted throwing returns: %s (want %s) %s\n" "$tho" "$thexp" "$(head -2 $SCRATCH/thrret.err | tr '\n' ' ')"; status=1
+  fi
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

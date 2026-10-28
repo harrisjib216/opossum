@@ -704,6 +704,10 @@ pub struct Parser {
       if self.curText() == "," { self.advance() }
     }
     self.advance()                         // ')'
+    // `throws -> T`: the success type is the return type. Skipping `throws`
+    // only in the loop below lost it, so `let s = f() catch "x"` over a
+    // `throws -> string` was not a string and printed as a pointer.
+    if self.curText() == "throws" && self.peekText(1) == "->" { self.advance() }
     if self.curText() == "->" {
       self.advance()
       self.nodes[f].typ = self.typeBase()  // capture the return base type
