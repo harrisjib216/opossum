@@ -2715,6 +2715,21 @@ static Node *call_tnode(Ctx *c, Node *n, int depth) {
       rt = made_wrap(c, ND_TYPE_OPTIONAL, callee->tok, rt);
     return rt;
   }
+  /* a string's methods (§5): `s.toInt()` is an `i64` — it was untyped, so
+   * `takes(s.toInt() catch 0)` truncated a long number — `toFloat()` an
+   * `f64`, and `indexOf`/`lastIndexOf` a `usize?`, as the runtime returns */
+  if (quiet_type(c, recv).kind == T_STRING) {
+    static const char t_i64[] = "i64", t_f64[] = "f64", t_usize[] = "usize";
+    Token tn = callee->tok;
+    const char *r = name_is(tn, "toInt") ? t_i64 : name_is(tn, "toFloat") ? t_f64
+                  : name_is(tn, "indexOf") || name_is(tn, "lastIndexOf") ? t_usize
+                  : NULL;
+    if (!r) return NULL;
+    tn.start = r;
+    tn.len = (int)strlen(r);
+    Node *t = keep_made(c, node_new(ND_TYPE_NAME, tn));
+    return r == t_usize ? made_wrap(c, ND_TYPE_OPTIONAL, callee->tok, t) : t;
+  }
   /* `m.get(k)` on a `Map<K, V>` is a `V?` */
   Node *rtn = value_tnode(c, recv, depth + 1);
   if (rtn && rtn->kind == ND_TYPE_NAME && name_is(rtn->tok, "Map") &&

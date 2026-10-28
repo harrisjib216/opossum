@@ -538,6 +538,9 @@ int main(void) {
   expect("an i32 appended to a List<i32> ok",
          "func f(n: i32) { var l = List<i32>{}\n l.append(n) }", 0);
 
+  expect("s.toInt() is an i64",
+         T32 "func f(s: string) { t(s.toInt() catch 0) }", SEMA_E_ASSIGN_TYPE);
+
   if (failures == 0) {
     printf("  all sema unit tests passed\n");
     return 0;

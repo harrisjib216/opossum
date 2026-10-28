@@ -69,7 +69,7 @@ struct Parser {
     }
     let v = self.cur.toInt() catch 0
     self.advance()
-    return self.mkNum(v)
+    return self.mkNum(i32(v))
   }
   func term(self: *Parser) -> i32 {
     var node = self.factor()

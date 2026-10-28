@@ -7858,7 +7858,7 @@ func widen(b: i32) -> i32 { return i32(wrapTruncate(u8, b)) }
 func fails(t: string) throws -> i32 {
   if t.len == 0 { throw error.Empty }
   let n = t.toInt() catch { throw error.Bad }
-  return n
+  return i32(n)
 }
 func clampTo(x: i32, lo: i32, hi: i32) -> i32
   requires lo <= hi
@@ -7975,7 +7975,7 @@ profile app
 error P { bad }
 func parse(t: string) throws -> i32 {
   let n = t.toInt() catch { throw error.bad }
-  return n
+  return i32(n)
 }
 func main(ctx: Context) throws {
   ctx.io.println(format("{}", "8080".toInt() catch 0 - 1))
@@ -11759,6 +11759,27 @@ coll_rejects "a select arm's binding" E0012 8:32 '  let ch = Channel<i64>(buffer
   select {
     v = <- ch => println(takes(v))
   }'
+
+echo
+echo "== a string method's result has the type the runtime returns =="
+# `s.toInt()` was untyped, so `takes(s.toInt() catch 0)` for `takes(x: i32)`
+# printed 705032704 for "5000000000"; `indexOf` returns a `usize?`.
+strm_rejects() {  # $1 = label, $2 = line:col, $3 = body of main
+  printf 'func takes(x: i32) -> i64 { return i64(x) }\nfunc main() {\n  let s = "5000000000"\n%s\n}\n' "$3" > $SCRATCH/opo_strm.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_strm.opo >$SCRATCH/strm.txt 2>&1; sc=$?
+  ./build/opo run $SCRATCH/opo_strm.opo >/dev/null 2>&1; sr=$?
+  set -e
+  if [ "$sc" -eq 0 ] || [ "$sr" -eq 0 ]; then
+    printf "  FAIL  %s was accepted\n" "$1"; status=1
+  elif grep -q "opo_strm.opo:$2: error\[E0012\]" $SCRATCH/strm.txt; then
+    printf "  ok    %s is error[E0012] at %s\n" "$1" "$2"
+  else
+    printf "  FAIL  %s: expected error[E0012] at %s, got: %s\n" "$1" "$2" "$(tr '\n' ' ' < $SCRATCH/strm.txt)"; status=1
+  fi
+}
+strm_rejects "s.toInt() catch 0 (an i64)" 4:17 '  println(takes(s.toInt() catch 0))'
+strm_rejects "s.indexOf(x) orelse 0 (a usize)" 4:17 '  println(takes(s.indexOf("0") orelse 0))'
 
 echo
 if [ "$status" -eq 0 ]; then

@@ -106,7 +106,7 @@ struct Compiler {
     if c0 >= '0' && c0 <= '9' {
       let v = self.cur.toInt() catch 0
       self.advance()
-      return self.mkNum(v)
+      return self.mkNum(i32(v))
     }
     let nm = self.cur           // an identifier → variable reference
     self.advance()
