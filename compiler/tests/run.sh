@@ -10736,6 +10736,94 @@ else
 fi
 
 echo
+echo "== a switch arm block's value names its own shadowing local (C, native) =="
+# C typed a block arm's value against the outer names, before the arm's own
+# `let`s were bindings: under an outer `x: i64`, the arm `{ let x = 3.5; x }`
+# made the switch a long long 3, a shadowing bool printed 1, an i64 shadowing
+# a u8 wrapped to 44, and a string did not compile. Native was right.
+cat > $SCRATCH/opo_armshadow.opo <<'PROG'
+profile app
+enum Shape {
+  circle(f64)
+  square(i64)
+}
+func main(ctx: Context) {
+  let x: i64 = 1
+  let n: i64 = 1
+  let f = switch n {
+    1 => {
+      let x = 3.5
+      x
+    }
+    else => 0.25
+  }
+  ctx.io.println(f)
+  ctx.io.println(format("{}", switch n {
+    1 => {
+      let x = 2.5
+      x * 2.0
+    }
+    else => 0.5
+  }))
+  let s = switch n {
+    1 => {
+      let x = "inner"
+      x
+    }
+    else => "other"
+  }
+  ctx.io.println(s)
+  let b = switch n {
+    1 => {
+      let x = true
+      x
+    }
+    else => false
+  }
+  ctx.io.println(b)
+  let q: u8 = 9
+  let w = switch n {
+    1 => {
+      let q: i64 = 300
+      q
+    }
+    else => 1
+  }
+  ctx.io.println(format("{} {}", w + 1, q))
+  let y: i64 = 7
+  let sh = Shape.circle(1.5)
+  let area = switch sh {
+    circle(r) => {
+      let x = r * 2.0
+      x
+    }
+    square(r) => {
+      let x = 0.5
+      x
+    }
+  }
+  let z: i64 = 2
+  let vol = switch sh {
+    circle(rr) => {
+      let y = rr + 0.25
+      y
+    }
+    square(rr) => 0.5
+  }
+  ctx.io.println(format("{} {} {} {} {}", area, vol, x, y, z))
+}
+PROG
+for b in run native; do
+  bl=C; [ "$b" = native ] && bl=native
+  aso=$(./build/opo $b $SCRATCH/opo_armshadow.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$aso" = "3.5|5|inner|true|301 9|3 1.75 1 7 2|" ]; then
+    printf "  ok    %s: a switch arm's value is its own shadowing local's type\n" "$bl"
+  else
+    printf "  FAIL  %s switch arm shadowing: %s (want 3.5|5|inner|true|301 9|3 1.75 1 7 2|)\n" "$bl" "$aso"; status=1
+  fi
+done
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

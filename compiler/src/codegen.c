@@ -1185,7 +1185,11 @@ static Token expr_struct_name(Gen *g, Node *n) {
   if (n->kind == ND_SWITCH) /* a switch whose arms produce one struct type */
     for (int i = 1; i < n->nkids; i++)
       if (n->kids[i]->kind == ND_ARM) {
-        Token t = expr_struct_name(g, block_value(n->kids[i]->kids[n->kids[i]->nkids - 1]));
+        Node *body = n->kids[i]->kids[n->kids[i]->nkids - 1];
+        int save = g->nvars;
+        bind_block_decls(g, body); /* the arm's own locals, as in switch_value_ty */
+        Token t = expr_struct_name(g, block_value(body));
+        g->nvars = save;
         if (t.len) return t;
       }
   if (n->kind == ND_CALL && n->kids[0]->kind == ND_MEMBER) {
@@ -5377,10 +5381,11 @@ static void bind_tagged_types(Gen *g, TaggedInfo *ti, Node *pat) {
 /* A switch expression's value type. Every arm has the same type (sema checks
  * it), but not every arm can be typed on its own here: a payload name is not a
  * binding until its arm is emitted, and a block arm's value can read a local
- * the block itself declares. Each arm is typed with its payload bound and its
- * block's declarations resolved, and the first arm that resolves decides.
+ * the block itself declares. Each arm is typed with its payload and its
+ * block's own declarations bound, and the first arm that resolves decides.
  * Without this the C format() took the switch for a string, so an int, bool
- * or float switch was handed to %s. */
+ * or float switch was handed to %s; and typed against the outer names, an arm
+ * `{ let x = 3.5; x }` under an outer `x: i64` became a long long 3. */
 static Ty switch_value_ty(Gen *g, Node *sw) {
   TaggedInfo *ti = subject_tagged(g, sw->kids[0]);
   for (int i = 1; i < sw->nkids; i++) {
@@ -5389,6 +5394,7 @@ static Ty switch_value_ty(Gen *g, Node *sw) {
     Node *body = arm->kids[arm->nkids - 1];
     int save = g->nvars;
     if (ti && arm->nkids - 1 == 1) bind_tagged_types(g, ti, arm->kids[0]);
+    bind_block_decls(g, body);
     Ty t = break_value_ty(g, block_value(body), body, 0);
     g->nvars = save;
     if (t != TY_UNK) return t;
@@ -5405,6 +5411,7 @@ static Token switch_value_nty(Gen *g, Node *sw) {
     if (arm->kind != ND_ARM) continue;
     int save = g->nvars;
     if (ti && arm->nkids - 1 == 1) bind_tagged_types(g, ti, arm->kids[0]);
+    bind_block_decls(g, arm->kids[arm->nkids - 1]);
     Token t = num_ty(g, block_value(arm->kids[arm->nkids - 1]));
     g->nvars = save;
     if (t.len) return t;
