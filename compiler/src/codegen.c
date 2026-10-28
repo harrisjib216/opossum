@@ -5152,6 +5152,14 @@ static void gen_method_sig(Gen *g, Token sname, Node *fn) {
   bemit(&g->out, ")");
 }
 
+/* aggregate globals are in scope in every body — a function, a method, a test
+ * block or a hoisted lambda. Params and locals declared after them shadow them,
+ * since var_find searches backwards. */
+static void seed_globals(Gen *g) {
+  for (int i = 0; i < g->ngbind && g->nvars < 256; i++)
+    g->vars[g->nvars++] = g->gbind[i];
+}
+
 static void seed_body(Gen *g, Node *fn, Token sname, int self_is_ptr) {
   g->nvars = 0;
   g->self_ptr = self_is_ptr;
@@ -5173,10 +5181,7 @@ static void seed_body(Gen *g, Node *fn, Token sname, int self_is_ptr) {
   g->nfreecoll = 0;
   g->nclos = 0;
   g->in_main = 0;
-  /* aggregate globals are in scope in every body; params and locals declared
-   * after them shadow them, since var_find searches backwards */
-  for (int i = 0; i < g->ngbind && g->nvars < 256; i++)
-    g->vars[g->nvars++] = g->gbind[i];
+  seed_globals(g);
   Node *params = find_kid(fn, ND_PARAMS);
   if (!params) return;
   for (int i = 0; i < params->nkids; i++) {
@@ -5278,10 +5283,24 @@ static void gather_value_idents(Node *n, Token *out, int *nout, int cap) {
   }
 }
 
+/* the names bound in the body enclosing a lambda, at the lambda: params, let/var,
+ * loop variables, if-let, catch and switch-payload bindings. Any of them that
+ * shares a top-level name shadows it there. */
+typedef struct {
+  Token t[256];
+  int n;
+  int in_body; /* inside a function, test or lambda — not at top level */
+} LamScope;
+static void lscope_push(LamScope *s, Token t) {
+  if (s->n < 256) s->t[s->n++] = t;
+}
+
 /* Compute lambda i's free variables (captures): value identifiers in its body
  * that are neither its parameters, nor locals it declares, nor top-level names
- * (consts, structs). What remains must come from the enclosing function. */
-static void compute_lambda_caps(Gen *g, int i) {
+ * (consts, structs). What remains must come from the enclosing function. A
+ * local that shadows a top-level name is still a local: reading the global in
+ * its place would be a silent wrong answer. */
+static void compute_lambda_caps(Gen *g, int i, const LamScope *encl) {
   Node *lam = g->lambdas[i];
   Node *params = find_kid(lam, ND_PARAMS);
   Node *body = lam->kids[lam->nkids - 1];
@@ -5303,28 +5322,98 @@ static void compute_lambda_caps(Gen *g, int i) {
     int is_const = 0;
     for (int c = 0; c < g->ngconst; c++) if (tok_eq(g->gconst[c], t)) { is_const = 1; break; }
     for (int c = 0; c < g->ngbind; c++) if (tok_eq(g->gbind[c].name, t)) { is_const = 1; break; }
+    if (is_const && tokset_has(encl->t, encl->n, t)) is_const = 0;
     if (is_const || struct_find(g, t)) continue;
     if (g->lamncap[i] < 8) g->lamcap[i][g->lamncap[i]++] = t;
   }
 }
 
-/* register every `let x = (params) => body` lambda for hoisting */
-static void collect_lambdas(Gen *g, Node *n) {
+/* register every `let x = (params) => body` lambda for hoisting. `s` holds the
+ * names bound so far in the enclosing body; a binding is popped when the
+ * construct that scopes it ends. */
+static void collect_lambdas(Gen *g, Node *n, LamScope *s) {
   if (!n) return;
-  if (n->kind == ND_VARDECL) {
-    for (int i = 0; i < n->nkids; i++) {
-      if (n->kids[i]->kind != ND_LAMBDA) continue;
-      if (g->nlam >= 64) {
-        unsupported(g, n->tok, "this many lambdas in one program");
-        continue;
+  int mark = s->n, in_body = s->in_body;
+  switch (n->kind) {
+    case ND_FUNC: case ND_TEST: case ND_FUZZ:
+      s->n = 0; /* a new body: nothing outside it is a local */
+      s->in_body = 1;
+      for (int i = 0; i < n->nkids; i++) collect_lambdas(g, n->kids[i], s);
+      s->n = mark;
+      s->in_body = in_body;
+      return;
+    case ND_LAMBDA:
+      s->in_body = 1;
+      for (int i = 0; i < n->nkids; i++) collect_lambdas(g, n->kids[i], s);
+      s->n = mark;
+      s->in_body = in_body;
+      return;
+    case ND_PARAMS: /* in scope for the rest of the function or lambda */
+      for (int i = 0; i < n->nkids; i++) lscope_push(s, n->kids[i]->tok);
+      return;
+    case ND_VARDECL:
+      for (int i = 0; i < n->nkids; i++) {
+        if (n->kids[i]->kind != ND_LAMBDA) continue;
+        if (g->nlam >= 64) {
+          unsupported(g, n->tok, "this many lambdas in one program");
+          continue;
+        }
+        snprintf(g->lamname[g->nlam], 24, "__lam%d", g->nlam);
+        g->lambdas[g->nlam] = n->kids[i];
+        compute_lambda_caps(g, g->nlam, s);
+        g->nlam++;
       }
-      snprintf(g->lamname[g->nlam], 24, "__lam%d", g->nlam);
-      g->lambdas[g->nlam] = n->kids[i];
-      compute_lambda_caps(g, g->nlam);
-      g->nlam++;
-    }
+      for (int i = 0; i < n->nkids; i++) collect_lambdas(g, n->kids[i], s);
+      s->n = mark;
+      /* in scope for the rest of its block; a top-level one is not a local */
+      if (s->in_body) lscope_push(s, n->tok);
+      return;
+    case ND_FOR: /* [pattern, iterable, body] */
+      if (n->nkids == 3) {
+        collect_lambdas(g, n->kids[1], s);
+        Node *pat = n->kids[0];
+        if (pat->kind == ND_FORPAT)
+          for (int i = 0; i < pat->nkids; i++) lscope_push(s, pat->kids[i]->tok);
+        else
+          lscope_push(s, pat->tok);
+        collect_lambdas(g, n->kids[2], s);
+        s->n = mark;
+        return;
+      }
+      break;
+    case ND_IFLET: /* [value, then, else?]: the name is bound in `then` only */
+      collect_lambdas(g, n->kids[0], s);
+      lscope_push(s, n->tok);
+      if (n->nkids > 1) collect_lambdas(g, n->kids[1], s);
+      s->n = mark;
+      for (int i = 2; i < n->nkids; i++) collect_lambdas(g, n->kids[i], s);
+      return;
+    case ND_CATCH: /* [operand, capture?, handler] */
+      if (n->nkids == 3 && n->kids[1]->kind == ND_IDENT) {
+        collect_lambdas(g, n->kids[0], s);
+        lscope_push(s, n->kids[1]->tok);
+        collect_lambdas(g, n->kids[2], s);
+        s->n = mark;
+        return;
+      }
+      break;
+    case ND_SELECTARM:
+      if (n->flags & F_NAMED) lscope_push(s, n->tok);
+      break;
+    case ND_ARM: /* `variant(a, b) => …` binds a and b in the arm's body */
+      for (int p = 0; p + 1 < n->nkids; p++) {
+        Node *pat = n->kids[p];
+        if (pat->kind != ND_CALL) continue;
+        for (int i = 1; i < pat->nkids; i++)
+          if (pat->kids[i]->kind == ND_ARG && arg_value(pat->kids[i])->kind == ND_IDENT)
+            lscope_push(s, arg_value(pat->kids[i])->tok);
+      }
+      break;
+    default:
+      break;
   }
-  for (int i = 0; i < n->nkids; i++) collect_lambdas(g, n->kids[i]);
+  for (int i = 0; i < n->nkids; i++) collect_lambdas(g, n->kids[i], s);
+  s->n = mark;
 }
 /* emit each collected lambda as a top-level static function. A capturing lambda
  * takes a heap-allocated environment as its leading `__e` argument; references
@@ -5352,6 +5441,7 @@ static void gen_lambda_defs(Gen *g) {
 
     /* seed a tiny scope so the body can reference its params (and captures) by type */
     g->nvars = 0;
+    seed_globals(g);
     if (params)
       for (int p = 0; p < params->nkids; p++) {
         Node *pt = param_type(params->kids[p]);
@@ -5511,6 +5601,7 @@ static void gen_test_func(Gen *g, Node *t, int idx) {
   g->nfreecoll = 0;
   g->nclos = 0;
   g->in_main = 0;
+  seed_globals(g);
   char sig[64];
   snprintf(sig, sizeof(sig), "static int opo_test_%d(void) {\n", idx);
   bemit(&g->out, sig);
@@ -6589,7 +6680,10 @@ char *codegen_c(Node *root, Diagnostics *out) {
   bemit(&g->out, "\n");
 
   /* hoist lambdas assigned to locals into top-level static functions */
-  collect_lambdas(g, root);
+  {
+    LamScope ls = {.n = 0, .in_body = 0};
+    collect_lambdas(g, root, &ls);
+  }
   gen_lambda_defs(g);
 
   /* forward declarations: free funcs (non-main) + methods */

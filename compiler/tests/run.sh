@@ -5445,6 +5445,153 @@ if [ "$gs" = "3|2 9|" ]; then
 else
   printf "  FAIL  shadowed global printed: %s (want 3|2 9|)\n" "$gs"; status=1
 fi
+# a hoisted lambda and a test block are bodies too: the globals were seeded into
+# functions and methods only, so indexing a top-level array inside either was
+# E9001 ("indexing this value"), and so was for-in over one in a test block
+cat > $SCRATCH/opo_glam.opo <<'GAEOF'
+profile app
+struct Rect {
+  width: f64
+  height: f64 = 2.0
+}
+const TABLE = [10, 20, 30]
+const R: Rect = Rect{ width: 3.0 }
+var counts: [3]i64
+func main(ctx: Context) {
+  counts[1] = 4
+  let pick = (i: i64) => TABLE[i] + TABLE.len
+  let area = (k: f64) => R.width * R.height * k
+  let seen = (i: i64) => counts[i] * 10 + counts.len
+  ctx.io.println(format("{} {} {}", pick(0), pick(2), area(2.0)))
+  ctx.io.println(format("{} {}", seen(0), seen(1)))
+}
+GAEOF
+gl=$(./build/opo run $SCRATCH/opo_glam.opo 2>&1 | tr '\n' '|' || true)
+if [ "$gl" = "13 33 12|3 43|" ]; then
+  printf "  ok    C: a lambda indexes, counts and reads a top-level array and struct\n"
+else
+  printf "  FAIL  globals in a lambda printed: %s (want 13 33 12|3 43|)\n" "$gl"; status=1
+fi
+fdef_native_loud "a top-level array in a lambda" "13 33 12|3 43|" $SCRATCH/opo_glam.opo
+cat > $SCRATCH/opo_gtest.opo <<'GAEOF'
+profile app
+struct Rect {
+  width: f64
+  height: f64 = 2.0
+}
+const TABLE = [10, 20, 30]
+const R: Rect = Rect{ width: 3.0 }
+var counts: [3]i64
+test "a top-level array indexes and iterates in a test" {
+  var s: i64 = 0
+  for x in TABLE {
+    s += x
+  }
+  assert(s == 60)
+  assert(TABLE[1] == 20 && TABLE.len == 3)
+}
+test "a top-level struct and var array in a test" {
+  assert(R.width * R.height == 6.0)
+  counts[2] = 5
+  assert(counts[2] == 5 && counts[0] == 0)
+}
+func main(ctx: Context) {
+  ctx.io.println(TABLE[0])
+}
+GAEOF
+gt=$(./build/opo test $SCRATCH/opo_gtest.opo 2>&1 | tr '\n' '|' || true)
+if [ "$gt" = "ok   a top-level array indexes and iterates in a test|ok   a top-level struct and var array in a test|all 2 tests passed|" ]; then
+  printf "  ok    C: a test block indexes, iterates and mutates top-level aggregates\n"
+else
+  printf "  FAIL  globals in a test block printed: %s\n" "$gt"; status=1
+fi
+# a lambda decides at hoisting time which names it captures, and a name that
+# matched a top-level const was never captured — so a param, local, loop
+# variable or if-let binding that shadows one read the global instead (4, not
+# 21; 103 103, not 100 101), silently. A local declared after the lambda, or in
+# a block that already closed, still leaves the global in scope.
+cat > $SCRATCH/opo_gshlam.opo <<'GAEOF'
+profile app
+const K = 3
+var counter: i64 = 0
+func g(K: i64) -> i64 {
+  let f = (x: i64) => x + K
+  return f(1)
+}
+func h(o: i64?) -> i64 {
+  if let K = o {
+    let f = (x: i64) => x + K
+    return f(1)
+  }
+  let f2 = (x: i64) => x + K
+  return f2(1)
+}
+func main(ctx: Context) {
+  let a = (x: i64) => x + K
+  let K = 10
+  ctx.io.println(format("{} {}", a(1), K))
+  if true {
+    let counter = 50
+    ctx.io.println(counter)
+  }
+  let c = (x: i64) => x + counter
+  counter = 5
+  ctx.io.println(format("{} {}", c(1), g(20)))
+  for K in 0..<2 {
+    let f = (x: i64) => x + K
+    ctx.io.println(f(100))
+  }
+  let none: i64? = null
+  ctx.io.println(format("{} {}", h(40), h(none)))
+}
+test "a local that shadows a top-level const is what a test's lambda captures" {
+  let K = 10
+  let f = (x: i64) => x + K
+  assert(f(1) == 11)
+}
+GAEOF
+gsl=$(./build/opo run $SCRATCH/opo_gshlam.opo 2>&1 | tr '\n' '|' || true)
+if [ "$gsl" = "4 10|50|6 21|100|101|41 4|" ]; then
+  printf "  ok    C: a lambda captures the local, param or loop variable that shadows a global\n"
+else
+  printf "  FAIL  shadowed global in a lambda printed: %s (want 4 10|50|6 21|100|101|41 4|)\n" "$gsl"; status=1
+fi
+gst=$(./build/opo test $SCRATCH/opo_gshlam.opo 2>&1 | tr '\n' '|' || true)
+if [ "$gst" = "ok   a local that shadows a top-level const is what a test's lambda captures|all 1 tests passed|" ]; then
+  printf "  ok    C: a test block's lambda captures the local that shadows a global\n"
+else
+  printf "  FAIL  shadowed global in a test's lambda printed: %s\n" "$gst"; status=1
+fi
+# a local array or struct that shadows a global one cannot be captured (a
+# closure holds integers) — so the lambda must be refused, not handed the global
+gshagg() {  # $1 = label, $2 = line:col, $3 = program
+  printf '%s\n' "$3" > $SCRATCH/opo_gshagg.opo
+  if ./build/opo run $SCRATCH/opo_gshagg.opo >$SCRATCH/gsa.txt 2>&1; then
+    printf "  FAIL  %s: a lambda read the global instead (printed: %s)\n" "$1" "$(tr '\n' ' ' < $SCRATCH/gsa.txt)"; status=1
+  elif grep -q "opo_gshagg.opo:$2: error\[E9001\]" $SCRATCH/gsa.txt; then
+    printf "  ok    C: %s is E9001 at %s, not the global\n" "$1" "$2"
+  else
+    printf "  FAIL  %s: expected E9001 at %s, got: %s\n" "$1" "$2" "$(tr '\n' ' ' < $SCRATCH/gsa.txt)"; status=1
+  fi
+}
+gshagg "a lambda over a local array that shadows a global one" "5:28" 'profile app
+const TABLE = [1, 2, 3]
+func main(ctx: Context) {
+  let TABLE = [9, 8]
+  let f = (i: i64) => TABLE[i] + TABLE.len
+  ctx.io.println(f(0))
+}'
+gshagg "a lambda over a local struct that shadows a global one" "9:7" 'profile app
+struct Rect {
+  width: f64
+  height: f64 = 2.0
+}
+const R: Rect = Rect{ width: 3.0 }
+func main(ctx: Context) {
+  let R = Rect{ width: 5.0 }
+  let f = (k: f64) => R.width * k
+  ctx.io.println(f(1.0))
+}'
 
 echo
 echo "== labeled break/continue and loop as an expression (§8) =="
