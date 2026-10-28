@@ -459,6 +459,8 @@ struct Arm {
         if et != "" { return et }
       }
       if mn == "has" { return "bool" }
+      if mn == "toInt" && self.exprType(p, cbase) == "string" { return "i32" }
+      if mn == "contains" && self.exprType(p, cbase) == "string" { return "bool" }
       if mn == "init" && p.nodes[cbase].kind == NK.name && p.nodes[cbase].text == "Arena" { return "Arena" }
       if mn == "alloc" && self.exprType(p, cbase) == "Arena" { return "List" }
       return self.fnRet(mn)
@@ -955,15 +957,14 @@ struct Arm {
         return
       }
       if n.text == "catch" {
-        // the fallback runs when a throw is pending, or on the 0 sentinel the
-        // capability runtime returns for failure. Handling clears the flag.
+        // the fallback runs when a throw is pending; handling it clears the flag.
+        // It used to ALSO fire on a 0 result, because the capability runtime
+        // reported failure that way — so `"0".toInt() catch 7` answered 7. Every
+        // failing builtin now sets the flag, and only the flag decides.
         let id = self.nextLbl()
         self.genExpr(p, p.kid(i, 0), io)        // a → x0
         self.loadErr(io)                        // x1 = pending error, x2 = &flag
-        io.println(format("\tcbnz\tx1, Lcatch{}", id))
-        io.println("\tcmp\tx0, #0")
-        io.println(format("\tb.ne\tLorelse{}", id))
-        io.println(format("Lcatch{}:", id))
+        io.println(format("\tcbz\tx1, Lorelse{}", id))
         io.println("\tstr\txzr, [x2]")         // the error is handled
         if n.typ != "" {
           let bo = self.off(n.typ)              // catch (e) — bind the error code
@@ -1203,6 +1204,20 @@ struct Arm {
           io.println("\tmov\tx1, x0")
           io.println("\tldr\tx0, [sp], #16")
           if mname == "get" { io.println("\tbl\t_opo_map_get") } else { io.println("\tbl\t_opo_map_has") }
+          return
+        }
+        if st == "string" && mname == "toInt" {
+          self.genExpr(p, recv, io)
+          io.println("\tbl\t_opo_str_toInt")     // throwing: sets the error word
+          return
+        }
+        if st == "string" && mname == "contains" {
+          self.genExpr(p, recv, io)
+          io.println("\tstr\tx0, [sp, #-16]!")
+          self.genExpr(p, p.nodes[callee].next, io)
+          io.println("\tmov\tx1, x0")
+          io.println("\tldr\tx0, [sp], #16")
+          io.println("\tbl\t_opo_str_contains")
           return
         }
         if st == "List" && mname == "get" {
@@ -2018,6 +2033,7 @@ struct Arm {
     self.emitErrRuntime(io)
     self.emitWriteRuntime(io)
     self.emitStderrRuntime(io)
+    self.emitStrRuntime(io)
     // substring: (x0=s, x1=lo, x2=hi) -> malloc'd nul-terminated s[lo,hi)
     io.println("\t.p2align 2")
     io.println("_opo_str_slice:")
@@ -2055,6 +2071,43 @@ struct Arm {
   // eprint/eprintln: write(2, s, strlen(s)) and, for the ln form, a newline.
   // Deliberately write(2) and not fprintf(stderr, …): it needs no new operand
   // form (no @GOTPAGE), so selfhost/assembler.opo still encodes every word.
+  // string builtins: `s.toInt()` — throwing, exactly like the C runtime's
+  // Res_toInt (empty or trailing garbage is an error) — and `s.contains(t)`
+  func emitStrRuntime(self: *Arm, io: Console) {
+    io.println("\t.p2align 2")
+    io.println("_opo_str_contains:")             // (x0=s, x1=needle) -> bool
+    io.println("\tstp\tx29, x30, [sp, #-16]!")
+    io.println("\tmov\tx29, sp")
+    io.println("\tbl\t_strstr")
+    io.println("\tcmp\tx0, #0")
+    io.println("\tcset\tx0, ne")
+    io.println("\tldp\tx29, x30, [sp], #16")
+    io.println("\tret")
+    io.println("\t.p2align 2")
+    io.println("_opo_str_toInt:")                // (x0=s) -> value, or throws
+    io.println("\tstp\tx29, x30, [sp, #-48]!")
+    io.println("\tmov\tx29, sp")
+    io.println("\tldrb\tw1, [x0]")
+    io.println("\tcbz\tw1, Ltoint_bad")         // "" is not a number
+    io.println("\tadd\tx1, x29, #32")           // &end
+    io.println("\tmov\tx2, #10")
+    io.println("\tbl\t_strtoll")
+    io.println("\tstr\tx0, [x29, #16]")
+    io.println("\tldr\tx1, [x29, #32]")
+    io.println("\tldrb\tw2, [x1]")
+    io.println("\tcbnz\tw2, Ltoint_bad")        // trailing garbage is not a number
+    io.println("\tldr\tx0, [x29, #16]")
+    io.println("\tldp\tx29, x30, [sp], #48")
+    io.println("\tret")
+    io.println("Ltoint_bad:")
+    io.println("\tmov\tx1, #1")
+    io.println("\tadrp\tx2, _opo_err@PAGE")
+    io.println("\tadd\tx2, x2, _opo_err@PAGEOFF")
+    io.println("\tstr\tx1, [x2]")
+    io.println("\tmov\tx0, #0")
+    io.println("\tldp\tx29, x30, [sp], #48")
+    io.println("\tret")
+  }
   func emitStderrRuntime(self: *Arm, io: Console) {
     io.println("\t.section __TEXT,__cstring,cstring_literals")
     io.println("Lnlchar:")
@@ -2144,6 +2197,10 @@ struct Arm {
     io.println("\tldp\tx29, x30, [sp], #64")
     io.println("\tret")
     io.println("Lreadfail:")
+    io.println("\tmov\tx1, #1")                  // a failed open is a real error:
+    io.println("\tadrp\tx2, _opo_err@PAGE")      // set the pending-error word, so
+    io.println("\tadd\tx2, x2, _opo_err@PAGEOFF")// `catch` no longer has to guess
+    io.println("\tstr\tx1, [x2]")                // from a 0 result
     io.println("\tmov\tx0, #0")
     io.println("\tldp\tx29, x30, [sp], #64")
     io.println("\tret")
@@ -2731,6 +2788,15 @@ struct Arm {
       return
     }
     if st == "Arena" && mname == "deinit" { return }
+    if st == "string" && (mname == "toInt" || mname == "contains") {
+      self.vExpr(p, recv)
+      let ns = self.vArgs(p, a0)
+      if mname == "toInt" && ns != 0 { self.bad(p, i, "toInt() with arguments") }
+      if mname == "contains" && ns != 1 {
+        self.bad(p, i, format("contains() with {} arguments (it takes one needle)", ns))
+      }
+      return
+    }
     if (st == "List" && (mname == "append" || mname == "get")) ||
        (st == "Map" && (mname == "set" || mname == "get" || mname == "has")) {
       self.vExpr(p, recv)
@@ -3811,6 +3877,18 @@ test "assigns through struct fields and list elements (real lvalues)" {
   assert(io3.out.contains("ldr\tx2, [x1]"))       // read-modify-write for +=
 }
 
+test "string toInt throws, contains searches, and catch reads only the flag" {
+  var io = FakeConsole{}
+  emitAsm("func run() -> i32 { let n = \"12\".toInt() catch 0 - 1\n if \"abc\".contains(\"b\") { return n }\n return 0 }", io)
+  assert(io.out.contains("bl\t_opo_str_toInt"))
+  assert(io.out.contains("bl\t_opo_str_contains"))
+  assert(io.out.contains("bl\t_strtoll"))
+  // the handler is chosen by the pending-error word alone: a legitimate 0 result
+  // used to take the catch branch, so `"0".toInt() catch 7` answered 7
+  assert(!io.out.contains("cmp\tx0, #0\n\tb.ne\tLorelse"))
+  assert(io.out.contains("cbz\tx1, Lorelse"))
+}
+
 test "--free is the bare-metal target; `profile core` alone is hosted" {
   var p = newParser("func main() { println(\"hi\") }")
   let root = p.program()
@@ -3912,7 +3990,7 @@ test "throw / try / catch use the pending-error flag" {
   emitAsm("error E { Bad }\nfunc f(n: i32) throws -> i32 { if n < 0 { throw error.Bad }\n return n }\nfunc run() -> i32 { let a = try f(1)\n return f(0 - 1) catch 7 }", io)
   assert(io.out.contains("_opo_err:"))          // the pending-error word
   assert(io.out.contains("Ltry"))               // try propagates to the exit
-  assert(io.out.contains("Lcatch"))             // catch handles it
+  assert(io.out.contains("cbz\tx1, Lorelse"))   // catch runs only on a pending error
   assert(io.out.contains("str\txzr, [x2]"))     // …and clears the flag
 }
 

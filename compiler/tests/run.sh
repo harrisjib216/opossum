@@ -1632,10 +1632,10 @@ else
 fi
 # NATIVE aarch64 self-hosted backend (no C emitted): opossum → aarch64 asm → binary
 shcgarm=$(./build/opo test selfhost/codegen_arm.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shcgarm" = "45" ]; then
-  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (45)\n"
+if [ "$shcgarm" = "46" ]; then
+  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (46)\n"
 else
-  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/45 passed\n" "$shcgarm"; status=1
+  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/46 passed\n" "$shcgarm"; status=1
 fi
 if command -v clang >/dev/null 2>&1; then
   cat > $SCRATCH/opo_arm_prog.opo <<'PROG'
@@ -7070,6 +7070,74 @@ else
 fi
 
 echo
+echo "== F28: string toInt/contains, and catch reads only the error flag =="
+# `text.toInt()` was rejected outright, so parsing a number self-hosted was
+# impossible. And `catch` fired on a 0 RESULT as well as on a pending error,
+# because the capability runtime signalled failure that way: a builtin that
+# legitimately answers 0 took the handler. `"0".toInt() catch 7` answered 7 —
+# it compiled, it exited 0, and it was wrong. Every failing builtin now sets the
+# pending-error word, and only that word decides.
+if command -v clang >/dev/null 2>&1; then
+  cat > $SCRATCH/sb_str.opo <<'PROG'
+profile app
+error P { bad }
+func parse(t: string) throws -> i32 {
+  let n = t.toInt() catch { throw error.bad }
+  return n
+}
+func main(ctx: Context) throws {
+  ctx.io.println(format("{}", "8080".toInt() catch 0 - 1))
+  ctx.io.println(format("{}", "0".toInt() catch 7))
+  ctx.io.println(format("{}", "nope".toInt() catch 0 - 1))
+  ctx.io.println(format("{}", "".toInt() catch 0 - 2))
+  ctx.io.println(format("{}", (try parse("42"))))
+  parse("x") catch (e) { ctx.io.println("caught") }
+  ctx.io.println(format("{} {}", "hello world".contains("lo w"), "abc".contains("z")))
+}
+PROG
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/sb_str.opo > $SCRATCH/sb_str.s 2>$SCRATCH/sb_str.err || true
+  if clang $SCRATCH/sb_str.s -o $SCRATCH/sb_str_bin 2>/dev/null; then
+    set +e
+    $SCRATCH/sb_str_bin > $SCRATCH/sb_str.got 2>&1; sbrc=$?
+    set -e
+    ./build/opo run $SCRATCH/sb_str.opo > $SCRATCH/sb_str.want 2>&1
+    sbgot=$(tr '\n' ' ' < $SCRATCH/sb_str.got)
+    if [ "$sbrc" = "0" ] && [ "$sbgot" = "8080 0 -1 -2 42 caught true false " ] && \
+       diff -q $SCRATCH/sb_str.got $SCRATCH/sb_str.want >/dev/null; then
+      printf '  ok    toInt/contains match the C backend, and "0".toInt() catch 7 is 0\n'
+    else
+      printf "  FAIL  string builtins gave '%s' rc %s (C backend '%s')\n" "$sbgot" "$sbrc" \
+             "$(tr '\n' ' ' < $SCRATCH/sb_str.want)"; status=1
+    fi
+  else
+    printf "  FAIL  the string-builtin probe did not assemble (%s)\n" "$(head -1 $SCRATCH/sb_str.err)"; status=1
+  fi
+  # a failing capability still reaches its handler, now through the flag
+  cat > $SCRATCH/sb_cap.opo <<'PROG'
+profile app
+func main(ctx: Context) {
+  let missing = ctx.fs.readAll("no/such/file.txt") catch "fallback"
+  ctx.io.println(missing)
+  ctx.io.println(format("{}", missing.len))
+}
+PROG
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/sb_cap.opo > $SCRATCH/sb_cap.s 2>/dev/null || true
+  if clang $SCRATCH/sb_cap.s -o $SCRATCH/sb_cap_bin 2>/dev/null; then
+    cgot=$($SCRATCH/sb_cap_bin 2>&1 | tr '\n' ' ')
+    cwant=$(./build/opo run $SCRATCH/sb_cap.opo 2>&1 | tr '\n' ' ')
+    if [ "$cgot" = "fallback 8 " ] && [ "$cgot" = "$cwant" ]; then
+      printf "  ok    a failed readAll still reaches its catch handler (%s)\n" "$cgot"
+    else
+      printf "  FAIL  failed readAll gave '%s' (C backend '%s')\n" "$cgot" "$cwant"; status=1
+    fi
+  else
+    printf "  FAIL  the capability-catch probe did not assemble\n"; status=1
+  fi
+else
+  printf "  skip  clang not installed — string builtins not exercised\n"
+fi
+
+echo
 echo "== F28: profile core is hosted; arena.alloc is a real slice =="
 # Two wrongs met in examples/lib/arena.opo. The self-hosted backend read
 # `profile core` as "bare metal, no libc" — a target property the bootstrap only
@@ -7278,7 +7346,7 @@ PROG
     printf "  FAIL  the main+test file did not assemble\n"; status=1
   fi
   # 5. the payoff: the self-hosted front end's OWN test suites, run natively
-  for comp in lexer parser; do
+  for comp in lexer parser sema minilang; do
     ./build/opo run selfhost/codegen_arm.opo --test "selfhost/$comp.opo" \
         > "$SCRATCH/tm_$comp.s" 2>/dev/null || true
     if clang "$SCRATCH/tm_$comp.s" -o "$SCRATCH/tm_${comp}_bin" 2>/dev/null; then

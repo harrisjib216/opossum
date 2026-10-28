@@ -410,6 +410,14 @@ pub struct Parser {
         self.addKid(cb, left)
         if self.curText() == "{" { self.addKid(cb, self.block()) } else { self.addKid(cb, self.expr(p + 1)) }
         left = cb
+      } else if op == "catch" && self.curText() == "{" {
+        // `x catch { … }` — the error is handled but never named. It used to
+        // fall through to atom(), which read the `{` as an unsupported prefix
+        // operator and lost the whole handler.
+        let cb = self.mk(NK.binop, op)
+        self.addKid(cb, left)
+        self.addKid(cb, self.block())
+        left = cb
       } else {
         let right = self.expr(p + 1)
         let n = self.mk(NK.binop, op)
