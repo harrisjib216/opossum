@@ -2234,6 +2234,11 @@ static void gen_expr(Asm *a, Node *n) {
     case ND_IDENT: {
       int off = local_off(a, n->tok);
       if (off < 0) { unsupported(a, n->tok, "this variable"); return; }
+      int oi = local_idx(a, n->tok);
+      if (a->lopt[oi]) { /* {has, val}: as one word it read the presence flag */
+        unsupported(a, n->tok, "an optional read as a plain value (unwrap it with `orelse` or `if let`)");
+        return;
+      }
       if (local_float(a, n->tok)) bfmt(&a->text, "\tldr\td0, [x29, #%d]\n", off);
       else bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n", off);
       return;

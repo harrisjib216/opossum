@@ -11146,6 +11146,28 @@ else
 fi
 
 echo
+echo "== native: an optional read as a plain value is E9001, not its presence flag =="
+# An optional local is two words natively, {has, val}; read where a plain
+# value was wanted (printed, formatted) it loaded the first, so an i64? 7 and
+# an f64? 2.5 both printed 1. C rejects these in clang.
+cat > $SCRATCH/opo_optplain.opo <<'PROG'
+profile app
+func main(ctx: Context) {
+  let k: i64? = 7
+  let v: f64? = 2.5
+  ctx.io.println(k)
+  ctx.io.println(format("{}", v))
+}
+PROG
+opo=$(./build/opo native $SCRATCH/opo_optplain.opo 2>&1 || true)
+if echo "$opo" | grep -q "opo_optplain.opo:5:18: error\[E9001\].*an optional read as a plain value" &&
+   echo "$opo" | grep -q "opo_optplain.opo:6:31: error\[E9001\].*an optional read as a plain value"; then
+  printf "  ok    native: printing an optional local is E9001, not its presence flag\n"
+else
+  printf "  FAIL  native optional read as a value: %s\n" "$(echo "$opo" | head -2 | tr '\n' ' ')"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else
