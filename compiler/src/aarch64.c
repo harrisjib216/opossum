@@ -415,6 +415,19 @@ static Node *block_value(Node *n) {
   if (last->kind == ND_EXPRSTMT) return last->kids[0];
   return last;
 }
+/* a statement that leaves the enclosing code instead of finishing it */
+static int stmt_diverts(Node *n) {
+  return n->kind == ND_RETURN || n->kind == ND_THROW || n->kind == ND_BREAK ||
+         n->kind == ND_CONTINUE;
+}
+/* does a block end in a value — an expression, or an `if`/`switch` that
+ * produces one — or leave instead of finishing? */
+static int block_yields_or_diverts(Node *b) {
+  if (b->kind != ND_BLOCK || b->nkids == 0) return 0;
+  Node *last = b->kids[b->nkids - 1];
+  return last->kind == ND_EXPRSTMT || last->kind == ND_SWITCH ||
+         (last->kind == ND_IF && last->nkids > 2) || stmt_diverts(last);
+}
 /* Bring an arm's own names into scope — its payload bindings and, for a block
  * arm, the block's declarations — so the value it yields can be classified
  * from outside the arm (a switch's type is asked before any arm runs).
@@ -2291,6 +2304,13 @@ static void gen_expr(Asm *a, Node *n) {
       Node *handler = n->kids[n->nkids - 1];
       int ok = a->label++, end = a->label++;
       int isf = expr_type(a, n) == T_FLOAT;
+      /* a handler block whose value is used must end in one (or leave);
+       * otherwise the value was whatever its last statement left in x0 */
+      if (handler->kind == ND_BLOCK && !block_yields_or_diverts(handler) &&
+          ast_catch_value_read(a->root, n)) {
+        unsupported(a, handler->tok, "a `catch` handler block that ends without a value");
+        return;
+      }
       gen_call_func(a, n->kids[0]); /* x0=err, x1=val (d0 if f64) */
       bfmt(&a->text, "\tcbz\tx0, Lcat%d\n", ok);
       int sv = a->nvis; /* the error code is in scope in the handler only */

@@ -1536,6 +1536,7 @@ static void gen_select(Gen *g, Node *sel);
 static void emit_defers(Gen *g, int on_error);
 static FuncInfo *emit_guard(Gen *g, Node *call, char *tmp);
 static void emit_err_test(Gen *g, const char *tmp, int res_void);
+static void gen_catch_value(Gen *g, Node *n, FuncInfo *fi, const char *tmp);
 
 static const char *print_base(Token name) {
   if (name_is(name, "println")) return "opo_println";
@@ -3663,7 +3664,7 @@ static void gen_expr(Gen *g, Node *n) {
         bemit(&g->out, "(");
         emit_err_test(g, tmp, fi->res_void);
         bemit(&g->out, ") ? (");
-        gen_expr(g, handler);
+        gen_catch_value(g, n, fi, tmp);
         bemit(&g->out, ") : (");
         bemit(&g->out, tmp);
         bemit(&g->out, ".value); })");
@@ -3849,6 +3850,57 @@ static void emit_err_test(Gen *g, const char *tmp, int res_void) {
   if (!res_void) bemit(&g->out, ".err");
 }
 
+/* a statement that leaves the enclosing code instead of finishing it */
+static int stmt_diverts(Node *n) {
+  return n->kind == ND_RETURN || n->kind == ND_THROW || n->kind == ND_BREAK ||
+         n->kind == ND_CONTINUE;
+}
+
+/* does a block end in a value — an expression, or an `if`/`switch` that
+ * produces one (the forms gen_arm_value yields)? */
+static int block_yields_value(Node *b) {
+  if (b->kind != ND_BLOCK || b->nkids == 0) return 0;
+  Node *last = b->kids[b->nkids - 1];
+  return last->kind == ND_EXPRSTMT || last->kind == ND_SWITCH ||
+         (last->kind == ND_IF && last->nkids > 2);
+}
+
+/* The handler of `call catch [(e)] handler` in value position, as one GNU
+ * statement-expression: the capture names the error code, a block runs its
+ * statements in order and yields its last expression. A handler that leaves
+ * (`return`, `throw`) never yields, so the guard's own value types it. A block
+ * handler here was E9001, and the capture was never declared. */
+static void gen_catch_value(Gen *g, Node *n, FuncInfo *fi, const char *tmp) {
+  Node *cap = n->nkids == 3 ? n->kids[1] : NULL;
+  Node *handler = n->kids[n->nkids - 1];
+  int save = g->nvars;
+  bemit(&g->out, "({\n");
+  if (cap) {
+    bemit(&g->out, "int ");
+    bemit_tok(&g->out, cap->tok);
+    bemit(&g->out, " = ");
+    emit_err_test(g, tmp, fi->res_void);
+    bemit(&g->out, "; (void)");
+    bemit_tok(&g->out, cap->tok);
+    bemit(&g->out, ";\n");
+    var_set_err(g, cap->tok);
+  }
+  if (handler->kind != ND_BLOCK) {
+    gen_expr(g, handler);
+  } else if (handler->nkids > 0 && stmt_diverts(handler->kids[handler->nkids - 1])) {
+    for (int i = 0; i < handler->nkids; i++) gen_stmt(g, handler->kids[i]);
+    bemit(&g->out, tmp);
+    bemit(&g->out, ".value");
+  } else if (block_yields_value(handler)) {
+    for (int i = 0; i + 1 < handler->nkids; i++) gen_stmt(g, handler->kids[i]);
+    gen_expr(g, block_value(handler));
+  } else {
+    unsupported(g, handler->tok, "a `catch` handler block that ends without a value");
+  }
+  bemit(&g->out, ";\n})");
+  g->nvars = save;
+}
+
 /* `try call` — bind!=NULL declares bind->tok = the unwrapped value */
 static void gen_try(Gen *g, Node *tryNode, Node *bind) {
   if (g->cur_throw_kind == 0) {
@@ -3914,7 +3966,22 @@ static void gen_catch(Gen *g, Node *catchNode, Node *bind) {
     var_set_err(g, cap->tok); /* an error code; printed by name, compared as int */
   }
   if (handler->kind == ND_BLOCK) {
-    for (int i = 0; i < handler->nkids; i++) gen_stmt(g, handler->kids[i]);
+    /* every statement runs, in order; when the binding is read, the last
+     * one is the value it takes (it was run as a statement and dropped, so
+     * the binding kept whatever its uninitialized C variable held) */
+    int last = handler->nkids - 1;
+    int binds = bind && ast_catch_value_read(g->root, catchNode);
+    for (int i = 0; i < last; i++) gen_stmt(g, handler->kids[i]);
+    if (last >= 0 && (!binds || stmt_diverts(handler->kids[last]))) {
+      gen_stmt(g, handler->kids[last]);
+    } else if (binds && block_yields_value(handler)) {
+      bemit_tok(&g->out, bind->tok);
+      bemit(&g->out, " = ");
+      gen_expr(g, block_value(handler));
+      bemit(&g->out, ";\n");
+    } else if (binds) {
+      unsupported(g, handler->tok, "a `catch` handler block that ends without a value");
+    }
   } else if (bind) {
     bemit_tok(&g->out, bind->tok);
     bemit(&g->out, " = ");

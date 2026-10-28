@@ -2820,8 +2820,35 @@ struct Arm {
     var c = p.nodes[i].first
     while c != -1 {
       self.vStmt(p, c)
+      // `let v = f() catch (e) { … }` whose handler ends in no value binds
+      // nothing: fine while no later statement of the block reads `v`
+      if p.nodes[c].kind == NK.letd && self.isValuelessCatch(p, p.kid(c, 0)) {
+        var s = p.nodes[c].next
+        var read = false
+        while s != -1 {
+          if self.mentions(p, s, p.nodes[c].text) { read = true }
+          s = p.nodes[s].next
+        }
+        if read {
+          self.bad(p, p.kid(p.kid(c, 0), 1), "a `catch` handler block that ends without a value")
+        }
+      }
       c = p.nodes[c].next
     }
+  }
+  func isValuelessCatch(self: *Arm, p: *Parser, i: i32) -> bool {
+    if i < 0 || p.nodes[i].kind != NK.binop || p.nodes[i].text != "catch" { return false }
+    let h = p.kid(i, 1)
+    return h >= 0 && p.nodes[h].kind == NK.block && !self.handlerYields(p, h)
+  }
+  func mentions(self: *Arm, p: *Parser, i: i32, name: string) -> bool {
+    if p.nodes[i].kind == NK.name && p.nodes[i].text == name { return true }
+    var c = p.nodes[i].first
+    while c != -1 {
+      if self.mentions(p, c, name) { return true }
+      c = p.nodes[c].next
+    }
+    return false
   }
   func vBlockOrStmt(self: *Arm, p: *Parser, i: i32) {
     if i < 0 { return }
@@ -2837,7 +2864,8 @@ struct Arm {
     let n = p.nodes[i]
     if n.kind == NK.letd {
       if self.off(n.text) < 0 { self.bad(p, i, format("the binding `{}`", n.text)) }
-      self.vExpr(p, p.kid(i, 0))
+      let init = p.kid(i, 0)                   // a catch's value: see vBlock
+      if self.isValuelessCatch(p, init) { self.vCatch(p, init) } else { self.vExpr(p, init) }
       self.vArrayCopy(p, p.kid(i, 0))
     } else if n.kind == NK.assign {
       let lv = p.kid(i, 0)
@@ -2883,7 +2911,12 @@ struct Arm {
     } else if n.kind == NK.brk || n.kind == NK.cont {
       if self.loopKind == 0 { self.bad(p, i, "`break`/`continue` outside a loop") }
     } else if n.kind == NK.estmt {
-      self.vExpr(p, p.kid(i, 0))
+      let e = p.kid(i, 0)                      // a statement `catch` drops its value
+      if e >= 0 && p.nodes[e].kind == NK.binop && p.nodes[e].text == "catch" {
+        self.vCatch(p, e)
+      } else {
+        self.vExpr(p, e)
+      }
     } else if n.kind == NK.unsup {
       self.bad(p, i, format("`{}` here", n.text))
     } else {
@@ -3110,13 +3143,37 @@ struct Arm {
       self.bad(p, i, format("the field `{}`, which struct `{}` does not declare", n.text, bt))
     }
   }
+  func vCatch(self: *Arm, p: *Parser, i: i32) {
+    let n = p.nodes[i]
+    self.vExpr(p, p.kid(i, 0))
+    if n.typ != "" && self.off(n.typ) < 0 { self.bad(p, i, format("the catch binding `{}`", n.typ)) }
+    self.vBlockOrExpr(p, p.kid(i, 1))
+  }
+  // Does a `catch` handler block end in a value (an expression, an if/else or
+  // a switch) or leave (return/throw/break/continue)? Where the catch's value
+  // is used, any other last statement left whatever it computed in x0.
+  func handlerYields(self: *Arm, p: *Parser, b: i32) -> bool {
+    var last: i32 = 0 - 1
+    var c = p.nodes[b].first
+    while c != -1 {
+      last = c
+      c = p.nodes[c].next
+    }
+    if last < 0 { return false }
+    let k: NK = p.nodes[last].kind
+    if k == NK.estmt || k == NK.ret || k == NK.throwst || k == NK.brk || k == NK.cont { return true }
+    if k == NK.switchst { return true }
+    return k == NK.ifst && p.kidCount(last) >= 3
+  }
   func vBinop(self: *Arm, p: *Parser, i: i32) {
     let n = p.nodes[i]
     let op = n.text
-    if op == "catch" {
-      self.vExpr(p, p.kid(i, 0))
-      if n.typ != "" && self.off(n.typ) < 0 { self.bad(p, i, format("the catch binding `{}`", n.typ)) }
-      self.vBlockOrExpr(p, p.kid(i, 1))
+    if op == "catch" {                         // its value is used (see vStmt)
+      let h = p.kid(i, 1)
+      if h >= 0 && p.nodes[h].kind == NK.block && !self.handlerYields(p, h) {
+        self.bad(p, h, "a `catch` handler block that ends without a value")
+      }
+      self.vCatch(p, i)
       return
     }
     if op == "orelse" {

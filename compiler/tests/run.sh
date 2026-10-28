@@ -10131,6 +10131,158 @@ for b in run native; do
 done
 
 echo
+echo "== a catch handler block yields its last expression (all backends) =="
+# C ran a handler block's statements and dropped its trailing value, so
+# `let got: i64 = f() catch (e) { logged += 1; -1 }` was 0 (the binding's
+# uninitialized C variable), and a block handler anywhere but a `let` --
+# a return, an argument, an assignment -- was E9001 with its capture
+# undeclared. A handler block whose value is read but that ends in no value
+# (and does not leave) took garbage in every backend; it is now E9001. (A
+# `let` that nothing reads, as in examples/defer.opo, still just runs it.)
+cat > $SCRATCH/opo_catchval.opo <<'PROG'
+profile app
+error E { Bad }
+func f(n: i64) throws -> i64 {
+  if n < 0 { throw error.Bad }
+  return n
+}
+func main(ctx: Context) {
+  var logged: i64 = 0
+  let got: i64 = f(-1) catch (e) {
+    logged += 1
+    -1
+  }
+  let ok: i64 = f(5) catch (e) {
+    logged += 10
+    -2
+  }
+  ctx.io.println(format("got={} ok={} logged={}", got, ok, logged))
+}
+PROG
+cat > $SCRATCH/opo_catchval2.opo <<'PROG'
+profile app
+error E { Bad }
+func f(n: i64) throws -> i64 {
+  if n < 0 { throw error.Bad }
+  return n
+}
+func fs(n: i64) throws -> string {
+  if n < 0 { throw error.Bad }
+  return "fine"
+}
+func ff(n: i64) throws -> f64 {
+  if n < 0 { throw error.Bad }
+  return 1.5
+}
+func add3(a: i64, b: i64, c: i64) -> i64 { return a * 100 + b * 10 + c }
+func viaReturn(n: i64) -> i64 {
+  return f(n) catch (e) {
+    let k: i64 = 40
+    k + 2
+  }
+}
+func leaves(n: i64) -> i64 {
+  let v = f(n) catch (e) {
+    return 77
+  }
+  return v
+}
+func main(ctx: Context) {
+  var logged: i64 = 0
+  let s = fs(-1) catch (e) {
+    logged += 1
+    "fallback"
+  }
+  let x = ff(-1) catch (e) {
+    logged += 1
+    2.5
+  }
+  ctx.io.println(format("{} {} {}", s, x, logged))
+  ctx.io.println(format("{} {} {} {}", viaReturn(-1), viaReturn(7), leaves(-1), leaves(3)))
+  ctx.io.println(add3(1, f(-1) catch (e) {
+    logged += 1
+    add3(7, 7, 7) - 770
+  }, 3))
+  ctx.io.println(format("{} {} {}", 4, f(-1) catch (e) {
+    ctx.io.println(format("handled {}", e))
+    -1
+  }, 6))
+  var acc: i64 = 0
+  acc = f(-1) catch (e) {
+    logged += 1
+    -9
+  }
+  ctx.io.println(format("acc={} logged={}", acc, logged))
+  var sum: i64 = 0
+  for i in -2..<3 {
+    let v = f(i) catch (e) {
+      logged += 1
+      continue
+    }
+    sum += v
+  }
+  let w: i64 = f(-1) catch (e) {
+    if logged > 2 {
+      logged += 10
+      100
+    } else {
+      200
+    }
+  }
+  ctx.io.println(format("{} {} {}", sum, w, logged))
+  f(-1) catch (e) {
+    logged += 1
+  }
+  ctx.io.println(logged)
+}
+PROG
+cvexp2="fallback 2.5 2|42 7 77 3|173|handled Bad|4 -1 6|acc=-9 logged=4|3 100 16|17|"
+cat > $SCRATCH/opo_catchnoval.opo <<'PROG'
+profile app
+error E { Bad }
+func f(n: i64) throws -> i64 {
+  if n < 0 { throw error.Bad }
+  return n
+}
+func main(ctx: Context) {
+  var logged: i64 = 0
+  let got: i64 = f(-1) catch (e) {
+    logged += 1
+  }
+  ctx.io.println(got)
+}
+PROG
+for b in run native; do
+  bl=C; [ "$b" = native ] && bl=native
+  cvo=$(./build/opo $b $SCRATCH/opo_catchval.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$cvo" = "got=-1 ok=5 logged=1|" ]; then
+    printf "  ok    %s: a let binds a catch handler block's last expression\n" "$bl"
+  else
+    printf "  FAIL  %s catch handler value: %s (want got=-1 ok=5 logged=1|)\n" "$bl" "$cvo"; status=1
+  fi
+  cvo=$(./build/opo $b $SCRATCH/opo_catchval2.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$cvo" = "$cvexp2" ]; then
+    printf "  ok    %s: catch handler blocks as strings, floats, returns, arguments and assignments\n" "$bl"
+  else
+    printf "  FAIL  %s catch handler blocks: %s (want %s)\n" "$bl" "$cvo" "$cvexp2"; status=1
+  fi
+  cvo=$(./build/opo $b $SCRATCH/opo_catchnoval.opo 2>&1 || true)
+  if echo "$cvo" | grep -q "opo_catchnoval.opo:9:34: error\[E9001\].*ends without a value"; then
+    printf "  ok    %s: a used catch handler block with no value is E9001\n" "$bl"
+  else
+    printf "  FAIL  %s valueless catch handler: %s\n" "$bl" "$(echo "$cvo" | head -2 | tr '\n' ' ')"; status=1
+  fi
+done
+if command -v clang >/dev/null 2>&1; then
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_catchnoval.opo > $SCRATCH/catchnoval.s 2>$SCRATCH/catchnoval.err || true
+  if grep -q "opo_catchnoval.opo:9:34: error\[E9001\].*ends without a value" $SCRATCH/catchnoval.err && [ ! -s $SCRATCH/catchnoval.s ]; then
+    printf "  ok    self-hosted: a used catch handler block with no value is E9001\n"
+  else
+    printf "  FAIL  self-hosted valueless catch handler: %s\n" "$(head -2 $SCRATCH/catchnoval.err | tr '\n' ' ')"; status=1
+  fi
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

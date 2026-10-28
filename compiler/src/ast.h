@@ -117,4 +117,12 @@ Node *ast_loop_break_value(Node *loop);
  * type, so a backend may take whichever one it can resolve. */
 int ast_loop_break_values(Node *loop, Node **out, int max);
 
+/* ---- whether a `catch` expression's value is read ----------------------- */
+
+/* Is the value of `c` (an ND_CATCH somewhere under `root`) read? Not when it
+ * is an expression statement, nor when it initializes a `let`/`var` that no
+ * later statement of the same block mentions; anywhere else it is. A backend
+ * may run a handler block that ends without a value only where it is not. */
+int ast_catch_value_read(Node *root, Node *c);
+
 #endif /* OPO_AST_H */

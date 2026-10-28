@@ -176,3 +176,42 @@ int ast_loop_break_values(Node *loop, Node **out, int max) {
   if (loop) scan_break_values(ast_loop_body(loop), loop->label, 0, out, max, &count);
   return count;
 }
+
+/* does `n` mention the name `name` (as an identifier) anywhere? */
+static int mentions(Node *n, Token name) {
+  if (!n) return 0;
+  if (n->kind == ND_IDENT && label_eq(n->tok, name)) return 1;
+  for (int i = 0; i < n->nkids; i++)
+    if (mentions(n->kids[i], name)) return 1;
+  return 0;
+}
+
+/* find the statement `c` belongs to; 1 once found, with *read set */
+static int catch_context(Node *n, Node *c, int *read) {
+  if (!n) return 0;
+  if (n->kind == ND_BLOCK)
+    for (int i = 0; i < n->nkids; i++) {
+      Node *k = n->kids[i];
+      if (k->kind == ND_EXPRSTMT && k->nkids > 0 && k->kids[0] == c) {
+        *read = 0;
+        return 1;
+      }
+      if (k->kind == ND_VARDECL)
+        for (int j = 0; j < k->nkids; j++)
+          if (k->kids[j] == c) {
+            *read = 0;
+            for (int s = i + 1; s < n->nkids && !*read; s++)
+              *read = mentions(n->kids[s], k->tok);
+            return 1;
+          }
+    }
+  for (int i = 0; i < n->nkids; i++)
+    if (catch_context(n->kids[i], c, read)) return 1;
+  return 0;
+}
+
+int ast_catch_value_read(Node *root, Node *c) {
+  int read = 1;
+  catch_context(root, c, &read);
+  return read;
+}
