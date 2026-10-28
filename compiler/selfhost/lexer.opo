@@ -14,11 +14,11 @@ pub enum TokKind { kw, ident, intlit, floatlit, strlit, charlit, op }
 // A token remembers WHERE it came from: diagnostics downstream (the parser and
 // the aarch64 backend) quote file:line:col, so every token carries its origin.
 pub struct Token {
-  kind: TokKind
-  text: string
-  file: string
-  line: i32
-  col: i32
+  pub kind: TokKind
+  pub text: string
+  pub file: string
+  pub line: i32
+  pub col: i32
 }
 
 func kindName(k: TokKind) -> string {
@@ -34,12 +34,12 @@ func kindName(k: TokKind) -> string {
 }
 
 // --- byte classification (a byte is an i32 in 0..255) ---
-func isDigit(c: i32) -> bool { return c >= '0' && c <= '9' }
-func isAlpha(c: i32) -> bool {
+func isDigit(c: u8) -> bool { return c >= '0' && c <= '9' }
+func isAlpha(c: u8) -> bool {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
 }
-func isAlnum(c: i32) -> bool { return isDigit(c) || isAlpha(c) }
-func isSpace(c: i32) -> bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+func isAlnum(c: u8) -> bool { return isDigit(c) || isAlpha(c) }
+func isSpace(c: u8) -> bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r' }
 
 func isKeyword(w: string) -> bool {
   return w == "func" || w == "let" || w == "var" || w == "return" ||

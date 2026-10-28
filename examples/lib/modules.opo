@@ -29,7 +29,7 @@ test "a whole-module import and an alias name the same functions" {
 }
 
 test "a refinement type is only reachable through its constructor" {
-  var built = 0
+  var built: i32 = 0
   if let z = NonZero.from(0) { built = z.get() + 1 }
   assert(built == 0)                 // from(0) is null: the branch never ran
   if let v = NonZero.from(7) { assert(divide(21, v) == 3) }

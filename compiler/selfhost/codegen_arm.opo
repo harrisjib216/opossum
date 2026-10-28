@@ -167,7 +167,7 @@ struct Arm {
   func genTrap(self: *Arm, p: *Parser, i: i32, what: string, io: Console) {
     let k = self.nextLbl()
     var f = "<input>"
-    var ln = 0
+    var ln: i32 = 0
     if i >= 0 {
       if p.nodes[i].file.len > 0 { f = p.nodes[i].file }
       ln = p.nodes[i].line
@@ -2484,8 +2484,8 @@ struct Arm {
   // assembly at all — never a program that quietly computes the wrong answer.
   func bad(self: *Arm, p: *Parser, i: i32, what: string) {
     var f = "<input>"
-    var ln = 0
-    var cl = 0
+    var ln: i32 = 0
+    var cl: i32 = 0
     if i >= 0 {
       let n = p.nodes[i]
       if n.file.len > 0 { f = n.file }
@@ -4149,7 +4149,7 @@ struct Arm {
 // its body pushes (16 per nested expression or List loop): see Arm.prologue
 func stackSlack() -> i32 { return 1024 }
 
-func charOrd(lit: string) -> i32 {
+func charOrd(lit: string) -> u8 {
   if lit.len >= 4 && lit[1] == '\\' {
     let e = lit[2]
     if e == 'n' { return 10 }

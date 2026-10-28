@@ -443,6 +443,69 @@ int main(void) {
   expect("a call through a function type has its result",
          "func t(x: i32) {}\nfunc f(g: func(i64) -> i64) { t(g(1)) }", SEMA_E_ASSIGN_TYPE);
 
+  /* an element, a loop variable, an unwrap and other values that were untyped */
+#define T32 "func t(x: i32) {}\n"
+  expect("a range loop variable has its bounds' type",
+         T32 "func f(a: i64, b: i64) { for i in a..<b { t(i) } }", SEMA_E_ASSIGN_TYPE);
+  expect("a range of constants makes an i64 loop variable",
+         T32 "func f() { for i in 0..<10 { t(i) } }", SEMA_E_ASSIGN_TYPE);
+  expect("a range of i32 bounds makes an i32 loop variable ok",
+         T32 "func f(n: i32) { for i in 0..<n { t(i) } }", 0);
+  expect("a range whose constant does not fit the other bound",
+         "func f(b: u8) { for i in b..<300 { } }", SEMA_E_INT_RANGE);
+  expect("a u8 range may end one past 255 ok", "func f(b: u8) { for i in b..<256 { } }", 0);
+  expect("opt orelse 0 is the payload type",
+         T32 "func f(o: i64?) { t(o orelse 0) }", SEMA_E_ASSIGN_TYPE);
+  expect("the default of orelse has the payload type",
+         "func f(o: i32?, n: i64) { let x = o orelse n }", SEMA_E_ASSIGN_TYPE);
+  expect("a constant default of orelse must fit",
+         "func f(o: u8?) { let x = o orelse 300 }", SEMA_E_INT_RANGE);
+  expect("an array element", T32 "func f(a: [2]i64) { t(a[0]) }", SEMA_E_ASSIGN_TYPE);
+  expect("a slice element in a for loop",
+         T32 "func f(s: []i64) { for v in s { t(v) } }", SEMA_E_ASSIGN_TYPE);
+  expect("a List element", T32 "func f(l: List<i64>) { t(l[0]) }", SEMA_E_ASSIGN_TYPE);
+  expect("a sub-slice keeps its element type",
+         T32 "func f(a: [4]i64) { let s = a[1..<3]\n t(s[0]) }", SEMA_E_ASSIGN_TYPE);
+  expect("a string's byte is a u8",
+         "func t(x: i8) {}\nfunc f(s: string) { t(s[0]) }", SEMA_E_ASSIGN_TYPE);
+  expect("a string's byte to a u8 ok",
+         "func t(x: u8) {}\nfunc f(s: string) { t(s[0]) }", 0);
+  expect("a pointee", T32 "func f(p: *i64) { t(*p) }", SEMA_E_ASSIGN_TYPE);
+  expect("an if-let binding is the payload",
+         T32 "func f(o: i64?) { if let v = o { t(v) } }", SEMA_E_ASSIGN_TYPE);
+  expect("a payload binding of a switch arm",
+         T32 "enum S { a(i64), b(i32) }\nfunc f(s: S) { switch s { a(v) => t(v)  b(w) => t(w) } }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("a payload binding of the right type ok",
+         T32 "enum S { a(i64), b(i32) }\nfunc f(s: S) { switch s { a(v) => t(i32(v))  b(w) => t(w) } }",
+         0);
+  expect("a generic function's result",
+         T32 "func id<T>(x: T) -> T { return x }\nfunc f(n: i64) { t(id(n)) }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("try f() is f's result",
+         T32 "func g() throws -> i64 { return 1 }\nfunc f() throws { t(try g()) }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("f() catch 0 is f's result",
+         T32 "func g() throws -> i64 { return 1 }\nfunc f() { t(g() catch 0) }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("an if expression", T32 "func f(c: bool, n: i64) { t(if c { n } else { n }) }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("a switch expression's arm",
+         T32 "func f(k: i32, n: i64) { t(switch k { 1 => k  else => n }) }", SEMA_E_ASSIGN_TYPE);
+  expect("a binding of arms of two types",
+         "func f(k: i32, n: i64) { let x = switch k { 1 => k  else => n } }", SEMA_E_ASSIGN_TYPE);
+  expect("a protocol method's result",
+         T32 "protocol P { func v(self) -> i64 }\nfunc f(p: P) { t(p.v()) }", SEMA_E_ASSIGN_TYPE);
+  expect("a static method's result",
+         T32 "struct S { x: i64\n func mk() -> i64 { return 1 } }\nfunc f() { t(S.mk()) }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("a lambda's result", T32 "func f(n: i64) { let g = (x: i64) => x\n t(g(n)) }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("an optional compared with a constant that does not fit",
+         "func f(o: u8?) -> bool { return o == 300 }", SEMA_E_INT_RANGE);
+  expect("an optional compared with its payload ok",
+         "func f(o: i64?, n: i64) -> bool { return o == n }", 0);
+
   if (failures == 0) {
     printf("  all sema unit tests passed\n");
     return 0;

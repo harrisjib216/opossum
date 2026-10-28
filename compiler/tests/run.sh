@@ -7083,7 +7083,7 @@ func total(xs: []u8) -> i64 {
   for x in xs { s = s + i64(x) }
   return s
 }
-func second(s: [2]f32) -> f64 { return s[1] }
+func second(s: [2]f32) -> f64 { return f64(s[1]) }
 func main(ctx: Context) {
   var buf: [8]u8
   var n: i64
@@ -7869,7 +7869,7 @@ func clampTo(x: i32, lo: i32, hi: i32) -> i32
   return x
 }
 func main(ctx: Context) {
-  let p = Pos.of(21) orelse unreachable
+  var p = Pos.of(21) orelse unreachable
   ctx.io.println(format("{} {}", p.v, p.doubled()))
   ctx.io.println(format("{} {}", Pos.of(0) == null, Pos.of(3) == null))
   ctx.io.println(format("{} {} {}", wrapTruncate(u8, 300), i32(0 - 1), u16(1000)))
@@ -9543,9 +9543,10 @@ $ARGS_HDR
 func main(ctx: Context) {
   let ch = Channel<P>(size: 3)
 }"
-# a call sema cannot resolve (here: a method on a List element, whose type sema
-# does not track) is left as written — and then a backend must refuse a short
-# argument list rather than pass one; C used to stop at a clang error
+# a method on a List element: sema did not track the element's type, so the
+# call was left as written, and a backend had to refuse the short argument list
+# rather than pass one (C used to stop at a clang error). Sema now knows the
+# element is an `Acc`, binds the call, and the default fills `scale`.
 cat > $SCRATCH/opo_args_unres.opo <<'PROG'
 profile app
 struct Acc {
@@ -9559,9 +9560,8 @@ func main(ctx: Context) {
 }
 PROG
 set +e; ./build/opo run $SCRATCH/opo_args_unres.opo >$SCRATCH/argsu.txt 2>&1; aurc=$?; set -e
-if [ "$aurc" -ne 0 ] && grep -q "opo_args_unres.opo:9:27: error\[E9001\].*\`get\` takes 1, this call passes 0" $SCRATCH/argsu.txt \
-   && ! grep -q "too few arguments" $SCRATCH/argsu.txt; then
-  printf "  ok    C: a short call sema could not resolve is E9001, not a clang error\n"
+if [ "$aurc" -eq 0 ] && [ "$(tr '\n' ' ' < $SCRATCH/argsu.txt)" = "2 " ]; then
+  printf "  ok    C: a method on a List element binds its default argument (prints 2)\n"
 else
   printf "  FAIL  C: unresolved short call gave: %s\n" "$(tr '\n' ' ' < $SCRATCH/argsu.txt)"; status=1
 fi
@@ -11415,6 +11415,145 @@ for b in run native; do
     printf "  FAIL  %s sized loop value: %s (want 18446744073709551615|true|18446744073709551614 true 3|4000000000|)\n" "$bl" "$lso"; status=1
   fi
 done
+
+echo
+echo "== an element, a loop variable, an unwrap or a call result has its type =="
+# F29 checked a value against the type it is handed to only when sema knew the
+# value's type, and these it did not: a range's loop variable, `opt orelse 0`,
+# an array, slice or List element and a `for` variable over one, a string's
+# byte, `p?.v`, `*p`, `<-ch`, an if-let or switch-payload binding, `try f()`,
+# `f() catch v`, an if/switch expression, and the result of a generic function,
+# a protocol or static method or a lambda. Each passed silently to an `i32`
+# parameter, and 5000000000 printed 705032704 in both backends.
+VAL_HDR='struct P { v: i64 }
+struct W<T> { v: T  func get(self) -> T { return self.v } }
+enum Sh { circle(i64), rect(w: i64, h: i64) }
+protocol Src { func val(self) -> i64 }
+error E { Bad }
+func takes(x: i32) -> i64 { return i64(x) }
+func takeb(x: i8) -> i64 { return i64(x) }
+func big() throws -> i64 { return 5000000000 }
+func bigOpt() -> i64? { return 5000000000 }
+func idg<T>(x: T) -> T { return x }'
+val_rejects() {  # $1 = label, $2 = error code, $3 = line:col, $4 = declarations, $5 = body of main
+  printf '%s\n%s\nfunc main() {\n  let n: i64 = 5000000000\n%s\n}\n' "$VAL_HDR" "$4" "$5" > $SCRATCH/opo_val.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_val.opo >$SCRATCH/val.txt 2>&1; vc=$?
+  ./build/opo run $SCRATCH/opo_val.opo >/dev/null 2>&1; vr=$?
+  ./build/opo native $SCRATCH/opo_val.opo >/dev/null 2>&1; vn=$?
+  set -e
+  if [ "$vc" -eq 0 ]; then
+    printf "  FAIL  %s was accepted\n" "$1"; status=1
+  elif ! grep -q "opo_val.opo:$3: error\[$2\]" $SCRATCH/val.txt; then
+    printf "  FAIL  %s: expected error[%s] at %s, got: %s\n" "$1" "$2" "$3" "$(tr '\n' ' ' < $SCRATCH/val.txt)"; status=1
+  elif [ "$vr" -eq 0 ] || [ "$vn" -eq 0 ]; then
+    printf "  FAIL  %s was accepted by opo run or opo native\n" "$1"; status=1
+  else
+    printf "  ok    %s is error[%s] at %s\n" "$1" "$2" "$3"
+  fi
+}
+# line 11 is the declarations slot, main's body starts at line 14
+val_rejects "an i64 range's loop variable" E0012 15:35 '' '  let hi: i64 = n + 1
+  for i in n..<hi { println(takes(i)) }'
+val_rejects "a loop variable over constants (an i64)" E0012 14:34 '' '  for i in 0..<3 { println(takes(i)) }'
+val_rejects "a constant bound the other bound cannot hold" E0044 15:16 '' '  let b: u8 = 1
+  for i in b..<300 { println(i) }'
+val_rejects "opt orelse 0 with opt: i64?" E0012 15:17 '' '  let o: i64? = n
+  println(takes(o orelse 0))'
+val_rejects "an orelse default of another type" E0012 15:26 '' '  let o: i32? = 1
+  println(takes(o orelse n))'
+val_rejects "an orelse default the payload cannot hold" E0044 15:26 '' '  let o: i32? = 1
+  println(takes(o orelse 5000000000))'
+val_rejects "an element of a [2]i64" E0012 15:17 '' '  let a: [2]i64 = [n, 1]
+  println(takes(a[0]))'
+val_rejects "a for variable over a []i64" E0012 16:30 '' '  let a: [2]i64 = [n, 1]
+  let s: []i64 = a[0..<2]
+  for v in s { println(takes(v)) }'
+val_rejects "an element of a List<i64>" E0012 16:17 '' '  var l = List<i64>{}
+  l.append(n)
+  println(takes(l[0]))'
+val_rejects "a for variable over a List<i64>" E0012 15:30 '' '  var l = List<i64>{}
+  for v in l { println(takes(v)) }'
+val_rejects "an element through enumerate()" E0012 16:47 '' '  let a: [1]i64 = [n]
+  let s: []i64 = a[0..<1]
+  for (i, v) in s.enumerate() { println(takes(v)) }'
+val_rejects "a string's byte (a u8) for an i8" E0012 15:17 '' '  let s = "abc"
+  println(takeb(s[0]))'
+val_rejects "p?.v orelse 0 on a P?" E0012 15:17 '' '  let p: P? = P{ v: n }
+  println(takes(p?.v orelse 0))'
+val_rejects "a pointee" E0012 16:17 '' '  var m = n
+  let pm: *i64 = &m
+  println(takes(*pm))'
+val_rejects "a channel receive" E0012 16:17 '' '  let ch = Channel<i64>(buffer: 1)
+  ch <- n
+  println(takes(<-ch))'
+val_rejects "a for variable over a Channel<i64>" E0012 16:31 '' '  let ch = Channel<i64>(buffer: 1)
+  ch.close()
+  for v in ch { println(takes(v)) }'
+val_rejects "an if-let binding of an i64?" E0012 15:32 '' '  let o: i64? = n
+  if let v = o { println(takes(v)) }'
+val_rejects "a switch arm's payload binding" E0012 15:41 '' '  let s = Sh.circle(n)
+  switch s { circle(r) => println(takes(r))  rect(w, h) => println(w) }'
+val_rejects "a call returning i64? unwrapped" E0012 14:17 '' '  println(takes(bigOpt() orelse 0))'
+val_rejects "a generic function's result" E0012 14:17 '' '  println(takes(idg(n)))'
+val_rejects "a generic method's result on a List element" E0012 15:17 '' '  var l = List<W<i64>>{}
+  println(takes(l[0].get()))'
+val_rejects "try f()" E0012 11:44 'func viaTry() throws -> i64 { return takes(try big()) }' '  println(1)'
+val_rejects "f() catch 0" E0012 14:17 '' '  println(takes(big() catch 0))'
+val_rejects "a catch value the result cannot hold" E0044 14:25 'func small() throws -> i32 { return 1 }' '  println(small() catch 5000000000)'
+val_rejects "a protocol method's result" E0012 11:43 'func viaSrc(s: Src) -> i64 { return takes(s.val()) }' '  println(1)'
+val_rejects "a static method's result" E0012 14:17 'extend P { func mk(x: i64) -> i64 { return x } }' '  println(takes(P.mk(n)))'
+val_rejects "a lambda's result" E0012 15:17 '' '  let f = (x: i64) => x
+  println(takes(f(n)))'
+val_rejects "an if expression" E0012 15:24 '' '  let c = true
+  println(takes(if c { n } else { 1 }))'
+val_rejects "a switch expression's arm" E0012 15:44 '' '  let k: i32 = 1
+  println(takes(switch k { 1 => k  else => n }))'
+val_rejects "a binding of switch arms of two types" E0012 15:38 '' '  let k: i32 = 1
+  let z = switch k { 1 => k  else => n }'
+val_rejects "an optional compared with a constant its payload cannot hold" E0044 15:16 '' '  let o: u8? = 1
+  println(o == 300)'
+# what stays legal, and prints the right thing in both backends
+cat > $SCRATCH/opo_valok.opo <<'PROG'
+func takes(x: i32) -> i64 { return i64(x) }
+func main() {
+  let n: i32 = 7
+  var t: i64 = 0
+  for i in 0..<n { t = t + takes(i) }
+  for i in 0..<3 { t = t + i }
+  let o: i32? = 5
+  t = t + takes(o orelse 0)
+  let a: [2]i32 = [1, 2]
+  for v in a { t = t + takes(v) }
+  t = t + takes(a[1])
+  println(t)
+}
+PROG
+vo=$(./build/opo run $SCRATCH/opo_valok.opo 2>&1 | tr '\n' ' ')
+vno=$(./build/opo native $SCRATCH/opo_valok.opo 2>&1 | tr '\n' ' ')
+if [ "$vo" = "34 " ] && [ "$vno" = "$vo" ]; then
+  printf "  ok    i32 loop variables, unwraps and elements pass as i32 (C and native: 34)\n"
+else
+  printf "  FAIL  typed-value accept probe: C '%s' native '%s' (want 34)\n" "$vo" "$vno"; status=1
+fi
+# a string's byte is a u8, and `opt == v` compares the payload (C)
+cat > $SCRATCH/opo_valok2.opo <<'PROG'
+func byteOf(b: u8) -> i64 { return i64(b) }
+func main() {
+  let s = "AB"
+  var t: i64 = 0
+  for b in s { t = t + byteOf(b) }
+  t = t + byteOf(s[1])
+  let o: i64? = 8080
+  println(format("{} {} {}", t, o == 8080, o == 8081))
+}
+PROG
+vo2=$(./build/opo run $SCRATCH/opo_valok2.opo 2>&1 | tr '\n' ' ')
+if [ "$vo2" = "197 true false " ]; then
+  printf "  ok    C: a string's bytes are u8s, and an optional compares with its payload\n"
+else
+  printf "  FAIL  C: string-byte / optional-compare probe printed: %s (want 197 true false)\n" "$vo2"; status=1
+fi
 
 echo
 if [ "$status" -eq 0 ]; then

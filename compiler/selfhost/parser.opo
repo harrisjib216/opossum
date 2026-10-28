@@ -18,15 +18,15 @@ pub enum NK {
 
 // child/sibling arena node: `first` = first child, `next` = next sibling (-1 = none)
 pub struct Node {
-  kind: NK
-  text: string
-  typ: string       // base type name for params/fields/fn-returns ("" if none)
-  typ2: string      // its first type argument: List<Token> → "Token" ("" if none)
-  first: i32
-  next: i32
-  file: string      // origin of the token this node starts at — diagnostics
-  line: i32
-  col: i32
+  pub kind: NK
+  pub text: string
+  pub typ: string       // base type name for params/fields/fn-returns ("" if none)
+  pub typ2: string      // its first type argument: List<Token> → "Token" ("" if none)
+  pub first: i32
+  pub next: i32
+  pub file: string      // origin of the token this node starts at — diagnostics
+  pub line: i32
+  pub col: i32
 }
 
 func nkName(k: NK) -> string {

@@ -99,7 +99,7 @@ pub struct Asm {
 // v modulo m, always non-negative — two's complement truncation to a field
 pub func maskN(v: i64, m: i64) -> i64 { return ((v % m) + m) % m }
 
-func isWs(c: i64) -> bool { return c == ' ' || c == '\t' || c == '\r' }
+func isWs(c: u8) -> bool { return c == ' ' || c == '\t' || c == '\r' }
 
 func trim(s: string) -> string {
   var a = 0
@@ -110,7 +110,7 @@ func trim(s: string) -> string {
 }
 
 // index of a character, or -1
-func chIndex(s: string, c: i64) -> i64 {
+func chIndex(s: string, c: u8) -> i64 {
   var i = 0
   while i < s.len {
     if s[i] == c { return i }
@@ -859,7 +859,7 @@ func emitAsciz(a: *Asm, s: string, sect: i64) {
       else if e == 'r' { c = 13 }
       else { c = e }                     // \\ and \" (others are refused by ascizOk)
     }
-    a.put8(sect, c)
+    a.put8(sect, i64(c))
     i = i + 1
   }
   a.put8(sect, 0)

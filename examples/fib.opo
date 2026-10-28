@@ -2,7 +2,7 @@
 // if/else, integer arithmetic, and integer printing. Runs natively today.
 profile app
 
-func fib(n: i32) -> i32 {
+func fib(n: i64) -> i64 {
   if n < 2 { return n }
   return fib(n - 1) + fib(n - 2)
 }

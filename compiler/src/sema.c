@@ -149,6 +149,10 @@ typedef struct {
   Node *root; /* the program, for looking up top-level declarations */
   struct Scope *module; /* the module scope, where a re-checked body starts */
   int inst_depth; /* generic bodies being re-checked under a binding (F29) */
+  /* type nodes sema spelled itself (a slice of an array's element, a
+   * literal's type, …): never part of the tree, freed when sema is done */
+  Node **made;
+  int nmade, capmade;
 } SemaTables;
 
 /* one enclosing loop, for labels and `loop` as a value (§8) */
@@ -920,6 +924,21 @@ static Type through_targs(Ctx *c, StructSig *s, Node *tn, Type t, Node *targs);
 static Node *ret_tnode(Node *fn);
 static Node *find_kid_kind(Node *n, NodeKind k);
 static int is_local_name(Ctx *c, Token t);
+static Node *value_tnode(Ctx *c, Node *e, int depth);
+static Node *call_tnode(Ctx *c, Node *n, int depth);
+static Type tn_type(Ctx *c, Node *tn);
+static Type named_type(TKind k, const char *name, Token at);
+static Node *opt_payload(Node *tn);
+static Node *branch_value(Node *b);
+static Type lambda_result(Ctx *c, Node *lam);
+static Type branches_type(Ctx *c, Node *n, int report);
+static int check_branch_values(Ctx *c, Node *tn, Node *n, const char *what,
+                               const char *verb);
+static Node *type_tnode(Ctx *c, Type t, Token at);
+static void define_arm_payloads(Ctx *c, Node *sw, Node *arm);
+static Type quiet_type(Ctx *c, Node *e);
+static void check_value_type_v(Ctx *c, Node *tn, Node *expr, const char *what,
+                               const char *verb);
 
 /* infer a type for an expression, checking it (and its children) as we go */
 static Type infer(Ctx *c, Node *n) {
@@ -952,6 +971,16 @@ static Type infer(Ctx *c, Node *n) {
       }
       if (is_compare(op)) {
         if (op == TOK_EQEQ || op == TOK_BANGEQ) check_struct_eq(c, n, a, b);
+        /* `opt == 8080` compares the payload when there is one (the backends
+         * do), so the value has the payload's type: `opt_u8 == 300` never
+         * holds, and `opt_i64 == k_i32` mixes two types */
+        if ((op == TOK_EQEQ || op == TOK_BANGEQ) && (a.kind == T_OPT) != (b.kind == T_OPT)) {
+          int left = a.kind == T_OPT;
+          Type p = tn_type(c, opt_payload(value_tnode(c, n->kids[left ? 0 : 1], 0)));
+          if (p.kind == T_UNKNOWN || p.kind == T_OPT) return t_of(T_BOOL);
+          if (left) a = p;
+          else b = p;
+        }
         if (t_numeric(a) || t_numeric(b))
           check_untyped_operands(c, n, unify_numeric(c, n, a, b), a, b);
         return t_of(T_BOOL);
@@ -971,11 +1000,27 @@ static Type infer(Ctx *c, Node *n) {
         return t_of(T_BOOL);
       }
       if (n->tok.kind == TOK_MINUS || n->tok.kind == TOK_TILDE) return x;
-      return t_of(T_UNKNOWN); /* &x, *p */
+      /* `*p` is its pointee and `<-ch` its channel's element */
+      if (n->tok.kind == TOK_STAR || n->tok.kind == TOK_CHANARROW)
+        return tn_type(c, value_tnode(c, n, 0));
+      return t_of(T_UNKNOWN); /* &x */
     }
-    case ND_ORELSE:
+    case ND_ORELSE: {
       infer(c, n->kids[0]);
-      return infer(c, n->kids[1]); /* the default's type */
+      Type d = infer(c, n->kids[1]);
+      /* `opt orelse 0` with `opt: i64?` is an `i64`, and the default has to be
+       * one: it was the default's type, so an untyped `0` let an `i64` pass
+       * where an `i32` is declared */
+      Node *pt = opt_payload(value_tnode(c, n->kids[0], 0));
+      Type p = tn_type(c, pt);
+      if (p.kind == T_UNKNOWN || p.kind == T_OPT) return d;
+      check_const_range(c, pt, n->kids[1]);
+      check_value_type_v(c, pt, n->kids[1], "the default of this `orelse`", "must be");
+      return p;
+    }
+    case ND_OPTMEMBER: /* `p?.v` is an optional */
+      infer(c, n->kids[0]);
+      return t_of(T_OPT);
     case ND_CALL: {
       Node *callee = n->kids[0];
       int nargs = 0;
@@ -1004,14 +1049,23 @@ static Type infer(Ctx *c, Node *n) {
           Node *r = find_kid_kind(fs->tnode, ND_RET);
           return r && r->nkids ? type_of_typenode(r->kids[0]) : t_of(T_VOID);
         }
+        /* `let f = (x: i64) => x`: `f(n)` has the lambda's result */
+        if (fs && fs->lambda && is_local_name(c, callee->tok))
+          return lambda_result(c, fs->lambda);
         if (is_local_name(c, callee->tok)) return t_of(T_UNKNOWN);
         /* a call to a known top-level function: its return type. The argument
          * count is checked once, by check_call_args, which knows about defaults
          * and named arguments (§7) — counting raw arguments here would both
          * miss `f(y: 2)` and double-report `f(1, 2, 3)`. */
         FnSig *f = fn_lookup(c, callee->tok);
+        /* a generic one's, with its type variables bound as the call binds
+         * them: `id(n)` for `id<T>(x: T) -> T` is an `i64` */
+        if (f && f->ret.kind == T_UNKNOWN && f->decl &&
+            find_kid_kind(f->decl, ND_GENERICS))
+          return tn_type(c, call_tnode(c, n, 0));
         if (f) return f->ret;
       }
+      if (callee->kind == ND_GENERIC) return tn_type(c, call_tnode(c, n, 0));
       /* method call recv.m(...): resolve the return type from the struct,
        * read through the receiver's type arguments (`-> T` on a `Box<i64>`) */
       if (callee->kind == ND_MEMBER) {
@@ -1023,6 +1077,12 @@ static Type infer(Ctx *c, Node *n) {
             if (tok_eq(s->methods[m].name, callee->tok))
               return through_targs(c, s, ret_tnode(s->methods[m].decl),
                                    s->methods[m].ret, targs);
+      }
+      /* `Type.make(…)`, a protocol method, `p?.m()`, `m.get(k)` */
+      if (callee->kind == ND_MEMBER || callee->kind == ND_OPTMEMBER) {
+        if (callee->kind == ND_OPTMEMBER) infer(c, callee->kids[0]);
+        Node *rt = call_tnode(c, n, 0);
+        if (rt) return tn_type(c, rt);
       }
       return t_of(T_UNKNOWN);
     }
@@ -1041,11 +1101,45 @@ static Type infer(Ctx *c, Node *n) {
             return through_targs(c, s, s->fields[f].tnode, s->fields[f].type, targs);
       return t_of(T_UNKNOWN);
     }
-    case ND_INDEX:
-    case ND_TRY:
-    case ND_CATCH:
-      for (int i = 0; i < n->nkids; i++) infer(c, n->kids[i]);
-      return t_of(T_UNKNOWN);
+    case ND_INDEX: {
+      Type bt = t_of(T_UNKNOWN);
+      for (int i = 0; i < n->nkids; i++) {
+        Type t = infer(c, n->kids[i]);
+        if (i == 0) bt = t;
+      }
+      if (n->nkids < 2) return t_of(T_UNKNOWN);
+      int range = n->kids[1]->kind == ND_RANGE;
+      /* a string's byte is a `u8`, as `for b in s` gives it (§5) */
+      if (bt.kind == T_STRING)
+        return range ? bt : named_type(T_INT, "u8", n->tok);
+      /* an element of a `[N]T`, `[]T`, `[*]T` or `List<T>` is a `T` */
+      return range ? t_of(T_UNKNOWN) : tn_type(c, value_tnode(c, n, 0));
+    }
+    case ND_TRY: { /* `try f()` is what `f` returns */
+      Type t = t_of(T_UNKNOWN);
+      for (int i = 0; i < n->nkids; i++) {
+        Type k = infer(c, n->kids[i]);
+        if (i == 0) t = k;
+      }
+      return t;
+    }
+    case ND_CATCH: {
+      /* `f() catch v` is what `f` returns, and `v` has to be one of those */
+      Type t = infer(c, n->kids[0]);
+      Node *h = n->kids[n->nkids - 1];
+      if (n->nkids != 2 || h->kind == ND_BLOCK) return t;
+      if (h->kind == ND_NULLLIT) return t.kind == T_UNKNOWN ? t : t_of(T_OPT);
+      infer(c, h);
+      Node *tn = value_tnode(c, n->kids[0], 0);
+      if (t.kind != T_UNKNOWN && tn) {
+        check_const_range(c, tn, h);
+        check_value_type_v(c, tn, h, "the value of this `catch`", "must be");
+      }
+      return t;
+    }
+    case ND_IF:     /* `if c { a } else { b }` in value position */
+    case ND_SWITCH: /* a `switch` expression */
+      return branches_type(c, n, 0);
     default:
       return t_of(T_UNKNOWN);
   }
@@ -1073,6 +1167,7 @@ static Type quiet_type(Ctx *c, Node *e) {
 
 static StructSig *struct_of_expr(Ctx *c, Node *e);
 static Node *field_tnode(Ctx *c, StructSig *s, Node *tn, Node *recv);
+static Node *elem_tnode(Ctx *c, Node *tn);
 
 /* the declared type node of the storage an expression denotes, or NULL when
  * sema cannot tell (a call result, a `List`/`Map` element, an unannotated
@@ -1095,12 +1190,10 @@ static Node *storage_tnode(Ctx *c, Node *e) {
       return NULL;
     }
     case ND_INDEX: {
-      Node *b = storage_tnode(c, e->nkids ? e->kids[0] : NULL);
-      if (!b) return NULL;
-      if (b->kind == ND_TYPE_SLICE || b->kind == ND_TYPE_MANYPTR)
-        return b->nkids ? b->kids[0] : NULL;
-      if (b->kind == ND_TYPE_ARRAY) return b->nkids > 1 ? b->kids[1] : NULL;
-      return NULL;
+      /* an element of a `[N]T`, `[]T`, `[*]T` or `List<T>`; `xs[a..<b]` is
+       * a slice, no element */
+      if (e->nkids < 2 || e->kids[1]->kind == ND_RANGE) return NULL;
+      return elem_tnode(c, storage_tnode(c, e->kids[0]));
     }
     case ND_UNARY:
       if (e->tok.kind == TOK_STAR && e->nkids) {
@@ -1848,6 +1941,7 @@ static void check_value_type_v(Ctx *c, Node *tn, Node *expr, const char *what,
   }
   if (in->kind == ND_TYPE_NAME && is_int_name(in->tok) && is_float_const(c, expr, 0))
     return;
+  if (check_branch_values(c, tn, expr, what, verb)) return;
   Type v = quiet_type(c, expr);
   if (value_fits(c, tn, v, 0)) return;
   char want[80], got[80];
@@ -2311,6 +2405,512 @@ static Node *protocol_method(Ctx *c, Node *recv, Token name) {
   return NULL;
 }
 
+/* ------------------------------------------------------------------ */
+/* The type of a value that is no declared place                       */
+/* ------------------------------------------------------------------ */
+
+/* An element, a loop variable, `opt orelse 0`, `try f()`, a generic call's
+ * result and the like were untyped, so each passed silently where an `i32` is
+ * declared: an `i64` element printed 705032704 for 5000000000. value_tnode
+ * spells the type of such a value as a type node — the structure an element,
+ * a payload or a pointee is read from — and tn_type reads it as a Type. */
+
+/* keep a type node sema spelled itself until sema is done */
+static Node *keep_made(Ctx *c, Node *n) {
+  SemaTables *t = c->t;
+  if (t->nmade == t->capmade) {
+    t->capmade = t->capmade ? t->capmade * 2 : 64;
+    t->made = realloc(t->made, (size_t)t->capmade * sizeof(Node *));
+  }
+  t->made[t->nmade++] = n;
+  return n;
+}
+
+/* a type node `kind` around a copy of `inner`: `[]T` of an array's `T` */
+static Node *made_wrap(Ctx *c, NodeKind kind, Token at, Node *inner) {
+  Node *n = node_new(kind, at);
+  if (inner) node_add(n, clone_type(inner, 0));
+  return keep_made(c, n);
+}
+
+/* a type sema names itself (`u8` for a string's byte) */
+static Type named_type(TKind k, const char *name, Token at) {
+  at.start = name;
+  at.len = (int)strlen(name);
+  return (Type){k, 0, at};
+}
+
+/* the name a concrete Type is spelled with, or a zero token */
+static Token type_name_tok(Ctx *c, Type t, Token at) {
+  static const char t_bool[] = "bool", t_string[] = "string";
+  Token none = {0};
+  switch (t.kind) {
+    case T_INT:
+    case T_FLOAT: return t.untyped || !t.name.len ? none : t.name;
+    case T_BOOL: return named_type(T_BOOL, t_bool, at).name;
+    case T_STRING: return named_type(T_STRING, t_string, at).name;
+    case T_NAMED: return nominal_decl(c, t.name) ? t.name : none;
+    default: return none;
+  }
+}
+
+/* is `tn` a bare type variable of the function or generic struct being
+ * checked? It stands for many types, and sema does not judge its values. */
+static int is_tvar_tnode(Ctx *c, Node *tn) {
+  if (!tn || tn->kind != ND_TYPE_NAME || tn->nkids) return 0;
+  if (c->fn_gens && mentions_tvar(tn, c->fn_gens, 0)) return 1;
+  Node *st = c->self_type.len ? top_decl(c, ND_STRUCT, c->self_type) : NULL;
+  Node *g = st ? find_kid_kind(st, ND_GENERICS) : NULL;
+  return g && mentions_tvar(tn, g, 0);
+}
+
+/* the Type a type node spells, a type variable being unknown */
+static Type tn_type(Ctx *c, Node *tn) {
+  if (!tn || is_tvar_tnode(c, tn)) return t_of(T_UNKNOWN);
+  return type_of_typenode(tn);
+}
+
+/* the element a container type holds — `[N]T`, `[]T`, `[*]T`, `List<T>`,
+ * `Channel<T>` — or NULL */
+static Node *elem_tnode(Ctx *c, Node *tn) {
+  if (!tn) return NULL;
+  switch (tn->kind) {
+    case ND_TYPE_SLICE:
+    case ND_TYPE_MANYPTR:
+      return tn->nkids ? tn->kids[0] : NULL;
+    case ND_TYPE_ARRAY:
+      return tn->nkids > 1 ? tn->kids[1] : NULL;
+    case ND_TYPE_NAME: {
+      Node *ta = find_kid_kind(tn, ND_TYPE_ARGS);
+      if (!ta || ta->nkids != 1 || struct_lookup(c, tn->tok)) return NULL;
+      return name_is(tn->tok, "List") || name_is(tn->tok, "Channel") ? ta->kids[0] : NULL;
+    }
+    default:
+      return NULL;
+  }
+}
+
+/* the payload of an optional type node (`T` of `T?`), or NULL */
+static Node *opt_payload(Node *tn) {
+  return tn && tn->kind == ND_TYPE_OPTIONAL && tn->nkids ? tn->kids[0] : NULL;
+}
+
+/* the value a branch produces in value position: a block's last expression
+ * (`if c { a } else { b }`), or the arm's expression itself */
+static Node *branch_value(Node *b) {
+  if (!b || b->kind != ND_BLOCK) return b;
+  if (!b->nkids) return NULL;
+  /* read from outside the block, a name it declares would be another's */
+  for (int i = 0; i + 1 < b->nkids; i++)
+    if (b->kids[i]->kind == ND_VARDECL) return NULL;
+  Node *last = b->kids[b->nkids - 1];
+  return last->kind == ND_EXPRSTMT && last->nkids ? last->kids[0] : NULL;
+}
+
+static int pattern_variant(Node *pat, Token *variant, Token *qual);
+static Type subject_type(Ctx *c, Node *subj);
+
+/* A switch arm's payload patterns bind names (`circle(r) => …`), by position
+ * as the backends bind them, each with its payload's type. They were never
+ * declared, so `r` was untyped — or an outer `r`. Defines them in the current
+ * scope, which the caller opened for the arm. */
+static void define_arm_payloads(Ctx *c, Node *sw, Node *arm) {
+  EnumSig *se = NULL;
+  int known = 0;
+  for (int p = 0; p + 1 < arm->nkids; p++) {
+    Node *pat = arm->kids[p];
+    Token name, qual;
+    if (pat->kind != ND_CALL || !pattern_variant(pat, &name, &qual)) continue;
+    if (!known) {
+      Type st = subject_type(c, sw->kids[0]);
+      se = st.kind == T_NAMED ? enum_lookup(c, st.name) : NULL;
+      known = 1;
+    }
+    EnumSig *e = qual.len ? enum_lookup(c, qual) : se;
+    if (!e && !qual.len) /* a bare case of the one enum that declares it */
+      for (int i = 0; i < c->t->nenums; i++)
+        if (enum_has_variant(&c->t->enums[i], name)) {
+          if (e) { e = NULL; break; }
+          e = &c->t->enums[i];
+        }
+    Node *v = NULL;
+    for (int i = 0; e && i < e->decl->nkids && !v; i++)
+      if (e->decl->kids[i]->kind == ND_VARIANT && tok_eq(e->decl->kids[i]->tok, name))
+        v = e->decl->kids[i];
+    if (!v) continue;
+    Node *types[MAX_CALL_PARAMS];
+    int nt = 0;
+    for (int i = 0; i < v->nkids && nt < MAX_CALL_PARAMS; i++)
+      if (is_type_kind(v->kids[i]->kind)) types[nt++] = v->kids[i];
+    for (int j = 1, k = 0; j < pat->nkids; j++) {
+      if (pat->kids[j]->kind != ND_ARG) continue;
+      Node *b = arg_value(pat->kids[j]);
+      int slot = k++;
+      if (b->kind != ND_IDENT || name_is(b->tok, "_") || slot >= nt ||
+          scope_find_local(c->scope, b->tok))
+        continue;
+      define_full(c, b->tok, F_LET, SEMA_E_DUP, tn_type(c, types[slot]), types[slot]);
+    }
+  }
+}
+
+/* `T` read off an argument's type node `at` where the parameter declares `pt`
+ * (`xs: []T` given a `[]i64` is `i64`), or NULL */
+static Node *match_tvar(Node *pt, Node *at, Token tv, int depth) {
+  if (!pt || !at || depth > 16) return NULL;
+  if (pt->kind == ND_TYPE_NAME && !pt->nkids && tok_eq(pt->tok, tv)) return at;
+  if (pt->kind != at->kind || pt->nkids != at->nkids) return NULL;
+  if (pt->kind == ND_TYPE_NAME && !tok_eq(pt->tok, at->tok)) return NULL;
+  for (int i = 0; i < pt->nkids; i++) {
+    if (pt->kind == ND_TYPE_ARRAY && i == 0) continue; /* the length */
+    Node *m = match_tvar(pt->kids[i], at->kids[i], tv, depth + 1);
+    if (m) return m;
+  }
+  return NULL;
+}
+
+static Node *value_tnode(Ctx *c, Node *e, int depth);
+
+/* The concrete type a call of the generic `decl` binds each of its type
+ * variables to, as monomorphization will: `f<i64>(…)` says so; otherwise the
+ * first argument of a concrete type a variable stands for (`x: T`, `xs: []T`,
+ * `o: T?`) decides, and constants alone make it `i64` or `f64`. */
+static int call_tvar_binds(Ctx *c, Node *n, Node *decl, Node *gens, TBind *out,
+                           int max) {
+  static const char lit_i64[] = "i64", lit_f64[] = "f64";
+  Node *callee = n->kids[0];
+  Node *ta = callee->kind == ND_GENERIC ? find_kid_kind(callee, ND_TYPE_ARGS) : NULL;
+  Node *ps = fn_params(decl);
+  int nb = 0, k = 0;
+  for (int g = 0; g < gens->nkids && nb < max; g++) {
+    Node *gp = gens->kids[g];
+    if (gp->kind != ND_GENERIC_PARAM) continue;
+    int gi = k++;
+    Token conc = {0};
+    int lit = 0, flit = 0;
+    if (ta) {
+      if (gi < ta->nkids && ta->kids[gi]->kind == ND_TYPE_NAME && !ta->kids[gi]->nkids)
+        conc = ta->kids[gi]->tok;
+    } else {
+      for (int j = 0, ai = 0; ps && j < ps->nkids && !conc.len; j++) {
+        Node *p = ps->kids[j];
+        if (p->kind != ND_PARAM || p->tok.kind == TOK_KW_SELF) continue;
+        Node *arg = call_arg(n, ai++), *pt = decl_type_node(p);
+        if (!arg || !pt) continue;
+        if (pt->kind == ND_TYPE_NAME && !pt->nkids && tok_eq(pt->tok, gp->tok)) {
+          Type v = quiet_type(c, arg);
+          if (v.untyped) {
+            lit = 1;
+            if (v.kind == T_FLOAT) flit = 1;
+            continue;
+          }
+          conc = type_name_tok(c, v, gp->tok);
+        } else {
+          Node *m = match_tvar(pt, value_tnode(c, arg, 1), gp->tok, 0);
+          if (m && m->kind == ND_TYPE_NAME && !m->nkids && !is_tvar_tnode(c, m))
+            conc = m->tok;
+        }
+      }
+      if (!conc.len && lit) {
+        conc = gp->tok;
+        conc.start = flit ? lit_f64 : lit_i64;
+        conc.len = 3;
+      }
+    }
+    if (!conc.len) continue;
+    out[nb].tv = gp->tok;
+    out[nb].concrete = conc;
+    nb++;
+  }
+  return nb;
+}
+
+/* `rt` with the type variables of `gens` bound by `b`, or NULL when one of
+ * them is not bound */
+static Node *subst_result(Ctx *c, Node *rt, Node *gens, TBind *b, int nb) {
+  if (!rt || !gens || !mentions_tvar(rt, gens, 0)) return rt;
+  if (!nb) return NULL;
+  Node *r = keep_made(c, clone_subst(rt, b, nb));
+  return mentions_tvar(r, gens, 0) ? NULL : r;
+}
+
+/* the result type node of a call, when sema can tell */
+static Node *call_tnode(Ctx *c, Node *n, int depth) {
+  Node *callee = n->nkids ? n->kids[0] : NULL;
+  if (!callee) return NULL;
+  if (callee->kind == ND_IDENT || callee->kind == ND_GENERIC) {
+    Sym *fs = scope_lookup(c->scope, callee->tok);
+    if (fs && fs->tnode && fs->tnode->kind == ND_TYPE_FUNC) return fn_type_ret(fs->tnode);
+    if (is_local_name(c, callee->tok)) return NULL;
+    FnSig *f = fn_lookup(c, callee->tok);
+    if (!f || !f->decl) {
+      /* `Channel<i64>(…)`, `List<i64>()`: a value of the type it names */
+      Node *ta = callee->kind == ND_GENERIC ? find_kid_kind(callee, ND_TYPE_ARGS) : NULL;
+      if (!ta) return NULL;
+      Node *tn = keep_made(c, node_new(ND_TYPE_NAME, callee->tok));
+      node_add(tn, clone_type(ta, 0));
+      return tn;
+    }
+    Node *gens = find_kid_kind(f->decl, ND_GENERICS);
+    Node *rt = ret_tnode(f->decl);
+    if (!gens || !mentions_tvar(rt, gens, 0)) return rt;
+    TBind b[8];
+    int nb = call_tvar_binds(c, n, f->decl, gens, b, 8);
+    return subst_result(c, rt, gens, b, nb);
+  }
+  if (callee->kind != ND_MEMBER && callee->kind != ND_OPTMEMBER) return NULL;
+  Node *recv = callee->nkids ? callee->kids[0] : NULL;
+  if (!recv) return NULL;
+  int ws = 0;
+  Node *decl = call_target(c, n, &ws);
+  if (!decl) decl = protocol_method(c, recv, callee->tok);
+  if (decl) {
+    Node *rt = ret_tnode(decl);
+    /* a method of `Box<T>` called on a `Box<i64>`: `-> T` is an `i64` */
+    Node *owner = method_owner(c, decl);
+    Node *ogens = owner ? find_kid_kind(owner, ND_GENERICS) : NULL;
+    if (rt && ogens && mentions_tvar(rt, ogens, 0)) {
+      Node *rtn = recv_tnode(c, recv);
+      Node *otargs = rtn && rtn->kind == ND_TYPE_NAME && tok_eq(rtn->tok, owner->tok)
+                         ? find_kid_kind(rtn, ND_TYPE_ARGS) : NULL;
+      TBind ob[8];
+      int nob = owner_binds(c, ogens, otargs, ob, 8);
+      rt = subst_result(c, rt, ogens, ob, nob);
+    }
+    Node *mg = find_kid_kind(decl, ND_GENERICS);
+    if (rt && mg && mentions_tvar(rt, mg, 0)) {
+      TBind b[8];
+      int nb = call_tvar_binds(c, n, decl, mg, b, 8);
+      rt = subst_result(c, rt, mg, b, nb);
+    }
+    if (rt && rt->kind == ND_TYPE_NAME && name_is(rt->tok, "void")) return NULL;
+    /* `p?.m()` is a `T?` */
+    if (rt && callee->kind == ND_OPTMEMBER && rt->kind != ND_TYPE_OPTIONAL)
+      rt = made_wrap(c, ND_TYPE_OPTIONAL, callee->tok, rt);
+    return rt;
+  }
+  /* `m.get(k)` on a `Map<K, V>` is a `V?` */
+  Node *rtn = value_tnode(c, recv, depth + 1);
+  if (rtn && rtn->kind == ND_TYPE_NAME && name_is(rtn->tok, "Map") &&
+      !struct_lookup(c, rtn->tok) && name_is(callee->tok, "get")) {
+    Node *ta = find_kid_kind(rtn, ND_TYPE_ARGS);
+    if (ta && ta->nkids == 2) return made_wrap(c, ND_TYPE_OPTIONAL, callee->tok, ta->kids[1]);
+  }
+  return NULL;
+}
+
+/* The declared type node of the value `e` produces, when sema can tell: the
+ * storage it names (storage_tnode), or what an element, a slice, a pointee, a
+ * receive, an unwrap, a call or a literal makes of its operands' types.
+ * NULL otherwise. Never infers `e` itself, so infer may use it on `e`. */
+static Node *value_tnode(Ctx *c, Node *e, int depth) {
+  if (!e || depth > 16) return NULL;
+  switch (e->kind) {
+    case ND_IDENT:
+    case ND_SELF:
+    case ND_MEMBER:
+      return storage_tnode(c, e);
+    case ND_OPTMEMBER: {
+      /* `p?.v` is a `V?`, one optional however long the chain */
+      Node *f = storage_tnode(c, e);
+      if (!f) return NULL;
+      return f->kind == ND_TYPE_OPTIONAL ? f : made_wrap(c, ND_TYPE_OPTIONAL, e->tok, f);
+    }
+    case ND_INDEX: {
+      if (e->nkids < 2) return NULL;
+      Node *bt = value_tnode(c, e->kids[0], depth + 1);
+      if (e->kids[1]->kind != ND_RANGE) return elem_tnode(c, bt);
+      /* `xs[a..<b]` is a slice of what `xs` holds */
+      if (bt && bt->kind == ND_TYPE_SLICE) return bt;
+      if (bt && bt->kind == ND_TYPE_ARRAY && bt->nkids > 1)
+        return made_wrap(c, ND_TYPE_SLICE, e->tok, bt->kids[1]);
+      return NULL;
+    }
+    case ND_UNARY: {
+      if (!e->nkids) return NULL;
+      Node *k = value_tnode(c, e->kids[0], depth + 1);
+      switch (e->tok.kind) {
+        case TOK_STAR: /* `*p` */
+          return is_ptr_tnode(k) && k->nkids ? k->kids[0] : NULL;
+        case TOK_CHANARROW: /* `<-ch` */
+          return k && k->kind == ND_TYPE_NAME && name_is(k->tok, "Channel")
+                     ? elem_tnode(c, k) : NULL;
+        case TOK_MINUS:
+        case TOK_TILDE:
+          return k;
+        default:
+          return NULL;
+      }
+    }
+    case ND_ORELSE: {
+      if (e->nkids < 2) return NULL;
+      Node *p = opt_payload(value_tnode(c, e->kids[0], depth + 1));
+      return p ? p : value_tnode(c, e->kids[1], depth + 1);
+    }
+    case ND_TRY:
+      return e->nkids ? value_tnode(c, e->kids[0], depth + 1) : NULL;
+    case ND_CATCH: {
+      if (!e->nkids) return NULL;
+      Node *t = value_tnode(c, e->kids[0], depth + 1);
+      /* `f() catch null` is a `T?` */
+      if (t && e->kids[e->nkids - 1]->kind == ND_NULLLIT && t->kind != ND_TYPE_OPTIONAL)
+        return made_wrap(c, ND_TYPE_OPTIONAL, e->tok, t);
+      return t;
+    }
+    case ND_CALL:
+      return call_tnode(c, e, depth);
+    case ND_STRUCTLIT: {
+      Node *h = e->nkids ? e->kids[0] : NULL;
+      if (!h || (h->kind != ND_IDENT && h->kind != ND_GENERIC)) return NULL;
+      Node *tn = keep_made(c, node_new(ND_TYPE_NAME, h->tok));
+      Node *ta = h->kind == ND_GENERIC ? find_kid_kind(h, ND_TYPE_ARGS) : NULL;
+      if (ta) node_add(tn, clone_type(ta, 0));
+      return tn;
+    }
+    case ND_IF: {
+      /* `if c { a } else { b }` in value position: its branches' type */
+      for (int i = 1; i < e->nkids; i++) {
+        Node *t = value_tnode(c, branch_value(e->kids[i]), depth + 1);
+        if (t) return t;
+      }
+      return NULL;
+    }
+    case ND_SWITCH:
+      for (int i = 1; i < e->nkids; i++) {
+        Node *arm = e->kids[i];
+        if (arm->kind != ND_ARM || !arm->nkids) continue;
+        Node *t = value_tnode(c, branch_value(arm->kids[arm->nkids - 1]), depth + 1);
+        if (t) return t;
+      }
+      return NULL;
+    case ND_LOOP:
+      return value_tnode(c, ast_loop_break_value(e), depth + 1);
+    default:
+      return NULL;
+  }
+}
+
+/* the first `return v` of a lambda's block body (not of a nested lambda) */
+static Node *first_return_value(Node *n, int depth) {
+  if (!n || depth > 64 || n->kind == ND_LAMBDA) return NULL;
+  if (n->kind == ND_RETURN) return n->nkids ? n->kids[0] : NULL;
+  for (int i = 0; i < n->nkids; i++) {
+    Node *v = first_return_value(n->kids[i], depth + 1);
+    if (v) return v;
+  }
+  return NULL;
+}
+
+/* The type of what a lambda bound by `let` returns, read with its parameters
+ * in scope (`let f = (x: i64) => x`: `f(n)` is an `i64`). Quiet: the lambda
+ * itself is checked where it is written. */
+static Type lambda_result(Ctx *c, Node *lam) {
+  if (!lam || lam->nkids < 2 || c->t->inst_depth >= 4) return t_of(T_UNKNOWN);
+  Node *body = lam->kids[1];
+  Node *v = body->kind == ND_BLOCK ? first_return_value(body, 0) : body;
+  if (!v) return t_of(T_UNKNOWN);
+  Scope s;
+  scope_init(&s, c->scope);
+  Diagnostics quiet;
+  diag_init(&quiet, c->d->path);
+  Ctx lc = *c;
+  lc.scope = &s;
+  lc.d = &quiet;
+  Node *ps = lam->kids[0];
+  for (int i = 0; i < ps->nkids; i++)
+    if (ps->kids[i]->kind == ND_PARAM)
+      define_full(&lc, ps->kids[i]->tok, F_LET | S_PARAM, SEMA_E_DUP_PARAM,
+                  tn_type(&lc, decl_type_node(ps->kids[i])), decl_type_node(ps->kids[i]));
+  c->t->inst_depth++;
+  Type t = infer(&lc, v);
+  c->t->inst_depth--;
+  diag_free(&quiet);
+  scope_free(&s);
+  return t;
+}
+
+/* Two values one expression produces — the branches of an `if`, the arms of a
+ * `switch` — and the type they agree on; a constant adapts to the other.
+ * Unknown when they disagree, and then `report` says so: a binding needs one
+ * type, while `println(switch …)` prints each arm at its own. */
+static Type merge_branches(Ctx *c, Node *at, Type a, Type b, int report) {
+  if (a.kind == T_UNKNOWN || a.kind == T_VOID) return b.untyped ? t_of(T_UNKNOWN) : b;
+  if (b.kind == T_UNKNOWN || b.kind == T_VOID) return a.untyped ? t_of(T_UNKNOWN) : a;
+  if (a.untyped && b.untyped)
+    return (a.kind == T_FLOAT || b.kind == T_FLOAT) ? (Type){T_FLOAT, 1, {0}} : a;
+  if (a.untyped && t_numeric(b) && (a.kind == T_INT || b.kind == T_FLOAT)) return b;
+  if (b.untyped && t_numeric(a) && (b.kind == T_INT || a.kind == T_FLOAT)) return a;
+  if (a.kind == T_OPT && b.kind == T_OPT) return a;
+  if (a.kind == T_NAMED && b.kind == T_NAMED &&
+      (!nominal_decl(c, a.name) || !nominal_decl(c, b.name)))
+    return t_of(T_UNKNOWN);
+  if (types_agree(a, b)) return a;
+  if (report) {
+    char ta[80], tb[80];
+    type_text(a, ta, sizeof ta);
+    type_text(b, tb, sizeof tb);
+    ERR(c, SEMA_E_ASSIGN_TYPE, first_tok(at),
+        "this value is %s, but an earlier branch of the same expression is %s, "
+        "and a binding has one type (§6: no implicit conversion; convert one of "
+        "them explicitly)",
+        tb, ta);
+  }
+  return t_of(T_UNKNOWN);
+}
+
+/* the type of an `if` or `switch` in value position: what its branches agree
+ * on, each read in its own scope (a switch arm with the names its patterns
+ * bind); their own statements are checked by the walk */
+static Type branches_type(Ctx *c, Node *n, int report) {
+  Type t = t_of(T_UNKNOWN);
+  int first = 1;
+  for (int i = 1; i < n->nkids; i++) {
+    Node *b = n->kids[i];
+    if (n->kind == ND_SWITCH && (b->kind != ND_ARM || !b->nkids)) continue;
+    Node *v = branch_value(n->kind == ND_SWITCH ? b->kids[b->nkids - 1] : b);
+    if (!v) continue;
+    Scope s;
+    scope_init(&s, c->scope);
+    Scope *saved = c->scope;
+    c->scope = &s;
+    if (n->kind == ND_SWITCH) define_arm_payloads(c, n, b);
+    Type bt = quiet_type(c, v);
+    c->scope = saved;
+    scope_free(&s);
+    t = first ? bt : merge_branches(c, v, t, bt, report);
+    first = 0;
+  }
+  return t;
+}
+
+/* `takes(if c { a } else { b })`: each branch is handed to the declared type */
+static int check_branch_values(Ctx *c, Node *tn, Node *n, const char *what,
+                               const char *verb) {
+  if (!n || !((n->kind == ND_IF && n->nkids > 2) || n->kind == ND_SWITCH)) return 0;
+  for (int i = 1; i < n->nkids; i++) {
+    Node *b = n->kids[i];
+    if (n->kind == ND_SWITCH && (b->kind != ND_ARM || !b->nkids)) continue;
+    Node *v = branch_value(n->kind == ND_SWITCH ? b->kids[b->nkids - 1] : b);
+    if (!v) continue;
+    Scope s;
+    scope_init(&s, c->scope);
+    Scope *saved = c->scope;
+    c->scope = &s;
+    if (n->kind == ND_SWITCH) define_arm_payloads(c, n, b);
+    check_value_type_v(c, tn, v, what, verb);
+    c->scope = saved;
+    scope_free(&s);
+  }
+  return 1;
+}
+
+/* a declared type node for a concrete Type sema inferred (`var x = n` with
+ * `n: i64` declares nothing, but `x` is an `i64`) */
+static Node *type_tnode(Ctx *c, Type t, Token at) {
+  Token name = type_name_tok(c, t, at);
+  return name.len ? keep_made(c, node_new(ND_TYPE_NAME, name)) : NULL;
+}
+
 /* A call's arguments against the parameters they bind (F29). It runs after
  * check_call_args, so a call sema resolved is positional with one argument per
  * parameter; a spliced-in default was checked at its declaration. */
@@ -2677,7 +3277,22 @@ static void check_switch_arm_ranges(Ctx *c, Node *sw) {
 static void check_switch(Ctx *c, Node *sw, int is_expr) {
   check_switch_exhaustive(c, sw, is_expr);
   check_switch_arm_ranges(c, sw);
-  check_kids(c, sw);
+  for (int i = 0; i < sw->nkids; i++) {
+    Node *arm = sw->kids[i];
+    if (i == 0 || arm->kind != ND_ARM) {
+      check(c, arm);
+      continue;
+    }
+    /* each arm in a scope of its own, with the names its patterns bind */
+    Scope s;
+    scope_init(&s, c->scope);
+    Scope *saved = c->scope;
+    c->scope = &s;
+    define_arm_payloads(c, sw, arm);
+    check(c, arm);
+    c->scope = saved;
+    scope_free(&s);
+  }
 }
 
 /* a node in statement position: a `switch` there produces no value */
@@ -2842,7 +3457,8 @@ static void check_member_visible(Ctx *c, Node *n) {
 /* the leftmost token of an expression (a call's callee, a binary's lhs) */
 static Token first_tok(Node *n) {
   while ((n->kind == ND_CALL || n->kind == ND_BINARY || n->kind == ND_MEMBER ||
-          n->kind == ND_INDEX || n->kind == ND_ORELSE || n->kind == ND_STRUCTLIT) &&
+          n->kind == ND_OPTMEMBER || n->kind == ND_INDEX || n->kind == ND_ORELSE ||
+          n->kind == ND_CATCH || n->kind == ND_STRUCTLIT) &&
          n->nkids > 0)
     n = n->kids[0];
   return n->tok;
@@ -3361,6 +3977,13 @@ static Type binding_type(Ctx *c, Node *n, Node *typenode, Node *init, Type ity) 
 /* An initializer against the binding's annotation, `ity` being its type. */
 static void check_binding_init(Ctx *c, Node *n, Node *typenode, Node *init, Type ity) {
   if (!typenode || !init) return;
+  /* `let x: i32 = if c { a } else { b }`: each branch has to be an `i32` */
+  char bw[160];
+  snprintf(bw, sizeof bw, "`%.*s`", n->tok.len, n->tok.start);
+  if (typenode->kind != ND_TYPE_FUNC && check_branch_values(c, typenode, init, bw, "is")) {
+    check_const_range(c, typenode, init);
+    return;
+  }
   /* `value_fits` adds what `assignable` waves through: the payload of a `T?`
    * (`let x: u8? = n` with `n: i64`) and a struct or enum of another name (F29) */
   if (!assignable(type_of_typenode(typenode), ity) || !value_fits(c, typenode, ity, 0))
@@ -3420,6 +4043,9 @@ static void check(Ctx *c, Node *n) {
       Node *typenode, *init;
       split_vardecl(n, &typenode, &init);
       Type ity = init ? infer(c, init) : t_of(T_UNKNOWN);
+      /* `let x = switch …` gives `x` one type, which every arm has to have */
+      if (!typenode && init && (init->kind == ND_IF || init->kind == ND_SWITCH))
+        ity = branches_type(c, init, 1);
       check_binding_init(c, n, typenode, init, ity);
       define_full(c, n->tok, n->flags, SEMA_E_DUP, binding_type(c, n, typenode, init, ity),
                   typenode);
@@ -3432,17 +4058,14 @@ static void check(Ctx *c, Node *n) {
         Sym *ls = scope_find_local(c->scope, n->tok);
         if (ls) ls->lambda = init;
       }
-      /* `var b = Box<i32>{ … }` has the type the literal spells, type
-       * arguments included, so `b.set(n)` reads `T` as `i32` (F29) */
-      if (!typenode && init && init->kind == ND_STRUCTLIT && init->nkids &&
-          init->kids[0]->kind == ND_GENERIC) {
+      /* an unannotated binding has the type node of its value: `var b =
+       * Box<i32>{ … }` the literal's, type arguments included, so `b.set(n)`
+       * reads `T` as `i32` (F29); `let s = a[0..<2]` a `[]T`, `let o =
+       * f()` the `T?` that `f` returns, so `s[0]` and `o orelse 0` are `T`s */
+      if (!typenode && init) {
         Sym *ls = scope_find_local(c->scope, n->tok);
-        Node *ta = find_kid_kind(init->kids[0], ND_TYPE_ARGS);
-        if (ls && !ls->tnode && ta) {
-          Node *tn = node_new(ND_TYPE_NAME, init->kids[0]->tok);
-          node_add(tn, clone_type(ta, 0));
-          ls->tnode = tn; /* not part of the tree: never freed with it */
-        }
+        if (ls && !ls->tnode)
+          ls->tnode = value_tnode(c, init, 0);
       }
       /* `var p: *T = &x` / `let p: *T = &x` needs a mutable place to point at */
       if (init) check_mut_borrow(c, typenode, init);
@@ -3461,6 +4084,14 @@ static void check(Ctx *c, Node *n) {
         check_const_range(c, storage_tnode(c, n->kids[0]), n->kids[1]);
       if (n->nkids >= 1 && n->kids[0]->kind == ND_IDENT) {
         Sym *s = scope_lookup(c->scope, n->kids[0]->tok);
+        /* `x = if c { a } else { b }`: each branch against `x`'s type */
+        Node *xtn = s ? (s->tnode ? s->tnode : type_tnode(c, s->type, n->kids[0]->tok)) : NULL;
+        char xw[160];
+        snprintf(xw, sizeof xw, "`%.*s`", n->kids[0]->tok.len, n->kids[0]->tok.start);
+        if (s && n->tok.kind == TOK_EQ && n->nkids > 1 && xtn &&
+            xtn->kind != ND_TYPE_FUNC && check_branch_values(c, xtn, n->kids[1], xw, "is")) {
+          /* reported per branch */
+        } else
         /* plain `=` to a typed binding must be type-compatible */
         if (s && n->tok.kind == TOK_EQ &&
             (!assignable(s->type, rhs) || !value_fits(c, s->tnode, rhs, 0)))
@@ -3536,26 +4167,52 @@ static void check(Ctx *c, Node *n) {
       Scope *saved = c->scope;
       c->scope = &s;
       Node *pat = n->kids[0], *iter = n->kids[1];
-      /* a range iterable (a..<b) yields an integer loop variable */
-      int range = iter->kind == ND_RANGE;
-      /* a string yields its bytes, each a u8 (§5: a UTF-8 byte view) */
-      int bytes = iter->kind == ND_STRING || iter->kind == ND_RAWSTRING;
-      if (iter->kind == ND_IDENT) {
-        Sym *is = scope_lookup(saved, iter->tok);
-        bytes = is && is->type.kind == T_STRING;
+      /* The loop variable has the type of what it ranges over. It was untyped
+       * unless it was a string's byte, so an `i64` from `lo..<hi` or a
+       * `[]i64` passed silently where an `i32` is declared. */
+      Type vt = t_of(T_UNKNOWN);
+      Node *vtn = NULL;
+      if (iter->kind == ND_RANGE && iter->nkids == 2) {
+        /* `a..<b`: the bounds' type, which they share (§6); constants alone
+         * make the runtime binding an `i64`, as `let i = 0` is one (§3) */
+        Type a = infer(c, iter->kids[0]), b = infer(c, iter->kids[1]);
+        Type r = unify_numeric(c, iter, a, b);
+        if (r.kind == T_INT && !r.untyped && r.name.len) {
+          if (a.untyped) check_int_fits_slack(c, iter->kids[0], r.name, 0);
+          if (b.untyped)
+            check_int_fits_slack(c, iter->kids[1], r.name, iter->tok.kind == TOK_RANGE_HALF);
+          vt = r;
+        } else if (r.untyped && is_untyped_const(c, iter->kids[0], 0) &&
+                   is_untyped_const(c, iter->kids[1], 0)) {
+          vt = default_type(r, pat->tok);
+        } else if (!r.untyped) {
+          vt = r;
+        }
+      } else if (pat->kind != ND_FORPAT) {
+        /* a string yields its bytes, each a u8 (§5: a UTF-8 byte view); an
+         * array, a slice, a `List<T>` or a `Channel<T>` its elements */
+        if (quiet_type(c, iter).kind == T_STRING) {
+          vt = named_type(T_INT, "u8", iter->tok);
+        } else {
+          vtn = elem_tnode(c, value_tnode(c, iter, 0));
+          vt = tn_type(c, vtn);
+        }
       }
-      static const char u8name[] = "u8";
-      Token u8tok = iter->tok;
-      u8tok.start = u8name;
-      u8tok.len = 2;
       if (pat->kind == ND_FORPAT) {
-        for (int i = 0; i < pat->nkids; i++)
-          define(c, pat->kids[i]->tok, F_LET, SEMA_E_DUP);
+        /* `for (i, x) in xs.enumerate()`: `x` is an element of `xs` */
+        Node *en = NULL;
+        if (pat->nkids == 2 && iter->kind == ND_CALL && iter->nkids &&
+            iter->kids[0]->kind == ND_MEMBER && name_is(iter->kids[0]->tok, "enumerate") &&
+            iter->kids[0]->nkids)
+          en = elem_tnode(c, value_tnode(c, iter->kids[0]->kids[0], 0));
+        for (int i = 0; i < pat->nkids; i++) {
+          if (i == 1 && en)
+            define_full(c, pat->kids[i]->tok, F_LET, SEMA_E_DUP, tn_type(c, en), en);
+          else
+            define(c, pat->kids[i]->tok, F_LET, SEMA_E_DUP);
+        }
       } else {
-        define_typed(c, pat->tok, F_LET, SEMA_E_DUP,
-                     range   ? (Type){T_INT, 1, {0}}
-                     : bytes ? (Type){T_INT, 0, u8tok}
-                             : t_of(T_UNKNOWN));
+        define_full(c, pat->tok, F_LET, SEMA_E_DUP, vt, vtn);
       }
       check(c, n->kids[1]); /* iterable */
       loop_enter(c, n);
@@ -3568,11 +4225,14 @@ static void check(Ctx *c, Node *n) {
     case ND_IFLET: {
       check(c, n->kids[0]);
       infer(c, n->kids[0]); /* the optional expression */
+      /* the bound name is the optional's payload: `if let v = o` with
+       * `o: i64?` makes `v` an `i64` */
+      Node *pt = opt_payload(value_tnode(c, n->kids[0], 0));
       Scope s;
       scope_init(&s, c->scope);
       Scope *saved = c->scope;
       c->scope = &s;
-      define(c, n->tok, F_LET, SEMA_E_DUP); /* the bound name */
+      define_full(c, n->tok, F_LET, SEMA_E_DUP, tn_type(c, pt), pt);
       check(c, n->kids[1]);                 /* then-block */
       c->scope = saved;
       scope_free(&s);
@@ -3902,6 +4562,7 @@ static void type_toplevel_bindings(Ctx *c, Node *root) {
     const char *saved_file = c->cur_file;
     if (item->file) c->cur_file = item->file;
     s->type = binding_type(c, item, NULL, init, quiet_type(c, init));
+    s->tnode = value_tnode(c, init, 0);
     c->cur_file = saved_file;
   }
 }
@@ -3991,5 +4652,7 @@ int sema_analyze(const char *path, Node *root, Diagnostics *out) {
   for (int i = 0; i < root->nkids; i++) check_item(&c, root->kids[i]);
 
   scope_free(&module);
+  for (int i = 0; i < tables.nmade; i++) node_free(tables.made[i]);
+  free(tables.made);
   return out->error_count;
 }
