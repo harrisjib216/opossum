@@ -2985,6 +2985,21 @@ else
          "$(tr '\n' ' ' 2>/dev/null < $SCRATCH/opo_lname600b_q.txt | cut -c1-200)"; status=1
 fi
 
+# A generic function's specializations are named <name>_<type> (src/mono.c),
+# built in a 256-byte buffer that kept adding snprintf's would-be length: a
+# generic name past about 250 characters wrote past it, and both backends got
+# garbage names (clang: "expected ';'", the linker: undefined symbols).
+lng=$(printf '%0300d' 0 | tr 0 g)
+printf 'profile core\nfunc %s_max<T>(a: T, b: T) -> T {\n  if a > b { return a }\n  return b\n}\nfunc %s_min<T>(a: T, b: T) -> T {\n  if a < b { return a }\n  return b\n}\nfunc main() {\n  println(%s_max(3, 9))\n  println(%s_max(1.5, 0.5))\n  println(%s_min(3, 9))\n}\n' \
+  "$lng" "$lng" "$lng" "$lng" "$lng" > $SCRATCH/opo_lgen.opo
+lngc=$(./build/opo run $SCRATCH/opo_lgen.opo 2>&1 | tr '\n' ' ' | cut -c1-200)
+lngn=$(./build/opo native $SCRATCH/opo_lgen.opo 2>&1 | tr '\n' ' ' | cut -c1-200)
+if [ "$lngc" = "9 1.5 3 " ] && [ "$lngn" = "9 1.5 3 " ]; then
+  printf "  ok    a 300-character generic function specializes at i64 and f64 in both backends\n"
+else
+  printf "  FAIL  long generic names: C printed %s; native printed %s\n" "$lngc" "$lngn"; status=1
+fi
+
 echo
 echo "== F24: per-process scratch paths (concurrent compiles) =="
 # Two programs whose outputs cannot be confused. If one compile clobbers

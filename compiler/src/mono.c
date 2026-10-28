@@ -112,22 +112,37 @@ static int already_done(Mono *m, const char *name) {
  * argument contributes its own arguments too, so `Box<List<i64>>` and
  * `Box<List<string>>` are two specializations rather than one `Box_List`
  * holding whichever was seen first. `args` is TYPE_ARGS */
-static void mangle_arg(char *buf, int cap, int *n, Node *a) {
-  if (*n >= cap - 1) return;
-  *n += snprintf(buf + *n, (size_t)(cap - *n), "_%.*s", a->tok.len, a->tok.start);
-  if (*n >= cap - 1) { *n = cap - 1; return; }
+/* A mangled name grows on the heap to its whole length. It was built in a
+ * 256-byte buffer: `mangle` cut a long one short, so two specializations
+ * sharing their first 255 bytes were one name, and `mangle_gfunc` kept adding
+ * snprintf's would-be length, so a generic function name past about 250
+ * characters wrote past the buffer. */
+typedef struct { char *s; int n, cap; } MName;
+static void mname_put(MName *b, const char *s, int len) {
+  if (b->n + len + 1 > b->cap) {
+    while (b->n + len + 1 > b->cap) b->cap = b->cap ? b->cap * 2 : 64;
+    b->s = realloc(b->s, (size_t)b->cap);
+  }
+  memcpy(b->s + b->n, s, (size_t)len);
+  b->n += len;
+}
+static Token mname_token(MName *b) {
+  Token t = tok_owned(b->s ? b->s : "", b->n);
+  free(b->s);
+  return t;
+}
+static void mangle_arg(MName *b, Node *a) {
+  mname_put(b, "_", 1);
+  mname_put(b, a->tok.start, a->tok.len);
   Node *sub = find_child(a, ND_TYPE_ARGS);
   if (!sub) return;
-  for (int i = 0; i < sub->nkids; i++) mangle_arg(buf, cap, n, sub->kids[i]);
+  for (int i = 0; i < sub->nkids; i++) mangle_arg(b, sub->kids[i]);
 }
 static Token mangle(Token base, Node *args) {
-  char buf[256];
-  int n = 0;
-  n += snprintf(buf + n, sizeof(buf) - n, "%.*s", base.len, base.start);
-  if (n >= (int)sizeof(buf) - 1) n = (int)sizeof(buf) - 1;
-  for (int i = 0; i < args->nkids; i++)
-    mangle_arg(buf, (int)sizeof(buf), &n, args->kids[i]);
-  return tok_owned(buf, n);
+  MName b = {0};
+  mname_put(&b, base.start, base.len);
+  for (int i = 0; i < args->nkids; i++) mangle_arg(&b, args->kids[i]);
+  return mname_token(&b);
 }
 
 /* ------------------------------------------------------------------ */
@@ -470,12 +485,13 @@ static int gcall_binds(Mono *m, Env *env, Node *call, GFunc *gf, Bind *binds,
 
 /* "maxOf" bound to {T -> i64} becomes "maxOf_i64" */
 static Token mangle_gfunc(GFunc *gf, Bind *binds, int nb) {
-  char buf[256]; int bn = 0;
-  bn += snprintf(buf + bn, sizeof(buf) - bn, "%.*s", gf->name.len, gf->name.start);
-  for (int i = 0; i < nb; i++)
-    bn += snprintf(buf + bn, sizeof(buf) - bn, "_%.*s",
-                   binds[i].concrete.len, binds[i].concrete.start);
-  return tok_owned(buf, bn);
+  MName b = {0};
+  mname_put(&b, gf->name.start, gf->name.len);
+  for (int i = 0; i < nb; i++) {
+    mname_put(&b, "_", 1);
+    mname_put(&b, binds[i].concrete.start, binds[i].concrete.len);
+  }
+  return mname_token(&b);
 }
 
 /* walk statements, tracking types, and specialize any generic-function calls */
