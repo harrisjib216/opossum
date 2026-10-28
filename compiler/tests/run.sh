@@ -2098,10 +2098,10 @@ fi
 echo
 echo "== self-hosted aarch64 assembler (opossum, no external assembler) =="
 asmt=$(./build/opo test selfhost/assembler.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$asmt" = "9" ]; then
-  printf "  ok    selfhost/assembler.opo — encoder, operands, sections, IEEE-754 doubles, bitwise, w-forms, refusals (9)\n"
+if [ "$asmt" = "10" ]; then
+  printf "  ok    selfhost/assembler.opo — encoder, operands, sections, IEEE-754 doubles, bitwise, w-forms, sign extensions, refusals (10)\n"
 else
-  printf "  FAIL  selfhost/assembler.opo tests: %s/9 passed\n" "$asmt"; status=1
+  printf "  FAIL  selfhost/assembler.opo tests: %s/10 passed\n" "$asmt"; status=1
 fi
 # 32-bit loads and stores: the size field and the offset scale both come from the
 # `w` operand. They used to be taken from the x form, so `ldr w0, [x9]` assembled
@@ -2137,6 +2137,66 @@ if command -v clang >/dev/null 2>&1 && command -v otool >/dev/null 2>&1; then
   fi
 else
   printf "  --    skipped the w-form byte comparison (no clang/otool)\n"
+fi
+# codegen_arm narrows to i8/i16/i32 with sxtb/sxth/sxtw and converts a u64 to
+# f64 with ucvtf, and assembler.opo had none of the four: the C-free path
+# refused every program that made either conversion. A whole program, hosted,
+# against clang word for word; then its integer half C-free on QEMU.
+cat > $SCRATCH/opo_shconv.opo <<'SHCVEOF'
+profile core
+func narrow(n: i64) -> i8 { return wrapTruncate(i8, n) }
+func narrow16(n: i64) -> i16 { return wrapTruncate(i16, n) }
+func narrow32(n: i64) -> i32 { return wrapTruncate(i32, n) }
+func tof(u: u64) -> f64 { return f64(u) }
+func ints() {
+  if narrow(300) == 44 { println("i8 ok") }
+  if narrow16(70000) == 4464 { println("i16 ok") }
+  if narrow32(5000000000) == 705032704 { println("i32 ok") }
+}
+func main() {
+  ints()
+  let u: u64 = 4000000000
+  if tof(u) == 4000000000.0 { println("u64 to f64 ok") }
+}
+SHCVEOF
+if command -v clang >/dev/null 2>&1 && command -v otool >/dev/null 2>&1; then
+  rm -f $SCRATCH/opo_shconv.bin
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_shconv.opo > $SCRATCH/opo_shconv.s 2>/dev/null || true
+  ./build/opo run selfhost/assembler.opo $SCRATCH/opo_shconv.s $SCRATCH/opo_shconv.bin >/dev/null 2>&1 || true
+  clang -c $SCRATCH/opo_shconv.s -o $SCRATCH/opo_shconv.o 2>/dev/null || true
+  od -An -tx4 -v $SCRATCH/opo_shconv.bin 2>/dev/null | tr -s ' ' '\n' | grep -v '^$' > $SCRATCH/opo_shconv_ours.txt || true
+  otool -s __TEXT __text $SCRATCH/opo_shconv.o 2>/dev/null | tail -n +3 | awk '{for(i=2;i<=NF;i++) print $i}' > $SCRATCH/opo_shconv_clang.txt
+  shcvn=$(grep -c "sxtb\|sxth\|sxtw\|ucvtf" $SCRATCH/opo_shconv.s || true)
+  if [ "$shcvn" = "4" ] && [ -s $SCRATCH/opo_shconv_ours.txt ] && \
+     diff -q $SCRATCH/opo_shconv_ours.txt $SCRATCH/opo_shconv_clang.txt >/dev/null 2>&1; then
+    printf "  ok    our assembler matches clang on sxtb/sxth/sxtw/ucvtf in a whole program (%s words)\n" \
+           "$(wc -l < $SCRATCH/opo_shconv_ours.txt | tr -d ' ')"
+  else
+    printf "  FAIL  sxt*/ucvtf program: %s conversions emitted, assembler.opo %s\n" "$shcvn" \
+           "$([ -s $SCRATCH/opo_shconv.bin ] && echo 'differs from clang' || echo 'refused it')"; status=1
+  fi
+else
+  printf "  --    skipped the sxt*/ucvtf byte comparison (no clang/otool)\n"
+fi
+printf 'profile core\nfunc narrow(n: i64) -> i8 { return wrapTruncate(i8, n) }\nfunc narrow16(n: i64) -> i16 { return wrapTruncate(i16, n) }\nfunc narrow32(n: i64) -> i32 { return wrapTruncate(i32, n) }\nfunc main() {\n  if narrow(300) == 44 { println("i8 ok") }\n  if narrow16(70000) == 4464 { println("i16 ok") }\n  if narrow32(5000000000) == 705032704 { println("i32 ok") }\n  println("done")\n}\n' \
+  > $SCRATCH/opo_shconv_f.opo
+rm -f $SCRATCH/opo_shconv_f.elf
+./build/opo run selfhost/codegen_arm.opo --free $SCRATCH/opo_shconv_f.opo > $SCRATCH/opo_shconv_f.s 2>/dev/null || true
+./build/opo run selfhost/elf.opo $SCRATCH/opo_shconv_f.s $SCRATCH/opo_shconv_f.elf >/dev/null 2>&1 || true
+if command -v qemu-system-aarch64 >/dev/null 2>&1 && [ -s $SCRATCH/opo_shconv_f.elf ]; then
+  qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel $SCRATCH/opo_shconv_f.elf >$SCRATCH/opo_shconv_q.txt 2>&1 &
+  shcvpid=$!
+  sleep 3
+  kill "$shcvpid" >/dev/null 2>&1; wait "$shcvpid" 2>/dev/null
+  if [ "$(grep -c '^i8 ok\|^i16 ok\|^i32 ok\|^done' $SCRATCH/opo_shconv_q.txt || true)" = "4" ]; then
+    printf "  ok    C-free: i8/i16/i32 narrowing (sxtb/sxth/sxtw) boots on QEMU with the right values\n"
+  else
+    printf "  FAIL  C-free narrowing on QEMU printed: %s\n" "$(tr '\n' ' ' < $SCRATCH/opo_shconv_q.txt)"; status=1
+  fi
+elif [ ! -s $SCRATCH/opo_shconv_f.elf ]; then
+  printf "  FAIL  the C-free toolchain refused a program that narrows to i8/i16/i32\n"; status=1
+else
+  printf "  --    skipped the C-free narrowing boot (no QEMU)\n"
 fi
 if command -v clang >/dev/null 2>&1 && command -v otool >/dev/null 2>&1; then
   for comp in lexer parser sema codegen_arm; do

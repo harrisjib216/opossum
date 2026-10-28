@@ -672,8 +672,28 @@ func encodeOne(a: *Asm, s: string) {
     a.emit(0x1E602000 + numAt(opAt(ops, 1), 1) * 65536 + numAt(opAt(ops, 0), 1) * 32)
     return
   }
-  if mn == "scvtf" {                     // Xn → Dd
-    a.emit(0x9E620000 + regOf(opAt(ops, 1)) * 32 + numAt(opAt(ops, 0), 1))
+  if mn == "scvtf" || mn == "ucvtf" {    // Xn → Dd; ucvtf reads Xn unsigned (a u64)
+    var cbase = 0x9E620000
+    if mn == "ucvtf" { cbase = 0x9E630000 }
+    let cd = opAt(ops, 0)
+    let cn = opAt(ops, 1)
+    if cd.len < 2 || cd[0] != 'd' || cn.len < 2 || cn[0] != 'x' { a.fail(s, "scvtf/ucvtf take Dd, Xn")  return }
+    a.emit(cbase + regOf(cn) * 32 + numAt(cd, 1))
+    return
+  }
+  // sign-extend a narrow value to 64 bits: SBFM Xd, Wn, #0, #7 / #15 / #31.
+  // codegen_arm narrows to i8/i16/i32 with these; they used to be refused.
+  if mn == "sxtb" || mn == "sxth" || mn == "sxtw" {
+    let xd = opAt(ops, 0)
+    let wn = opAt(ops, 1)
+    if xd.len < 2 || xd[0] != 'x' || wn.len < 2 || wn[0] != 'w' || isSpTok(xd) || isSpTok(wn) {
+      a.fail(s, "sxtb/sxth/sxtw take an X destination and a W source")
+      return
+    }
+    var imms = 31
+    if mn == "sxtb" { imms = 7 }
+    if mn == "sxth" { imms = 15 }
+    a.emit(0x93400000 + imms * 1024 + regOf(wn) * 32 + regOf(xd))
     return
   }
   if mn == "fcvtzs" {                    // Dn → Xd
@@ -1232,6 +1252,23 @@ test "32-bit ldr/str keep the w width and the 4-byte offset scale" {
   assert(a.text[24] == 0x8B && a.text[25] == 0x79 && a.text[26] == 0x2D && a.text[27] == 0xB8)
   // the 64-bit and double forms are untouched: ldr x0, [x1, #8] → F9400420
   assert(a.text[28] == 0x20 && a.text[29] == 0x04 && a.text[30] == 0x40 && a.text[31] == 0xF9)
+}
+
+test "sxtb/sxth/sxtw and ucvtf encode to clang's words" {
+  // codegen_arm narrows to i8/i16/i32 with sxt* and converts a u64 to f64 with
+  // ucvtf, and this assembler refused all four: the C-free path could not take
+  // a program that made either conversion
+  var a = assemble("\tsxtb\tx1, w0\n\tsxth\tx1, w0\n\tsxtw\tx0, w0\n\tucvtf\td0, x0\n\tucvtf\td1, x9\n\tscvtf\td0, x1\n")
+  assert(!a.failed)
+  assert(a.text.len == 24)
+  assert(a.text[0] == 0x01 && a.text[1] == 0x1C && a.text[2] == 0x40 && a.text[3] == 0x93)     // 93401C01
+  assert(a.text[4] == 0x01 && a.text[5] == 0x3C && a.text[6] == 0x40 && a.text[7] == 0x93)     // 93403C01
+  assert(a.text[8] == 0x00 && a.text[9] == 0x7C && a.text[10] == 0x40 && a.text[11] == 0x93)   // 93407C00
+  assert(a.text[12] == 0x00 && a.text[13] == 0x00 && a.text[14] == 0x63 && a.text[15] == 0x9E) // 9E630000
+  assert(a.text[16] == 0x21 && a.text[17] == 0x01 && a.text[18] == 0x63 && a.text[19] == 0x9E) // 9E630121
+  assert(a.text[20] == 0x20 && a.text[21] == 0x00 && a.text[22] == 0x62 && a.text[23] == 0x9E) // 9E620020
+  assert(assemble("\tsxtw\tw0, w0\n").failed)   // a W destination is not SBFM X
+  assert(assemble("\tucvtf\td0, w0\n").failed)  // nor a W source the X form
 }
 
 test "refuses an operand it cannot encode instead of wrapping it" {
