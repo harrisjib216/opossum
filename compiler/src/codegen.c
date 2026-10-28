@@ -595,6 +595,26 @@ static const char *c_from_ty(Ty t) {
 /* emit a C type for a type node (primitive, struct, or pointer) */
 static void emit_ctype(Gen *g, Node *type) {
   if (!type) { bemit(&g->out, "void"); return; }
+  if (type->kind == ND_TYPE_FUNC) {
+    /* a function value is a C function pointer. `__typeof__` spells its type
+     * where C would want the name inside it — a parameter, a field, a result;
+     * it was `void`, so `apply(f: func(i64) -> i64, …)` was invalid C */
+    Node *ret = NULL;
+    for (int i = 0; i < type->nkids; i++)
+      if (type->kids[i]->kind == ND_RET) ret = type->kids[i];
+    bemit(&g->out, "__typeof__(");
+    emit_ctype(g, ret && ret->nkids ? ret->kids[0] : NULL);
+    bemit(&g->out, " (*)(");
+    int np = 0;
+    for (int i = 0; i < type->nkids; i++) {
+      if (type->kids[i]->kind == ND_RET) continue;
+      if (np++) bemit(&g->out, ", ");
+      emit_ctype(g, type->kids[i]);
+    }
+    if (!np) bemit(&g->out, "void");
+    bemit(&g->out, "))");
+    return;
+  }
   if (type->kind == ND_TYPE_OPTIONAL) {
     bemit(&g->out, "Opt_");
     bemit_tok(&g->out, type->kids[0]->tok);
@@ -4408,7 +4428,7 @@ static void gen_stmt(Gen *g, Node *n) {
       for (int i = 0; i < n->nkids; i++) {
         NodeKind k = n->kids[i]->kind;
         if (k == ND_TYPE_NAME || k == ND_TYPE_PTR || k == ND_TYPE_OPTIONAL ||
-            k == ND_TYPE_SLICE || k == ND_TYPE_ARRAY)
+            k == ND_TYPE_SLICE || k == ND_TYPE_ARRAY || k == ND_TYPE_FUNC)
           type = n->kids[i];
         else init = n->kids[i];
       }
@@ -4849,6 +4869,21 @@ static void gen_stmt(Gen *g, Node *n) {
         gen_expr(g, init);
         bemit(&g->out, ";\n");
         var_set(g, n->tok, TY_INT, (Token){0}, 0);
+        return;
+      }
+      /* a function-typed local (`let h: func(i64) -> i64 = dbl`): a C
+       * function pointer, and a call through it has the declared result */
+      if (type && type->kind == ND_TYPE_FUNC && init) {
+        emit_ctype(g, type);
+        bemit(&g->out, " ");
+        bemit_tok(&g->out, n->tok);
+        bemit(&g->out, " = ");
+        gen_expr(g, init);
+        bemit(&g->out, ";\n");
+        Node *r = find_kid(type, ND_RET);
+        Node *rt = r && r->nkids ? r->kids[0] : NULL;
+        var_set_n(g, n->tok, ty_from_typename(rt), (Token){0}, 0,
+                  rt && rt->kind == ND_TYPE_NAME ? rt->tok : (Token){0});
         return;
       }
       /* pointer-typed local: *T, *const T, *volatile T, [*]T */
@@ -5771,7 +5806,8 @@ static Node *param_type(Node *param) {
   for (int i = 0; i < param->nkids; i++) {
     NodeKind k = param->kids[i]->kind;
     if (k == ND_TYPE_NAME || k == ND_TYPE_PTR || k == ND_TYPE_OPTIONAL ||
-        k == ND_TYPE_SLICE || k == ND_TYPE_ARRAY || k == ND_TYPE_MANYPTR)
+        k == ND_TYPE_SLICE || k == ND_TYPE_ARRAY || k == ND_TYPE_MANYPTR ||
+        k == ND_TYPE_FUNC)
       return param->kids[i];
   }
   return NULL;
@@ -5938,6 +5974,14 @@ static void seed_body(Gen *g, Node *fn, Token sname, int self_is_ptr) {
     if (pt && pt->kind == ND_TYPE_NAME && name_is(pt->tok, "Channel")) {
       Node *args = find_kid(pt, ND_TYPE_ARGS);
       var_set_chan(g, p->tok, args && args->nkids > 0 ? args->kids[0]->tok : (Token){0});
+      continue;
+    }
+    if (pt && pt->kind == ND_TYPE_FUNC) {
+      /* a function value: a call through it has its declared result */
+      Node *r = find_kid(pt, ND_RET);
+      Node *rt = r && r->nkids ? r->kids[0] : NULL;
+      var_set_n(g, p->tok, ty_from_typename(rt), (Token){0}, 0,
+                rt && rt->kind == ND_TYPE_NAME ? rt->tok : (Token){0});
       continue;
     }
     int ptr = (pt && pt->kind == ND_TYPE_PTR);

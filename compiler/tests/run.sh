@@ -11782,6 +11782,32 @@ strm_rejects "s.toInt() catch 0 (an i64)" 4:17 '  println(takes(s.toInt() catch 
 strm_rejects "s.indexOf(x) orelse 0 (a usize)" 4:17 '  println(takes(s.indexOf("0") orelse 0))'
 
 echo
+echo "== a function-typed parameter takes a function or a lambda (C) =="
+# `apply(f: func(i64) -> i64, …)` emitted `void f`: invalid C, for every caller.
+cat > $SCRATCH/opo_fnparam.opo <<'PROG'
+struct Op { f: func(i64) -> i64 }
+func apply(f: func(i64) -> i64, v: i64) -> i64 { return f(v) }
+func dbl(x: i64) -> i64 { return x * 2 }
+func pick() -> func(i64) -> i64 { return dbl }
+func main() {
+  let g = (x: i64) => x + 1
+  let h: func(i64) -> i64 = dbl
+  let op = Op{ f: dbl }
+  println(apply(dbl, 21))
+  println(apply(g, 41))
+  println(apply(h, 5))
+  println(apply(pick(), 4))
+  println(apply(op.f, 3))
+}
+PROG
+fpo=$(./build/opo run $SCRATCH/opo_fnparam.opo 2>&1 | tr '\n' ' ')
+if [ "$fpo" = "42 42 10 8 6 " ]; then
+  printf "  ok    C: functions and lambdas pass through func-typed parameters (42 42 10 8 6)\n"
+else
+  printf "  FAIL  C: func-typed parameter probe printed: %s\n" "$(echo "$fpo" | cut -c1-200)"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else
