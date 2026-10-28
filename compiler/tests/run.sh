@@ -9919,6 +9919,72 @@ for drv in run native; do
 done
 
 echo
+echo "== a lambda has the result and parameter types of its function type =="
+# F29 checked a lambda's declared parameter types against a function type, but
+# never its result: `let f: func(i64) -> i32 = (x: i64) => x` was accepted,
+# and so was the same lambda passed to, returned as or stored in a
+# `func(i64) -> i32`, and a named `-> i64` function passed where one returning
+# `i32` is declared. A call through a function-typed binding or parameter had
+# no type, so `-> i32 { return f(v) }` with `f: func(i64) -> i64` truncated.
+# A lambda's `return` was held to the enclosing function's type: `return x` in
+# a lambda inside `func main()` was E0006.
+LAM_HDR='struct S { cb: func(i64) -> i32 }
+func apply32(f: func(i64) -> i32, v: i64) -> i64 { return i64(f(v)) }
+func id64(x: i64) -> i64 { return x }
+func takes(x: i32) -> i64 { return i64(x) }'
+lam_rejects() {  # $1 = label, $2 = error code, $3 = line:col, $4 = declarations, $5 = body of main
+  printf '%s\n%s\nfunc main() {\n  let n: i64 = 5000000000\n%s\n}\n' "$LAM_HDR" "$4" "$5" > $SCRATCH/opo_lam.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_lam.opo >$SCRATCH/lam.txt 2>&1; fc=$?
+  ./build/opo run $SCRATCH/opo_lam.opo >/dev/null 2>&1; fr=$?
+  ./build/opo native $SCRATCH/opo_lam.opo >/dev/null 2>&1; fn=$?
+  set -e
+  if [ "$fc" -eq 0 ]; then
+    printf "  FAIL  %s was accepted\n" "$1"; status=1
+  elif ! grep -q "opo_lam.opo:$3: error\[$2\]" $SCRATCH/lam.txt; then
+    printf "  FAIL  %s: expected error[%s] at %s, got: %s\n" "$1" "$2" "$3" "$(tr '\n' ' ' < $SCRATCH/lam.txt)"; status=1
+  elif [ "$fr" -eq 0 ] || [ "$fn" -eq 0 ]; then
+    printf "  FAIL  %s was accepted by opo run or opo native\n" "$1"; status=1
+  else
+    printf "  ok    %s is error[%s] at %s\n" "$1" "$2" "$3"
+  fi
+}
+# line 5 is the declarations slot, main's body starts at line 8
+lam_rejects "(x: i64) => x held as func(i64) -> i32" E0012 8:41 '' '  let f: func(i64) -> i32 = (x: i64) => x
+  println(f(n))'
+lam_rejects "a lambda argument returning i64 for func(i64) -> i32" E0012 8:31 '' '  println(apply32((x: i64) => x, n))'
+lam_rejects "a named -> i64 function for func(i64) -> i32" E0012 8:19 '' '  println(apply32(id64, n))'
+lam_rejects "a lambda returned as func(i64) -> i32" E0012 5:52 'func mk() -> func(i64) -> i32 { return (x: i64) => x }' '  println(mk()(n))'
+lam_rejects "a lambda stored in a func(i64) -> i32 field" E0012 8:30 '' '  let s = S{ cb: (x: i64) => x }'
+lam_rejects "a lambda assigned to a func(i64) -> i32 var" E0012 9:19 '' '  var g: func(i64) -> i32 = (x: i64) => i32(x)
+  g = (x: i64) => x'
+lam_rejects "a block lambda returning i64 for func(i64) -> i32" E0012 8:50 '' '  let h: func(i64) -> i32 = (x: i64) => { return x }'
+lam_rejects "a block lambda that falls off its end" E0007 8:29 '' '  let k: func(i64) -> i32 = (x: i64) => { println(x) }'
+lam_rejects "a constant result that does not fit func(i64) -> u8" E0044 8:40 '' '  let u: func(i64) -> u8 = (x: i64) => 300'
+lam_rejects "an untyped lambda parameter has the declared type" E0012 8:42 '' '  let p: func(i64) -> i64 = (x) => takes(x)'
+lam_rejects "a call through func(i64) -> i64 returned as an i32" E0012 5:55 'func bad(f: func(i64) -> i64, v: i64) -> i32 { return f(v) }' '  println(1)'
+# what stays legal (C only: the native backend has no lambdas yet)
+cat > $SCRATCH/opo_lamok.opo <<'PROG'
+func takes(x: i32) -> i64 { return i64(x) }
+func main() {
+  let n: i64 = 21
+  let f: func(i64) -> i64 = (x: i64) => x * 3
+  let r: i64 = f(n)
+  println(r)
+  let g: func(i64) -> i32 = (x: i64) => i32(x + 1)
+  println(takes(g(n)))
+  let k = (x: i64) => x + 2
+  println(k(n))
+}
+PROG
+fo=$(./build/opo run $SCRATCH/opo_lamok.opo 2>&1 | tr '\n' ' ')
+if [ "$fo" = "63 22 23 " ]; then
+  printf "  ok    C: lambdas of their function type, and calls through one at its result type\n"
+else
+  printf "  FAIL  C: lambda accept probe printed: %s\n" "$fo"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

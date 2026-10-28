@@ -180,6 +180,10 @@ typedef struct {
    * being re-checked for one instantiation (`Box<i64>`); NULL otherwise, and
    * `self` then reads as `Box<T>` */
   Node *self_targs;
+  /* the function type the lambda about to be checked must have, and how the
+   * receiving end reads in a message (check_lambda_body); NULL otherwise */
+  Node *lambda_ftn;
+  const char *lambda_what;
 } Ctx;
 
 #define ERR(c, code, tok, ...)                                                  \
@@ -914,6 +918,8 @@ static Type default_type(Type t, Token at) {
 static StructSig *member_owner(Ctx *c, Node *recv, Type rt, Node **targs);
 static Type through_targs(Ctx *c, StructSig *s, Node *tn, Type t, Node *targs);
 static Node *ret_tnode(Node *fn);
+static Node *find_kid_kind(Node *n, NodeKind k);
+static int is_local_name(Ctx *c, Token t);
 
 /* infer a type for an expression, checking it (and its children) as we go */
 static Type infer(Ctx *c, Node *n) {
@@ -991,6 +997,14 @@ static Type infer(Ctx *c, Node *n) {
         }
         if (is_float_name(callee->tok)) return (Type){T_FLOAT, 0, callee->tok};
         if (name_is(callee->tok, "bool")) return t_of(T_BOOL);
+        /* a call through a binding of function type has its declared result:
+         * `takes(f(n))` with `f: func(i64) -> i64` passed an i64 to an i32 */
+        Sym *fs = scope_lookup(c->scope, callee->tok);
+        if (fs && fs->tnode && fs->tnode->kind == ND_TYPE_FUNC) {
+          Node *r = find_kid_kind(fs->tnode, ND_RET);
+          return r && r->nkids ? type_of_typenode(r->kids[0]) : t_of(T_VOID);
+        }
+        if (is_local_name(c, callee->tok)) return t_of(T_UNKNOWN);
         /* a call to a known top-level function: its return type. The argument
          * count is checked once, by check_call_args, which knows about defaults
          * and named arguments (§7) — counting raw arguments here would both
@@ -1799,6 +1813,14 @@ static int types_agree(Type a, Type b) {
 
 static void check_lambda_sig(Ctx *c, Node *ftn, Node *fn_params_node, Token at,
                              int at_call, const char *what);
+static void check_lambda_body(Ctx *c, Node *ftn, Node *lam, const char *what);
+static void check_fn_result(Ctx *c, Node *ftn, Node *decl, Token at, const char *what);
+/* a type variable and the concrete type a call binds it to */
+typedef struct { Token tv; Token concrete; } TBind;
+
+static Node *clone_subst(Node *n, TBind *b, int nb);
+static void check(Ctx *c, Node *n);
+static int block_exits(Ctx *c, Node *b, int depth);
 
 /* `expr` is handed to something declared `tn`: an argument to its parameter,
  * a value to a struct field, a `return` value to the function's type. Without
@@ -1806,17 +1828,21 @@ static void check_lambda_sig(Ctx *c, Node *ftn, Node *fn_params_node, Token at,
  * across its boundary: an `i64` passed to an `i32` parameter was truncated
  * (F29). `what` names the receiving end for the message. A float constant at
  * an integer type is E0045, reported by check_const_range. */
-static void check_value_type(Ctx *c, Node *tn, Node *expr, const char *what) {
+static void check_value_type_v(Ctx *c, Node *tn, Node *expr, const char *what,
+                               const char *verb) {
   if (!tn || !expr) return;
   Node *in = (tn->kind == ND_TYPE_OPTIONAL && tn->nkids) ? tn->kids[0] : tn;
   if (tn->kind == ND_TYPE_FUNC) {
     /* a lambda, or a named function, where a function type is declared */
-    if (expr->kind == ND_LAMBDA && expr->nkids)
+    if (expr->kind == ND_LAMBDA && expr->nkids) {
       check_lambda_sig(c, tn, expr->kids[0], first_tok(expr), 0, what);
-    else if (expr->kind == ND_IDENT && !is_local_name(c, expr->tok)) {
+      check_lambda_body(c, tn, expr, what);
+    } else if (expr->kind == ND_IDENT && !is_local_name(c, expr->tok)) {
       FnSig *f = fn_lookup(c, expr->tok);
-      if (f && f->decl && !find_kid_kind(f->decl, ND_GENERICS))
+      if (f && f->decl && !find_kid_kind(f->decl, ND_GENERICS)) {
         check_lambda_sig(c, tn, fn_params(f->decl), expr->tok, 1, what);
+        check_fn_result(c, tn, f->decl, expr->tok, what);
+      }
     }
     return;
   }
@@ -1830,12 +1856,106 @@ static void check_value_type(Ctx *c, Node *tn, Node *expr, const char *what) {
   if (in->kind == ND_TYPE_NAME && (is_int_name(in->tok) || is_float_name(in->tok)) &&
       t_numeric(v))
     ERR(c, SEMA_E_ASSIGN_TYPE, first_tok(expr),
-        "%s is %s, but this value is %s (§6: no implicit numeric conversion; "
+        "%s %s %s, but this value is %s (§6: no implicit numeric conversion; "
         "convert it explicitly with `%.*s(…)`)",
-        what, want, got, in->tok.len, in->tok.start);
+        what, verb, want, got, in->tok.len, in->tok.start);
   else
-    ERR(c, SEMA_E_ASSIGN_TYPE, first_tok(expr), "%s is %s, but this value is %s",
-        what, want, got);
+    ERR(c, SEMA_E_ASSIGN_TYPE, first_tok(expr), "%s %s %s, but this value is %s",
+        what, verb, want, got);
+}
+
+static void check_value_type(Ctx *c, Node *tn, Node *expr, const char *what) {
+  check_value_type_v(c, tn, expr, what, "is");
+}
+
+/* the result type a function type declares, or NULL for none (or `void`) */
+static Node *fn_type_ret(Node *ftn) {
+  Node *r = find_kid_kind(ftn, ND_RET);
+  Node *t = r && r->nkids ? r->kids[0] : NULL;
+  return t && !(t->kind == ND_TYPE_NAME && name_is(t->tok, "void")) ? t : NULL;
+}
+
+/* A named function where `func(…) -> R` is declared must return an `R`:
+ * called through the function type, a `-> i32` read as an `i64` (or the
+ * reverse) is whatever the register held. (Where no result is declared, one
+ * the function returns is simply not read.) */
+static void check_fn_result(Ctx *c, Node *ftn, Node *decl, Token at, const char *what) {
+  Node *want = fn_type_ret(ftn), *got = ret_tnode(decl);
+  if (got && got->kind == ND_TYPE_NAME && name_is(got->tok, "void")) got = NULL;
+  char tw[80], tg[80];
+  if (!want) return;
+  if (got) {
+    Type a = type_of_typenode(want), b = type_of_typenode(got);
+    if (a.kind == T_UNKNOWN || b.kind == T_UNKNOWN || find_kid_kind(want, ND_TYPE_ARGS) ||
+        find_kid_kind(got, ND_TYPE_ARGS))
+      return;
+    if (a.kind == T_NAMED && !nominal_decl(c, a.name)) return;
+    if (b.kind == T_NAMED && !nominal_decl(c, b.name)) return;
+    if (types_agree(a, b)) return;
+  }
+  tnode_text(want, tw, sizeof tw);
+  tnode_text(got, tg, sizeof tg);
+  ERR(c, SEMA_E_ASSIGN_TYPE, at, "%s is a function returning %s, but `%.*s` returns %s",
+      what, tw, decl->tok.len, decl->tok.start, got ? tg : "nothing");
+}
+
+/* a diagnostic collected elsewhere, reported as it stands */
+static void diag_take(Diagnostics *to, const Diagnostic *e) {
+  diag_add(to, e->sev, e->code, (Token){0}, "%s", e->msg);
+  Diagnostic *dg = &to->data[to->count - 1];
+  dg->line = e->line;
+  dg->col = e->col;
+  dg->file = e->file;
+}
+
+/* A lambda where the function type `ftn` is declared: its result has to be
+ * the declared result (`func(i64) -> i32` held `(x: i64) => x`, and a call
+ * through it truncated), and a parameter written without a type has the
+ * declared parameter's type. A lambda has no result type of its own, so its
+ * body is checked again — a copy, as check_instantiation does — with the
+ * function type in force, and what only that check finds is reported where it
+ * is, in the lambda. */
+static void check_lambda_body(Ctx *c, Node *ftn, Node *lam, const char *what) {
+  if (lam->nkids < 2 || c->t->inst_depth >= 4) return;
+  Node *want[MAX_CALL_PARAMS];
+  int nw = 0;
+  for (int i = 0; i < ftn->nkids && nw < MAX_CALL_PARAMS; i++)
+    if (ftn->kids[i]->kind != ND_RET) want[nw++] = ftn->kids[i];
+  Node *plain = clone_subst(lam, NULL, 0), *bound = clone_subst(lam, NULL, 0);
+  Node *ps = bound->kids[0];
+  for (int i = 0, k = 0; i < ps->nkids; i++) {
+    if (ps->kids[i]->kind != ND_PARAM) continue;
+    if (!decl_type_node(ps->kids[i]) && k < nw)
+      node_add(ps->kids[i], clone_type(want[k], 0));
+    k++;
+  }
+  Diagnostics dp, db;
+  diag_init(&dp, c->d->path);
+  diag_init(&db, c->d->path);
+  Ctx ic = *c;
+  ic.lambda_ftn = NULL;
+  ic.lambda_what = NULL;
+  ic.d = &dp;
+  c->t->inst_depth++;
+  check(&ic, plain);
+  ic.d = &db;
+  ic.lambda_ftn = ftn;
+  ic.lambda_what = what;
+  check(&ic, bound);
+  c->t->inst_depth--;
+  for (int i = 0; i < db.count; i++) {
+    Diagnostic *e = &db.data[i];
+    if (e->sev != DIAG_ERROR) continue;
+    int seen = 0;
+    for (int j = 0; j < dp.count && !seen; j++)
+      seen = dp.data[j].code == e->code && dp.data[j].line == e->line &&
+             dp.data[j].col == e->col;
+    if (!seen) diag_take(c->d, e);
+  }
+  diag_free(&dp);
+  diag_free(&db);
+  node_free(plain);
+  node_free(bound);
 }
 
 /* A lambda (or a named function) where `func(A, B) -> R` is declared: each of
@@ -1983,9 +2103,6 @@ static void type_self(Ctx *c, Scope *fscope, Node *fn) {
 }
 
 static void check_func(Ctx *c, Node *fn);
-
-/* a type variable and the concrete type a call binds it to */
-typedef struct { Token tv; Token concrete; } TBind;
 
 /* a copy of `n` in which every type name that names a bound type variable
  * names its concrete type instead (keeping its own position) */
@@ -3350,6 +3467,14 @@ static void check(Ctx *c, Node *n) {
           ERR(c, SEMA_E_ASSIGN_TYPE, n->kids[0]->tok,
               "cannot assign a value of a different type to `%.*s`",
               n->kids[0]->tok.len, n->kids[0]->tok.start);
+        /* `f = (x: i64) => x` where `f: func(i64) -> i32` */
+        if (s && n->tok.kind == TOK_EQ && n->nkids > 1 && s->tnode &&
+            s->tnode->kind == ND_TYPE_FUNC) {
+          char what[160];
+          snprintf(what, sizeof what, "`%.*s`", n->kids[0]->tok.len,
+                   n->kids[0]->tok.start);
+          check_value_type(c, s->tnode, n->kids[1], what);
+        }
       } else if (n->nkids > 1 && n->tok.kind == TOK_EQ) {
         /* `s.b = m` / `a[i] = m`: the field's or element's declared type (F29) */
         Node *lv = n->kids[0];
@@ -3478,21 +3603,28 @@ static void check(Ctx *c, Node *n) {
         check_kids(c, n);
         return;
       }
+      /* `fn_has_ret` < 0: a lambda sema has no function type for, whose
+       * result could be anything */
       if (n->nkids > 0 && !c->fn_has_ret)
         ERR(c, SEMA_E_RET_VALUE, n->tok,
             "returning a value from a function with no return type");
-      if (n->nkids == 0 && c->fn_has_ret)
+      if (n->nkids == 0 && c->fn_has_ret > 0)
         ERR(c, SEMA_E_RET_MISSING, n->tok, "missing return value");
       if (n->nkids > 0) {
         check(c, n->kids[0]);
         infer(c, n->kids[0]);
         /* `-> u8 { return 300 }`: the constant must fit the return type */
         check_const_range(c, c->fn_ret_tnode, n->kids[0]);
-        /* `-> i32 { return n }` with `n: i64` (F29) */
+        /* `-> i32 { return n }` with `n: i64` (F29), and a lambda's `return`
+         * against the function type it is held as */
         char what[160];
         snprintf(what, sizeof what, "the return type of `%.*s`", c->fn_name.len,
                  c->fn_name.start);
-        check_value_type(c, c->fn_ret_tnode, n->kids[0], what);
+        if (c->lambda_what)
+          check_value_type_v(c, c->fn_ret_tnode, n->kids[0], c->lambda_what,
+                             "is a function returning");
+        else
+          check_value_type(c, c->fn_ret_tnode, n->kids[0], what);
       }
       return;
     }
@@ -3527,10 +3659,32 @@ static void check(Ctx *c, Node *n) {
       lc.scope = &s;
       lc.loop_depth = 0;
       lc.in_lambda = 1;
-      lc.fn_ret_tnode = NULL; /* a lambda's `return` is its own */
       lc.fn_never = 0;
+      /* A lambda's `return` is its own. It declares no result type: it has
+       * the one of the function type it is checked against
+       * (check_lambda_body), and otherwise sema cannot tell whether it has
+       * one at all — it was held to the enclosing function's, so `return v`
+       * in a lambda inside a `func main()` was E0006. */
+      Node *ft = c->lambda_ftn, *rt = ft ? fn_type_ret(ft) : NULL;
+      lc.lambda_ftn = NULL;
+      lc.lambda_what = ft ? c->lambda_what : NULL;
+      lc.fn_ret_tnode = rt;
+      lc.fn_has_ret = ft ? rt != NULL : -1;
       define_params(&lc, n->kids[0]);
-      check(&lc, n->kids[1]); /* body */
+      Node *body = n->nkids > 1 ? n->kids[1] : NULL;
+      check(&lc, body);
+      if (rt && body && body->kind != ND_BLOCK) {
+        /* `(x: i64) => x` held as a `func(i64) -> i32` */
+        check_const_range(&lc, rt, body);
+        check_value_type_v(&lc, rt, body, lc.lambda_what, "is a function returning");
+      } else if (rt && body && !block_exits(&lc, body, 0)) {
+        char want[80];
+        tnode_text(rt, want, sizeof want);
+        ERR(&lc, SEMA_E_RET_MISSING, n->tok,
+            "this lambda can reach the end of its body without returning a "
+            "value, but %s is a function returning %s",
+            lc.lambda_what, want);
+      }
       scope_free(&s);
       return;
     }
@@ -3598,6 +3752,8 @@ static void check_func(Ctx *c, Node *fn) {
   fc.fn_name = fn->tok;
   fc.fn_gens = find_kid_kind(fn, ND_GENERICS);
   fc.fn_never = is_never_fn(fn);
+  fc.lambda_ftn = NULL;
+  fc.lambda_what = NULL;
   for (int i = 0; i < fn->nkids; i++)
     if (fn->kids[i]->kind == ND_RET) {
       fc.fn_has_ret = 1;

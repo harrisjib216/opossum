@@ -419,6 +419,30 @@ int main(void) {
   expect("arithmetic on a generic field ok",
          BOX_T "func f(b: Box<i64>) -> i64 { return b.v + 1 }", 0);
 
+  /* a lambda against the function type it is held as */
+  expect("a lambda returning i64 held as func(i64) -> i32",
+         "func f() { let g: func(i64) -> i32 = (x: i64) => x }", SEMA_E_ASSIGN_TYPE);
+  expect("a lambda returning i32 held as func(i64) -> i32 ok",
+         "func f() { let g: func(i64) -> i32 = (x: i64) => i32(x) }", 0);
+  expect("a block lambda's return",
+         "func f() { let g: func(i64) -> i32 = (x: i64) => { return x } }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("a block lambda's return in a void function ok",
+         "func f() { let g = (x: i64) => { return x } }", 0);
+  expect("a block lambda that falls off its end",
+         "func f() { let g: func(i64) -> i32 = (x: i64) => { let y = x } }",
+         SEMA_E_RET_MISSING);
+  expect("an untyped lambda parameter has the declared type",
+         "func t(x: i32) {}\nfunc f() { let g: func(i64) -> i64 = (x) => { t(x)\n return x } }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("a lambda argument", "func a(g: func(i64) -> i32) {}\nfunc f() { a((x: i64) => x) }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("a named function of another result type",
+         "func id(x: i64) -> i64 { return x }\nfunc a(g: func(i64) -> i32) {}\nfunc f() { a(id) }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("a call through a function type has its result",
+         "func t(x: i32) {}\nfunc f(g: func(i64) -> i64) { t(g(1)) }", SEMA_E_ASSIGN_TYPE);
+
   if (failures == 0) {
     printf("  all sema unit tests passed\n");
     return 0;
