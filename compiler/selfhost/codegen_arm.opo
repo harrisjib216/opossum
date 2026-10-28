@@ -392,7 +392,7 @@ struct Arm {
   }
   // record a function's declared parameter types (methods include self at 0)
   func noteParams(self: *Arm, p: *Parser, fnNode: i32, name: string) {
-    var k = 0
+    var k: i32 = 0
     var c = p.nodes[fnNode].first
     while c != -1 {
       if p.nodes[c].kind == NK.param {
@@ -711,7 +711,7 @@ struct Arm {
     if n.kind == NK.param || n.kind == NK.letd || n.kind == NK.forst {
       if n.text.len > 0 && self.off(n.text) < 0 {
         var ty = "i32"
-        var kind = 0
+        var kind: i32 = 0
         var size: i32 = 8
         var elem = ""
         if n.kind == NK.param {
@@ -3757,7 +3757,7 @@ struct Arm {
         self.noteParams(p, c, n.text)
       } else if n.kind == NK.structd {
         self.structNames.append(n.text)
-        var fidx = 0
+        var fidx: i32 = 0
         var m = n.first
         while m != -1 {
           if p.nodes[m].kind == NK.field {
@@ -3794,14 +3794,14 @@ struct Arm {
         }
       } else if n.kind == NK.enumd {
         self.enumNames.append(n.text)
-        var vi = 0
+        var vi: i32 = 0
         var m = n.first
         while m != -1 {
           if p.nodes[m].kind == NK.variant {
             self.evEnum.append(n.text)
             self.evName.append(p.nodes[m].text)
             self.evOrd.append(vi)
-            var ar = 0                             // payload fields, if any
+            var ar: i32 = 0                             // payload fields, if any
             var f = p.nodes[m].first
             while f != -1 {
               if p.nodes[f].kind == NK.param {

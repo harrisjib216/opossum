@@ -11728,6 +11728,39 @@ else
 fi
 
 echo
+echo "== what goes into a List, a Map or a Channel has its element type =="
+# `l.append(n)` on a `List<i32>` and `ch <- n` on a `Channel<i32>` with
+# `n: i64 = 5000000000` passed sema, and C stored 705032704; a select arm's
+# `v = <- ch` binding was never declared, so it passed as anything.
+coll_rejects() {  # $1 = label, $2 = error code, $3 = line:col, $4 = body of main
+  printf 'profile app\nfunc takes(x: i32) -> i64 { return i64(x) }\nfunc main() {\n  let n: i64 = 5000000000\n%s\n}\n' "$4" > $SCRATCH/opo_coll.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_coll.opo >$SCRATCH/coll.txt 2>&1; lc=$?
+  ./build/opo run $SCRATCH/opo_coll.opo >/dev/null 2>&1; lr=$?
+  set -e
+  if [ "$lc" -eq 0 ] || [ "$lr" -eq 0 ]; then
+    printf "  FAIL  %s was accepted\n" "$1"; status=1
+  elif grep -q "opo_coll.opo:$3: error\[$2\]" $SCRATCH/coll.txt; then
+    printf "  ok    %s is error[%s] at %s\n" "$1" "$2" "$3"
+  else
+    printf "  FAIL  %s: expected error[%s] at %s, got: %s\n" "$1" "$2" "$3" "$(tr '\n' ' ' < $SCRATCH/coll.txt)"; status=1
+  fi
+}
+coll_rejects "an i64 appended to a List<i32>" E0012 6:12 '  var l = List<i32>{}
+  l.append(n)'
+coll_rejects "a constant a List<u8> cannot hold" E0044 6:12 '  var l = List<u8>{}
+  l.append(300)'
+coll_rejects "an i64 sent on a Channel<i32>" E0012 6:9 '  let ch = Channel<i32>(buffer: 1)
+  ch <- n'
+coll_rejects "an i64 key for a Map<string, string>" E0012 6:9 '  var m = Map<string, string>{}
+  m.put(n, "v")'
+coll_rejects "a select arm's binding" E0012 8:32 '  let ch = Channel<i64>(buffer: 1)
+  ch <- n
+  select {
+    v = <- ch => println(takes(v))
+  }'
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

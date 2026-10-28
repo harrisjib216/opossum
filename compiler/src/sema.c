@@ -929,6 +929,7 @@ static Node *call_tnode(Ctx *c, Node *n, int depth);
 static Type tn_type(Ctx *c, Node *tn);
 static Type named_type(TKind k, const char *name, Token at);
 static Node *opt_payload(Node *tn);
+static Node *elem_tnode(Ctx *c, Node *tn);
 static Node *branch_value(Node *b);
 static Type lambda_result(Ctx *c, Node *lam);
 static Type branches_type(Ctx *c, Node *n, int report);
@@ -991,6 +992,17 @@ static Type infer(Ctx *c, Node *n) {
         Type r = unify_numeric(c, n, a, b);
         check_untyped_operands(c, n, r, a, b);
         return r;
+      }
+      /* `ch <- v`: a `Channel<T>` carries `T`s */
+      if (op == TOK_CHANARROW) {
+        Node *ct = value_tnode(c, n->kids[0], 0);
+        Node *e = ct && ct->kind == ND_TYPE_NAME && name_is(ct->tok, "Channel")
+                      ? elem_tnode(c, ct) : NULL;
+        if (e) {
+          check_const_range(c, e, n->kids[1]);
+          check_value_type_v(c, e, n->kids[1], "a value sent on this channel", "must be");
+        }
+        return t_of(T_VOID);
       }
       return t_of(T_UNKNOWN);
     }
@@ -3139,6 +3151,30 @@ static void check_call_types(Ctx *c, Node *n) {
   int np;
   if (!decl && recv && (decl = protocol_method(c, recv, callee->tok)) != NULL)
     with_self = 0;
+  /* what goes into a collection has its element type: `l.append(n)` on a
+   * `List<i32>` stored an `i64` truncated, as `m.put(k, v)` does a value */
+  if (!decl && recv) {
+    Node *ct = value_tnode(c, recv, 0);
+    Node *ta = ct && ct->kind == ND_TYPE_NAME && !struct_lookup(c, ct->tok)
+                   ? find_kid_kind(ct, ND_TYPE_ARGS) : NULL;
+    Node *want[2] = {NULL, NULL};
+    if (ta && name_is(ct->tok, "List") && ta->nkids == 1 && na == 1 &&
+        name_is(callee->tok, "append"))
+      want[0] = ta->kids[0];
+    if (ta && name_is(ct->tok, "Map") && ta->nkids == 2 && na == 2 &&
+        (name_is(callee->tok, "put") || name_is(callee->tok, "set"))) {
+      want[0] = ta->kids[0];
+      want[1] = ta->kids[1];
+    }
+    for (int j = 0; j < 2 && j < na; j++) {
+      if (!want[j]) continue;
+      snprintf(what, sizeof what, "%s of this `%.*s`",
+               ct->tok.len == 3 ? (j ? "a value" : "a key") : "an element",
+               ct->tok.len, ct->tok.start);
+      check_const_range(c, want[j], arg_value(args[j]));
+      check_value_type(c, want[j], arg_value(args[j]), what);
+    }
+  }
   if (!decl) return;
   np = bindable_params(decl, with_self, params, MAX_CALL_PARAMS);
   if (np < 0 || np != na) return; /* an arity error was reported already */
@@ -4536,6 +4572,19 @@ static void check(Ctx *c, Node *n) {
     case ND_FUNC:
       check_func(c, n);
       return;
+    case ND_SELECTARM: {
+      /* `v = <- ch => …` binds what `ch` carries; it was never declared */
+      Node *e = (n->flags & F_NAMED) && n->nkids ? value_tnode(c, n->kids[0], 0) : NULL;
+      Scope s;
+      scope_init(&s, c->scope);
+      Scope *saved = c->scope;
+      c->scope = &s;
+      if (n->flags & F_NAMED) define_full(c, n->tok, F_LET, SEMA_E_DUP, tn_type(c, e), e);
+      check_kids(c, n);
+      c->scope = saved;
+      scope_free(&s);
+      return;
+    }
     case ND_SWITCH: /* in value position (statement switches go through check_stmt) */
       check_switch(c, n, 1);
       return;

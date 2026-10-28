@@ -530,6 +530,14 @@ int main(void) {
   expect("an i64? assigned to an i32?",
          "func f(o: i64?) { var p: i32? = null\n p = o }", SEMA_E_ASSIGN_TYPE);
 
+  /* what goes into a collection has its element type */
+  expect("an i64 appended to a List<i32>",
+         "func f(n: i64) { var l = List<i32>{}\n l.append(n) }", SEMA_E_ASSIGN_TYPE);
+  expect("an i64 sent on a Channel<i32>",
+         "func f(n: i64) { let ch = Channel<i32>(buffer: 1)\n ch <- n }", SEMA_E_ASSIGN_TYPE);
+  expect("an i32 appended to a List<i32> ok",
+         "func f(n: i32) { var l = List<i32>{}\n l.append(n) }", 0);
+
   if (failures == 0) {
     printf("  all sema unit tests passed\n");
     return 0;

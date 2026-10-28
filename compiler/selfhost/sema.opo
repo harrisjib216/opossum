@@ -91,7 +91,7 @@ struct Sema {
         if self.has(self.fnames, n.text) {
           self.errs.append(format("duplicate function '{}'", n.text))
         }
-        var pc = 0
+        var pc: i32 = 0
         var k = n.first
         while k != -1 {
           if p.nodes[k].kind == NK.param { pc = pc + 1 }
