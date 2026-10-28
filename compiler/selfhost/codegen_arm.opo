@@ -3897,6 +3897,12 @@ struct Arm {
       io.println("_start:")
       io.println("\tmovz\tx0, #0x4020, lsl #16")   // SP inside QEMU virt RAM
       io.println("\tmov\tsp, x0")
+      // the CPU leaves reset with CPACR_EL1.FPEN = 0, so every FP/SIMD
+      // instruction traps: the first float operation used to hang the image.
+      // FPEN = 0b11 (bits 21:20) stops the trap; the isb makes it take effect
+      io.println("\tmovz\tx0, #0x30, lsl #16")
+      io.println("\tmsr\tcpacr_el1, x0")
+      io.println("\tisb")
       if hasMain { io.println("\tbl\t_opo_usermain") } else { io.println("\tbl\t_run") }
       io.println("Lopo_halt:")
       io.println("\tb\tLopo_halt")
@@ -4693,6 +4699,8 @@ test "--free is the bare-metal target; `profile core` alone is hosted" {
   assert(io.out.contains("\tb.lo\tLopo_stack_overflow"))
   assert(io.out.contains("Lopo_stack_overflow:"))
   assert(io.out.contains("_opo_stack_bottom:"))
+  // the FP/SIMD unit is on before main, or the first float operation traps
+  assert(io.out.contains("\tmsr\tcpacr_el1, x0\n\tisb\n"))
   // `profile core` is an ordinary hosted program — it keeps to the core library,
   // it does not give up libc (examples/lib/arena.opo is one)
   var io2 = FakeConsole{}

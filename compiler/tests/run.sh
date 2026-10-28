@@ -2098,10 +2098,10 @@ fi
 echo
 echo "== self-hosted aarch64 assembler (opossum, no external assembler) =="
 asmt=$(./build/opo test selfhost/assembler.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$asmt" = "10" ]; then
-  printf "  ok    selfhost/assembler.opo — encoder, operands, sections, IEEE-754 doubles, bitwise, w-forms, sign extensions, refusals (10)\n"
+if [ "$asmt" = "11" ]; then
+  printf "  ok    selfhost/assembler.opo — encoder, operands, sections, IEEE-754 doubles, bitwise, w-forms, sign extensions, msr/isb, refusals (11)\n"
 else
-  printf "  FAIL  selfhost/assembler.opo tests: %s/10 passed\n" "$asmt"; status=1
+  printf "  FAIL  selfhost/assembler.opo tests: %s/11 passed\n" "$asmt"; status=1
 fi
 # 32-bit loads and stores: the size field and the offset scale both come from the
 # `w` operand. They used to be taken from the x form, so `ldr w0, [x9]` assembled
@@ -2380,6 +2380,38 @@ elif [ ! -s $SCRATCH/opo_shbso.elf ]; then
   printf "  FAIL  the C-free toolchain did not link the deep-recursion program\n"; status=1
 else
   printf "  --    skipped the C-free stack-overflow boot (no QEMU)\n"
+fi
+# --free's _start never turned the FP/SIMD unit on (CPACR_EL1.FPEN is 0 out of
+# reset), so the first float operation trapped and the image hung after
+# "before". QEMU is killed after 3 s: a hang fails the check.
+cat > $SCRATCH/opo_shbfp.opo <<'SHBFPEOF'
+profile core
+func half(x: f64) -> f64 { return x / 2.0 }
+func main() {
+  println("before")
+  if half(3.0) == 1.5 { println("half(3.0) is 1.5") } else { println("half(3.0) is wrong") }
+  if half(7.0) * 4.0 - 1.25 == 12.75 { println("half(7.0) * 4.0 - 1.25 is 12.75") } else { println("arithmetic is wrong") }
+  println("after")
+}
+SHBFPEOF
+rm -f $SCRATCH/opo_shbfp.elf
+./build/opo run selfhost/codegen_arm.opo --free $SCRATCH/opo_shbfp.opo > $SCRATCH/opo_shbfp.s 2>/dev/null || true
+./build/opo run selfhost/elf.opo $SCRATCH/opo_shbfp.s $SCRATCH/opo_shbfp.elf >/dev/null 2>&1 || true
+if command -v qemu-system-aarch64 >/dev/null 2>&1 && [ -s $SCRATCH/opo_shbfp.elf ]; then
+  qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel $SCRATCH/opo_shbfp.elf >$SCRATCH/opo_shbfp_q.txt 2>&1 &
+  shbfppid=$!
+  sleep 3
+  kill "$shbfppid" >/dev/null 2>&1; wait "$shbfppid" 2>/dev/null
+  if [ "$(grep -cxF -e 'before' -e 'half(3.0) is 1.5' -e 'half(7.0) * 4.0 - 1.25 is 12.75' -e 'after' $SCRATCH/opo_shbfp_q.txt || true)" = "4" ] && \
+     ! grep -q "wrong" $SCRATCH/opo_shbfp_q.txt; then
+    printf "  ok    C-free: float arithmetic runs on QEMU and gives the right values\n"
+  else
+    printf "  FAIL  C-free floats on QEMU printed: %s\n" "$(tr '\n' ' ' < $SCRATCH/opo_shbfp_q.txt)"; status=1
+  fi
+elif [ ! -s $SCRATCH/opo_shbfp.elf ]; then
+  printf "  FAIL  the C-free toolchain did not link the float program\n"; status=1
+else
+  printf "  --    skipped the C-free float boot (no QEMU)\n"
 fi
 
 # ── the self-hosting FIXPOINT ──────────────────────────────────────────────

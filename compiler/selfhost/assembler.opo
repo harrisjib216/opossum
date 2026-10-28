@@ -278,6 +278,17 @@ func condOf(c: string) -> i64 {
   return 0 - 1
 }
 
+// a system register the bare-metal boot stub names, as MSR/MRS's bits 20:5
+// (op0 - 2, op1, CRn, CRm, op2), or -1: any other name is refused, since
+// guessing its numbers would write some other register
+func sysregBits(r: string) -> i64 {
+  if r == "cpacr_el1" { return sysregEnc(3, 0, 1, 0, 2) }
+  return 0 - 1
+}
+func sysregEnc(op0: i64, op1: i64, crn: i64, crm: i64, op2: i64) -> i64 {
+  return (op0 - 2) * 524288 + op1 * 65536 + crn * 4096 + crm * 256 + op2 * 32
+}
+
 // the label in `foo@PAGE` / `foo@PAGEOFF`
 func pageLabel(ops: string) -> string {
   let at = subIndex(ops, "@PAGE")
@@ -718,6 +729,22 @@ func encodeOne(a: *Asm, s: string) {
     var inv = cc + 1
     if cc % 2 == 1 { inv = cc - 1 }      // cond ^ 1, without bitwise ops
     a.emit(0x9A9F07E0 + inv * 4096 + regOf(opAt(ops, 0)))
+    return
+  }
+  // the bare-metal boot stub's system-register write and barrier
+  if mn == "isb" {
+    if ops != "" { a.fail(s, "isb takes no operand")  return }
+    a.emit(0xD5033FDF)
+    return
+  }
+  if mn == "msr" {                       // MSR <sysreg>, Xt
+    let sr = sysregBits(opAt(ops, 0))
+    let xt = opAt(ops, 1)
+    if sr < 0 || xt.len < 2 || xt[0] != 'x' || opAt(ops, 2) != "" {
+      a.fail(s, "msr takes a system register this assembler knows and an X register")
+      return
+    }
+    a.emit(0xD5100000 + sr + regOf(xt))
     return
   }
   if mn == "blr" {
@@ -1269,6 +1296,20 @@ test "sxtb/sxth/sxtw and ucvtf encode to clang's words" {
   assert(a.text[20] == 0x20 && a.text[21] == 0x00 && a.text[22] == 0x62 && a.text[23] == 0x9E) // 9E620020
   assert(assemble("\tsxtw\tw0, w0\n").failed)   // a W destination is not SBFM X
   assert(assemble("\tucvtf\td0, w0\n").failed)  // nor a W source the X form
+}
+
+test "the boot stub's msr cpacr_el1 and isb encode to clang's words" {
+  // --free's _start turns the FP/SIMD unit on with these; this assembler
+  // refused both, so the C-free path could not take a boot stub that did
+  var a = assemble("\tmovz\tx0, #0x30, lsl #16\n\tmsr\tcpacr_el1, x0\n\tisb\n")
+  assert(!a.failed)
+  assert(a.text.len == 12)
+  assert(a.text[0] == 0x00 && a.text[1] == 0x06 && a.text[2] == 0xA0 && a.text[3] == 0xD2)     // D2A00600
+  assert(a.text[4] == 0x40 && a.text[5] == 0x10 && a.text[6] == 0x18 && a.text[7] == 0xD5)     // D5181040
+  assert(a.text[8] == 0xDF && a.text[9] == 0x3F && a.text[10] == 0x03 && a.text[11] == 0xD5)   // D5033FDF
+  assert(assemble("\tmsr\tsctlr_el1, x0\n").failed)    // no numbers for it: refused, not guessed
+  assert(assemble("\tmsr\tcpacr_el1, w0\n").failed)
+  assert(assemble("\tisb\tx0\n").failed)
 }
 
 test "refuses an operand it cannot encode instead of wrapping it" {
