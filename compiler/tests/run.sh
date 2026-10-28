@@ -9985,6 +9985,152 @@ else
 fi
 
 echo
+echo "== an if expression's block runs its statements before its value (all backends) =="
+# C took only a block branch's last expression: `hits += 1` before the value
+# never ran (a silent wrong count), and a local the branch declared was
+# undeclared C. Natively an `if` in value position was E9001. Every statement
+# of a branch now runs, in order, before its value, and the value is typed with
+# the branch's own locals in scope (C typed it by the then-branch alone,
+# against the outer names: a shadowing `let q: i64 = 300` read as an outer u8).
+cat > $SCRATCH/opo_ifval.opo <<'PROG'
+profile app
+func main(ctx: Context) {
+  var hits: i64 = 0
+  let c: bool = true
+  let v: i64 = if c {
+    hits += 1
+    10
+  } else {
+    hits += 100
+    0
+  }
+  ctx.io.println(format("v={} hits={}", v, hits))
+}
+PROG
+cat > $SCRATCH/opo_ifval2.opo <<'PROG'
+profile app
+func pick(n: i64) -> i64 {
+  var t: i64 = 0
+  return if n > 0 {
+    t += n
+    t * 2
+  } else if n == 0 {
+    t += 100
+    t
+  } else {
+    t -= 1
+    t
+  }
+}
+func twice(n: i64) -> i64 { return n * 2 }
+func main(ctx: Context) {
+  var hits: i64 = 0
+  let n: i64 = 3
+  let x: i64 = 7
+  ctx.io.println(format("{} {} {}", pick(5), pick(0), pick(-2)))
+  let s = if n > 2 {
+    hits += 1
+    let lbl = "big"
+    lbl
+  } else {
+    "small"
+  }
+  ctx.io.println(format("{} {}", s, hits))
+  let f = if n > 2 {
+    hits += 1
+    let x = 1.25
+    x * 2.0
+  } else {
+    0.5
+  }
+  ctx.io.println(format("{} {} {}", f, hits, x))
+  let b = if n > 2 {
+    hits += 1
+    n == 3
+  } else {
+    false
+  }
+  ctx.io.println(format("{} {}", b, hits))
+  ctx.io.println(twice(if n > 2 {
+    hits += 10
+    n
+  } else {
+    0
+  }))
+  ctx.io.println(hits)
+  var k: i64 = 0
+  let r = loop {
+    k += 1
+    if k > 3 {
+      break if k > 0 {
+        hits += 1
+        k * 10
+      } else {
+        0
+      }
+    }
+  }
+  ctx.io.println(format("{} {} {}", r, k, hits))
+  let sw = switch n {
+    3 => {
+      hits += 1
+      let inner = if n > 0 {
+        hits += 1
+        n + 1
+      } else {
+        0
+      }
+      inner * 2
+    }
+    else => 0
+  }
+  ctx.io.println(format("{} {}", sw, hits))
+  let nested = if n > 0 {
+    hits += 1
+    if n > 1 {
+      hits += 1
+      n * 100
+    } else {
+      1
+    }
+  } else {
+    2
+  }
+  ctx.io.println(format("{} {}", nested, hits))
+  ctx.io.println(if n > 2 { "yes" } else { "no" })
+  ctx.io.println(if n > 2 { n == 3 } else { false })
+  ctx.io.println(if n > 2 { 1.5 } else { 2.5 })
+  let q: u8 = 9
+  let wide = if n > 0 {
+    let q: i64 = 300
+    q
+  } else {
+    1
+  }
+  ctx.io.println(format("{} {}", wide + 1, q))
+  let big: u64 = 18446744073709551615
+  let bb = if n > 100 { 0 } else { big }
+  ctx.io.println(bb)
+}
+PROG
+ifexp2="10 100 -1|big 1|2.5 2 7|true 3|6|13|40 4 14|8 16|300 18|yes|true|1.5|301 9|18446744073709551615|"
+for b in run native; do
+  bl=C; [ "$b" = native ] && bl=native
+  ifo=$(./build/opo $b $SCRATCH/opo_ifval.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$ifo" = "v=10 hits=1|" ]; then
+    printf "  ok    %s: an if branch's statements run before its value\n" "$bl"
+  else
+    printf "  FAIL  %s if-expression statements: %s (want v=10 hits=1|)\n" "$bl" "$ifo"; status=1
+  fi
+  ifo=$(./build/opo $b $SCRATCH/opo_ifval2.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$ifo" = "$ifexp2" ]; then
+    printf "  ok    %s: if values in returns, arguments, else-if chains, loops and switch arms\n" "$bl"
+  else
+    printf "  FAIL  %s if values: %s (want %s)\n" "$bl" "$ifo" "$ifexp2"; status=1
+  fi
+done
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

@@ -419,6 +419,12 @@ static Node *block_value(Node *n) {
  * arm, the block's declarations — so the value it yields can be classified
  * from outside the arm (a switch's type is asked before any arm runs).
  * Returns the depth to restore. */
+static void block_scope_push(Asm *a, Node *body) {
+  if (body->kind == ND_BLOCK)
+    for (int i = 0; i < body->nkids; i++)
+      if (body->kids[i]->kind == ND_VARDECL)
+        vis_push(a, decl_find(a, body->kids[i], body->kids[i]->tok));
+}
 static int arm_scope_enter(Asm *a, Node *arm) {
   int sv = a->nvis;
   Node *pat = arm->kids[0];
@@ -428,11 +434,13 @@ static int arm_scope_enter(Asm *a, Node *arm) {
       Node *bind = pat->kids[j]->kids[pat->kids[j]->nkids - 1];
       vis_push(a, decl_find(a, bind, bind->tok));
     }
-  Node *body = arm->kids[arm->nkids - 1];
-  if (body->kind == ND_BLOCK)
-    for (int i = 0; i < body->nkids; i++)
-      if (body->kids[i]->kind == ND_VARDECL)
-        vis_push(a, decl_find(a, body->kids[i], body->kids[i]->tok));
+  block_scope_push(a, arm->kids[arm->nkids - 1]);
+  return sv;
+}
+/* ...and an `if` expression's branch (`kids[1]` or `kids[2]`), the same way */
+static int branch_scope_enter(Asm *a, Node *branch) {
+  int sv = a->nvis;
+  block_scope_push(a, branch);
   return sv;
 }
 
@@ -811,6 +819,14 @@ static Ty expr_type(Asm *a, Node *n) {
         if (t == T_FLOAT) return T_FLOAT;
       }
       return T_INT;
+    case ND_IF: /* an `if` used as a value: any float branch decides, as above */
+      for (int i = 1; i < n->nkids && i < 3; i++) {
+        int sv = branch_scope_enter(a, n->kids[i]);
+        Ty t = expr_type(a, block_value(n->kids[i]));
+        a->nvis = sv;
+        if (t == T_FLOAT) return T_FLOAT;
+      }
+      return T_INT;
     case ND_LOOP: { /* a `loop` used as a value has its break value's class */
       Node *bv = ast_loop_break_value(n);
       return bv ? expr_type(a, bv) : T_INT;
@@ -838,11 +854,23 @@ static int switch_arm_any(Asm *a, Node *sw, int (*pred)(Asm *, Node *)) {
   return 0;
 }
 
+/* ...and does either branch of an `if` expression? */
+static int if_branch_any(Asm *a, Node *n, int (*pred)(Asm *, Node *)) {
+  for (int i = 1; i < n->nkids && i < 3; i++) {
+    int sv = branch_scope_enter(a, n->kids[i]);
+    int hit = pred(a, block_value(n->kids[i]));
+    a->nvis = sv;
+    if (hit) return 1;
+  }
+  return 0;
+}
+
 /* is an expression string-typed? (literal, string local/param, string field,
  * format(), or a string-returning free function / method) */
 static int is_str_expr(Asm *a, Node *n) {
   if (n->kind == ND_STRING) return 1;
   if (n->kind == ND_SWITCH) return switch_arm_any(a, n, is_str_expr);
+  if (n->kind == ND_IF) return if_branch_any(a, n, is_str_expr);
   if (n->kind == ND_LOOP) { /* a `loop` used as a value (§8) */
     Node *bv = ast_loop_break_value(n);
     return bv && is_str_expr(a, bv);
@@ -980,8 +1008,14 @@ static Token num_ty(Asm *a, Node *n) {
       if (n->nkids > 1 && n->kids[1]->kind == ND_RANGE) return (Token){0};
       if (is_str_expr(a, n->kids[0])) return (Token){0};
       return slice_elem_nty(a, n->kids[0]);
-    case ND_IF:
-      return n->nkids > 1 ? num_ty(a, block_value(n->kids[1])) : (Token){0};
+    case ND_IF: /* the first branch with a sized type decides, as for a switch */
+      for (int i = 1; i < n->nkids && i < 3; i++) {
+        int sv = branch_scope_enter(a, n->kids[i]);
+        Token t = num_ty(a, block_value(n->kids[i]));
+        a->nvis = sv;
+        if (t.len) return t;
+      }
+      return (Token){0};
     case ND_SWITCH: /* an untyped literal arm (`0 => 0`) says nothing: the
                        first arm with a sized type decides */
       for (int i = 1; i < n->nkids; i++)
@@ -1124,6 +1158,29 @@ static void gen_arm_value(Asm *a, Node *body) {
     for (int i = 0; i + 1 < body->nkids; i++) gen_stmt(a, body->kids[i]);
   gen_expr(a, block_value(body));
   a->nvis = sv;
+}
+
+/* an `if` branch in value position: a block runs its statements, in order,
+ * then yields its last expression, in the class the whole `if` has */
+static void gen_branch_value(Asm *a, Node *body, Ty want) {
+  int sv = a->nvis; /* a block branch is a scope */
+  if (body->kind == ND_BLOCK)
+    for (int i = 0; i + 1 < body->nkids; i++) gen_stmt(a, body->kids[i]);
+  gen_as(a, block_value(body), want);
+  a->nvis = sv;
+}
+/* An `if` value travels in one register, like a `loop` value: a branch that
+ * yields a struct, slice, optional or tagged value is refused, not truncated. */
+static int if_value_scalar(Asm *a, Node *n) {
+  for (int i = 1; i < n->nkids && i < 3; i++) {
+    int sv = branch_scope_enter(a, n->kids[i]);
+    Node *v = block_value(n->kids[i]);
+    int vidx;
+    int ok = loop_value_scalar(a, v) && !tagged_ctor(a, v, &vidx);
+    a->nvis = sv;
+    if (!ok) return 0;
+  }
+  return 1;
 }
 
 /* a `switch` used as an expression: result (int or string address) in x0 */
@@ -1520,6 +1577,7 @@ static void gen_tagged_switch(Asm *a, Node *sw, TaggedI *t) {
 static int is_bool_expr(Asm *a, Node *n) {
   if (n->kind == ND_BOOL) return 1;
   if (n->kind == ND_SWITCH) return switch_arm_any(a, n, is_bool_expr);
+  if (n->kind == ND_IF) return if_branch_any(a, n, is_bool_expr);
   if (n->kind == ND_LOOP) { /* a `loop` used as a value (§8) */
     Node *bv = ast_loop_break_value(n);
     return bv && is_bool_expr(a, bv);
@@ -2176,6 +2234,24 @@ static void gen_expr(Asm *a, Node *n) {
       TaggedI *t = st.len ? tagged_find(a, st) : NULL;
       if (t) gen_tagged_switch(a, n, t);
       else gen_switch_expr(a, n);
+      return;
+    }
+    case ND_IF: { /* `if c { a } else { b }` as a value (§8) */
+      Node *els = n->nkids > 2 ? n->kids[2] : NULL;
+      if (!els) { unsupported(a, n->tok, "an `if` value without an `else`"); return; }
+      if (!if_value_scalar(a, n)) {
+        unsupported(a, n->tok, "an `if` value that is not a scalar");
+        return;
+      }
+      Ty want = expr_type(a, n);
+      int e = a->label++, d = a->label++;
+      gen_expr(a, n->kids[0]);
+      bfmt(&a->text, "\tcbz\tx0, Lelse%d\n", e);
+      gen_branch_value(a, n->kids[1], want);
+      bfmt(&a->text, "\tb\tLend%d\n", d);
+      bfmt(&a->text, "Lelse%d:\n", e);
+      gen_branch_value(a, els, want);
+      bfmt(&a->text, "Lend%d:\n", d);
       return;
     }
     case ND_LOOP: { /* `loop { ... break v ... }` as a value (§8) */

@@ -754,6 +754,9 @@ static Ty loop_value_ty(Gen *g, Node *n);
 /* the Ty / sized type of a `switch` expression's value — see switch_value_ty */
 static Ty switch_value_ty(Gen *g, Node *sw);
 static Token switch_value_nty(Gen *g, Node *sw);
+/* ...and of an `if` expression, from whichever branch resolves first */
+static Ty if_value_ty(Gen *g, Node *n);
+static Token num_ty(Gen *g, Node *n);
 
 static Ty infer(Gen *g, Node *n) {
   switch (n->kind) {
@@ -864,8 +867,8 @@ static Ty infer(Gen *g, Node *n) {
       if (!elem.len) elem = coll_elem_of(g, n->kids[0]); /* List/Map element (incl. fields) */
       return elem.len ? ty_from_name(elem) : TY_UNK;
     }
-    case ND_IF: /* if-expression: type of the then-branch value */
-      return n->nkids > 1 ? infer(g, block_value(n->kids[1])) : TY_UNK;
+    case ND_IF: /* if-expression: the type its branches produce */
+      return if_value_ty(g, n);
     case ND_LOOP: /* loop-expression: the type of its `break` value (§8) */
       return loop_value_ty(g, n);
     case ND_SWITCH: /* switch-expression: the type its arms produce */
@@ -931,6 +934,51 @@ static Ty break_value_ty(Gen *g, Node *v, Node *body, int depth) {
     if (a == TY_FLOAT || b == TY_FLOAT) return TY_FLOAT;
     if (a == TY_INT && b == TY_INT) return TY_INT;
     return TY_UNK;
+  }
+  return TY_UNK;
+}
+
+/* Bind the names a value block declares itself (its own `let`/`var`s, in
+ * order), so the value it ends in can be typed from outside, before the block
+ * is emitted. Typed against the enclosing scope, a value naming a shadowing
+ * local took the outer name's type: `let x = 2.5` then `x`, under an outer
+ * `x: i64`, became a long long 2. The caller restores g->nvars. */
+static void bind_block_decls(Gen *g, Node *b) {
+  if (!b || b->kind != ND_BLOCK) return;
+  for (int i = 0; i < b->nkids; i++) {
+    Node *d = b->kids[i];
+    if (d->kind != ND_VARDECL) continue;
+    Node *type = NULL, *init = NULL;
+    for (int j = 0; j < d->nkids; j++) {
+      if (type_node(d->kids[j]->kind)) type = d->kids[j];
+      else init = d->kids[j];
+    }
+    if (type && type->kind == ND_TYPE_OPTIONAL && type->nkids &&
+        type->kids[0]->kind == ND_TYPE_NAME) {
+      var_set_opt(g, d->tok, ty_from_name(type->kids[0]->tok), type->kids[0]->tok);
+      continue;
+    }
+    Ty t = type ? ty_from_typename(type) : init ? infer(g, init) : TY_UNK;
+    Token sn = (type && type->kind == ND_TYPE_NAME &&
+                (struct_find(g, type->tok) || tagged_find(g, type->tok) ||
+                 enum_find(g, type->tok))) ? type->tok
+             : (!type && init) ? expr_struct_name(g, init) : (Token){0};
+    Token nt = (type && type->kind == ND_TYPE_NAME) ? type->tok
+             : (!type && init && t == TY_INT) ? num_ty(g, init) : (Token){0};
+    var_set_n(g, d->tok, t, sn, 0, nt);
+  }
+}
+
+/* Both branches of an `if` expression have one type (sema checks it), but a
+ * block branch's value can read a local the block declares, which is not a
+ * binding until the block is emitted; the first branch that resolves decides. */
+static Ty if_value_ty(Gen *g, Node *n) {
+  for (int i = 1; i < n->nkids && i < 3; i++) {
+    int save = g->nvars;
+    bind_block_decls(g, n->kids[i]);
+    Ty t = break_value_ty(g, block_value(n->kids[i]), n->kids[i], 0);
+    g->nvars = save;
+    if (t != TY_UNK) return t;
   }
   return TY_UNK;
 }
@@ -1418,8 +1466,15 @@ static Token num_ty(Gen *g, Node *n) {
       if (!e.len && name_is(coll_name(g, n->kids[0]), "List")) e = coll_elem_of(g, n->kids[0]);
       return num_canon(e);
     }
-    case ND_IF:
-      return n->nkids > 1 ? num_ty(g, block_value(n->kids[1])) : (Token){0};
+    case ND_IF: /* an untyped literal branch says nothing: the first sized one decides */
+      for (int i = 1; i < n->nkids && i < 3; i++) {
+        int save = g->nvars;
+        bind_block_decls(g, n->kids[i]);
+        Token t = num_ty(g, block_value(n->kids[i]));
+        g->nvars = save;
+        if (t.len) return t;
+      }
+      return (Token){0};
     case ND_SWITCH: /* a switch expression has its arms' sized type */
       return switch_value_nty(g, n);
     case ND_ORELSE: {
@@ -1475,6 +1530,7 @@ static long long array_type_len(Gen *g, Node *t);
 /* the element type token of a slice/array expression, len 0 if not a slice */
 static Token slice_elem_of(Gen *g, Node *n);
 static void emit_switch_ternary(Gen *g, Node *sw);
+static void gen_arm_value(Gen *g, Node *body);
 static void gen_switch_stmt(Gen *g, Node *sw);
 static void gen_select(Gen *g, Node *sel);
 static void emit_defers(Gen *g, int on_error);
@@ -3474,13 +3530,15 @@ static void gen_expr(Gen *g, Node *n) {
       return;
     }
     case ND_IF: { /* if cond { a } else { b } in value position -> (cond?a:b) */
+      /* a block branch runs its statements, in order, before its value; taking
+       * only the last expression skipped them (`hits += 1; 10` never counted) */
       Node *then = n->kids[1], *els = n->nkids > 2 ? n->kids[2] : NULL;
       bemit(&g->out, "(");
       gen_expr(g, n->kids[0]);
       bemit(&g->out, " ? (");
-      gen_expr(g, block_value(then));
+      gen_arm_value(g, then);
       bemit(&g->out, ") : (");
-      if (els) gen_expr(g, block_value(els)); else bemit(&g->out, "0");
+      if (els) gen_arm_value(g, els); else bemit(&g->out, "0");
       bemit(&g->out, "))");
       return;
     }
@@ -5264,9 +5322,9 @@ static Token switch_value_nty(Gen *g, Node *sw) {
   return (Token){0};
 }
 
-/* a `=>` arm body in value position: a block runs its statements, then
- * yields its last expression (a GNU statement-expression). Taking only the
- * last expression dropped the statements before it. */
+/* a `=>` arm body or an `if` branch in value position: a block runs its
+ * statements, then yields its last expression (a GNU statement-expression).
+ * Taking only the last expression dropped the statements before it. */
 static void gen_arm_value(Gen *g, Node *body) {
   if (body->kind == ND_BLOCK && body->nkids > 1) {
     int save = g->nvars;
