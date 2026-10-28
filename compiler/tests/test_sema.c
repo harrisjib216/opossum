@@ -308,6 +308,33 @@ int main(void) {
   expect("default of the wrong type",
          "struct R { a: i64 = 2.5 }", SEMA_E_ASSIGN_TYPE);
 
+  /* F29: §6's "no implicit numeric coercion" across call boundaries */
+  expect("i64 argument to an i32 parameter",
+         "func t(x: i32) {}\nfunc f(n: i64) { t(n) }", SEMA_E_ASSIGN_TYPE);
+  expect("i32 argument to an i32 parameter ok",
+         "func t(x: i32) {}\nfunc f(n: i32) { t(n)\n t(i32(1)) }", 0);
+  expect("u8 argument to a byte parameter ok", "func t(x: byte) {}\nfunc f(n: u8) { t(n) }", 0);
+  expect("i64 returned from -> i32", "func f(n: i64) -> i32 { return n }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("i64 in a u8 field", "struct S { b: u8 }\nfunc f(n: i64) { let s = S{ b: n } }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("i64 to a u8? parameter", "func t(x: u8?) {}\nfunc f(n: i64) { t(n) }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("u8 or null to a u8? parameter ok",
+         "func t(x: u8?) {}\nfunc f(n: u8) { t(n)\n t(null)\n t(5) }", 0);
+  expect("struct of another name", "struct A { x: i64 }\nstruct B { x: i64 }\n"
+         "func t(a: A) {}\nfunc f(b: B) { t(b) }", SEMA_E_ASSIGN_TYPE);
+  expect("two types for one type variable",
+         "func p<T>(a: T, b: T) {}\nfunc f(n: i64, k: i32) { p(n, k) }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("a literal adapts to the type variable ok",
+         "func p<T>(a: T, b: T) {}\nfunc f(k: i32) { p(k, 1)\n p(1, k) }", 0);
+  expect("a generic body wrong for its instance",
+         "func h<T>(x: T) -> i32 { return x }\nfunc f(n: i64) { h(n) }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("a generic body right for its instance ok",
+         "func h<T>(x: T) -> i32 { return x }\nfunc f(n: i32) { h(n) }", 0);
+
   if (failures == 0) {
     printf("  all sema unit tests passed\n");
     return 0;

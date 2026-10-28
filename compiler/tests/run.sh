@@ -8261,6 +8261,174 @@ else
 fi
 
 echo
+echo "== F29: arguments, return values and struct fields have their declared type (§6) =="
+# Sema checked `let` and assignment (E0012) but never compared an argument, a
+# `return` value or a struct-literal field with its declared type, so §6's "no
+# implicit numeric coercion" stopped at a function's boundary: `takes(n)` with
+# `takes(x: i32)` and `n: i64 = 5000000000` printed 705032704 in both backends,
+# an i64 -1 passed to a u8 printed 255, `return n` from `-> i32` truncated, an
+# f64 argument to an i64 parameter truncated and a bool became 0/1. Generic
+# functions took the type of their last argument, so `first(n_i64, k_i32)`
+# truncated `n`, `first(1.5, 2)` printed 1 and `first(big_u64, 1)` printed -1.
+F29_HDR='protocol Sink {
+  func put(self, v: i32) -> i64
+}
+struct Acc: Sink {
+  total: i64
+  b: u8
+  func put(self, v: i32) -> i64 { return i64(v) }
+  func add(self: *Acc, v: i32) { self.total = self.total + i64(v) }
+  func make(v: u8) -> Acc { return Acc{ total: i64(v), b: 0 } }
+}
+struct Other { x: f64 }
+struct Box<T> {
+  v: T
+  func set(self: *Box<T>, x: T) { self.v = x }
+}
+enum Shape { circle(f64), rect(i32, i32) }
+func takes(x: i32) -> i64 { return i64(x) }
+func takeu(x: u8) -> i64 { return i64(x) }
+func takei(x: i64) -> i64 { return x }
+func takeacc(a: Acc) -> i64 { return a.total }
+func opt(x: u8?) -> i64 { return i64(x orelse 0) }
+func first<T>(a: T, b: T) -> T { return a }
+func h<T>(x: T) -> i32 { return x }
+func apply(f: func(i64) -> i64, v: i64) -> i64 { return f(v) }
+func half(x: i32) -> i64 { return i64(x) }'
+f29_rejects() {  # $1 = label, $2 = error code, $3 = line:col, $4 = declarations, $5 = body of main
+  printf '%s\n%s\nfunc main() {\n  let n: i64 = 5000000000\n  let m: i64 = -1\n%s\n}\n' "$F29_HDR" "$4" "$5" > $SCRATCH/opo_f29.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_f29.opo >$SCRATCH/f29.txt 2>&1; fc=$?
+  ./build/opo run $SCRATCH/opo_f29.opo >/dev/null 2>&1; fr=$?
+  ./build/opo native $SCRATCH/opo_f29.opo >/dev/null 2>&1; fn=$?
+  set -e
+  if [ "$fc" -eq 0 ]; then
+    printf "  FAIL  %s was accepted\n" "$1"; status=1
+  elif ! grep -q "opo_f29.opo:$3: error\[$2\]" $SCRATCH/f29.txt; then
+    printf "  FAIL  %s: expected error[%s] at %s, got: %s\n" "$1" "$2" "$3" "$(tr '\n' ' ' < $SCRATCH/f29.txt)"; status=1
+  elif [ "$fr" -eq 0 ] || [ "$fn" -eq 0 ]; then
+    printf "  FAIL  %s was accepted by opo run or opo native\n" "$1"; status=1
+  else
+    printf "  ok    %s is error[%s] at %s\n" "$1" "$2" "$3"
+  fi
+}
+# line 26 is the declarations slot, main's body starts at line 30
+f29_rejects "an i64 argument to an i32 parameter" E0012 30:17 '' '  println(takes(n))'
+f29_rejects "an i64 argument to a u8 parameter" E0012 30:17 '' '  println(takeu(m))'
+f29_rejects "an f64 argument to an i64 parameter" E0012 31:17 '' '  let f: f64 = 2.5
+  println(takei(f))'
+f29_rejects "a bool argument to an i64 parameter" E0012 30:17 '' '  println(takei(true))'
+f29_rejects "a string argument to an i64 parameter" E0012 30:17 '' '  println(takei("s"))'
+f29_rejects "an Other where an Acc is declared" E0012 30:19 '' '  println(takeacc(Other{ x: 1.0 }))'
+f29_rejects "a method argument" E0012 31:17 '' '  let a = Acc{ total: 0, b: 0 }
+  println(a.put(n))'
+f29_rejects "a mutating method argument" E0012 31:9 '' '  var a = Acc{ total: 0, b: 0 }
+  a.add(n)'
+f29_rejects "a static method argument" E0012 30:20 '' '  println(Acc.make(m).total)'
+f29_rejects "a receiver passed to Type.method" E0012 31:22 '' '  let a = Acc{ total: 0, b: 0 }
+  println(Acc.put(a, n))'
+f29_rejects "an i64 argument to a u8? parameter" E0012 30:15 '' '  println(opt(m))'
+f29_rejects "a named u8 field" E0012 30:29 '' '  let s = Acc{ total: 0, b: m }'
+f29_rejects "a positional u8 field" E0012 30:19 '' '  let s = Acc{ 0, m }'
+f29_rejects "an i64 returned from -> i32" E0012 26:32 'func r(x: i64) -> i32 { return x }' '  println(r(n))'
+f29_rejects "an i64 and an i32 for one type variable" E0012 30:20 '' '  println(first(n, i32(1)))'
+f29_rejects "a constant the type variable's type cannot hold" E0044 31:20 '' '  let k: i32 = 1
+  println(first(k, 5000000000))'
+f29_rejects "a generic body that only fits its i32 instance" E0012 30:11 '' '  println(h(n))'
+f29_rejects "a generic struct's method" E0012 31:9 '' '  var b = Box<i32>{ v: 1 }
+  b.set(n)'
+f29_rejects "a generic struct literal's field" E0012 30:24 '' '  let b = Box<i32>{ v: n }'
+f29_rejects "a lambda's parameter" E0012 31:13 '' '  let k = (x: i32) => i64(x)
+  println(k(n))'
+f29_rejects "a call through a function-typed binding" E0012 31:13 '' '  let g: func(i32) -> i64 = (x: i32) => i64(x)
+  println(g(n))'
+f29_rejects "a lambda of another parameter type" E0012 30:18 '' '  println(apply((x: i32) => i64(x), n))'
+f29_rejects "a function of another parameter type" E0012 30:17 '' '  println(apply(half, n))'
+f29_rejects "a protocol method (dynamic dispatch)" E0012 26:49 'func bad(s: Sink, n: i64) -> i64 { return s.put(n) }' '  println(1)'
+f29_rejects "a protocol-constrained type variable" E0012 26:55 'func bad<T: Sink>(s: T, n: i64) -> i64 { return s.put(n) }' '  println(1)'
+f29_rejects "an enum payload" E0012 30:22 '' '  let s = Shape.rect(n, 2)'
+f29_rejects "an assignment to a u8 field" E0012 31:9 '' '  var a = Acc{ total: 0, b: 0 }
+  a.b = m'
+f29_rejects "an i64 for a u8? binding" E0012 30:7 '' '  let x: u8? = m'
+# what stays legal, and prints the right thing: explicit conversions, a `T`
+# where `T?` is declared, `byte` and `u8` as one type, and generic calls whose
+# literals adapt to the concrete argument (or, alone, make the float the type)
+cat > $SCRATCH/opo_f29ok.opo <<'PROG'
+struct S { b: u8, n: i32 }
+struct Acc {
+  total: i64
+  func add(self: *Acc, v: i32) { self.total = self.total + i64(v) }
+}
+func takes(x: i32) -> i64 { return i64(x) }
+func ret32(n: i64) -> i32 { return i32(n) }
+func tb(b: byte) -> i64 { return i64(b) }
+func first<T>(a: T, b: T) -> T { return a }
+func h<T>(x: T) -> i32 { return x }
+func main() {
+  let n: i64 = 5000
+  let small: i32 = 7
+  let u: u8 = 200
+  println(takes(i32(n)))
+  println(takes(small))
+  println(ret32(n))
+  let s = S{ b: u, n: 3 }
+  println(i64(s.b) + i64(s.n))
+  println(tb(u))
+  var a = Acc{ total: 1 }
+  a.add(small)
+  a.add(2)
+  println(a.total)
+  println(first(1.5, 2))
+  let big: u64 = 18446744073709551615
+  println(first(big, 1))
+  println(first(n, 1))
+  println(h(small))
+}
+PROG
+for drv in run native; do
+  fo=$(./build/opo $drv $SCRATCH/opo_f29ok.opo 2>&1 | tr '\n' ' ')
+  if [ "$fo" = "5000 7 5000 203 200 10 1.5 18446744073709551615 5000 7 " ]; then
+    printf "  ok    opo %s: explicit conversions, byte = u8, and literals that adapt in a generic call\n" "$drv"
+  else
+    printf "  FAIL  opo %s: F29 accept probe printed: %s\n" "$drv" "$fo"; status=1
+  fi
+done
+# shapes the native backend does not lower yet: C only
+cat > $SCRATCH/opo_f29okc.opo <<'PROG'
+struct Box<T> {
+  v: T
+  func set(self: *Box<T>, x: T) { self.v = x }
+}
+struct Acc {
+  total: i64
+  func make(v: u8) -> Acc { return Acc{ total: i64(v) } }
+}
+func opt(x: u8?) -> i64 { return i64(x orelse 0) }
+func main() {
+  let u: u8 = 200
+  let small: i32 = 7
+  println(opt(u))
+  println(opt(5))
+  let none: u8? = null
+  println(opt(none))
+  println(Acc.make(u).total)
+  var b = Box<i32>{ v: small }
+  b.set(9)
+  println(b.v)
+  b.set(small)
+  println(b.v)
+  let k = (x: i32) => i64(x) * 2
+  println(k(small))
+}
+PROG
+fo=$(./build/opo run $SCRATCH/opo_f29okc.opo 2>&1 | tr '\n' ' ')
+if [ "$fo" = "200 5 0 200 9 7 14 " ]; then
+  printf "  ok    C: a T or an optional for T?, static methods, generic struct methods, lambdas\n"
+else
+  printf "  FAIL  C: F29 accept probe printed: %s\n" "$fo"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

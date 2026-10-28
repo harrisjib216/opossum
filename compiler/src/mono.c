@@ -12,6 +12,7 @@ static int tok_eq(Token a, Token b) {
   return a.len == b.len && a.len > 0 &&
          memcmp(a.start, b.start, (size_t)a.len) == 0;
 }
+static int tok_is(Token t, const char *s);
 
 /* a token whose text is a freshly heap-allocated string (leaked; the compiler
  * is short-lived). Used for mangled names. */
@@ -404,9 +405,30 @@ static void infer_val_at(Mono *m, Env *env, Node *n, Token *type, int *is_slice,
 static void materialize_gfunc(Mono *m, GFunc *gf, Bind *binds, int nb, Token mangled);
 static void walk_body(Mono *m, Node *fn);
 
+/* an untyped constant: a literal, or arithmetic over literals. Its type is
+ * only a default (i64 / f64), so it decides a type variable last. */
+static int untyped_lit(Node *n, int depth) {
+  if (!n || depth > 16) return 0;
+  if (n->kind == ND_INT || n->kind == ND_FLOAT) return 1;
+  if (n->kind == ND_UNARY && n->nkids == 1 && n->tok.kind == TOK_MINUS)
+    return untyped_lit(n->kids[0], depth + 1);
+  if (n->kind == ND_BINARY && n->nkids == 2)
+    switch (n->tok.kind) {
+      case TOK_PLUS: case TOK_MINUS: case TOK_STAR: case TOK_SLASH: case TOK_PERCENT:
+        return untyped_lit(n->kids[0], depth + 1) && untyped_lit(n->kids[1], depth + 1);
+      default: return 0;
+    }
+  return 0;
+}
+
 /* infer one binding per type variable of `gf` by matching each parameter's type
  * against the corresponding argument at this call site. Returns the number of
- * type variables successfully bound (== gf->ntv means the call is resolvable). */
+ * type variables successfully bound (== gf->ntv means the call is resolvable).
+ * An argument of a concrete type decides over a literal, which only adapts:
+ * `first(big_u64, 1)` is `first_u64`, not `first_i64` with `big` reinterpreted
+ * (F29), and of two literals a float one decides, so `first(1.5, 2)` is
+ * `first_f64` rather than a truncation of 1.5. Sema has already required the
+ * concrete arguments of one type variable to agree. */
 static int gcall_binds(Mono *m, Env *env, Node *call, GFunc *gf, Bind *binds,
                        int depth) {
   Node *params = find_child(gf->decl, ND_PARAMS);
@@ -418,6 +440,7 @@ static int gcall_binds(Mono *m, Env *env, Node *call, GFunc *gf, Bind *binds,
   for (int ti = 0; ti < gf->ntv; ti++) {
     Token tv = gf->tvars[ti];
     Token concrete = (Token){0};
+    int weak = 0; /* `concrete` came from a literal */
     int pi = 0;
     if (params)
       for (int j = 0; j < params->nkids && pi < na; j++, pi++) {
@@ -425,12 +448,20 @@ static int gcall_binds(Mono *m, Env *env, Node *call, GFunc *gf, Bind *binds,
         if (!pt) continue;
         Token at, ae; int asl;
         infer_val_at(m, env, args[pi], &at, &asl, &ae, depth);
-        if (pt->kind == ND_TYPE_NAME && tok_eq(pt->tok, tv) && at.len)
-          concrete = at;
-        else if ((pt->kind == ND_TYPE_SLICE || pt->kind == ND_TYPE_ARRAY) &&
-                 pt->nkids > 0 && pt->kids[0]->kind == ND_TYPE_NAME &&
-                 tok_eq(pt->kids[0]->tok, tv) && ae.len)
+        if (pt->kind == ND_TYPE_NAME && tok_eq(pt->tok, tv) && at.len) {
+          int lit = untyped_lit(args[pi], 0);
+          if (!concrete.len || (weak && !lit) || (weak && lit && tok_is(at, "f64"))) {
+            concrete = at;
+            weak = lit;
+          } else if (!lit) {
+            concrete = at; /* (agreeing) concrete arguments: the last one */
+          }
+        } else if ((pt->kind == ND_TYPE_SLICE || pt->kind == ND_TYPE_ARRAY) &&
+                   pt->nkids > 0 && pt->kids[0]->kind == ND_TYPE_NAME &&
+                   tok_eq(pt->kids[0]->tok, tv) && ae.len) {
           concrete = ae;
+          weak = 0;
+        }
       }
     if (concrete.len) binds[nb++] = (Bind){tv, concrete, NULL};
   }

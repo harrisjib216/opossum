@@ -57,6 +57,9 @@ typedef struct {
   /* the module a top-level declaration came from, for `pub` visibility (§14);
    * NULL for locals and parameters, which are never cross-module */
   const char *file;
+  /* the lambda an unannotated `let f = (x: i32) => …` was bound to, so a call
+   * `f(n)` can be checked against its parameters (F29); NULL otherwise */
+  Node *lambda;
 } Sym;
 
 typedef struct Scope {
@@ -98,6 +101,7 @@ static void scope_add(Scope *s, Token t, int flags, Type type, Node *tnode) {
   s->syms[s->n].type = type;
   s->syms[s->n].tnode = tnode;
   s->syms[s->n].file = NULL;
+  s->syms[s->n].lambda = NULL;
   s->n++;
 }
 
@@ -138,6 +142,8 @@ typedef struct {
   EnumSig enums[128];
   int nenums;
   Node *root; /* the program, for looking up top-level declarations */
+  struct Scope *module; /* the module scope, where a re-checked body starts */
+  int inst_depth; /* generic bodies being re-checked under a binding (F29) */
 } SemaTables;
 
 /* one enclosing loop, for labels and `loop` as a value (§8) */
@@ -162,6 +168,8 @@ typedef struct {
   int in_lambda;  /* inside a lambda body (relax throw/try checks) */
   Token self_type; /* the struct/enum whose members are being checked (for `self`) */
   const char *cur_file; /* the module whose declaration is being checked (§14) */
+  Token fn_name;   /* the function whose body is being checked, for messages */
+  Node *fn_gens;   /* its ND_GENERICS (`<T: P>`), or NULL */
 } Ctx;
 
 #define ERR(c, code, tok, ...)                                                  \
@@ -388,6 +396,7 @@ static void need_bool(Ctx *c, Node *n, int code, const char *what) {
 }
 
 static void err_float_at_int(Ctx *c, Token at, Token name);
+static int same_name(Type a, Type b);
 
 /* combine two operands of an arithmetic/comparison op, enforcing the
  * no-implicit-coercion rule. Returns the resulting numeric type. */
@@ -418,16 +427,19 @@ static Type unify_numeric(Ctx *c, Node *at, Type a, Type b) {
     return t_of(T_UNKNOWN);
   }
   /* both concrete: must be the exact same type */
-  if (a.kind == b.kind && a.name.len == b.name.len &&
-      memcmp(a.name.start, b.name.start, (size_t)a.name.len) == 0)
-    return a;
+  if (a.kind == b.kind && same_name(a, b)) return a;
   ERR(c, SEMA_E_NUM_MIX, at->tok,
       "mixing `%.*s` and `%.*s` needs an explicit conversion (e.g. `%.*s(x)`)",
       a.name.len, a.name.start, b.name.len, b.name.start, b.name.len, b.name.start);
   return t_of(T_UNKNOWN);
 }
 
+/* `byte` is another spelling of `u8` (§5) */
+static int is_u8_name(Token t) { return name_is(t, "u8") || name_is(t, "byte"); }
+
 static int same_name(Type a, Type b) {
+  if (a.kind == T_INT && b.kind == T_INT && is_u8_name(a.name) && is_u8_name(b.name))
+    return 1;
   return a.name.len == b.name.len &&
          memcmp(a.name.start, b.name.start, (size_t)a.name.len) == 0;
 }
@@ -1575,6 +1587,482 @@ static void check_mut_structlit(Ctx *c, Node *n) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Values against their declared types (F29: §6 across boundaries)     */
+/* ------------------------------------------------------------------ */
+
+static int mentions_tvar(Node *t, Node *gens, int depth);
+static Node *find_kid_kind(Node *n, NodeKind k);
+
+/* a copy of a type node, for a binding whose type sema spells itself */
+static Node *clone_type(Node *n, int depth) {
+  Node *k = node_new(n->kind, n->tok);
+  k->flags = n->flags;
+  k->file = n->file;
+  if (depth < 16)
+    for (int i = 0; i < n->nkids; i++) node_add(k, clone_type(n->kids[i], depth + 1));
+  return k;
+}
+
+/* The struct, enum or union a type name declares, or NULL. A type variable, a
+ * protocol, a capability or a collection is none of these, and a value of
+ * such a type is one sema does not judge. */
+static Node *nominal_decl(Ctx *c, Token name) {
+  Node *d = top_decl(c, ND_STRUCT, name);
+  if (!d) d = top_decl(c, ND_ENUM, name);
+  if (!d) d = top_decl(c, ND_UNION, name);
+  return d;
+}
+
+/* how a value's type reads in a message */
+static void type_text(Type t, char *buf, size_t cap) {
+  switch (t.kind) {
+    case T_INT:
+    case T_FLOAT:
+      if (t.untyped || !t.name.len)
+        snprintf(buf, cap, "%s", t.kind == T_INT ? "an integer" : "a float");
+      else
+        snprintf(buf, cap, "`%.*s`", t.name.len, t.name.start);
+      return;
+    case T_BOOL: snprintf(buf, cap, "`bool`"); return;
+    case T_STRING: snprintf(buf, cap, "`string`"); return;
+    case T_OPT: snprintf(buf, cap, "an optional"); return;
+    case T_NAMED: snprintf(buf, cap, "`%.*s`", t.name.len, t.name.start); return;
+    case T_VOID: snprintf(buf, cap, "`void` (no value)"); return;
+    default: snprintf(buf, cap, "of another type"); return;
+  }
+}
+
+/* how a declared type reads in a message: `u8`, `u8?`, `Point` */
+static void tnode_text(Node *tn, char *buf, size_t cap) {
+  Node *in = (tn && tn->kind == ND_TYPE_OPTIONAL && tn->nkids) ? tn->kids[0] : tn;
+  if (in && in->kind == ND_TYPE_NAME)
+    snprintf(buf, cap, "`%.*s%s`", in->tok.len, in->tok.start, in != tn ? "?" : "");
+  else
+    snprintf(buf, cap, "its declared type");
+}
+
+/* May a value of type `v` stand where `tn` is declared? 0 only when it
+ * certainly may not. Anything sema cannot type — a pointer, a slice, a
+ * collection, a type variable, a protocol — passes, as everywhere in sema. */
+static int value_fits(Ctx *c, Node *tn, Type v, int depth) {
+  if (!tn || v.kind == T_UNKNOWN || depth > 8) return 1;
+  if (v.kind == T_NAMED && !nominal_decl(c, v.name)) return 1;
+  if (tn->kind == ND_TYPE_OPTIONAL) {
+    if (v.kind == T_OPT) return 1; /* `null`, or another optional */
+    return tn->nkids ? value_fits(c, tn->kids[0], v, depth + 1) : 1;
+  }
+  if (tn->kind != ND_TYPE_NAME || find_kid_kind(tn, ND_TYPE_ARGS)) return 1;
+  Type t = type_of_typenode(tn);
+  switch (t.kind) {
+    case T_INT:
+    case T_FLOAT:
+    case T_BOOL:
+    case T_STRING:
+      return assignable(t, v);
+    case T_NAMED:
+      if (!nominal_decl(c, t.name)) return 1;
+      return v.kind == T_NAMED && tok_eq(v.name, t.name);
+    default:
+      return 1;
+  }
+}
+
+/* two concrete types are one type (a literal is never "concrete") */
+static int types_agree(Type a, Type b) {
+  if (a.kind != b.kind) return 0;
+  if (a.kind == T_INT || a.kind == T_FLOAT || a.kind == T_NAMED) return same_name(a, b);
+  return 1;
+}
+
+static void check_lambda_sig(Ctx *c, Node *ftn, Node *fn_params_node, Token at,
+                             int at_call, const char *what);
+
+/* `expr` is handed to something declared `tn`: an argument to its parameter,
+ * a value to a struct field, a `return` value to the function's type. Without
+ * this, §6's "no implicit numeric coercion" held inside a function and not
+ * across its boundary: an `i64` passed to an `i32` parameter was truncated
+ * (F29). `what` names the receiving end for the message. A float constant at
+ * an integer type is E0045, reported by check_const_range. */
+static void check_value_type(Ctx *c, Node *tn, Node *expr, const char *what) {
+  if (!tn || !expr) return;
+  Node *in = (tn->kind == ND_TYPE_OPTIONAL && tn->nkids) ? tn->kids[0] : tn;
+  if (tn->kind == ND_TYPE_FUNC) {
+    /* a lambda, or a named function, where a function type is declared */
+    if (expr->kind == ND_LAMBDA && expr->nkids)
+      check_lambda_sig(c, tn, expr->kids[0], first_tok(expr), 0, what);
+    else if (expr->kind == ND_IDENT && !is_local_name(c, expr->tok)) {
+      FnSig *f = fn_lookup(c, expr->tok);
+      if (f && f->decl && !find_kid_kind(f->decl, ND_GENERICS))
+        check_lambda_sig(c, tn, fn_params(f->decl), expr->tok, 1, what);
+    }
+    return;
+  }
+  if (in->kind == ND_TYPE_NAME && is_int_name(in->tok) && is_float_const(c, expr, 0))
+    return;
+  Type v = quiet_type(c, expr);
+  if (value_fits(c, tn, v, 0)) return;
+  char want[80], got[80];
+  tnode_text(tn, want, sizeof want);
+  type_text(v, got, sizeof got);
+  if (in->kind == ND_TYPE_NAME && (is_int_name(in->tok) || is_float_name(in->tok)) &&
+      t_numeric(v))
+    ERR(c, SEMA_E_ASSIGN_TYPE, first_tok(expr),
+        "%s is %s, but this value is %s (§6: no implicit numeric conversion; "
+        "convert it explicitly with `%.*s(…)`)",
+        what, want, got, in->tok.len, in->tok.start);
+  else
+    ERR(c, SEMA_E_ASSIGN_TYPE, first_tok(expr), "%s is %s, but this value is %s",
+        what, want, got);
+}
+
+/* A lambda (or a named function) where `func(A, B) -> R` is declared: each of
+ * its parameters that states a type must state the same one, or the call
+ * through the function type would hand it a value of another type. A lambda's
+ * mismatch is reported at its parameter; a named function's at the use
+ * (`at_call`), since its declaration is not where the mistake is. */
+static void check_lambda_sig(Ctx *c, Node *ftn, Node *ps, Token at, int at_call,
+                             const char *what) {
+  Node *want[MAX_CALL_PARAMS];
+  int nw = 0, np = 0;
+  for (int i = 0; i < ftn->nkids && nw < MAX_CALL_PARAMS; i++)
+    if (ftn->kids[i]->kind != ND_RET) want[nw++] = ftn->kids[i];
+  if (!ps) return;
+  for (int i = 0; i < ps->nkids; i++) {
+    Node *p = ps->kids[i];
+    if (p->kind != ND_PARAM) continue;
+    Node *pt = decl_type_node(p);
+    int k = np++;
+    if (!pt || k >= nw) continue;
+    Type a = type_of_typenode(pt), b = type_of_typenode(want[k]);
+    if (a.kind == T_UNKNOWN || b.kind == T_UNKNOWN || a.kind == T_VOID ||
+        find_kid_kind(pt, ND_TYPE_ARGS) || find_kid_kind(want[k], ND_TYPE_ARGS))
+      continue;
+    if (a.kind == T_NAMED && !nominal_decl(c, a.name)) continue;
+    if (b.kind == T_NAMED && !nominal_decl(c, b.name)) continue;
+    if (types_agree(a, b)) continue;
+    char tw[80], tg[80];
+    tnode_text(want[k], tw, sizeof tw);
+    tnode_text(pt, tg, sizeof tg);
+    ERR(c, SEMA_E_ASSIGN_TYPE, at_call ? at : p->tok,
+        "%s is a function whose parameter %d is %s, but this one declares %s",
+        what, k + 1, tw, tg);
+  }
+  if (np != nw)
+    ERR(c, SEMA_E_ASSIGN_TYPE, at,
+        "%s is a function of %d parameter%s, but this one takes %d", what, nw,
+        nw == 1 ? "" : "s", np);
+}
+
+/* the struct or extend block a method is declared in, or NULL */
+static Node *method_owner(Ctx *c, Node *decl) {
+  Node *root = c->t->root;
+  if (!root) return NULL;
+  for (int i = 0; i < root->nkids; i++) {
+    Node *it = root->kids[i];
+    if (it->kind != ND_STRUCT && it->kind != ND_EXTEND) continue;
+    for (int j = 0; j < it->nkids; j++)
+      if (it->kids[j] == decl) return it;
+  }
+  return NULL;
+}
+
+/* `tn` read through a generic struct's type arguments: in a method of
+ * `Box<T>` called on a `Box<i32>`, a parameter `x: T` is an `i32`. NULL when
+ * `tn` names a type variable sema cannot resolve (it is then not judged). */
+static Node *subst_tvars(Node *tn, Node *gens, Node *targs) {
+  if (!tn || !gens || !mentions_tvar(tn, gens, 0)) return tn;
+  if (!targs || tn->kind != ND_TYPE_NAME || tn->nkids) return NULL;
+  int k = 0;
+  for (int i = 0; i < gens->nkids; i++) {
+    if (gens->kids[i]->kind != ND_GENERIC_PARAM) continue;
+    if (tok_eq(gens->kids[i]->tok, tn->tok))
+      return k < targs->nkids ? targs->kids[k] : NULL;
+    k++;
+  }
+  return NULL;
+}
+
+/* the declared type node of a receiver, through pointers and optionals */
+static Node *recv_tnode(Ctx *c, Node *recv) {
+  Node *tn = storage_tnode(c, recv);
+  while (tn && (is_ptr_tnode(tn) || tn->kind == ND_TYPE_OPTIONAL))
+    tn = tn->nkids ? tn->kids[0] : NULL;
+  return tn;
+}
+
+static void check_func(Ctx *c, Node *fn);
+
+/* a type variable and the concrete type a call binds it to */
+typedef struct { Token tv; Token concrete; } TBind;
+
+/* a copy of `n` in which every type name that names a bound type variable
+ * names its concrete type instead (keeping its own position) */
+static Node *clone_subst(Node *n, TBind *b, int nb) {
+  Node *k = node_new(n->kind, n->tok);
+  k->flags = n->flags;
+  k->label = n->label;
+  k->file = n->file;
+  if (n->kind == ND_TYPE_NAME && !n->nkids)
+    for (int i = 0; i < nb; i++)
+      if (tok_eq(n->tok, b[i].tv)) {
+        k->tok.start = b[i].concrete.start;
+        k->tok.len = b[i].concrete.len;
+        break;
+      }
+  for (int i = 0; i < n->nkids; i++) node_add(k, clone_subst(n->kids[i], b, nb));
+  return k;
+}
+
+/* check a copy of the generic function `decl` (substituted by `b`) on its own,
+ * collecting what it reports */
+static void check_copy(Ctx *c, Node *decl, TBind *b, int nb, Diagnostics *into) {
+  Node *copy = clone_subst(decl, b, nb);
+  int w = 0; /* without its `<T>` it reads as an ordinary function */
+  for (int i = 0; i < copy->nkids; i++)
+    if (copy->kids[i]->kind != ND_GENERICS) copy->kids[w++] = copy->kids[i];
+  copy->nkids = w;
+  Node *owner = method_owner(c, decl);
+  Ctx ic = *c;
+  ic.d = into;
+  ic.scope = c->t->module;
+  ic.self_type = owner ? owner->tok : (Token){0};
+  if (decl->file) ic.cur_file = decl->file;
+  check_func(&ic, copy);
+  node_free(copy);
+}
+
+/* Monomorphization gives a generic function one body per binding of its type
+ * variables, and only then are its values concrete: `h<T>(x: T) -> i32
+ * { return x }` is fine for an `i32` and a silent truncation for an `i64`.
+ * So the body is checked again as the specialization will be, and whatever it
+ * reports that the generic body does not is an error at the call that asked
+ * for that specialization. */
+static void check_instantiation(Ctx *c, Node *decl, TBind *b, int nb, Token at) {
+  if (!find_kid_kind(decl, ND_BLOCK) || c->t->inst_depth >= 4) return;
+  c->t->inst_depth++;
+  Diagnostics plain, bound;
+  diag_init(&plain, c->d->path);
+  diag_init(&bound, c->d->path);
+  check_copy(c, decl, NULL, 0, &plain);
+  check_copy(c, decl, b, nb, &bound);
+  c->t->inst_depth--;
+  for (int i = 0; i < bound.count; i++) {
+    Diagnostic *e = &bound.data[i];
+    if (e->sev != DIAG_ERROR) continue;
+    int seen = 0;
+    for (int j = 0; j < plain.count && !seen; j++)
+      seen = plain.data[j].code == e->code && plain.data[j].line == e->line &&
+             plain.data[j].col == e->col;
+    if (seen) continue;
+    char binds[96];
+    size_t used = 0;
+    binds[0] = '\0';
+    for (int k = 0; k < nb && used + 40 < sizeof binds; k++)
+      used += (size_t)snprintf(binds + used, sizeof binds - used, "%s`%.*s` = `%.*s`",
+                               k ? ", " : "", b[k].tv.len, b[k].tv.start,
+                               b[k].concrete.len, b[k].concrete.start);
+    ERR(c, e->code, at, "`%.*s` with %s does not type-check at %d:%d: %s",
+        decl->tok.len, decl->tok.start, binds, e->line, e->col, e->msg);
+    break; /* one is enough to say this specialization is wrong */
+  }
+  diag_free(&plain);
+  diag_free(&bound);
+}
+
+/* `pair<T>(a: T, b: T)`: monomorphization specializes the function for one
+ * type per type variable, so every argument a type variable stands for has to
+ * be of that one type — otherwise all but one are converted silently into it
+ * (`first(n_i64, small_i32)` printed a truncated `n`). The first argument of a
+ * concrete type decides; a constant must fit what it decided. */
+static void check_generic_args(Ctx *c, Node *decl, Node *gens, Node *params[],
+                               Node *args[], int np, Token at) {
+  TBind tb[8];
+  int ntb = 0, all = 1;
+  static const char lit_i64[] = "i64", lit_f64[] = "f64", t_bool[] = "bool",
+                    t_string[] = "string";
+  for (int g = 0; g < gens->nkids; g++) {
+    Node *gp = gens->kids[g];
+    if (gp->kind != ND_GENERIC_PARAM) continue;
+    Type bound = t_of(T_UNKNOWN);
+    int lits = 0, flit = 0; /* untyped constants seen, and whether one is a float */
+    for (int pass = 0; pass < 2; pass++)
+      for (int j = 0; j < np; j++) {
+        Node *tn = decl_type_node(params[j]);
+        if (!tn || tn->kind != ND_TYPE_NAME || tn->nkids || !tok_eq(tn->tok, gp->tok))
+          continue;
+        Node *e = arg_value(args[j]);
+        Type v = quiet_type(c, e);
+        if (v.kind == T_UNKNOWN || v.kind == T_OPT || v.kind == T_VOID) continue;
+        if (v.kind == T_NAMED && !nominal_decl(c, v.name)) continue;
+        char tb[80], tv[80];
+        if (pass == 0) {
+          if (v.untyped) {
+            lits++;
+            if (v.kind == T_FLOAT) flit = 1;
+            continue;
+          }
+          if (bound.kind == T_UNKNOWN) { bound = v; continue; }
+          if (types_agree(bound, v)) continue;
+          type_text(bound, tb, sizeof tb);
+          type_text(v, tv, sizeof tv);
+          ERR(c, SEMA_E_ASSIGN_TYPE, first_tok(e),
+              "`%.*s` takes one type for `%.*s`, and an earlier argument made it "
+              "%s, but this value is %s (§6: no implicit conversion; convert it "
+              "explicitly)",
+              decl->tok.len, decl->tok.start, gp->tok.len, gp->tok.start, tb, tv);
+          continue;
+        }
+        /* pass 1: an untyped constant against the type the others decided */
+        if (!v.untyped || bound.kind == T_UNKNOWN) continue;
+        if (bound.kind == T_INT && bound.name.len) {
+          if (is_float_const(c, e, 0)) err_float_at_int(c, first_tok(e), bound.name);
+          else check_int_const_fits(c, e, bound.name);
+        } else if (bound.kind != T_FLOAT) {
+          type_text(bound, tb, sizeof tb);
+          type_text(v, tv, sizeof tv);
+          ERR(c, SEMA_E_ASSIGN_TYPE, first_tok(e),
+              "`%.*s` takes one type for `%.*s`, and an earlier argument made it "
+              "%s, but this value is %s",
+              decl->tok.len, decl->tok.start, gp->tok.len, gp->tok.start, tb, tv);
+        }
+      }
+    /* the type the specialization gets: what the arguments decided, or for
+     * constants alone the default monomorphization gives them */
+    Token conc = {0};
+    if (bound.kind == T_INT || bound.kind == T_FLOAT || bound.kind == T_NAMED)
+      conc = bound.name;
+    else if (bound.kind == T_BOOL) conc.start = t_bool, conc.len = 4;
+    else if (bound.kind == T_STRING) conc.start = t_string, conc.len = 6;
+    else if (bound.kind == T_UNKNOWN && lits) conc.start = flit ? lit_f64 : lit_i64, conc.len = 3;
+    if (!conc.len || ntb == 8) { all = 0; continue; }
+    tb[ntb].tv = gp->tok;
+    tb[ntb].concrete = conc;
+    ntb++;
+  }
+  if (all && ntb) check_instantiation(c, decl, tb, ntb, at);
+}
+
+/* A method a protocol declares, for a call through a value of protocol type
+ * (`d.draw(n)` with `d: Drawable`, or `d: T` where `T: Drawable`) — the
+ * conforming type's method has the same parameters. NULL otherwise. */
+static Node *protocol_method(Ctx *c, Node *recv, Token name) {
+  Node *tn = recv_tnode(c, recv);
+  if (!tn || tn->kind != ND_TYPE_NAME) return NULL;
+  Token pname = tn->tok;
+  for (int i = 0; c->fn_gens && i < c->fn_gens->nkids; i++) {
+    Node *gp = c->fn_gens->kids[i];
+    if (gp->kind == ND_GENERIC_PARAM && tok_eq(gp->tok, tn->tok) && gp->nkids &&
+        gp->kids[0]->kind == ND_TYPE_NAME)
+      pname = gp->kids[0]->tok; /* `T: Drawable` */
+  }
+  Node *proto = top_decl(c, ND_PROTOCOL, pname);
+  if (!proto) return NULL;
+  for (int i = 0; i < proto->nkids; i++)
+    if (proto->kids[i]->kind == ND_FUNC && tok_eq(proto->kids[i]->tok, name))
+      return proto->kids[i];
+  return NULL;
+}
+
+/* A call's arguments against the parameters they bind (F29). It runs after
+ * check_call_args, so a call sema resolved is positional with one argument per
+ * parameter; a spliced-in default was checked at its declaration. */
+static void check_call_types(Ctx *c, Node *n) {
+  Node *callee = n->nkids ? n->kids[0] : NULL;
+  if (!callee) return;
+  char what[200];
+  Node *args[MAX_CALL_PARAMS];
+  int na = 0;
+  for (int i = 1; i < n->nkids; i++) {
+    if (n->kids[i]->kind != ND_ARG || na == MAX_CALL_PARAMS) return;
+    args[na++] = n->kids[i];
+  }
+
+  /* a function value: a lambda bound by `let`, or a binding of function type */
+  if (callee->kind == ND_IDENT && is_local_name(c, callee->tok)) {
+    Sym *s = scope_lookup(c->scope, callee->tok);
+    Node *pt[MAX_CALL_PARAMS];
+    int np = 0;
+    if (s && s->lambda && s->lambda->nkids) {
+      Node *ps = s->lambda->kids[0];
+      for (int j = 0; j < ps->nkids && np < MAX_CALL_PARAMS; j++)
+        if (ps->kids[j]->kind == ND_PARAM) pt[np++] = decl_type_node(ps->kids[j]);
+    } else if (s && s->tnode && s->tnode->kind == ND_TYPE_FUNC) {
+      for (int j = 0; j < s->tnode->nkids && np < MAX_CALL_PARAMS; j++)
+        if (s->tnode->kids[j]->kind != ND_RET) pt[np++] = s->tnode->kids[j];
+    } else {
+      return;
+    }
+    for (int j = 0; j < na && j < np; j++) {
+      if (!pt[j] || (args[j]->flags & F_NAMED)) continue;
+      snprintf(what, sizeof what, "parameter %d of `%.*s`", j + 1, callee->tok.len,
+               callee->tok.start);
+      check_value_type(c, pt[j], arg_value(args[j]), what);
+    }
+    return;
+  }
+
+  int with_self = 0;
+  Node *decl = call_target(c, n, &with_self);
+  Node *recv = (callee->kind == ND_MEMBER || callee->kind == ND_OPTMEMBER) && callee->nkids
+                   ? callee->kids[0] : NULL;
+
+  /* `Shape.rect(3.0, h)`: a payload enum case takes values of its payload types */
+  if (!decl && recv && recv->kind == ND_IDENT && !is_local_name(c, recv->tok)) {
+    EnumSig *e = enum_lookup(c, recv->tok);
+    Node *v = NULL;
+    for (int i = 0; e && i < e->decl->nkids && !v; i++)
+      if (e->decl->kids[i]->kind == ND_VARIANT && tok_eq(e->decl->kids[i]->tok, callee->tok))
+        v = e->decl->kids[i];
+    if (v) {
+      int k = 0;
+      for (int i = 0; i < v->nkids; i++) {
+        if (!is_type_kind(v->kids[i]->kind)) continue;
+        if (k < na) {
+          snprintf(what, sizeof what, "payload %d of `%.*s.%.*s`", k + 1, recv->tok.len,
+                   recv->tok.start, callee->tok.len, callee->tok.start);
+          check_value_type(c, v->kids[i], arg_value(args[k]), what);
+        }
+        k++;
+      }
+      return;
+    }
+  }
+
+  Node *params[MAX_CALL_PARAMS];
+  int np;
+  if (!decl && recv && (decl = protocol_method(c, recv, callee->tok)) != NULL)
+    with_self = 0;
+  if (!decl) return;
+  np = bindable_params(decl, with_self, params, MAX_CALL_PARAMS);
+  if (np < 0 || np != na) return; /* an arity error was reported already */
+  for (int j = 0; j < na; j++)
+    if (args[j]->flags & F_NAMED) return; /* unbound: reported by check_call_args */
+
+  Node *gens = find_kid_kind(decl, ND_GENERICS);
+  /* a method of a generic struct, called on a value whose type arguments are
+   * known: its type variables read through them */
+  Node *owner = method_owner(c, decl);
+  Node *ogens = owner ? find_kid_kind(owner, ND_GENERICS) : NULL;
+  Node *otargs = NULL;
+  if (ogens && recv) {
+    Node *rt = recv_tnode(c, recv);
+    if (rt && rt->kind == ND_TYPE_NAME && tok_eq(rt->tok, owner->tok))
+      otargs = find_kid_kind(rt, ND_TYPE_ARGS);
+  }
+  for (int j = 0; j < np; j++) {
+    if (args[j]->flags & F_DEFAULTED) continue;
+    Node *tn = decl_type_node(params[j]);
+    if (gens && mentions_tvar(tn, gens, 0)) continue; /* check_generic_args */
+    tn = subst_tvars(tn, ogens, otargs);
+    if (!tn) continue;
+    snprintf(what, sizeof what, "parameter `%.*s` of `%.*s`", params[j]->tok.len,
+             params[j]->tok.start, decl->tok.len, decl->tok.start);
+    check_value_type(c, tn, arg_value(args[j]), what);
+  }
+  if (gens) check_generic_args(c, decl, gens, params, args, np, callee->tok);
+}
+
+/* ------------------------------------------------------------------ */
 /* Walk                                                                */
 /* ------------------------------------------------------------------ */
 
@@ -2152,6 +2640,20 @@ static void check_param_default(Ctx *c, Node *fn, Node *owner, Node *param) {
         param->tok.len, param->tok.start);
 }
 
+/* `S{ b: m }` where `b: u8` and `m: i64` (F29). In a generic struct's literal,
+ * `Box<i32>{ v: n }`, a field typed by a type variable reads through the
+ * literal's type arguments. */
+static void check_field_type(Ctx *c, Node *st, Node *head, Node *field, Node *val) {
+  Node *gens = find_kid_kind(st, ND_GENERICS);
+  Node *targs = head->kind == ND_GENERIC ? find_kid_kind(head, ND_TYPE_ARGS) : NULL;
+  Node *tn = subst_tvars(decl_type_node(field), gens, targs);
+  if (!tn) return;
+  char what[160];
+  snprintf(what, sizeof what, "field `%.*s` of `%.*s`", field->tok.len,
+           field->tok.start, st->tok.len, st->tok.start);
+  check_value_type(c, tn, val, what);
+}
+
 /* `Type{ … }` of a declared struct: every named field exists and is set at
  * most once; positional values come first and do not outnumber the fields.
  * (Omitted fields take their default, or zero — see fill_field_defaults.) */
@@ -2188,6 +2690,7 @@ static void check_structlit(Ctx *c, Node *n) {
           err_private_member(c, first_tok(f), tn, fields[pos]->tok,
                              fields[pos]->file, "field");
         check_const_range(c, decl_type_node(fields[pos]), f);
+        check_field_type(c, st, head, fields[pos], f);
       }
       pos++;
       continue;
@@ -2211,6 +2714,7 @@ static void check_structlit(Ctx *c, Node *n) {
         err_private_member(c, f->tok, tn, f->tok, fields[idx]->file, "field");
       /* `S{ a: 200 }` where `a: i8` */
       if (f->nkids) check_const_range(c, decl_type_node(fields[idx]), f->kids[0]);
+      if (f->nkids) check_field_type(c, st, head, fields[idx], f->kids[0]);
     }
   }
 }
@@ -2331,9 +2835,14 @@ static void check(Ctx *c, Node *n) {
       c->scope = &s;
       /* a `comp { … }` execution block is its own value-returning scope */
       int saved_ret = c->fn_has_ret;
-      if (n->flags & F_COMP) c->fn_has_ret = 1;
+      Node *saved_rtn = c->fn_ret_tnode;
+      if (n->flags & F_COMP) {
+        c->fn_has_ret = 1;
+        c->fn_ret_tnode = NULL; /* its `return` is the block's value, untyped */
+      }
       for (int i = 0; i < n->nkids; i++) check_stmt(c, n->kids[i]);
       c->fn_has_ret = saved_ret;
+      c->fn_ret_tnode = saved_rtn;
       c->scope = saved;
       scope_free(&s);
       return;
@@ -2352,16 +2861,42 @@ static void check(Ctx *c, Node *n) {
       }
       Type declared = type_of_typenode(typenode);
       Type ity = init ? infer(c, init) : t_of(T_UNKNOWN);
-      if (typenode && init && !assignable(declared, ity))
+      /* `value_fits` adds what `assignable` waves through: the payload of a
+       * `T?` (`let x: u8? = n` with `n: i64`) and a struct or enum of another
+       * name (F29) */
+      if (typenode && init &&
+          (!assignable(declared, ity) || !value_fits(c, typenode, ity, 0)))
         ERR(c, SEMA_E_ASSIGN_TYPE, n->tok,
             "cannot initialize `%.*s` with a value of a different type",
             n->tok.len, n->tok.start);
+      if (typenode && init && typenode->kind == ND_TYPE_FUNC) {
+        char what[160];
+        snprintf(what, sizeof what, "`%.*s`", n->tok.len, n->tok.start);
+        check_value_type(c, typenode, init, what);
+      }
       /* `let c: i16 = 300`, `let a: [3]u8 = [1, 2, 300]` */
       if (typenode && init) check_const_range(c, typenode, init);
       /* the binding's type: the annotation, else inferred from the init.
        * literal-inferred bindings stay `untyped` so they adapt (conservative). */
       define_full(c, n->tok, n->flags, SEMA_E_DUP, typenode ? declared : ity,
                   typenode);
+      /* `let f = (x: i32) => …`: a call `f(n)` is checked against it (F29) */
+      if (!typenode && init && init->kind == ND_LAMBDA) {
+        Sym *ls = scope_find_local(c->scope, n->tok);
+        if (ls) ls->lambda = init;
+      }
+      /* `var b = Box<i32>{ … }` has the type the literal spells, type
+       * arguments included, so `b.set(n)` reads `T` as `i32` (F29) */
+      if (!typenode && init && init->kind == ND_STRUCTLIT && init->nkids &&
+          init->kids[0]->kind == ND_GENERIC) {
+        Sym *ls = scope_find_local(c->scope, n->tok);
+        Node *ta = find_kid_kind(init->kids[0], ND_TYPE_ARGS);
+        if (ls && !ls->tnode && ta) {
+          Node *tn = node_new(ND_TYPE_NAME, init->kids[0]->tok);
+          node_add(tn, clone_type(ta, 0));
+          ls->tnode = tn; /* not part of the tree: never freed with it */
+        }
+      }
       /* `var p: *T = &x` / `let p: *T = &x` needs a mutable place to point at */
       if (init) check_mut_borrow(c, typenode, init);
       return;
@@ -2380,10 +2915,25 @@ static void check(Ctx *c, Node *n) {
       if (n->nkids >= 1 && n->kids[0]->kind == ND_IDENT) {
         Sym *s = scope_lookup(c->scope, n->kids[0]->tok);
         /* plain `=` to a typed binding must be type-compatible */
-        if (s && n->tok.kind == TOK_EQ && !assignable(s->type, rhs))
+        if (s && n->tok.kind == TOK_EQ &&
+            (!assignable(s->type, rhs) || !value_fits(c, s->tnode, rhs, 0)))
           ERR(c, SEMA_E_ASSIGN_TYPE, n->kids[0]->tok,
               "cannot assign a value of a different type to `%.*s`",
               n->kids[0]->tok.len, n->kids[0]->tok.start);
+      } else if (n->nkids > 1 && n->tok.kind == TOK_EQ) {
+        /* `s.b = m` / `a[i] = m`: the field's or element's declared type (F29) */
+        Node *lv = n->kids[0];
+        Node *tn = storage_tnode(c, lv);
+        if (tn && tn->kind != ND_TYPE_FUNC) {
+          char what[160];
+          if (lv->kind == ND_MEMBER || lv->kind == ND_OPTMEMBER)
+            snprintf(what, sizeof what, "field `%.*s`", lv->tok.len, lv->tok.start);
+          else if (lv->kind == ND_INDEX)
+            snprintf(what, sizeof what, "this element");
+          else
+            snprintf(what, sizeof what, "this pointee");
+          check_value_type(c, tn, n->kids[1], what);
+        }
       }
       return;
     }
@@ -2393,6 +2943,7 @@ static void check(Ctx *c, Node *n) {
        * a call whose arguments are plain and positional */
       check_call_args(c, n);
       check_mut_call(c, n);
+      check_call_types(c, n); /* F29: each argument has its parameter's type */
       /* a spliced-in default was checked where it is declared, in its own
        * module; read here it could only produce false errors (a private enum
        * named by a `pub` function's default, say) */
@@ -2499,6 +3050,11 @@ static void check(Ctx *c, Node *n) {
         infer(c, n->kids[0]);
         /* `-> u8 { return 300 }`: the constant must fit the return type */
         check_const_range(c, c->fn_ret_tnode, n->kids[0]);
+        /* `-> i32 { return n }` with `n: i64` (F29) */
+        char what[160];
+        snprintf(what, sizeof what, "the return type of `%.*s`", c->fn_name.len,
+                 c->fn_name.start);
+        check_value_type(c, c->fn_ret_tnode, n->kids[0], what);
       }
       return;
     }
@@ -2600,6 +3156,8 @@ static void check_func(Ctx *c, Node *fn) {
   fc.fn_throws = (fn->flags & F_THROWS) != 0;
   fc.fn_has_ret = 0;
   fc.fn_ret_tnode = NULL;
+  fc.fn_name = fn->tok;
+  fc.fn_gens = find_kid_kind(fn, ND_GENERICS);
   for (int i = 0; i < fn->nkids; i++)
     if (fn->kids[i]->kind == ND_RET) {
       fc.fn_has_ret = 1;
@@ -2743,6 +3301,7 @@ int sema_analyze(const char *path, Node *root, Diagnostics *out) {
   scope_init(&module, NULL);
   SemaTables tables = {0};
   tables.root = root;
+  tables.module = &module;
   Ctx c = {.d = out, .scope = &module, .t = &tables};
   (void)path;
 
