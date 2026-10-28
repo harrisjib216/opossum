@@ -4,8 +4,11 @@ A systems language for building an operating system **and** the apps that run on
 Forked from Zig (we reuse its backend, codegen, and `comptime` engine), but with a
 clean, familiar surface inspired by **JavaScript, Go, and Swift**.
 
-> Status: design draft. Nothing here is implemented yet. This document defines the
-> *surface syntax and semantics* so we can build the lexer/parser/AST next.
+> Status: v0.4 design draft, much of it implemented. The bootstrap compiler in `compiler/`
+> (C11) lowers this surface through two backends, C via clang and its own aarch64 code
+> generator, and a self-hosted compiler written in opossum covers a smaller subset. What works
+> in which backend is tracked in [`ROADMAP.md`](ROADMAP.md). This document stays the source of
+> truth for what the language *should* do; where the compiler disagrees, the compiler is wrong.
 > Target: **ARM (aarch64)** only, for now.
 
 ---
@@ -727,12 +730,15 @@ pub import { Allocator } from std.mem
 - One file = one module. A folder with a `mod.opo` is a package.
 - `pub` makes a declaration visible outside its module; default is module-private. This is the
   API boundary the rest of the codebase (and the security model) depends on.
-- **Bootstrap status:** `import { … } from a.b` resolves `a.b` to `a/b.opo`, searched upward
-  from the importing file's directory, and compiles that module's `pub` declarations into the
-  program (transitive imports followed, deduped). A module with no matching `.opo` names a
-  builtin the runtime provides (`std.collections`, `std.io`, …). The shipped stdlib lives in
-  `<repo>/std/` (e.g. `std/math.opo`). Whole-module `import a.b` / `as` aliasing / `pub import`
-  re-export are parsed but selective `{ … }` import is what the bootstrap resolver wires up.
+- **Bootstrap status:** all four forms above work in both bootstrap backends (`opo run` and
+  `opo native`/`obj`/`elf`). `a.b` resolves to `a/b.opo`, searched upward from the importing
+  file's directory, so `std` is only found from inside the repo; transitive imports are
+  followed and deduped. A module with no matching `.opo` names a builtin the runtime provides
+  (`std.collections`, `std.io`, …). The shipped stdlib lives in `<repo>/std/` (only
+  `std/math.opo` so far). `pub` is enforced: importing a private declaration is E0046, and a
+  struct literal or private-field access from another module is E0047. The self-hosted
+  compiler resolves only selective `{ … }` imports and does not enforce `pub`. Packages
+  (`mod.opo`) are not implemented.
 - Modules expose **pure code and types**; doing I/O still requires a capability (§12), so a
   plain `import` can never grant ambient authority.
 - Entry point: `func main(ctx: Context) throws` (app), or an `@export`-ed symbol (kernel, §15).
@@ -1039,8 +1045,13 @@ test "counts TODO lines" {
 - Capability granularity & the exact `Context`/`std` API surface.
 - Module/package layout (`mod.opo` vs. a manifest file).
 - Whether/how to allow narrow operator overloading for numeric/vector/matrix types.
+- What type an untyped integer constant takes when it does not fit `i64`
+  (`18446744073709551615`, `1 << 63`).
+- Whether `<<` that shifts set bits out of the type traps, like other integer overflow. §6 does
+  not say; the compiler traps only on a shift count ≥ the width.
+- Whether structs with optional or fixed-array fields get structural `==`.
 
 ---
 
-*Next step after this spec is agreed: build the lexer + parser for this grammar on top of the
-Zig fork, lowering to the existing ZIR/Sema pipeline.*
+*Implementation status and the remaining work, in dependency order, are in
+[`ROADMAP.md`](ROADMAP.md).*
