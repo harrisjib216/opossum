@@ -3878,14 +3878,21 @@ char *codegen_asm(Node *root, Diagnostics *out) {
   }
 
   bput(&a->text, "\t.text\n");
-  /* freestanding runtime: _start (entry, sets SP, calls _main, then halts) and
-   * the UART puts helper (writes a NUL-terminated string to the PL011 at
-   * 0x0900_0000, the QEMU `virt` serial port). */
+  /* freestanding runtime: _start (entry, sets SP, turns on the FP/SIMD unit,
+   * calls _main, then halts) and the UART puts helper (writes a NUL-terminated
+   * string to the PL011 at 0x0900_0000, the QEMU `virt` serial port).
+   * The CPU comes out of reset with CPACR_EL1.FPEN = 0, so every FP/SIMD
+   * instruction traps: the first float operation took an exception and the
+   * image hung after its earlier output. FPEN = 0b11 (bits 21:20) stops the
+   * trap at EL1 and EL0; the isb makes the write take effect before main. */
   if (g_freestanding) {
     bfmt(&a->text, "\t.globl\t_start\n_start:\n\tmovz\tx0, #%#llx, lsl #16\n", /* SP = 0x40200000 */
          OPO_BARE_STACK_TOP >> 16);                                            /* (QEMU virt RAM) */
     bput(&a->text,
       "\tmov\tsp, x0\n"
+      "\tmovz\tx0, #0x30, lsl #16\n"     /* CPACR_EL1.FPEN = 0b11 */
+      "\tmsr\tcpacr_el1, x0\n"
+      "\tisb\n"
       "\tbl\t_main\n"
       "Lopo_halt:\n\tb\tLopo_halt\n"
       "\t.globl\t_opo_uart_puts\n_opo_uart_puts:\n"

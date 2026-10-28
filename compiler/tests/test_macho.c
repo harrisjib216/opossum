@@ -111,6 +111,10 @@ static void test_matches_clang(void) {
       {"fcvtzs x0, d0", 0x9E780000u},
       {"fcvtzu x0, d0", 0x9E790000u},
       {"fcvtzu x3, d7", 0x9E7900E3u},
+      /* the bare-metal boot stub: the FP/SIMD unit on */
+      {"movz x0, #0x30, lsl #16", 0xD2A00600u},
+      {"msr cpacr_el1, x0", 0xD5181040u},
+      {"isb", 0xD5033FDFu},
       /* the stack probe and the bare-metal stack check */
       {"str xzr, [sp]", 0xF90003FFu},
       {"sub x16, sp, #4095", 0xD13FFFF0u},
@@ -201,6 +205,10 @@ static void test_refuses_unencodable(void) {
       "\tmov\tx31, x0\n",
       "\tadd\tx0, sp, x1\n",
       "\tlsl\tx0, x0, #3\n",
+      /* system registers it has no numbers for, and the wrong operand kinds */
+      "\tmsr\tsctlr_el1, x0\n",
+      "\tmsr\tcpacr_el1, w0\n",
+      "\tmsr\tcpacr_el1, #3\n",
       /* directives and sections */
       "\t.word\t5\n",
       "\t.section __TEXT,__const\n",

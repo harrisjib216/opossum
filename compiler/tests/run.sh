@@ -2792,6 +2792,41 @@ else
 fi
 
 echo
+echo "== bare metal: floats run (the FP/SIMD unit is on before main) =="
+# The CPU leaves reset with CPACR_EL1.FPEN = 0, so every FP/SIMD instruction
+# traps, and _start never turned the unit on: the first float operation took an
+# exception into an empty vector table and the image hung after "before". QEMU
+# is killed after 3 s, so a hang fails this check instead of stalling the suite.
+cat > $SCRATCH/opo_bfp.opo <<'BFPEOF'
+profile core
+func half(x: f64) -> f64 { return x / 2.0 }
+func main() {
+  println("before")
+  if half(3.0) == 1.5 { println("half(3.0) is 1.5") } else { println("half(3.0) is wrong") }
+  if f64(7) * 0.5 - 1.25 == 2.25 { println("7 * 0.5 - 1.25 is 2.25") } else { println("arithmetic is wrong") }
+  println("after")
+}
+BFPEOF
+if ./build/opo elf $SCRATCH/opo_bfp.opo -o $SCRATCH/opo_bfp.elf >/dev/null 2>&1; then
+  if command -v qemu-system-aarch64 >/dev/null 2>&1; then
+    qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel $SCRATCH/opo_bfp.elf >$SCRATCH/opo_bfp_q.txt 2>&1 &
+    bfppid=$!
+    sleep 3
+    kill "$bfppid" >/dev/null 2>&1; wait "$bfppid" 2>/dev/null
+    if [ "$(grep -cxF -e 'before' -e 'half(3.0) is 1.5' -e '7 * 0.5 - 1.25 is 2.25' -e 'after' $SCRATCH/opo_bfp_q.txt || true)" = "4" ] && \
+       ! grep -q "wrong" $SCRATCH/opo_bfp_q.txt; then
+      printf "  ok    opo elf: float arithmetic runs on QEMU and gives the right values\n"
+    else
+      printf "  FAIL  bare-metal floats on QEMU printed: %s\n" "$(tr '\n' ' ' < $SCRATCH/opo_bfp_q.txt)"; status=1
+    fi
+  else
+    printf "  skip  QEMU not installed — bare-metal floats not booted\n"
+  fi
+else
+  printf "  FAIL  opo elf rejected the float program\n"; status=1
+fi
+
+echo
 echo "== F24: per-process scratch paths (concurrent compiles) =="
 # Two programs whose outputs cannot be confused. If one compile clobbers
 # another's intermediate, a run prints the *other* program's answer (or dies),

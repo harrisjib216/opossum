@@ -209,6 +209,21 @@ static int cond_code(const char *c) {
   return -1;
 }
 
+/* a system register the bare-metal boot stub names, as MSR/MRS's bits 20:5
+ * (o0 = op0 - 2, op1, CRn, CRm, op2). Any other name is refused: guessing its
+ * numbers would write some other register. */
+static int sysreg(const char *t, uint32_t *bits) {
+  static const struct { const char *name; uint32_t op0, op1, crn, crm, op2; } r[] = {
+      {"cpacr_el1", 3, 0, 1, 0, 2},
+  };
+  for (size_t i = 0; i < sizeof(r) / sizeof(r[0]); i++)
+    if (!strcmp(t, r[i].name)) {
+      *bits = ((r[i].op0 - 2) << 19) | (r[i].op1 << 16) | (r[i].crn << 12) | (r[i].crm << 8) | (r[i].op2 << 5);
+      return 1;
+    }
+  return 0;
+}
+
 /* A memory operand: "[Xn]", "[Xn, #imm]", "[Xn, #imm]!", or "[Xn, Xm{, lsl #s}]";
  * a post-index immediate is the next top-level operand. */
 typedef struct {
@@ -601,6 +616,18 @@ static void encode(Asm *a, const char *line) {
     }
     if (o.n != 2 || !gpr(o.op[0], &n, 0, 1) || !gpr(o.op[1], &m, 0, 1) || n.k != m.k) BAD("bad cmp operands");
     OUT(0x6B00001Fu | sf(n) | ((uint32_t)m.n << 16) | ((uint32_t)n.n << 5)); /* SUBS ZR, Rn, Rm */
+  }
+
+  /* the bare-metal boot stub's system-register write and barrier */
+  if (!strcmp(mn, "msr")) { /* MSR <sysreg>, Xt */
+    uint32_t sr;
+    if (o.n != 2 || !sysreg(o.op[0], &sr) || !gpr(o.op[1], &n, 0, 1) || n.k != 'x')
+      BAD("msr takes a system register this encoder knows and an X register");
+    OUT(0xD5100000u | sr | (uint32_t)n.n);
+  }
+  if (!strcmp(mn, "isb")) {
+    if (o.n != 0) BAD("isb takes no operand");
+    OUT(0xD5033FDFu);
   }
 
   if (!strcmp(mn, "cset")) { /* CSINC Rd, ZR, ZR, invert(cond) */
