@@ -2743,8 +2743,8 @@ else
 fi
 # end to end, a refusal is a non-zero exit with the encoder's reason and no file.
 # The encoder now covers every instruction the backend emits, so the line it
-# refuses is a symbol longer than the 255 characters it holds.
-f36long=$(printf 'f%.0s' $(seq 1 300))
+# refuses is a symbol longer than the 4095 characters it takes (it was 255).
+f36long=$(printf '%05000d' 0 | tr 0 f)
 printf 'profile core\nfunc %s(u: i64) -> i64 { return u + 1 }\nfunc main() {\n  if %s(4) == 5 { println("five") }\n}\n' \
   "$f36long" "$f36long" > $SCRATCH/opo_f36_uc.opo
 for drv in obj elf; do
@@ -2758,7 +2758,7 @@ for drv in obj elf; do
   f36rc=$?
   set -e
   if [ "$f36rc" != "0" ] && [ ! -e $SCRATCH/opo_f36_uc.elf ] && ! grep -q "five" $SCRATCH/opo_f36_uc.out && \
-     grep -q "can't encode: .*_ffffffffffff.* (" $SCRATCH/opo_f36_uc.err; then
+     grep -q "can't encode: .*_ffffffffffff.*\.\.\. (a label name longer than 4095 characters)" $SCRATCH/opo_f36_uc.err; then
     printf "  ok    opo %s exits 1 with the encoder's reason when it cannot encode a line\n" "$drv"
   else
     printf "  FAIL  opo %s on an unencodable line: rc %s, %s\n" "$drv" "$f36rc" "$(tr '\n' ' ' < $SCRATCH/opo_f36_uc.err)"; status=1
@@ -2959,6 +2959,30 @@ if [ "$lnobj" = "41 42 7 " ]; then
   printf "  ok    opo obj: 163-character names sharing a 159-character prefix stay two symbols\n"
 else
   printf "  FAIL  long function names under opo obj printed: %s\n" "$lnobj"; status=1
+fi
+# Our encoder (src/macho.c) held every name in a 256-byte slot and refused a
+# longer one, so a function name past about 250 characters, which clang links,
+# could not go through `opo obj` or `opo elf`. Names now live on the heap; only
+# one past 4095 characters is refused, and the refusal says so (the F36
+# unencodable-line check above).
+lnobj6=$(./build/opo obj $SCRATCH/opo_lname600.opo 2>&1 | tr '\n' ' ' | cut -c1-300)
+printf 'profile core\nfunc %s(n: i64) -> i64 { return n * 3 }\nfunc main() {\n  if %s(14) == 42 { println("the 600-character function returned 42") }\n}\n' \
+  "$lnq" "$lnq" > $SCRATCH/opo_lname600b.opo
+rm -f $SCRATCH/opo_lname600b.elf $SCRATCH/opo_lname600b_q.txt
+if ./build/opo elf $SCRATCH/opo_lname600b.opo -o $SCRATCH/opo_lname600b.elf >/dev/null 2>&1 && \
+   command -v qemu-system-aarch64 >/dev/null 2>&1; then
+  qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel $SCRATCH/opo_lname600b.elf >$SCRATCH/opo_lname600b_q.txt 2>&1 &
+  lnpid=$!
+  sleep 3
+  kill "$lnpid" >/dev/null 2>&1; wait "$lnpid" 2>/dev/null
+fi
+if [ "$lnobj6" = "42 " ] && grep -qxF "the 600-character function returned 42" $SCRATCH/opo_lname600b_q.txt 2>/dev/null; then
+  printf "  ok    opo obj and opo elf (on QEMU) take a 600-character function name\n"
+elif [ "$lnobj6" = "42 " ] && [ -s $SCRATCH/opo_lname600b.elf ] && ! command -v qemu-system-aarch64 >/dev/null 2>&1; then
+  printf "  --    opo obj takes a 600-character function name; the ELF was not booted (no QEMU)\n"
+else
+  printf "  FAIL  600-character name: opo obj printed %s; opo elf on QEMU printed %s\n" "$lnobj6" \
+         "$(tr '\n' ' ' 2>/dev/null < $SCRATCH/opo_lname600b_q.txt | cut -c1-200)"; status=1
 fi
 
 echo

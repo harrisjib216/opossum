@@ -27,15 +27,26 @@ static void bpad(Bytes *o, size_t to) { while (o->n < to) b8(o, 0); }
 /* assembler tables                                                    */
 /* ------------------------------------------------------------------ */
 
-/* The longest label or symbol name accepted. A longer one is refused: cutting
- * it short could make two names collide and bind a reference to the wrong one. */
-#define NAMEMAX 256
+/* The longest label or symbol name accepted, plus one. A longer one is refused
+ * by name: cutting it short could make two names collide and bind a reference
+ * to the wrong one. The tables keep each name on the heap at its own length;
+ * NAMEMAX bounds only the buffers a line is split into. It was 256, so a
+ * function name past about 250 characters, which clang links, was refused. */
+#define NAMEMAX 4096
+#define NAMEMAX_STR "4095"
 
-typedef struct { char name[NAMEMAX]; int sect; /* 1=text 2=cstr 3=data */ uint64_t off; int global; } Label;
-typedef struct { uint32_t addr; char sym[NAMEMAX]; int type; int pcrel; } Reloc; /* type: 2 B26,3 PAGE21,4 PAGEOFF12 */
+typedef struct { char *name; int sect; /* 1=text 2=cstr 3=data */ uint64_t off; int global; } Label;
+typedef struct { uint32_t addr; char *sym; int type; int pcrel; } Reloc; /* type: 2 B26,3 PAGE21,4 PAGEOFF12 */
 /* a branch to a local label, patched once every label offset is known.
  * kind: 'b' B, 'c' B.cond, 'z' CBZ, 'n' CBNZ */
-typedef struct { uint32_t addr; int kind; int cond; int rt; int sf; char target[NAMEMAX]; } Branch;
+typedef struct { uint32_t addr; int kind; int cond; int rt; int sf; char *target; } Branch;
+
+static char *xstrdup(const char *s) {
+  size_t n = strlen(s) + 1;
+  char *d = malloc(n);
+  memcpy(d, s, n);
+  return d;
+}
 
 typedef struct {
   Bytes text, cstr, data;
@@ -48,6 +59,10 @@ typedef struct {
 } Asm;
 
 static void asm_free(Asm *a) {
+  for (int i = 0; i < a->nlabels; i++) free(a->labels[i].name);
+  for (int i = 0; i < a->nrelocs; i++) free(a->relocs[i].sym);
+  for (int i = 0; i < a->ndrelocs; i++) free(a->drelocs[i].sym);
+  for (int i = 0; i < a->nbr; i++) free(a->branches[i].target);
   free(a->text.b); free(a->cstr.b); free(a->data.b);
   free(a->labels); free(a->relocs); free(a->drelocs); free(a->branches);
   free(a);
@@ -62,7 +77,10 @@ static void asm_free(Asm *a) {
  * first one is reported; any failure makes the whole object fail, so nothing
  * half-encoded is ever written. */
 static void failr(Asm *a, const char *line, const char *why) {
-  if (!a->failed) fprintf(stderr, "opo: native object emitter can't encode: %s (%s)\n", line, why);
+  int len = (int)strlen(line), cut = len > 300; /* a line with a huge name: its start */
+  if (!a->failed)
+    fprintf(stderr, "opo: native object emitter can't encode: %.*s%s (%s)\n", cut ? 300 : len, line,
+            cut ? "..." : "", why);
   a->failed = 1;
 }
 
@@ -86,10 +104,11 @@ static int valid_name(const char *s, size_t len) {
 }
 
 static void add_label(Asm *a, const char *line, const char *name, int sect, uint64_t off) {
-  if (!valid_name(name, strlen(name))) { failr(a, line, "bad or over-long label name"); return; }
+  if (strlen(name) >= NAMEMAX) { failr(a, line, "a label name longer than " NAMEMAX_STR " characters"); return; }
+  if (!valid_name(name, strlen(name))) { failr(a, line, "bad label name"); return; }
   if (find_label(a, name)) { failr(a, line, "label defined twice"); return; }
   Label *l = PUSH(a->labels, a->nlabels, a->caplabels);
-  snprintf(l->name, sizeof(l->name), "%s", name);
+  l->name = xstrdup(name);
   l->sect = sect; l->off = off; l->global = 0;
 }
 
@@ -299,7 +318,7 @@ static int low_ones_imm(unsigned long long v, int is64, uint32_t *bits) {
 static void add_reloc(Asm *a, const char *sym, int type, int pcrel) {
   Reloc *r = PUSH(a->relocs, a->nrelocs, a->caprelocs);
   r->addr = (uint32_t)a->text.n;
-  snprintf(r->sym, sizeof(r->sym), "%s", sym);
+  r->sym = xstrdup(sym);
   r->type = type; r->pcrel = pcrel;
 }
 
@@ -404,7 +423,7 @@ static void enc_branch(Asm *a, const char *line, Ops *o, int kind, int cond) {
   Branch *br = PUSH(a->branches, a->nbr, a->capbr);
   br->addr = (uint32_t)a->text.n;
   br->kind = kind; br->cond = cond; br->rt = rt.n; br->sf = rt.k == 'x';
-  snprintf(br->target, sizeof(br->target), "%s", tgt);
+  br->target = xstrdup(tgt);
   OUT(0);
 }
 
@@ -417,7 +436,8 @@ static void encode(Asm *a, const char *line) {
   while (*p && *p != ' ' && *p != '\t') { if (i >= 15) BAD("unknown mnemonic"); mn[i++] = *p++; }
   mn[i] = 0;
   Ops o;
-  if (!split_ops(p, &o)) BAD("malformed operands");
+  if (!split_ops(p, &o))
+    BAD(strlen(p) >= OPLEN ? "an operand longer than " NAMEMAX_STR " characters (a symbol name?)" : "malformed operands");
   Reg d, n, m;
   long long v;
 
@@ -647,6 +667,7 @@ static void encode(Asm *a, const char *line) {
   }
 
   if (!strcmp(mn, "bl")) { /* BL sym (BRANCH26 reloc) */
+    if (o.n == 1 && strlen(o.op[0]) >= NAMEMAX) BAD("a symbol name longer than " NAMEMAX_STR " characters");
     if (o.n != 1 || !valid_name(o.op[0], strlen(o.op[0]))) BAD("bl takes one symbol");
     add_reloc(a, o.op[0], 2, 1);
     OUT(0x94000000u);
@@ -787,7 +808,7 @@ static void directive(Asm *a, const char *s, int *sect, int emit) {
     if (emit) {
       Reloc *dr = PUSH(a->drelocs, a->ndrelocs, a->capdrelocs);
       dr->addr = (uint32_t)a->data.n;
-      snprintf(dr->sym, sizeof(dr->sym), "%s", lbl);
+      dr->sym = xstrdup(lbl);
       b64(&a->data, 0);
     } else {
       b->n += 8;
@@ -895,7 +916,7 @@ static int assemble(const char *asm_text, Asm *a) {
 /* Mach-O relocatable object                                           */
 /* ------------------------------------------------------------------ */
 
-typedef struct { char (*v)[NAMEMAX]; int n, cap; } Names;
+typedef struct { char **v; int n, cap; } Names;
 static int names_find(Names *t, const char *nm) {
   for (int i = 0; i < t->n; i++) if (!strcmp(t->v[i], nm)) return i;
   return -1;
@@ -903,7 +924,11 @@ static int names_find(Names *t, const char *nm) {
 static void names_add(Names *t, const char *nm) {
   if (names_find(t, nm) >= 0) return;
   if (t->n >= t->cap) { t->cap = t->cap ? t->cap * 2 : 64; t->v = realloc(t->v, sizeof(*t->v) * (size_t)t->cap); }
-  snprintf(t->v[t->n++], NAMEMAX, "%s", nm);
+  t->v[t->n++] = xstrdup(nm);
+}
+static void names_free(Names *t) {
+  for (int i = 0; i < t->n; i++) free(t->v[i]);
+  free(t->v);
 }
 
 char *opo_assemble_macho(const char *asm_text, size_t *out_len) {
@@ -946,7 +971,7 @@ char *opo_assemble_macho(const char *asm_text, size_t *out_len) {
     if (idx < 0) {
       fprintf(stderr, "opo: native object emitter can't encode a reference to '%s' "
                       "(not a data label, a global function or an external call)\n", nm);
-      free(relidx); free(locals.v); free(extdef.v); free(undef.v); asm_free(a);
+      free(relidx); names_free(&locals); names_free(&extdef); names_free(&undef); asm_free(a);
       return NULL;
     }
     relidx[r] = idx;
@@ -1067,7 +1092,7 @@ char *opo_assemble_macho(const char *asm_text, size_t *out_len) {
   for (size_t k = 0; k < strtab.n; k++) b8(&o, strtab.b[k]);
 
   free(strtab.b); free(strx); free(relidx);
-  free(locals.v); free(extdef.v); free(undef.v);
+  names_free(&locals); names_free(&extdef); names_free(&undef);
   asm_free(a);
   *out_len = o.n;
   return (char *)o.b;
