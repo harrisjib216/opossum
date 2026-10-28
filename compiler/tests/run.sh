@@ -2338,6 +2338,44 @@ else
 fi
 
 echo
+echo "== F36: our encoder refuses an operand it cannot encode =="
+# src/macho.c masked every immediate into its field: `stp x29, x30, [sp, #-672]!`
+# came out as `[sp, #352]!`, so `opo obj` binaries segfaulted and `opo elf`
+# reported success with an image that corrupted its caller's stack. The unit
+# test holds every emitted form to clang's word and every out-of-range operand
+# (ldp/stp, ldr/str scaling, imm12, imm16, shifts, branch range …) to a refusal.
+$CC $CFLAGS -o build/test_macho src/macho.c tests/test_macho.c
+./build/test_macho 2>/dev/null || status=1
+# end to end: a refusal is a non-zero exit with the encoder's message, and no file
+cat > $SCRATCH/opo_f36.opo <<'F36EOF'
+profile core
+func fill(n: i64) -> i64 {
+  var a: [80]i64
+  var i = 0
+  while i < 80 { a[i] = i * n; i += 1 }
+  var s = 0
+  for x in a { s += x }
+  return s
+}
+func main() {
+  if fill(2) == 6320 { println("sum ok") } else { println("sum wrong") }
+}
+F36EOF
+for drv in obj elf; do
+  rm -f $SCRATCH/opo_f36.elf
+  set +e
+  ./build/opo $drv $SCRATCH/opo_f36.opo -o $SCRATCH/opo_f36.elf > $SCRATCH/opo_f36.out 2> $SCRATCH/opo_f36.err
+  f36rc=$?
+  set -e
+  if [ "$f36rc" != "0" ] && [ ! -e $SCRATCH/opo_f36.elf ] && ! grep -q "sum" $SCRATCH/opo_f36.out && \
+     grep -q "can't encode: stp.*\[sp, #-[0-9]*\]! (offset must be a multiple of 8 in \[-512, 504\])" $SCRATCH/opo_f36.err; then
+    printf "  ok    opo %s refuses the stp of a 736-byte frame instead of encoding it out of range\n" "$drv"
+  else
+    printf "  FAIL  opo %s on a 736-byte frame: rc %s, %s\n" "$drv" "$f36rc" "$(tr '\n' ' ' < $SCRATCH/opo_f36.err)"; status=1
+  fi
+done
+
+echo
 echo "== F24: per-process scratch paths (concurrent compiles) =="
 # Two programs whose outputs cannot be confused. If one compile clobbers
 # another's intermediate, a run prints the *other* program's answer (or dies),
