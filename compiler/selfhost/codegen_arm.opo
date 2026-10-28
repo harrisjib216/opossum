@@ -3142,20 +3142,40 @@ func emitTwo(modSrc: string, mainSrc: string, io: Console) {
 }
 
 // ---- real multi-file compilation: resolve `import … from <mod>` ----
-// Now that the backend has format() and string slicing it can build file paths,
-// so imports resolve for real: <dir-of-main>/<mod>.opo, depth-first, deduped.
+// Mirrors resolve_imports() in compiler/src/main.c: `import { … } from a.b`
+// becomes the relative path a/b.opo, looked for under the main file's directory
+// and then up to three parents of it, so a repo-level `std/` folder is reachable
+// from a program in examples/lib/. Depth-first, deduped on the relative path.
+// A module with no matching .opo names a builtin (std.collections, std.io, …)
+// the emitted runtime already provides, and is simply skipped.
 
-// the directory prefix of a path ("a/b/c.opo" → "a/b/"), "" if there is none
+// the directory a path lives in ("a/b/c.opo" → "a/b", "c.opo" → ".")
 func dirOf(path: string) -> string {
   var i = path.len - 1
   while i >= 0 {
-    if path[i] == '/' { return path[0..<i + 1] }
+    if path[i] == '/' {
+      if i == 0 { return "/" }
+      return path[0..<i]
+    }
     i = i - 1
   }
-  return ""
+  return "."
 }
 
-// module names imported by a source file, in order of appearance
+// `base` prefixed with `n` parent steps ("x", 2 → "x/../..")
+func upDir(base: string, n: i32) -> string {
+  var out = base
+  var k = 0
+  while k < n {
+    out = format("{}/..", out)
+    k = k + 1
+  }
+  return out
+}
+
+// The relative paths a source file imports, in order of appearance:
+// `from a.b.c` → "a/b/c". The dotted name is joined with '/' exactly as
+// import_relpath() does in the bootstrap, so both compilers look for one file.
 func importsOf(src: string) -> List<string> {
   let ts = lex(src)
   var out = List<string>{}
@@ -3164,7 +3184,15 @@ func importsOf(src: string) -> List<string> {
     if ts[i].text == "import" {
       var j = i
       while j < ts.len && ts[j].text != "from" { j = j + 1 }
-      if j + 1 < ts.len { out.append(ts[j + 1].text) }
+      if j + 1 < ts.len {
+        var rel = ts[j + 1].text
+        var k = j + 2
+        while k + 1 < ts.len && ts[k].text == "." && ts[k + 1].kind == TokKind.ident {
+          rel = format("{}/{}", rel, ts[k + 1].text)
+          k = k + 2
+        }
+        out.append(rel)
+      }
       i = j
     }
     i = i + 1
@@ -3213,13 +3241,22 @@ struct Merger {
       }
     }
   }
-  // load a module and (depth-first) everything it imports
-  func addModule(self: *Merger, name: string, ctx: Context) {
-    if self.loaded(name) { return }
-    self.seen.append(name)
-    let path = format("{}{}.opo", self.dir, name)
-    let src = ctx.fs.readAll(path) catch ""
-    if src.len == 0 { return }                  // unresolvable import: skip it
+  // load a module and (depth-first) everything it imports. `rel` is the
+  // dotted import name as a relative path ("std/math"); it is looked for in the
+  // main file's directory and then up to three parents, so the answer does not
+  // depend on the process's working directory.
+  func addModule(self: *Merger, rel: string, ctx: Context) {
+    if self.loaded(rel) { return }
+    self.seen.append(rel)
+    var src = ""
+    var path = ""
+    var up = 0
+    while up < 4 && src.len == 0 {
+      path = format("{}/{}.opo", upDir(self.dir, up), rel)
+      src = ctx.fs.readAll(path) catch ""
+      up = up + 1
+    }
+    if src.len == 0 { return }                  // builtin/missing module: skip it
     for d in importsOf(src) { self.addModule(d, ctx) }
     self.addTokens(src, true, path)
   }
@@ -3450,8 +3487,23 @@ test "resolves imports: `from lexer` pulls the module in" {
   let mods = importsOf("import { lex, Token } from lexer\nfunc run() -> i32 { return 1 }")
   assert(mods.len == 1)
   assert(mods[0] == "lexer")
-  assert(dirOf("selfhost/codegen_arm.opo") == "selfhost/")
-  assert(dirOf("main.opo") == "")
+  assert(dirOf("selfhost/codegen_arm.opo") == "selfhost")
+  assert(dirOf("main.opo") == ".")
+  assert(dirOf("/a/b.opo") == "/a")
+}
+
+test "a dotted import names a path: `from std.math` → std/math.opo" {
+  // taking only the first segment made `from std.math` look for std.opo, so the
+  // module never loaded and every function it defines was "defined nowhere"
+  let mods = importsOf("profile app\nimport { minI, gcdI } from std.math\nimport { Allocator } from std.mem\nfunc run() -> i32 { return 1 }")
+  assert(mods.len == 2)
+  assert(mods[0] == "std/math")
+  assert(mods[1] == "std/mem")
+  let deep = importsOf("import { X } from a.b.c")
+  assert(deep[0] == "a/b/c")
+  // …and the search walks up from the importing file's directory, cwd-independently
+  assert(upDir("examples/lib", 0) == "examples/lib")
+  assert(upDir("examples/lib", 2) == "examples/lib/../..")
 }
 
 test "defer runs at every exit, in reverse order, around the return value" {

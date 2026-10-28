@@ -1632,10 +1632,10 @@ else
 fi
 # NATIVE aarch64 self-hosted backend (no C emitted): opossum → aarch64 asm → binary
 shcgarm=$(./build/opo test selfhost/codegen_arm.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shcgarm" = "40" ]; then
-  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (40)\n"
+if [ "$shcgarm" = "41" ]; then
+  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (41)\n"
 else
-  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/40 passed\n" "$shcgarm"; status=1
+  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/41 passed\n" "$shcgarm"; status=1
 fi
 if command -v clang >/dev/null 2>&1; then
   cat > $SCRATCH/opo_arm_prog.opo <<'PROG'
@@ -7065,6 +7065,85 @@ if ./build/opo check $SCRATCH/opo_fconv_wt.opo 2>&1 | grep -q "opo_fconv_wt.opo:
 else
   printf "  FAIL  wrapTruncate of a float variable: %s\n" \
          "$(./build/opo check $SCRATCH/opo_fconv_wt.opo 2>&1 | tr '\n' ' ')"; status=1
+fi
+
+echo
+echo "== F28: the self-hosted backend resolves dotted imports like the bootstrap =="
+# `import { … } from std.math` names the file std/math.opo. The self-hosted
+# Merger used to take only the FIRST dotted segment and look for it beside the
+# main file, so examples/lib/stdlib.opo resolved "std" → examples/lib/std.opo,
+# found nothing, and every imported function was reported as defined nowhere.
+# Now the dotted name becomes a relative path and is searched for under the main
+# file's directory and up to three parents of it, exactly as resolve_imports()
+# in src/main.c does — so the answer is the same from any working directory.
+./build/opo run selfhost/codegen_arm.opo ../examples/lib/stdlib.opo \
+    > $SCRATCH/imp_stdlib.s 2> $SCRATCH/imp_stdlib.err || true
+if [ ! -s $SCRATCH/imp_stdlib.s ]; then
+  printf "  FAIL  stdlib.opo still does not compile self-hosted (%s)\n" \
+         "$(head -1 $SCRATCH/imp_stdlib.err)"; status=1
+else
+  # the wrong behaviour is gone: the imported bodies are really in the output
+  impdefs=0
+  for sym in absI minI maxI clampI powI gcdI isEven; do
+    if grep -q "^_$sym:" $SCRATCH/imp_stdlib.s; then impdefs=$((impdefs + 1)); fi
+  done
+  if [ "$impdefs" = "7" ]; then
+    printf "  ok    std/math.opo's 7 imported functions are defined in the emitted assembly\n"
+  else
+    printf "  FAIL  only %s/7 imported std.math functions were emitted\n" "$impdefs"; status=1
+  fi
+  if clang $SCRATCH/imp_stdlib.s -o $SCRATCH/imp_stdlib_bin 2>$SCRATCH/imp_stdlib.ld; then
+    set +e
+    $SCRATCH/imp_stdlib_bin > $SCRATCH/imp_stdlib.got 2>&1
+    imprc=$?
+    set -e
+    ./build/opo run ../examples/lib/stdlib.opo > $SCRATCH/imp_stdlib.want 2>&1
+    if [ "$imprc" = "0" ] && diff -q $SCRATCH/imp_stdlib.got $SCRATCH/imp_stdlib.want >/dev/null; then
+      printf "  ok    examples/lib/stdlib.opo native output matches opo run byte for byte\n"
+    else
+      printf "  FAIL  stdlib.opo native output (rc %s): %s\n" "$imprc" \
+             "$(tr '\n' ' ' < $SCRATCH/imp_stdlib.got)"; status=1
+    fi
+  else
+    printf "  FAIL  stdlib.opo assembly did not link (%s)\n" \
+           "$(tr '\n' ' ' < $SCRATCH/imp_stdlib.ld | cut -c1-90)"; status=1
+  fi
+fi
+# resolution must not depend on the working directory: the same file compiled
+# from / through an absolute path has to give byte-identical assembly
+HERE=$(pwd)
+(cd / && "$HERE/build/opo" run "$HERE/selfhost/codegen_arm.opo" \
+    "$HERE/../examples/lib/stdlib.opo" > $SCRATCH/imp_abs.s 2>/dev/null) || true
+if [ -s $SCRATCH/imp_abs.s ] && diff -q $SCRATCH/imp_stdlib.s $SCRATCH/imp_abs.s >/dev/null 2>&1; then
+  printf "  ok    the same program resolves std.math identically from another working directory\n"
+else
+  printf "  FAIL  import resolution depends on the working directory\n"; status=1
+fi
+# a module with no .opo on disk (std.collections, std.io, …) names a builtin the
+# runtime provides: it must be skipped silently, not reported as missing
+cat > $SCRATCH/imp_builtin.opo <<'PROG'
+profile app
+import { List } from std.collections
+func main(ctx: Context) {
+  var xs = List<i64>{}
+  xs.append(4)
+  xs.append(38)
+  ctx.io.println(format("{} {}", xs.len, xs[0] + xs[1]))
+}
+PROG
+./build/opo run selfhost/codegen_arm.opo $SCRATCH/imp_builtin.opo \
+    > $SCRATCH/imp_builtin.s 2>$SCRATCH/imp_builtin.err || true
+if clang $SCRATCH/imp_builtin.s -o $SCRATCH/imp_builtin_bin 2>/dev/null; then
+  bgot=$($SCRATCH/imp_builtin_bin 2>&1 | tr '\n' ' ')
+  bwant=$(./build/opo run $SCRATCH/imp_builtin.opo 2>&1 | tr '\n' ' ')
+  if [ "$bgot" = "2 42 " ] && [ "$bgot" = "$bwant" ]; then
+    printf "  ok    an import of a builtin module (std.collections) is skipped, not an error\n"
+  else
+    printf "  FAIL  builtin-module import gave '%s' (C backend '%s')\n" "$bgot" "$bwant"; status=1
+  fi
+else
+  printf "  FAIL  builtin-module import program did not assemble (%s)\n" \
+         "$(head -1 $SCRATCH/imp_builtin.err)"; status=1
 fi
 
 echo
