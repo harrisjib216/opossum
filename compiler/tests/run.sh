@@ -2098,10 +2098,10 @@ fi
 echo
 echo "== self-hosted aarch64 assembler (opossum, no external assembler) =="
 asmt=$(./build/opo test selfhost/assembler.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$asmt" = "11" ]; then
-  printf "  ok    selfhost/assembler.opo — encoder, operands, sections, IEEE-754 doubles, bitwise, w-forms, sign extensions, msr/isb, refusals (11)\n"
+if [ "$asmt" = "12" ]; then
+  printf "  ok    selfhost/assembler.opo — encoder, operands, sections, IEEE-754 doubles, bitwise, w-forms, sign extensions, msr/mrs/isb, refusals (12)\n"
 else
-  printf "  FAIL  selfhost/assembler.opo tests: %s/11 passed\n" "$asmt"; status=1
+  printf "  FAIL  selfhost/assembler.opo tests: %s/12 passed\n" "$asmt"; status=1
 fi
 # 32-bit loads and stores: the size field and the offset scale both come from the
 # `w` operand. They used to be taken from the x form, so `ldr w0, [x9]` assembled
@@ -2412,6 +2412,44 @@ elif [ ! -s $SCRATCH/opo_shbfp.elf ]; then
   printf "  FAIL  the C-free toolchain did not link the float program\n"; status=1
 else
   printf "  --    skipped the C-free float boot (no QEMU)\n"
+fi
+# VBAR_EL1 is 0 out of reset and --free's _start never set it, so a CPU
+# exception jumped to address 0 and the image hung without a word. The vector
+# table's handler now names the class (ESR_EL1) and the pc, then halts. No
+# opossum source faults under --free (arrays need the heap), so the test puts
+# a load from 0x50000000, past QEMU virt's 128 MB of RAM, at the top of poke().
+cat > $SCRATCH/opo_shbexc.opo <<'SHBEXCEOF'
+profile core
+func poke() -> i64 { return 1 }
+func main() {
+  println("before the fault")
+  if poke() == 1 { println("poke returned") }
+  println("after the fault")
+}
+SHBEXCEOF
+rm -f $SCRATCH/opo_shbexc.elf
+./build/opo run selfhost/codegen_arm.opo --free $SCRATCH/opo_shbexc.opo > $SCRATCH/opo_shbexc0.s 2>/dev/null || true
+awk '{ print } $0 == "_poke:" { print "\tmovz\tx9, #0x5000, lsl #16"; print "\tldr\tx0, [x9]" }' \
+  $SCRATCH/opo_shbexc0.s > $SCRATCH/opo_shbexc.s
+./build/opo run selfhost/elf.opo $SCRATCH/opo_shbexc.s $SCRATCH/opo_shbexc.elf >/dev/null 2>&1 || true
+if ! grep -q "ldr.x0, \[x9\]" $SCRATCH/opo_shbexc.s; then
+  printf "  FAIL  C-free exception: no _poke: label to put the faulting load after\n"; status=1
+elif command -v qemu-system-aarch64 >/dev/null 2>&1 && [ -s $SCRATCH/opo_shbexc.elf ]; then
+  qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel $SCRATCH/opo_shbexc.elf >$SCRATCH/opo_shbexc_q.txt 2>&1 &
+  shbexcpid=$!
+  sleep 3
+  kill "$shbexcpid" >/dev/null 2>&1; wait "$shbexcpid" 2>/dev/null
+  if grep -qxF "before the fault" $SCRATCH/opo_shbexc_q.txt && \
+     grep -q '^opossum: CPU exception: data abort (EC 0x25, ESR_EL1 0x[0-9a-f]*) at pc 0x4008[0-9a-f]*$' $SCRATCH/opo_shbexc_q.txt && \
+     ! grep -q "poke returned\|after the fault" $SCRATCH/opo_shbexc_q.txt; then
+    printf "  ok    C-free: a data abort prints its exception class and pc over the UART, and halts\n"
+  else
+    printf "  FAIL  C-free data abort on QEMU printed: %s\n" "$(tr '\n' ' ' < $SCRATCH/opo_shbexc_q.txt)"; status=1
+  fi
+elif [ ! -s $SCRATCH/opo_shbexc.elf ]; then
+  printf "  FAIL  the C-free toolchain did not link the faulting program\n"; status=1
+else
+  printf "  --    skipped the C-free exception boot (no QEMU)\n"
 fi
 
 # ── the self-hosting FIXPOINT ──────────────────────────────────────────────

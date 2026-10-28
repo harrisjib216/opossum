@@ -282,7 +282,10 @@ func condOf(c: string) -> i64 {
 // (op0 - 2, op1, CRn, CRm, op2), or -1: any other name is refused, since
 // guessing its numbers would write some other register
 func sysregBits(r: string) -> i64 {
-  if r == "cpacr_el1" { return sysregEnc(3, 0, 1, 0, 2) }
+  if r == "cpacr_el1" { return sysregEnc(3, 0, 1, 0, 2) }     // FPEN: the FP/SIMD unit on
+  if r == "vbar_el1" { return sysregEnc(3, 0, 12, 0, 0) }     // the exception vector base
+  if r == "esr_el1" { return sysregEnc(3, 0, 5, 2, 0) }       // why the exception was taken
+  if r == "elr_el1" { return sysregEnc(3, 0, 4, 0, 1) }       // where it was taken
   return 0 - 1
 }
 func sysregEnc(op0: i64, op1: i64, crn: i64, crm: i64, op2: i64) -> i64 {
@@ -731,7 +734,17 @@ func encodeOne(a: *Asm, s: string) {
     a.emit(0x9A9F07E0 + inv * 4096 + regOf(opAt(ops, 0)))
     return
   }
-  // the bare-metal boot stub's system-register write and barrier
+  // the bare-metal boot stub's system-register reads and writes, and barrier
+  if mn == "mrs" {                       // MRS Xt, <sysreg>
+    let xr = opAt(ops, 0)
+    let sr = sysregBits(opAt(ops, 1))
+    if sr < 0 || xr.len < 2 || xr[0] != 'x' || opAt(ops, 2) != "" {
+      a.fail(s, "mrs takes an X register and a system register this assembler knows")
+      return
+    }
+    a.emit(0xD5300000 + sr + regOf(xr))
+    return
+  }
   if mn == "isb" {
     if ops != "" { a.fail(s, "isb takes no operand")  return }
     a.emit(0xD5033FDF)
@@ -1310,6 +1323,27 @@ test "the boot stub's msr cpacr_el1 and isb encode to clang's words" {
   assert(assemble("\tmsr\tsctlr_el1, x0\n").failed)    // no numbers for it: refused, not guessed
   assert(assemble("\tmsr\tcpacr_el1, w0\n").failed)
   assert(assemble("\tisb\tx0\n").failed)
+}
+
+test "the exception handler's mrs, msr vbar_el1 and 2 KB alignment" {
+  // --free's exception vectors and handler use these; mrs was refused, so the
+  // C-free path could not take a handler that reads ESR_EL1 and ELR_EL1
+  var a = assemble("\tmsr\tvbar_el1, x0\n\tmrs\tx10, esr_el1\n\tmrs\tx11, elr_el1\n\tlsr\tx12, x10, x13\n\tand\tx12, x12, #63\n")
+  assert(!a.failed)
+  assert(a.text.len == 20)
+  assert(a.text[0] == 0x00 && a.text[1] == 0xC0 && a.text[2] == 0x18 && a.text[3] == 0xD5)     // D518C000
+  assert(a.text[4] == 0x0A && a.text[5] == 0x52 && a.text[6] == 0x38 && a.text[7] == 0xD5)     // D538520A
+  assert(a.text[8] == 0x2B && a.text[9] == 0x40 && a.text[10] == 0x38 && a.text[11] == 0xD5)   // D538402B
+  assert(a.text[12] == 0x4C && a.text[13] == 0x25 && a.text[14] == 0xCD && a.text[15] == 0x9A) // 9ACD254C
+  assert(a.text[16] == 0x8C && a.text[17] == 0x15 && a.text[18] == 0x40 && a.text[19] == 0x92) // 9240158C
+  assert(assemble("\tmrs\tx0, sctlr_el1\n").failed)
+  assert(assemble("\tmrs\tw0, esr_el1\n").failed)
+  // VBAR_EL1 wants the table 2 KB aligned: __text pads with zero words
+  var v = assemble("\tret\n\t.p2align 11\nLv:\n\tret\n")
+  assert(!v.failed)
+  assert(v.text.len == 2052)
+  assert(v.labOff[v.labIndex("Lv")] == 2048)
+  assert(v.text[4] == 0 && v.text[2047] == 0)
 }
 
 test "refuses an operand it cannot encode instead of wrapping it" {

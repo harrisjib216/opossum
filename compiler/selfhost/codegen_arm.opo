@@ -3897,6 +3897,9 @@ struct Arm {
       io.println("_start:")
       io.println("\tmovz\tx0, #0x4020, lsl #16")   // SP inside QEMU virt RAM
       io.println("\tmov\tsp, x0")
+      io.println("\tadrp\tx0, Lopo_vectors@PAGE")    // a CPU exception reports
+      io.println("\tadd\tx0, x0, Lopo_vectors@PAGEOFF") // itself (emitExceptionVectors)
+      io.println("\tmsr\tvbar_el1, x0")
       // the CPU leaves reset with CPACR_EL1.FPEN = 0, so every FP/SIMD
       // instruction traps: the first float operation used to hang the image.
       // FPEN = 0b11 (bits 21:20) stops the trap; the isb makes it take effect
@@ -3925,6 +3928,7 @@ struct Arm {
       io.println("\t.section __TEXT,__cstring,cstring_literals")
       io.println("Lopo_stack_msg:\t.asciz \"opossum: stack overflow (the bare-metal stack ran into the image)\\n\"")
       io.println("\t.text")
+      self.emitExceptionVectors(io)
     }
     if runner && !self.freestanding { self.genTestMain(p, root, io) }
     // C entry: stash argc/argv (capabilities), then call user main(ctx) or run()
@@ -3970,6 +3974,139 @@ struct Arm {
       io.println("\t.p2align 3")
       io.println("_opo_stack_bottom:")
     }
+  }
+
+  // Bare metal: where an unexpected CPU exception goes. VBAR_EL1 is 0 out of
+  // reset, so a fault (a load from unmapped memory, an undefined instruction …)
+  // jumped into whatever lay at address 0 and the image hung without a word.
+  // _start points VBAR_EL1 at Lopo_vectors: 16 entries of 128 bytes, 2 KB
+  // aligned, each putting its own number in x9 and branching to Lopo_exc,
+  // which prints, over the UART,
+  //   opossum: CPU exception: data abort (EC 0x25, ESR_EL1 0x96000010) at pc 0x40080a1c
+  // and halts, as the stack-overflow trap does. A synchronous exception is
+  // named by ESR_EL1's exception class (bits 31:26); an IRQ, FIQ or SError by
+  // its vector. The handler never touches the stack, which may be what faulted.
+  // The same table and message as the bootstrap's (emit_exception_vectors).
+  func emitExceptionVectors(self: *Arm, io: Console) {
+    var ecs = List<i64>{}
+    var names = List<string>{}
+    ecs.append(0x00)  names.append("undefined instruction")
+    ecs.append(0x07)  names.append("FP/SIMD access trap")
+    ecs.append(0x0e)  names.append("illegal execution state")
+    ecs.append(0x15)  names.append("svc")
+    ecs.append(0x18)  names.append("system register trap")
+    ecs.append(0x20)  names.append("instruction abort")
+    ecs.append(0x21)  names.append("instruction abort")
+    ecs.append(0x22)  names.append("pc alignment fault")
+    ecs.append(0x24)  names.append("data abort")
+    ecs.append(0x25)  names.append("data abort")
+    ecs.append(0x26)  names.append("sp alignment fault")
+    ecs.append(0x2c)  names.append("floating-point exception")
+    ecs.append(0x3c)  names.append("brk")
+    io.println("\t.section __TEXT,__cstring,cstring_literals")
+    io.println("Lopo_exc_head:\t.asciz \"opossum: CPU exception: \"")
+    io.println("Lopo_exc_irq:\t.asciz \"IRQ\"")
+    io.println("Lopo_exc_fiq:\t.asciz \"FIQ\"")
+    io.println("Lopo_exc_serror:\t.asciz \"SError\"")
+    io.println("Lopo_exc_other:\t.asciz \"unrecognised exception class\"")
+    io.println("Lopo_exc_ec:\t.asciz \" (EC 0x\"")
+    io.println("Lopo_exc_esr:\t.asciz \", ESR_EL1 0x\"")
+    io.println("Lopo_exc_close:\t.asciz \")\"")
+    io.println("Lopo_exc_at:\t.asciz \" at pc 0x\"")
+    var i = 0
+    while i < names.len {
+      io.println(format("Lopo_exc_c{}:\t.asciz \"{}\"", i, names[i]))
+      i = i + 1
+    }
+    io.println("\t.text")
+    // x0 in hex, no leading zeros, over the UART (clobbers x1-x4)
+    io.println("Lopo_puthex:")
+    io.println("\tmovz\tx1, #0x0900, lsl #16")
+    io.println("\tmov\tx2, #64")                    // bits still to print
+    io.println("\tmov\tx4, #0")                     // a digit printed yet?
+    io.println("Lopo_puthex_next:")
+    io.println("\tsub\tx2, x2, #4")
+    io.println("\tlsr\tx3, x0, x2")
+    io.println("\tand\tx3, x3, #15")
+    io.println("\tcbnz\tx3, Lopo_puthex_put")
+    io.println("\tcbnz\tx4, Lopo_puthex_put")
+    io.println("\tcbnz\tx2, Lopo_puthex_next")     // a leading zero, unless the last digit
+    io.println("Lopo_puthex_put:")
+    io.println("\tmov\tx4, #1")
+    io.println("\tcmp\tx3, #10")
+    io.println("\tb.lo\tLopo_puthex_digit")
+    io.println("\tadd\tx3, x3, #39")               // 10..15 → 'a'..'f'
+    io.println("Lopo_puthex_digit:")
+    io.println("\tadd\tx3, x3, #48")
+    io.println("\tstrb\tw3, [x1]")
+    io.println("\tcbnz\tx2, Lopo_puthex_next")
+    io.println("\tret")
+    // the handler: x9 = the entry's number, whose low two bits are the kind
+    io.println("Lopo_exc:")
+    io.println("\tmrs\tx10, esr_el1")
+    io.println("\tmrs\tx11, elr_el1")
+    self.excPuts("Lopo_exc_head", io)
+    io.println("\tand\tx13, x9, #3")
+    io.println("\tcbz\tx13, Lopo_exc_sync")
+    self.excAdr("Lopo_exc_irq", io)
+    io.println("\tcmp\tx13, #1")
+    io.println("\tb.eq\tLopo_exc_async")
+    self.excAdr("Lopo_exc_fiq", io)
+    io.println("\tcmp\tx13, #2")
+    io.println("\tb.eq\tLopo_exc_async")
+    self.excAdr("Lopo_exc_serror", io)
+    io.println("Lopo_exc_async:")
+    io.println("\tbl\t_opo_uart_puts")
+    io.println("\tb\tLopo_exc_pc")
+    io.println("Lopo_exc_sync:")
+    io.println("\tmov\tx13, #26")
+    io.println("\tlsr\tx12, x10, x13")
+    io.println("\tand\tx12, x12, #63")              // EC: ESR_EL1 bits 31:26
+    i = 0
+    while i < ecs.len {
+      self.excAdr(format("Lopo_exc_c{}", i), io)
+      io.println(format("\tcmp\tx12, #{}", ecs[i]))
+      io.println("\tb.eq\tLopo_exc_named")
+      i = i + 1
+    }
+    self.excAdr("Lopo_exc_other", io)
+    io.println("Lopo_exc_named:")
+    io.println("\tbl\t_opo_uart_puts")
+    self.excPuts("Lopo_exc_ec", io)
+    io.println("\tmov\tx0, x12")
+    io.println("\tbl\tLopo_puthex")
+    self.excPuts("Lopo_exc_esr", io)
+    io.println("\tmov\tx0, x10")
+    io.println("\tbl\tLopo_puthex")
+    self.excPuts("Lopo_exc_close", io)
+    io.println("Lopo_exc_pc:")
+    self.excPuts("Lopo_exc_at", io)
+    io.println("\tmov\tx0, x11")
+    io.println("\tbl\tLopo_puthex")
+    io.println("\tmovz\tx1, #0x0900, lsl #16")
+    io.println("\tmovz\tw2, #10")
+    io.println("\tstrb\tw2, [x1]")
+    io.println("\tb\tLopo_halt")
+    // the table itself: VBAR_EL1 needs 2 KB alignment, each entry is 128 bytes
+    io.println("\t.p2align 11")
+    io.println("Lopo_vectors:")
+    var k = 0
+    while k < 16 {
+      if k > 0 { io.println("\t.p2align 7") }
+      io.println(format("\tmov\tx9, #{}", k))
+      io.println("\tb\tLopo_exc")
+      k = k + 1
+    }
+  }
+  // x0 = the address of `lbl` (a string of the exception message)
+  func excAdr(self: *Arm, lbl: string, io: Console) {
+    io.println(format("\tadrp\tx0, {}@PAGE", lbl))
+    io.println(format("\tadd\tx0, x0, {}@PAGEOFF", lbl))
+  }
+  // print the string at `lbl` over the UART
+  func excPuts(self: *Arm, lbl: string, io: Console) {
+    self.excAdr(lbl, io)
+    io.println("\tbl\t_opo_uart_puts")
   }
 
   // ARC surface, native-bounded: Box = {rc, val} on the heap; a live counter for
@@ -4701,6 +4838,10 @@ test "--free is the bare-metal target; `profile core` alone is hosted" {
   assert(io.out.contains("_opo_stack_bottom:"))
   // the FP/SIMD unit is on before main, or the first float operation traps
   assert(io.out.contains("\tmsr\tcpacr_el1, x0\n\tisb\n"))
+  // and a CPU exception names its class instead of hanging the image
+  assert(io.out.contains("\tmsr\tvbar_el1, x0\n"))
+  assert(io.out.contains("\t.p2align 11\nLopo_vectors:\n\tmov\tx9, #0\n\tb\tLopo_exc\n\t.p2align 7\n"))
+  assert(io.out.contains("Lopo_exc:\n\tmrs\tx10, esr_el1\n"))
   // `profile core` is an ordinary hosted program — it keeps to the core library,
   // it does not give up libc (examples/lib/arena.opo is one)
   var io2 = FakeConsole{}
@@ -4709,6 +4850,7 @@ test "--free is the bare-metal target; `profile core` alone is hosted" {
   assert(io2.out.contains("bl\t_printf"))
   assert(!io2.out.contains(".globl\t_start"))
   assert(!io2.out.contains("_opo_stack_bottom"))           // hosted has a guard page
+  assert(!io2.out.contains("Lopo_vectors"))                // and the OS's vectors
 }
 
 test "arena.alloc(T, n) is a zero-filled n-element slice" {
