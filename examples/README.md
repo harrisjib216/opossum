@@ -5,10 +5,12 @@ language in practice. `compiler/tests/run.sh` parses, checks and `opo fmt`-round
 one of them, and runs most of them.
 
 The last three columns say what each compiler does with the file, measured on 2026-10-28
-(see `../docs/ROADMAP.md`):
+against `21be81f`, after the Tier 0 lanes (see `../docs/ROADMAP.md`):
 - **C**: `opo run` (or `opo test` for a test-only file), the C backend and the reference.
 - **native**: `opo native`, our own aarch64 code generator.
-- **self-hosted**: `compiler/selfhost/codegen_arm.opo`, the compiler written in opossum.
+- **self-hosted**: `compiler/selfhost/codegen_arm.opo`, the compiler written in opossum, run
+  by the C backend as `compiler/tests/run.sh` runs it; clang links its assembly. A test-only
+  file goes through its `--test` mode and is compared with `opo test`.
 
 **runs** means the output is identical to the C backend's. **E9001** means the compiler
 refuses the file with a located "not supported yet" error, which is how an unfinished backend
@@ -17,7 +19,7 @@ is supposed to fail.
 | File | Profile | What it shows | C | native | self-hosted |
 |---|---|---|---|---|---|
 | [`hello.opo`](hello.opo) | app | the minimal program; `main(ctx: Context)` | runs | runs | runs |
-| [`fib.opo`](fib.opo) | app | recursion, `for`-range, `if/else`, integer printing | runs | runs | runs |
+| [`fib.opo`](fib.opo) | app | recursion on `i64`, `for`-range, `if/else`, integer printing | runs | runs | runs |
 | [`rect.opo`](rect.opo) | app | structs, methods (value & pointer receivers), field access | runs | runs | runs |
 | [`colors.opo`](colors.opo) | app | plain enums, `switch` expressions, multi-value & range arms | runs | runs | runs |
 | [`optionals.opo`](optionals.opo) | app | optionals (`T?`, `null`, `orelse`, `if let`) and `format(...)` | runs | runs | runs |

@@ -134,6 +134,17 @@ let x: i32 = 42           // explicit type annotation: name: Type
 var buf: [256]byte        // declared, zero-initialized
 ```
 
+A `let` or `var` whose initializer is an untyped constant (a literal, or arithmetic on literals
+and `const`s) takes the default type: `i64` for an integer, `f64` for a float. A `const` stays
+an untyped constant, and must fit the type it meets wherever it is used:
+```opossum
+let n = 5_000_000_000     // i64
+var ratio = 0.5           // f64
+const LIMIT = 300         // untyped
+let a: u16 = LIMIT        // ✅ 300 fits u16
+let b: u8 = LIMIT         // ❌ compile error: 300 does not fit u8
+```
+
 Type inference is **local**: it works inside a function body, but function signatures and
 public declarations always state their types. You never have to run the compiler in your head
 to know a parameter's or return's type — which is what keeps code readable at scale and for AI.
@@ -174,6 +185,10 @@ Other:     bool  byte (= u8)  char (Unicode scalar, u32)  void  never
 String:    string   // UTF-8; a view []const byte in core, an ARC string in app
 Type:      type     // the type of types (used in comp/generics)
 ```
+
+These names belong to the built-in types: no function, type, alias or top-level binding may
+be declared with one (`func byte(b: i64)` is a compile error). `byte` and `u8` are one type.
+Indexing a `string` gives one of its bytes, so `s[i]` is a `u8`.
 
 **Value types by default.** `struct`s, `enum`s, arrays, and primitives are *value types*: they
 are stored **inline** and copied by value. There is no hidden boxing and no per-object heap
@@ -234,6 +249,15 @@ let n: i64 = 5_000_000_000
 let m = i32(n)         // narrowing — checked: traps in debug if out of range
 let m = wrapTruncate(i32, n)   // opt into silent truncation explicitly
 ```
+The rule holds wherever a value meets a declared type, not only in arithmetic: a typed
+`let`/`var`, an assignment, a call argument, a `return` value, a struct field, and the type a
+generic call settles on for `T` (`max(a, b)` with `a: i64` and `b: i32` is an error, not a
+widening).
+```opossum
+func half(x: i32) -> i32 { return x / 2 }
+half(b)                // ❌ compile error: b is i64, the parameter is i32
+half(i32(b))           // ✅ checked narrowing
+```
 There is **no operator overloading** for user types in v1 (it's a common source of magic). We
 may add a narrow, well-defined form later for numeric/vector/matrix types the graphics stack
 will want.
@@ -256,6 +280,12 @@ func greet(name: string) {        // no `-> T` means returns void
 - Return type comes after the params as `-> Type`. Omit it for `void`.
 - **A function body always uses explicit `return`.** There is no implicit "last expression
   is the return value" — one less rule to remember, and every function reads uniformly.
+- **Every path of a function with a result type ends in `return` or `throw`.** Reaching the
+  end of its body is a compile error. A function declared `-> never` never returns: it has no
+  `return`, and the end of its body must be unreachable (for example, a `loop` with no `break`
+  or a call to another `-> never` function).
+- Every function has a body, except an `@extern` one, which names a symbol defined outside
+  the program (§15).
 - Parameters are **always immutable**. There are no `var` parameters. To mutate the
   caller's data, take a pointer (`*T`); the caller passes `&x`, so mutation is always
   visible at the call site.
@@ -330,6 +360,9 @@ break    // exits nearest loop
 continue // next iteration
 // labeled: break :outer / continue :outer  (label declared as `outer: for ...`)
 ```
+A range's two bounds have one type, and its loop variable has that type: over `lo..<hi` with
+`lo, hi: u8`, `i` is a `u8`. With constant bounds alone it is an `i64`, as `let i = 0` is
+(§3).
 
 ### switch (pattern matching)
 `switch` is an expression. Arms use `=>`. Exhaustive for enums; `else` catches the rest.
@@ -408,12 +441,15 @@ let c = Color.red
 ```opossum
 enum Shape {
   circle(f32)
-  rect(f32, f32)
+  rect(w: f32, h: f32)     // payloads may be labelled
   point
 }
 let s = Shape.rect(3, 4)
+let t = Shape.rect(h: 4, w: 3)   // same value: w = 3, h = 4
 // destructure with switch (see §8)
 ```
+Payload labels bind like named arguments (§7): positional payloads first, then labelled ones
+in any order, each payload exactly once.
 
 ### union (untagged, bare-metal interop only)
 ```opossum
@@ -469,7 +505,12 @@ if let value = maybe {
 
 // optional chaining
 let len = user?.profile?.name?.length    // i32?
+
+// compare with a value: the payload is compared
+if maybe == 7 { ... }   // true only when maybe holds 7
+if maybe != 7 { ... }   // true when maybe is null or holds something else
 ```
+The value compared with an optional has the payload's type.
 
 ### Errors — `throws` (Swift-style surface; errors are values under the hood)
 A function that can fail is marked `throws`. Use `throw` to raise, `try` to propagate,
@@ -508,6 +549,9 @@ func build(alloc: Allocator) throws -> Thing {
   return t
 }
 ```
+An error value is always written `error.Name`, in a `throw` and in a comparison alike. The
+set's name is a type, not a prefix for its values: `throw FileError.NotFound` is a compile
+error; write `throw error.NotFound`.
 
 ---
 
@@ -1050,6 +1094,8 @@ test "counts TODO lines" {
 - Whether `<<` that shifts set bits out of the type traps, like other integer overflow. §6 does
   not say; the compiler traps only on a shift count ≥ the width.
 - Whether structs with optional or fixed-array fields get structural `==`.
+- Whether a shift count may be any integer type, as in Go. Today it must have the left
+  operand's type: `a << n` with `a: u8` and `n: i64` needs `a << u8(n)`.
 
 ---
 
