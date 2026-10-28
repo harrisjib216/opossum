@@ -1383,8 +1383,17 @@ static Token num_ty(Gen *g, Node *n) {
     }
     case ND_IF:
       return n->nkids > 1 ? num_ty(g, block_value(n->kids[1])) : (Token){0};
+    case ND_SWITCH: /* a switch expression has its first arm's type */
+      for (int i = 1; i < n->nkids; i++)
+        if (n->kids[i]->kind == ND_ARM)
+          return num_ty(g, block_value(n->kids[i]->kids[n->kids[i]->nkids - 1]));
+      return (Token){0};
     case ND_ORELSE: {
       Token e = opt_elem_of(g, n->kids[0]);
+      if (!e.len) { /* `f() orelse 0` where `f` returns `T?` is a T */
+        Node *rt = call_ret_type_node(g, n->kids[0]);
+        if (rt && rt->kind == ND_TYPE_OPTIONAL && rt->nkids) e = rt->kids[0]->tok;
+      }
       return e.len ? num_canon(e) : num_ty(g, n->kids[1]);
     }
     default:

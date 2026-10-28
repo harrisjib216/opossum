@@ -6922,6 +6922,70 @@ else
 fi
 
 echo
+echo "== numeric type of orelse / switch / catch results agrees across backends =="
+# Printing, comparing and checking a conversion all ask an expression for its
+# sized type. Three shapes lost it in one backend, so a u64 above the i64
+# maximum came back negative: `o orelse 0` and `f() catch 0` natively (the
+# untyped default/nothing won), and `f() orelse 0` and a switch expression in
+# the C backend. With T(x) checked, the lost type also flipped the check:
+# `u64(o orelse 0)` trapped natively while `i64(...)` let the value through.
+cat > $SCRATCH/opo_nty_shapes.opo <<'NTEOF'
+profile app
+error E { Bad }
+func big() -> u64? {
+  let v: u64 = 9223372036854775808
+  return v
+}
+func tu() throws -> u64 {
+  let v: u64 = 9223372036854775808
+  return v
+}
+func main(ctx: Context) {
+  let u: u64 = 9223372036854775808
+  let o: u64? = u
+  let k = 1
+  ctx.io.println(o orelse 0)
+  ctx.io.println(big() orelse 0)
+  ctx.io.println(tu() catch 0)
+  ctx.io.println(format("{} {} {} {}", (o orelse 0) > 1, (big() orelse 0) > 1, (switch k { 1 => u, else => u }) > 1, (tu() catch 0) > 1))
+  ctx.io.println(format("{} {} {}", u64(o orelse 0), u64(switch k { 1 => u, else => u }), u64(tu() catch 0)))
+}
+NTEOF
+ntexp="9223372036854775808 9223372036854775808 9223372036854775808 true true true true 9223372036854775808 9223372036854775808 9223372036854775808 "
+ntc=$(./build/opo run $SCRATCH/opo_nty_shapes.opo 2>&1 | tr '\n' ' ')
+ntn=$(./build/opo native $SCRATCH/opo_nty_shapes.opo 2>&1 | tr '\n' ' ')
+if [ "$ntc" = "$ntexp" ]; then
+  printf "  ok    orelse, switch and catch keep a u64 unsigned (C)\n"
+else
+  printf "  FAIL  orelse/switch/catch numeric type (C backend) printed: %s\n" "$ntc"; status=1
+fi
+if [ "$ntn" = "$ntexp" ]; then
+  printf "  ok    orelse, switch and catch keep a u64 unsigned (native)\n"
+else
+  printf "  FAIL  orelse/switch/catch numeric type (native) printed: %s\n" "$ntn"; status=1
+fi
+# and i64(...) of each is the refusal it should be, in both backends
+ntt=0
+for ntx in "o orelse 0" "big() orelse 0" "switch k { 1 => u, else => u }" "tu() catch 0"; do
+  sed '/^  ctx.io.println/d; $d' $SCRATCH/opo_nty_shapes.opo > $SCRATCH/opo_nty_t.opo
+  printf '  ctx.io.println(i64(%s))\n}\n' "$ntx" >> $SCRATCH/opo_nty_t.opo
+  for ntcmd in run native; do
+    set +e
+    ./build/opo $ntcmd $SCRATCH/opo_nty_t.opo > $SCRATCH/ntt.out 2> $SCRATCH/ntt.err; ntrc=$?
+    set -e
+    if [ "$ntrc" != "0" ] && [ ! -s $SCRATCH/ntt.out ] && grep -q "does not fit in i64" $SCRATCH/ntt.err; then
+      ntt=$((ntt + 1))
+    else
+      printf "  FAIL  i64(%s) did not trap under opo %s (rc=%s out=%s)\n" "$ntx" "$ntcmd" "$ntrc" \
+             "$(tr '\n' ' ' < $SCRATCH/ntt.out)"; status=1
+    fi
+  done
+done
+if [ "$ntt" = "8" ]; then
+  printf "  ok    i64 of each traps in both backends instead of answering a negative number\n"
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

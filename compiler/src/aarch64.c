@@ -100,6 +100,7 @@ typedef struct {
   int fret_bool[128];
   int fret_opt[128]; /* returns an optional T? */
   Token fret_nty[128]; /* sized numeric return type ({0} if none) */
+  Token fret_optn[128]; /* ...or, for a `T?`, T's ({0} if none) */
   int fnp[128];              /* param count */
   unsigned char fpf[128][8]; /* per-param: 1 if float */
   int nfn;
@@ -142,6 +143,7 @@ typedef struct {
   int lelems[MAXLOCAL];    /* 1 if the slice's element is a string */
   Token lnty[MAXLOCAL];    /* the local's sized numeric type ({0} if untyped) */
   Token lelemn[MAXLOCAL];  /* the slice element's sized numeric type */
+  Token loptn[MAXLOCAL];   /* an optional local's payload numeric type */
   int nlocals;
   int cursor;     /* next free frame offset (bytes); starts at 16 */
   int frame;      /* frame size in bytes (16-aligned) */
@@ -206,6 +208,7 @@ static int local_add_full(Asm *a, Token name, int slots, Token stype, int isptr)
   a->lelems[a->nlocals] = 0;
   a->lnty[a->nlocals] = (Token){0};
   a->lelemn[a->nlocals] = (Token){0};
+  a->loptn[a->nlocals] = (Token){0};
   a->nlocals++;
   return off;
 }
@@ -354,6 +357,10 @@ static Token nty_of_name(Token t) {
 /* the canonical numeric-type token of a type node, or len 0 */
 static Token type_nty(Node *t) {
   return (t && t->kind == ND_TYPE_NAME) ? nty_of_name(t->tok) : (Token){0};
+}
+/* the payload's numeric type of an optional type node `T?` ({0} otherwise) */
+static Token opt_payload_nty(Node *t) {
+  return (t && t->kind == ND_TYPE_OPTIONAL && t->nkids) ? type_nty(t->kids[0]) : (Token){0};
 }
 /* do two numeric-type tokens name the same type? (len 0 == untyped == equal) */
 static int nty_eq(Token a, Token b) {
@@ -800,6 +807,18 @@ static Node *block_value(Node *n); /* fwd */
  * untyped (an integer literal, `.len`, an enum value …), which keeps the
  * historical signed 64-bit behaviour. Mirrors num_ty() in the C backend so the
  * two agree on which operand type an operator computes in. */
+/* the payload's numeric type of an optional-valued expression — the forms
+ * gen_optional lowers: an optional local, a call of a function returning `T?` */
+static Token opt_nty(Asm *a, Node *n) {
+  if (n->kind == ND_IDENT) {
+    int i = local_idx(a, n->tok);
+    return (i >= 0 && a->lopt[i]) ? a->loptn[i] : (Token){0};
+  }
+  if (n->kind == ND_CALL && n->kids[0]->kind == ND_IDENT)
+    for (int i = 0; i < a->nfn; i++)
+      if (tok_eq(a->fnames[i], n->kids[0]->tok)) return a->fret_optn[i];
+  return (Token){0};
+}
 static Token num_ty(Asm *a, Node *n) {
   if (!n) return (Token){0};
   switch (n->kind) {
@@ -854,10 +873,16 @@ static Token num_ty(Asm *a, Node *n) {
     case ND_SWITCH:
       for (int i = 1; i < n->nkids; i++)
         if (n->kids[i]->kind == ND_ARM)
-          return num_ty(a, n->kids[i]->kids[n->kids[i]->nkids - 1]);
+          return num_ty(a, block_value(n->kids[i]->kids[n->kids[i]->nkids - 1]));
       return (Token){0};
-    case ND_ORELSE:
-      return num_ty(a, n->kids[1]);
+    case ND_TRY: case ND_CATCH: /* `f() catch v` has the call's success type */
+      return n->kids[0]->kind == ND_CALL ? num_ty(a, n->kids[0]) : (Token){0};
+    case ND_ORELSE: {
+      /* the optional's payload type first, as in the C backend: `o orelse 0`
+       * on a `u64?` is a u64, whatever the untyped default says */
+      Token e = opt_nty(a, n->kids[0]);
+      return e.len ? e : num_ty(a, n->kids[1]);
+    }
     default:
       return (Token){0};
   }
@@ -2169,6 +2194,7 @@ static void gen_stmt(Asm *a, Node *n) {
       if (type_is_optional(dtype) || (init && init->kind == ND_NULLLIT)) {
         int off = local_add_full(a, n->tok, 2, (Token){0}, 0);
         a->lopt[local_idx(a, n->tok)] = 1;
+        a->loptn[local_idx(a, n->tok)] = opt_payload_nty(dtype);
         if (!init || init->kind == ND_NULLLIT) {
           bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", off);
         } else {
@@ -2577,6 +2603,7 @@ static void collect_locals(Asm *a, Node *n) {
     } else if (type_is_optional(type) || (init && init->kind == ND_NULLLIT)) {
       local_add_full(a, n->tok, 2, (Token){0}, 0); /* {has, val} */
       a->lopt[local_idx(a, n->tok)] = 1;
+      a->loptn[local_idx(a, n->tok)] = opt_payload_nty(type);
     } else if (s) {
       local_add_full(a, n->tok, s->nf, s->name, 0);
     } else {
@@ -2817,6 +2844,7 @@ char *codegen_asm(Node *root, Diagnostics *out) {
     a->fret_bool[a->nfn] = ret && type_is_bool(ret->kids[0]);
     a->fret_opt[a->nfn] = ret && type_is_optional(ret->kids[0]);
     a->fret_nty[a->nfn] = ret ? type_nty(ret->kids[0]) : (Token){0};
+    a->fret_optn[a->nfn] = ret ? opt_payload_nty(ret->kids[0]) : (Token){0};
     Node *ps = find_kid(it, ND_PARAMS);
     int np = ps ? ps->nkids : 0;
     a->fnp[a->nfn] = np;
