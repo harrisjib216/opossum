@@ -2857,6 +2857,45 @@ if ./build/opo elf $SCRATCH/opo_bfp.opo -o $SCRATCH/opo_bfp.elf >/dev/null 2>&1;
 else
   printf "  FAIL  opo elf rejected the float program\n"; status=1
 fi
+# VBAR_EL1 is 0 out of reset and nothing set it, so any CPU exception jumped to
+# address 0 and the image hung without a word. _start now installs a vector
+# table whose handler names the exception class (ESR_EL1) and the pc over the
+# UART, then halts. The fault: a read 256 MB past an [4]i64, beyond QEMU virt's
+# 128 MB of RAM, which the native backend does not bounds-check (F20). When it
+# does, this program will stop at that check instead: pick another fault.
+cat > $SCRATCH/opo_bexc.opo <<'BEXCEOF'
+profile core
+func peek(i: i64) -> i64 {
+  var a: [4]i64
+  a[0] = 7
+  return a[i]
+}
+func main() {
+  println("before the fault")
+  if peek(0) == 7 { println("in bounds ok") }
+  if peek(33554432) == 0 { println("read zero past RAM") } else { println("read nonzero past RAM") }
+  println("after the fault")
+}
+BEXCEOF
+if ./build/opo elf $SCRATCH/opo_bexc.opo -o $SCRATCH/opo_bexc.elf >/dev/null 2>&1; then
+  if command -v qemu-system-aarch64 >/dev/null 2>&1; then
+    qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel $SCRATCH/opo_bexc.elf >$SCRATCH/opo_bexc_q.txt 2>&1 &
+    bexcpid=$!
+    sleep 3
+    kill "$bexcpid" >/dev/null 2>&1; wait "$bexcpid" 2>/dev/null
+    if grep -qxF "in bounds ok" $SCRATCH/opo_bexc_q.txt && \
+       grep -q '^opossum: CPU exception: data abort (EC 0x25, ESR_EL1 0x[0-9a-f]*) at pc 0x4008[0-9a-f]*$' $SCRATCH/opo_bexc_q.txt && \
+       ! grep -q "past RAM\|after the fault" $SCRATCH/opo_bexc_q.txt; then
+      printf "  ok    opo elf: a data abort prints its exception class and pc over the UART, and halts\n"
+    else
+      printf "  FAIL  bare-metal data abort on QEMU printed: %s\n" "$(tr '\n' ' ' < $SCRATCH/opo_bexc_q.txt)"; status=1
+    fi
+  else
+    printf "  skip  QEMU not installed — bare-metal exception not booted\n"
+  fi
+else
+  printf "  FAIL  opo elf rejected the out-of-bounds read program\n"; status=1
+fi
 
 echo
 echo "== F24: per-process scratch paths (concurrent compiles) =="

@@ -3833,6 +3833,113 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
 /* Driver                                                              */
 /* ------------------------------------------------------------------ */
 
+/* Bare metal: where an unexpected CPU exception goes. VBAR_EL1 is 0 out of
+ * reset, so a fault (a load from unmapped memory, an undefined instruction …)
+ * jumped into whatever lay at address 0 and the image hung without a word.
+ * _start points VBAR_EL1 at Lopo_vectors: 16 entries of 128 bytes, 2 KB
+ * aligned, each putting its own number in x9 and branching to Lopo_exc, which
+ * prints, over the UART,
+ *   opossum: CPU exception: data abort (EC 0x25, ESR_EL1 0x96000010) at pc 0x40080a1c
+ * and halts, as the other traps do. A synchronous exception is named by
+ * ESR_EL1's exception class (bits 31:26); an IRQ, FIQ or SError by its vector.
+ * The handler never touches the stack, which may be what faulted. */
+static const struct { int ec; const char *name; } k_exc_class[] = {
+    {0x00, "undefined instruction"},   {0x07, "FP/SIMD access trap"},
+    {0x0e, "illegal execution state"}, {0x15, "svc"},
+    {0x18, "system register trap"},    {0x20, "instruction abort"},
+    {0x21, "instruction abort"},       {0x22, "pc alignment fault"},
+    {0x24, "data abort"},              {0x25, "data abort"},
+    {0x26, "sp alignment fault"},      {0x2c, "floating-point exception"},
+    {0x3c, "brk"},
+};
+
+static void emit_exception_vectors(Asm *a) {
+  int ncls = (int)(sizeof(k_exc_class) / sizeof(k_exc_class[0]));
+  bput(&a->cstr, "Lopo_exc_head:\n\t.asciz \"opossum: CPU exception: \"\n"
+                 "Lopo_exc_irq:\n\t.asciz \"IRQ\"\n"
+                 "Lopo_exc_fiq:\n\t.asciz \"FIQ\"\n"
+                 "Lopo_exc_serror:\n\t.asciz \"SError\"\n"
+                 "Lopo_exc_other:\n\t.asciz \"unrecognised exception class\"\n"
+                 "Lopo_exc_ec:\n\t.asciz \" (EC 0x\"\n"
+                 "Lopo_exc_esr:\n\t.asciz \", ESR_EL1 0x\"\n"
+                 "Lopo_exc_close:\n\t.asciz \")\"\n"
+                 "Lopo_exc_at:\n\t.asciz \" at pc 0x\"\n");
+  for (int i = 0; i < ncls; i++)
+    bfmt(&a->cstr, "Lopo_exc_c%d:\n\t.asciz \"%s\"\n", i, k_exc_class[i].name);
+
+  /* x0 in hex, no leading zeros, over the UART (clobbers x1-x4) */
+  bput(&a->text,
+    "Lopo_puthex:\n"
+    "\tmovz\tx1, #0x0900, lsl #16\n"
+    "\tmov\tx2, #64\n"                 /* bits still to print */
+    "\tmov\tx4, #0\n"                  /* a digit printed yet? */
+    "Lopo_puthex_next:\n"
+    "\tsub\tx2, x2, #4\n"
+    "\tlsr\tx3, x0, x2\n"
+    "\tand\tx3, x3, #15\n"
+    "\tcbnz\tx3, Lopo_puthex_put\n"
+    "\tcbnz\tx4, Lopo_puthex_put\n"
+    "\tcbnz\tx2, Lopo_puthex_next\n"  /* a leading zero, unless it is the last digit */
+    "Lopo_puthex_put:\n"
+    "\tmov\tx4, #1\n"
+    "\tcmp\tx3, #10\n"
+    "\tb.lo\tLopo_puthex_digit\n"
+    "\tadd\tx3, x3, #39\n"            /* 10..15 -> 'a'..'f' */
+    "Lopo_puthex_digit:\n"
+    "\tadd\tx3, x3, #48\n"
+    "\tstrb\tw3, [x1]\n"
+    "\tcbnz\tx2, Lopo_puthex_next\n"
+    "\tret\n");
+  /* the handler: x9 = the entry's number, whose low two bits are the kind */
+  bput(&a->text,
+    "Lopo_exc:\n"
+    "\tmrs\tx10, esr_el1\n"
+    "\tmrs\tx11, elr_el1\n"
+    "\tadrp\tx0, Lopo_exc_head@PAGE\n\tadd\tx0, x0, Lopo_exc_head@PAGEOFF\n"
+    "\tbl\t_opo_uart_puts\n"
+    "\tand\tx13, x9, #3\n"
+    "\tcbz\tx13, Lopo_exc_sync\n"
+    "\tadrp\tx0, Lopo_exc_irq@PAGE\n\tadd\tx0, x0, Lopo_exc_irq@PAGEOFF\n"
+    "\tcmp\tx13, #1\n\tb.eq\tLopo_exc_async\n"
+    "\tadrp\tx0, Lopo_exc_fiq@PAGE\n\tadd\tx0, x0, Lopo_exc_fiq@PAGEOFF\n"
+    "\tcmp\tx13, #2\n\tb.eq\tLopo_exc_async\n"
+    "\tadrp\tx0, Lopo_exc_serror@PAGE\n\tadd\tx0, x0, Lopo_exc_serror@PAGEOFF\n"
+    "Lopo_exc_async:\n"
+    "\tbl\t_opo_uart_puts\n"
+    "\tb\tLopo_exc_pc\n"
+    "Lopo_exc_sync:\n"
+    "\tmov\tx13, #26\n"
+    "\tlsr\tx12, x10, x13\n"
+    "\tand\tx12, x12, #63\n");        /* EC: ESR_EL1 bits 31:26 */
+  for (int i = 0; i < ncls; i++)
+    bfmt(&a->text,
+         "\tadrp\tx0, Lopo_exc_c%d@PAGE\n\tadd\tx0, x0, Lopo_exc_c%d@PAGEOFF\n"
+         "\tcmp\tx12, #%d\n\tb.eq\tLopo_exc_named\n",
+         i, i, k_exc_class[i].ec);
+  bput(&a->text,
+    "\tadrp\tx0, Lopo_exc_other@PAGE\n\tadd\tx0, x0, Lopo_exc_other@PAGEOFF\n"
+    "Lopo_exc_named:\n"
+    "\tbl\t_opo_uart_puts\n"
+    "\tadrp\tx0, Lopo_exc_ec@PAGE\n\tadd\tx0, x0, Lopo_exc_ec@PAGEOFF\n"
+    "\tbl\t_opo_uart_puts\n"
+    "\tmov\tx0, x12\n\tbl\tLopo_puthex\n"
+    "\tadrp\tx0, Lopo_exc_esr@PAGE\n\tadd\tx0, x0, Lopo_exc_esr@PAGEOFF\n"
+    "\tbl\t_opo_uart_puts\n"
+    "\tmov\tx0, x10\n\tbl\tLopo_puthex\n"
+    "\tadrp\tx0, Lopo_exc_close@PAGE\n\tadd\tx0, x0, Lopo_exc_close@PAGEOFF\n"
+    "\tbl\t_opo_uart_puts\n"
+    "Lopo_exc_pc:\n"
+    "\tadrp\tx0, Lopo_exc_at@PAGE\n\tadd\tx0, x0, Lopo_exc_at@PAGEOFF\n"
+    "\tbl\t_opo_uart_puts\n"
+    "\tmov\tx0, x11\n\tbl\tLopo_puthex\n"
+    "\tmovz\tx1, #0x0900, lsl #16\n\tmovz\tw2, #10\n\tstrb\tw2, [x1]\n"
+    "\tb\tLopo_halt\n");
+  /* the table itself: VBAR_EL1 needs 2 KB alignment, each entry is 128 bytes */
+  bput(&a->text, "\t.p2align 11\nLopo_vectors:\n");
+  for (int k = 0; k < 16; k++)
+    bfmt(&a->text, "%s\tmov\tx9, #%d\n\tb\tLopo_exc\n", k ? "\t.p2align 7\n" : "", k);
+}
+
 char *codegen_asm(Node *root, Diagnostics *out) {
   Asm *a = calloc(1, sizeof(Asm));
   a->d = out;
@@ -3878,9 +3985,11 @@ char *codegen_asm(Node *root, Diagnostics *out) {
   }
 
   bput(&a->text, "\t.text\n");
-  /* freestanding runtime: _start (entry, sets SP, turns on the FP/SIMD unit,
-   * calls _main, then halts) and the UART puts helper (writes a NUL-terminated
-   * string to the PL011 at 0x0900_0000, the QEMU `virt` serial port).
+  /* freestanding runtime: _start (entry, sets SP, points VBAR_EL1 at the
+   * exception vectors, turns on the FP/SIMD unit, calls _main, then halts),
+   * the UART puts helper (writes a NUL-terminated string to the PL011 at
+   * 0x0900_0000, the QEMU `virt` serial port) and the exception handler (see
+   * emit_exception_vectors).
    * The CPU comes out of reset with CPACR_EL1.FPEN = 0, so every FP/SIMD
    * instruction traps: the first float operation took an exception and the
    * image hung after its earlier output. FPEN = 0b11 (bits 21:20) stops the
@@ -3890,6 +3999,9 @@ char *codegen_asm(Node *root, Diagnostics *out) {
          OPO_BARE_STACK_TOP >> 16);                                            /* (QEMU virt RAM) */
     bput(&a->text,
       "\tmov\tsp, x0\n"
+      "\tadrp\tx0, Lopo_vectors@PAGE\n"  /* a CPU exception reports itself */
+      "\tadd\tx0, x0, Lopo_vectors@PAGEOFF\n"
+      "\tmsr\tvbar_el1, x0\n"
       "\tmovz\tx0, #0x30, lsl #16\n"     /* CPACR_EL1.FPEN = 0b11 */
       "\tmsr\tcpacr_el1, x0\n"
       "\tisb\n"
@@ -3903,6 +4015,7 @@ char *codegen_asm(Node *root, Diagnostics *out) {
       "\tstrb\tw2, [x1]\n"
       "\tb\tLopo_puts\n"
       "Lopo_puts_done:\n\tret\n");
+    emit_exception_vectors(a);
   }
   /* struct methods */
   for (int i = 0; i < root->nkids; i++) {

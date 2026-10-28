@@ -43,6 +43,7 @@ typedef struct {
   Reloc *relocs; int nrelocs, caprelocs;     /* __text relocations */
   Reloc *drelocs; int ndrelocs, capdrelocs;  /* __data relocations (.quad of a label) */
   Branch *branches; int nbr, capbr;
+  int text_align; /* the largest .p2align in __text (0 = none past 4 bytes) */
   int failed;
 } Asm;
 
@@ -214,7 +215,10 @@ static int cond_code(const char *c) {
  * numbers would write some other register. */
 static int sysreg(const char *t, uint32_t *bits) {
   static const struct { const char *name; uint32_t op0, op1, crn, crm, op2; } r[] = {
-      {"cpacr_el1", 3, 0, 1, 0, 2},
+      {"cpacr_el1", 3, 0, 1, 0, 2}, /* FPEN: the FP/SIMD unit on */
+      {"vbar_el1", 3, 0, 12, 0, 0}, /* the exception vector base */
+      {"esr_el1", 3, 0, 5, 2, 0},   /* why the exception was taken */
+      {"elr_el1", 3, 0, 4, 0, 1},   /* where it was taken */
   };
   for (size_t i = 0; i < sizeof(r) / sizeof(r[0]); i++)
     if (!strcmp(t, r[i].name)) {
@@ -618,7 +622,13 @@ static void encode(Asm *a, const char *line) {
     OUT(0x6B00001Fu | sf(n) | ((uint32_t)m.n << 16) | ((uint32_t)n.n << 5)); /* SUBS ZR, Rn, Rm */
   }
 
-  /* the bare-metal boot stub's system-register write and barrier */
+  /* the bare-metal boot stub's system-register reads and writes, and barrier */
+  if (!strcmp(mn, "mrs")) { /* MRS Xt, <sysreg> */
+    uint32_t sr;
+    if (o.n != 2 || !gpr(o.op[0], &d, 0, 1) || d.k != 'x' || !sysreg(o.op[1], &sr))
+      BAD("mrs takes an X register and a system register this encoder knows");
+    OUT(0xD5300000u | sr | (uint32_t)d.n);
+  }
   if (!strcmp(mn, "msr")) { /* MSR <sysreg>, Xt */
     uint32_t sr;
     if (o.n != 2 || !sysreg(o.op[0], &sr) || !gpr(o.op[1], &n, 0, 1) || n.k != 'x')
@@ -745,11 +755,14 @@ static void directive(Asm *a, const char *s, int *sect, int emit) {
   Bytes *b = sect_bytes(a, *sect);
   if (dir_is(s, ".p2align")) {
     long k = dir_count(s + 8, 12);
-    /* no more than the section itself is aligned to: __text 4, __cstring 1,
-     * __data 8 (see the section headers below) */
-    if (k < 0 || k > (*sect == 1 ? 2 : *sect == 2 ? 0 : 3)) { failr(a, s, "alignment beyond the section's"); return; }
+    /* no more than the section itself is aligned to: __cstring 1, __data 8,
+     * and __text up to 2 KB, for the bare-metal exception vector table. A
+     * __text alignment past 4 raises the section's own (text_align); its
+     * padding is zero words, which are UDF: never reached, and a trap if they
+     * were (see the section headers below) */
+    if (k < 0 || k > (*sect == 1 ? 11 : *sect == 2 ? 0 : 3)) { failr(a, s, "alignment beyond the section's"); return; }
     size_t al = (size_t)1 << k;
-    if (*sect == 1) { if (b->n % al) failr(a, s, "would pad __text"); return; }
+    if (*sect == 1 && k > a->text_align) a->text_align = (int)k;
     size_t to = (b->n + al - 1) & ~(al - 1);
     if (emit) bpad(b, to); else b->n = to;
     return;
@@ -989,7 +1002,7 @@ char *opo_assemble_macho(const char *asm_text, size_t *out_len) {
   /* __text */
   { char nm[16] = "__text"; for (int k=0;k<16;k++) b8(&o, nm[k]); }
   { char sg[16] = "__TEXT"; for (int k=0;k<16;k++) b8(&o, sg[k]); }
-  b64(&o, 0); b64(&o, text_sz); b32(&o, text_off); b32(&o, 2);
+  b64(&o, 0); b64(&o, text_sz); b32(&o, text_off); b32(&o, a->text_align > 2 ? (uint32_t)a->text_align : 2);
   b32(&o, nreloc ? reloff : 0); b32(&o, nreloc);
   b32(&o, 0x80000400); b32(&o, 0); b32(&o, 0); b32(&o, 0);
   /* __cstring */
@@ -1077,6 +1090,12 @@ char *opo_assemble_elf(const char *asm_text, unsigned long long load_vaddr, size
 
   /* section virtual addresses: text | cstr (4-align) | data (8-align) */
   uint64_t text_va = load_vaddr;
+  if (text_va & (((uint64_t)1 << a->text_align) - 1)) {
+    fprintf(stderr, "opo: ELF load address %#llx is not aligned for a .p2align %d in __text\n",
+            load_vaddr, a->text_align);
+    asm_free(a);
+    return NULL;
+  }
   uint64_t cstr_va = (text_va + a->text.n + 3) & ~(uint64_t)3;
   uint64_t data_va = (cstr_va + a->cstr.n + 7) & ~(uint64_t)7;
   uint64_t img_end = data_va + a->data.n;

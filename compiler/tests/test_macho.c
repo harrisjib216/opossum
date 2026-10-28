@@ -115,6 +115,13 @@ static void test_matches_clang(void) {
       {"movz x0, #0x30, lsl #16", 0xD2A00600u},
       {"msr cpacr_el1, x0", 0xD5181040u},
       {"isb", 0xD5033FDFu},
+      /* ...and the exception vectors and their handler */
+      {"msr vbar_el1, x0", 0xD518C000u},
+      {"mrs x10, esr_el1", 0xD538520Au},
+      {"mrs x11, elr_el1", 0xD538402Bu},
+      {"lsr x12, x10, x13", 0x9ACD254Cu},
+      {"and x12, x12, #63", 0x9240158Cu},
+      {"and x13, x9, #3", 0x9240052Du},
       /* the stack probe and the bare-metal stack check */
       {"str xzr, [sp]", 0xF90003FFu},
       {"sub x16, sp, #4095", 0xD13FFFF0u},
@@ -209,6 +216,10 @@ static void test_refuses_unencodable(void) {
       "\tmsr\tsctlr_el1, x0\n",
       "\tmsr\tcpacr_el1, w0\n",
       "\tmsr\tcpacr_el1, #3\n",
+      "\tmrs\tx0, sctlr_el1\n",
+      "\tmrs\tw0, esr_el1\n",
+      "\tmrs\tesr_el1, x0\n",
+      "\t.p2align 12\n",
       /* directives and sections */
       "\t.word\t5\n",
       "\t.section __TEXT,__const\n",
@@ -249,6 +260,39 @@ static void test_branch_range(void) {
   else failures++;
 }
 
+/* the bare-metal vector table needs __text aligned to 2 KB: the padding is
+ * zero words, the Mach-O section records the alignment, and in an ELF image
+ * (loaded page-aligned) the label lands on a 2 KB boundary */
+static void test_text_align(void) {
+  int ok = 1;
+  size_t len = 0;
+  char *o = opo_assemble_macho("\t.globl\t_t\n_t:\n\tret\n\t.p2align 11\nLv:\n\tret\n", &len);
+  if (!o) {
+    ok = 0;
+    printf("  FAIL  encoder: refused .p2align 11 in __text\n");
+  } else {
+    const unsigned char *b = (const unsigned char *)o;
+    uint32_t size = rd32(b + 104 + 40), off = rd32(b + 104 + 48), align = rd32(b + 104 + 52);
+    int zeros = 1;
+    for (uint32_t i = 4; i < 2048; i++) zeros &= b[off + i] == 0;
+    if (size != 2052 || align != 11 || !zeros || rd32(b + off + 2048) != 0xD65F03C0u) {
+      ok = 0;
+      printf("  FAIL  encoder: .p2align 11 gave size %u, align %u, zero padding %d\n", size, align, zeros);
+    }
+    free(o);
+  }
+  char *e = opo_assemble_elf("\t.globl\t_start\n_start:\n\tadrp\tx0, Lv@PAGE\n\tadd\tx0, x0, Lv@PAGEOFF\n"
+                             "\tret\n\t.p2align 11\nLv:\n\tret\n", 0x40080000ULL, &len);
+  /* the image is at file offset 0x1000; the add's imm12 is Lv's page offset */
+  if (!e || ((rd32((const unsigned char *)e + 0x1004) >> 10) & 0xfff) != 0x800) {
+    ok = 0;
+    printf("  FAIL  encoder: the ELF label after .p2align 11 is not at load + 0x800\n");
+  }
+  free(e);
+  if (ok) printf("  ok    our encoder aligns __text to 2 KB for the bare-metal vector table\n");
+  else failures++;
+}
+
 static void test_elf_refuses(void) {
   size_t len;
   char *e = opo_assemble_elf("\t.globl\t_start\n_start:\n\tstp\tx29, x30, [sp, #-672]!\n\tret\n", 0x40080000ULL, &len);
@@ -267,6 +311,7 @@ int main(void) {
   test_matches_clang();
   test_refuses_unencodable();
   test_branch_range();
+  test_text_align();
   test_elf_refuses();
   if (failures == 0) return 0;
   printf("  %d encoder check(s) failed\n", failures);
