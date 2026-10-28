@@ -2549,8 +2549,18 @@ struct Arm {
       self.fnTest = 0
       self.resetFrame()
       self.collect(p, lam)
+      self.vFrame(p, lam)
       self.vBlockOrExpr(p, p.kid(lam, p.kidCount(lam) - 1))
       lk = lk + 1
+    }
+  }
+  // the frame genFunc will reserve for what collect() just laid out. Past 4 KB a
+  // local's address (`add x0, x29, #off`) no longer fits its 12-bit immediate,
+  // and the prologue's single `sub sp` would not either, so say so instead.
+  func vFrame(self: *Arm, p: *Parser, i: i32) {
+    let frame = (self.cursor + 15) / 16 * 16
+    if frame > 4080 {
+      self.bad(p, i, format("a function whose locals need {} bytes of stack (frames over 4 KB)", frame))
     }
   }
   func vFunc(self: *Arm, p: *Parser, i: i32, structName: string) {
@@ -2560,6 +2570,7 @@ struct Arm {
     self.fnTest = 0
     self.resetFrame()
     self.collect(p, i)
+    self.vFrame(p, i)
     var np = 0
     var c = n.first
     while c != -1 {
@@ -2590,6 +2601,7 @@ struct Arm {
     self.fnTest = k + 1
     self.resetFrame()
     self.collect(p, i)
+    self.vFrame(p, i)
     let body = p.kid(i, 0)
     if body >= 0 && p.nodes[body].kind == NK.block { self.vBlock(p, body) }
   }
@@ -3127,6 +3139,30 @@ struct Arm {
     return k
   }
 
+  // A function's frame: x29/x30 at [x29], locals at [x29, #16] up to `frame`.
+  // `stp x29, x30, [sp, #-frame]!` only reaches 504 bytes (a signed, scaled
+  // 7-bit offset), so a bigger frame moves sp with sub first and saves the pair
+  // at [sp]. vFrame() keeps every frame within one sub's 12-bit immediate.
+  func prologue(self: *Arm, frame: i32, io: Console) {
+    if frame <= 504 {
+      io.println(format("\tstp\tx29, x30, [sp, #-{}]!", frame))
+    } else {
+      io.println(format("\tsub\tsp, sp, #{}", frame))
+      io.println("\tstp\tx29, x30, [sp]")
+    }
+    io.println("\tmov\tx29, sp")
+  }
+  func epilogue(self: *Arm, frame: i32, io: Console) {
+    io.println("\tmov\tsp, x29")
+    if frame <= 504 {
+      io.println(format("\tldp\tx29, x30, [sp], #{}", frame))
+    } else {
+      io.println("\tldp\tx29, x30, [sp]")
+      io.println(format("\tadd\tsp, sp, #{}", frame))
+    }
+    io.println("\tret")
+  }
+
   func genFunc(self: *Arm, p: *Parser, i: i32, structName: string, io: Console) {
     let n = p.nodes[i]
     self.curStruct = structName
@@ -3155,8 +3191,7 @@ struct Arm {
       io.println(format("\t.globl\t_{}", self.fnName))
       io.println(format("_{}:", self.fnName))
     }
-    io.println(format("\tstp\tx29, x30, [sp, #-{}]!", frame))
-    io.println("\tmov\tx29, sp")
+    self.prologue(frame, io)
     var di = 0
     while di < self.defOffs.len {                // no defer is armed on entry
       io.println(format("\tstr\txzr, [x29, #{}]", self.defOffs[di]))
@@ -3210,9 +3245,7 @@ struct Arm {
       }
       io.println("\tldr\tx0, [sp], #16")
     }
-    io.println("\tmov\tsp, x29")
-    io.println(format("\tldp\tx29, x30, [sp], #{}", frame))
-    io.println("\tret")
+    self.epilogue(frame, io)
   }
 
   // A `test "name" { … }` block becomes _opo_test<k>(), a throws-void function:
@@ -3229,8 +3262,7 @@ struct Arm {
     if frame < 16 { frame = 16 }
     io.println("\t.p2align 2")
     io.println(format("_opo_test{}:", k))
-    io.println(format("\tstp\tx29, x30, [sp, #-{}]!", frame))
-    io.println("\tmov\tx29, sp")
+    self.prologue(frame, io)
     var di = 0
     while di < self.defOffs.len {
       io.println(format("\tstr\txzr, [x29, #{}]", self.defOffs[di]))
@@ -3260,9 +3292,7 @@ struct Arm {
       }
       io.println("\tldr\tx0, [sp], #16")
     }
-    io.println("\tmov\tsp, x29")
-    io.println(format("\tldp\tx29, x30, [sp], #{}", frame))
-    io.println("\tret")
+    self.epilogue(frame, io)
   }
 
   // The runner `main`, byte-for-byte the output gen_test_func()'s caller prints:
@@ -3385,8 +3415,7 @@ struct Arm {
     io.println("\t.p2align 2")
     io.println(format("\t.globl\t_opo_lam{}", k))
     io.println(format("_opo_lam{}:", k))
-    io.println(format("\tstp\tx29, x30, [sp, #-{}]!", frame))
-    io.println("\tmov\tx29, sp")
+    self.prologue(frame, io)
     var pi = 0
     var c = p.nodes[i].first
     while c != -1 {
@@ -3398,9 +3427,7 @@ struct Arm {
     }
     let body = p.kid(i, p.kidCount(i) - 1)         // last child = body
     if p.nodes[body].kind == NK.block { self.genBlock(p, body, io) } else { self.genExpr(p, body, io) }
-    io.println("\tmov\tsp, x29")
-    io.println(format("\tldp\tx29, x30, [sp], #{}", frame))
-    io.println("\tret")
+    self.epilogue(frame, io)
   }
 
   // pass 1: struct layouts, function + method return types (for exprType).
@@ -4053,6 +4080,44 @@ test "a literal wider than 16 bits loads with movz/movk, not a lossy mov" {
   let errs = checkProgram(&p, root, false, false)
   assert(errs.len == 1)
   assert(errs[0].contains("2^63 or more"))
+}
+
+test "a frame past stp's 504 bytes moves sp first; one past 4 KB is E9001" {
+  // `func big(n)` with k locals `vNNN = n`, for k = 70 and k = 520. Built from
+  // pieces and joined: format() results share static buffers, so a List of
+  // them would not keep 520 distinct names.
+  let digits = "0123456789"
+  var srcs = List<string>{}
+  var k = 70
+  while k > 0 {
+    var parts = List<string>{}
+    parts.append("func big(n: i32) -> i32 {\n")
+    var i = 0
+    while i < k {
+      parts.append("  let v")
+      parts.append(digits[i / 100..<i / 100 + 1])
+      parts.append(digits[i / 10 % 10..<i / 10 % 10 + 1])
+      parts.append(digits[i % 10..<i % 10 + 1])
+      parts.append(" = n\n")
+      i = i + 1
+    }
+    parts.append("  return v000 }\nfunc run() -> i32 { return big(1) }\n")
+    srcs.append(parts.join(""))
+    if k == 70 { k = 520 } else { k = 0 }
+  }
+  // 70 locals + n: `stp x29, x30, [sp, #-592]!` is outside stp's signed 7-bit
+  // reach, and assembler.opo used to wrap it to +432
+  var io = FakeConsole{}
+  emitAsm(srcs[0], io)
+  assert(io.out.contains("_big:\n\tsub\tsp, sp, #592\n\tstp\tx29, x30, [sp]\n\tmov\tx29, sp"))
+  assert(io.out.contains("mov\tsp, x29\n\tldp\tx29, x30, [sp]\n\tadd\tsp, sp, #592\n\tret"))
+  assert(!io.out.contains("#-592]!"))
+  // 520 locals: a local's address (`add x0, x29, #off`) would outgrow imm12
+  var p = newParser(srcs[1])
+  let root = p.program()
+  let errs = checkProgram(&p, root, false, false)
+  assert(errs.len == 1)
+  assert(errs[0].contains("4192 bytes of stack (frames over 4 KB)"))
 }
 
 test "+% -% *% wrap at the declared width; an undeclared one is E9001" {

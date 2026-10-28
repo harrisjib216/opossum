@@ -1632,10 +1632,10 @@ else
 fi
 # NATIVE aarch64 self-hosted backend (no C emitted): opossum → aarch64 asm → binary
 shcgarm=$(./build/opo test selfhost/codegen_arm.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shcgarm" = "51" ]; then
-  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (51)\n"
+if [ "$shcgarm" = "52" ]; then
+  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (52)\n"
 else
-  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/51 passed\n" "$shcgarm"; status=1
+  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/52 passed\n" "$shcgarm"; status=1
 fi
 if command -v clang >/dev/null 2>&1; then
   cat > $SCRATCH/opo_arm_prog.opo <<'PROG'
@@ -2185,6 +2185,68 @@ if command -v qemu-system-aarch64 >/dev/null 2>&1 && [ -s $SCRATCH/opo_free.elf 
   fi
 else
   printf "  --    skipped the C-free boot (no QEMU)\n"
+fi
+# F36 in the self-hosted backend: a frame past 504 bytes was
+# `stp x29, x30, [sp, #-592]!` too. clang refused it; assembler.opo wrapped it to
+# +432, so the --free ELF put the callee's locals over its caller's — here
+# main's last six. It now moves sp with sub, and a frame over 4 KB is E9001.
+{
+  echo 'profile core'
+  echo 'func many(n: i64) -> i64 {'
+  i=1; while [ $i -le 70 ]; do echo "  let v$i = n * $i"; i=$((i + 1)); done
+  echo '  return v1 + v35 + v70'
+  echo '}'
+  echo 'func main() {'
+  i=1; while [ $i -le 58 ]; do echo "  let k$i = $i"; i=$((i + 1)); done
+  echo '  let r = many(1)'
+  echo '  if r == 106 { println("big frame ok") } else { println("big frame wrong") }'
+  echo '  if k53 + k54 + k55 + k56 + k57 + k58 == 333 { println("caller ok") } else { println("caller corrupted") }'
+  echo '}'
+} > $SCRATCH/opo_shframe.opo
+./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_shframe.opo > $SCRATCH/opo_shframe.s 2>/dev/null || true
+shfgot=""
+if clang $SCRATCH/opo_shframe.s -o $SCRATCH/opo_shframe 2>/dev/null; then
+  shfgot=$($SCRATCH/opo_shframe 2>&1 | tr '\n' ' ')
+fi
+if [ "$shfgot" = "big frame ok caller ok " ]; then
+  printf "  ok    self-hosted: a 592-byte frame assembles and leaves its caller's locals intact\n"
+else
+  printf "  FAIL  self-hosted 592-byte frame printed: '%s'\n" "$shfgot"; status=1
+fi
+./build/opo run selfhost/codegen_arm.opo --free $SCRATCH/opo_shframe.opo > $SCRATCH/opo_shframe_f.s 2>/dev/null || true
+./build/opo run selfhost/elf.opo $SCRATCH/opo_shframe_f.s $SCRATCH/opo_shframe.elf >/dev/null 2>&1 || true
+if command -v qemu-system-aarch64 >/dev/null 2>&1 && [ -s $SCRATCH/opo_shframe.elf ]; then
+  qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel $SCRATCH/opo_shframe.elf >$SCRATCH/opo_shframe_q.txt 2>&1 &
+  shfpid=$!
+  sleep 3
+  kill "$shfpid" >/dev/null 2>&1; wait "$shfpid" 2>/dev/null
+  if grep -q "big frame ok" $SCRATCH/opo_shframe_q.txt && grep -q "caller ok" $SCRATCH/opo_shframe_q.txt; then
+    printf "  ok    C-free: the same frame boots on QEMU with the caller's locals intact\n"
+  else
+    printf "  FAIL  C-free 592-byte frame on QEMU printed: %s\n" "$(tr '\n' ' ' < $SCRATCH/opo_shframe_q.txt)"; status=1
+  fi
+elif [ ! -s $SCRATCH/opo_shframe.elf ]; then
+  printf "  FAIL  the C-free toolchain did not link the 592-byte frame\n"; status=1
+else
+  printf "  --    skipped the C-free big-frame boot (no QEMU)\n"
+fi
+{
+  echo 'profile core'
+  echo 'func many(n: i64) -> i64 {'
+  i=1; while [ $i -le 520 ]; do echo "  let v$i = n * $i"; i=$((i + 1)); done
+  echo '  return v1 + v520'
+  echo '}'
+  echo 'func main() { if many(1) == 521 { println("ok") } }'
+} > $SCRATCH/opo_shframe4k.opo
+set +e
+./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_shframe4k.opo > $SCRATCH/opo_shframe4k.s 2> $SCRATCH/opo_shframe4k.err
+shfrc=$?
+set -e
+if [ "$shfrc" != "0" ] && [ ! -s $SCRATCH/opo_shframe4k.s ] && \
+   grep -q "opo_shframe4k.opo:2:[0-9]*: error\[E9001\]: .*4192 bytes of stack (frames over 4 KB)" $SCRATCH/opo_shframe4k.err; then
+  printf "  ok    self-hosted: a frame over 4 KB is E9001, never a wrapped offset\n"
+else
+  printf "  FAIL  self-hosted 4 KB frame: rc %s (%s)\n" "$shfrc" "$(tr '\n' ' ' < $SCRATCH/opo_shframe4k.err)"; status=1
 fi
 
 # ── the self-hosting FIXPOINT ──────────────────────────────────────────────
