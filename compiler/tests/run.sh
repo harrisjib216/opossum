@@ -2283,6 +2283,44 @@ if [ "$shfrc" != "0" ] && [ ! -s $SCRATCH/opo_shframe4k.s ] && \
 else
   printf "  FAIL  self-hosted 4 KB frame: rc %s (%s)\n" "$shfrc" "$(tr '\n' ' ' < $SCRATCH/opo_shframe4k.err)"; status=1
 fi
+# The --free stack runs down from 0x40200000 into the top of the image, with no
+# guard page: deep recursion wrote its frames over the program's own code and
+# the image hung after "shallow ok". Each prologue now checks the frame (plus
+# 1 KB for the temporaries its body pushes) against _opo_stack_bottom, the
+# first byte past the image, and an overflow says so over the UART and halts.
+cat > $SCRATCH/opo_shbso.opo <<'SHBSOEOF'
+profile core
+func dive(n: i64) -> i64 {
+  let a = n
+  if n == 0 { return 0 }
+  return dive(n - 1) + a - n + 1
+}
+func main() {
+  println("start")
+  if dive(100) == 100 { println("shallow ok") }
+  if dive(1000000) == 1000000 { println("deep returned") }
+  println("after the deep call")
+}
+SHBSOEOF
+./build/opo run selfhost/codegen_arm.opo --free $SCRATCH/opo_shbso.opo > $SCRATCH/opo_shbso.s 2>/dev/null || true
+./build/opo run selfhost/elf.opo $SCRATCH/opo_shbso.s $SCRATCH/opo_shbso.elf >/dev/null 2>&1 || true
+if command -v qemu-system-aarch64 >/dev/null 2>&1 && [ -s $SCRATCH/opo_shbso.elf ]; then
+  qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel $SCRATCH/opo_shbso.elf >$SCRATCH/opo_shbso_q.txt 2>&1 &
+  shbpid=$!
+  sleep 3
+  kill "$shbpid" >/dev/null 2>&1; wait "$shbpid" 2>/dev/null
+  if grep -q "shallow ok" $SCRATCH/opo_shbso_q.txt && \
+     grep -q "^opossum: stack overflow (the bare-metal stack ran into the image)" $SCRATCH/opo_shbso_q.txt && \
+     ! grep -q "deep returned\|after the deep call" $SCRATCH/opo_shbso_q.txt; then
+    printf "  ok    C-free: deep recursion stops at the image with a stack-overflow message\n"
+  else
+    printf "  FAIL  C-free deep recursion on QEMU printed: %s\n" "$(tr '\n' ' ' < $SCRATCH/opo_shbso_q.txt)"; status=1
+  fi
+elif [ ! -s $SCRATCH/opo_shbso.elf ]; then
+  printf "  FAIL  the C-free toolchain did not link the deep-recursion program\n"; status=1
+else
+  printf "  --    skipped the C-free stack-overflow boot (no QEMU)\n"
+fi
 
 # ── the self-hosting FIXPOINT ──────────────────────────────────────────────
 # The whole self-hosted front end (lexer → parser → sema) and the aarch64

@@ -3419,7 +3419,27 @@ struct Arm {
   // `stp x29, x30, [sp, #-frame]!` only reaches 504 bytes (a signed, scaled
   // 7-bit offset), so a bigger frame moves sp with sub first and saves the pair
   // at [sp]. vFrame() keeps every frame within one sub's 12-bit immediate.
+  //
+  // Bare metal has no guard page: the stack runs down from 0x40200000 into the
+  // top of the image, and deep recursion used to write its frames over the
+  // program's own data and code. So under --free every prologue first checks
+  // that the frame, plus stackSlack bytes for the temporaries the body pushes,
+  // stays above _opo_stack_bottom (the first byte past the image); if not it
+  // branches to Lopo_stack_overflow, which reports it over the UART and halts.
   func prologue(self: *Arm, frame: i32, io: Console) {
+    if self.freestanding {
+      let need = frame + stackSlack()            // at most 4080 + 1024: two subs
+      if need > 4095 {
+        io.println("\tsub\tx16, sp, #4095")
+        io.println(format("\tsub\tx16, x16, #{}", need - 4095))
+      } else {
+        io.println(format("\tsub\tx16, sp, #{}", need))
+      }
+      io.println("\tadrp\tx17, _opo_stack_bottom@PAGE")
+      io.println("\tadd\tx17, x17, _opo_stack_bottom@PAGEOFF")
+      io.println("\tcmp\tx16, x17")
+      io.println("\tb.lo\tLopo_stack_overflow")
+    }
     if frame <= 504 {
       io.println(format("\tstp\tx29, x30, [sp, #-{}]!", frame))
     } else {
@@ -3874,6 +3894,14 @@ struct Arm {
       io.println("\tb\tLopo_puts")
       io.println("Lopo_puts_done:")
       io.println("\tret")
+      io.println("Lopo_stack_overflow:")            // see prologue(): sp is untouched
+      io.println("\tadrp\tx0, Lopo_stack_msg@PAGE")
+      io.println("\tadd\tx0, x0, Lopo_stack_msg@PAGEOFF")
+      io.println("\tbl\t_opo_uart_puts")
+      io.println("\tb\tLopo_halt")
+      io.println("\t.section __TEXT,__cstring,cstring_literals")
+      io.println("Lopo_stack_msg:\t.asciz \"opossum: stack overflow (the bare-metal stack ran into the image)\\n\"")
+      io.println("\t.text")
     }
     if runner && !self.freestanding { self.genTestMain(p, root, io) }
     // C entry: stash argc/argv (capabilities), then call user main(ctx) or run()
@@ -3912,6 +3940,12 @@ struct Arm {
       self.emitListRuntime(io)                  // List runtime helpers (malloc-based)
       self.emitCapRuntime(io)                   // argv/file capabilities
       self.emitArcRuntime(io)                   // Box/ARC (thin refcount, leak-based)
+    } else {
+      // the bottom of the stack: the first byte past the image. elf.opo lays
+      // __data out last, and this is the last thing in it (see prologue())
+      io.println("\t.section __DATA,__data")
+      io.println("\t.p2align 3")
+      io.println("_opo_stack_bottom:")
     }
   }
 
@@ -3951,6 +3985,10 @@ struct Arm {
 }
 
 // the ordinal of a char literal token, including the usual escapes ('\n' → 10)
+// bytes a bare-metal stack check keeps free below a frame for the temporaries
+// its body pushes (16 per nested expression or List loop): see Arm.prologue
+func stackSlack() -> i32 { return 1024 }
+
 func charOrd(lit: string) -> i32 {
   if lit.len >= 4 && lit[1] == '\\' {
     let e = lit[2]
@@ -4633,6 +4671,11 @@ test "--free is the bare-metal target; `profile core` alone is hosted" {
   assert(io.out.contains(".globl\t_start"))
   assert(io.out.contains("_opo_uart_puts:"))
   assert(!io.out.contains("bl\t_printf"))
+  // no guard page: each prologue checks the stack against the image's end
+  assert(io.out.contains("\tsub\tx16, sp, #1040\n"))   // main's 16-byte frame + slack
+  assert(io.out.contains("\tb.lo\tLopo_stack_overflow"))
+  assert(io.out.contains("Lopo_stack_overflow:"))
+  assert(io.out.contains("_opo_stack_bottom:"))
   // `profile core` is an ordinary hosted program — it keeps to the core library,
   // it does not give up libc (examples/lib/arena.opo is one)
   var io2 = FakeConsole{}
@@ -4640,6 +4683,7 @@ test "--free is the bare-metal target; `profile core` alone is hosted" {
   assert(io2.out.contains(".globl\t_main"))
   assert(io2.out.contains("bl\t_printf"))
   assert(!io2.out.contains(".globl\t_start"))
+  assert(!io2.out.contains("_opo_stack_bottom"))           // hosted has a guard page
 }
 
 test "arena.alloc(T, n) is a zero-filled n-element slice" {
