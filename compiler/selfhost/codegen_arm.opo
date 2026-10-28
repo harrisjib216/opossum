@@ -662,6 +662,24 @@ struct Arm {
     return 0 - 1
   }
 
+  // x0 = an integer literal's 64-bit pattern. `mov` carries one 16-bit chunk,
+  // so anything wider is built a chunk at a time with movz/movk. A wide `mov`
+  // used to reach the output as-is: clang rejects `mov x0, #100000`, and
+  // selfhost/assembler.opo kept only its low 16 bits.
+  func loadLit(self: *Arm, lit: string, io: Console) {
+    let ch = intLitChunks(lit)
+    if ch[1] == 0 && ch[2] == 0 && ch[3] == 0 {
+      io.println(format("\tmov\tx0, #{}", ch[0]))
+      return
+    }
+    io.println(format("\tmovz\tx0, #{}", ch[0]))
+    var k = 1
+    while k < 4 {
+      if ch[k] != 0 { io.println(format("\tmovk\tx0, #{}, lsl #{}", ch[k], k * 16)) }
+      k = k + 1
+    }
+  }
+
   // x0 = x0 <op> x1 on doubles (values travel as bit patterns in x registers)
   func binOpF(self: *Arm, op: string, io: Console) {
     io.println("\tfmov\td0, x0")
@@ -723,7 +741,7 @@ struct Arm {
       if n.text.len > 0 && n.text[0] == '\'' {
         io.println(format("\tmov\tx0, #{}", charOrd(n.text)))   // 'a' → 97
       } else {
-        io.println(format("\tmov\tx0, #{}", intLitVal(n.text)))
+        self.loadLit(n.text, io)
       }
     } else if n.kind == NK.name {
       if n.text == "true" {
@@ -2554,7 +2572,14 @@ struct Arm {
     if n.kind == NK.unsup {
       self.bad(p, i, format("`{}` in expression position (only `!` `-` `&` `~` are prefix operators)", n.text))
     } else if n.kind == NK.num || n.kind == NK.str_ {
-      // integer, char and float literals are all lowered
+      // integer, char and float literals are all lowered — except a u64 one of
+      // 2^63 or more: its bits load, but this backend prints and compares in
+      // signed 64 bits, so it would read as negative. `-9223372036854775808`
+      // (the i64 minimum) is the negation of such a literal, and is fine.
+      if n.kind == NK.num && !self.isFloatLit(n.text) && n.text[0] != '\'' &&
+         intLitChunks(n.text)[3] >= 32768 {
+        self.bad(p, i, format("the integer literal `{}` (2^63 or more: a u64 this large would read as negative here)", n.text))
+      }
     } else if n.kind == NK.name {
       if n.text != "true" && n.text != "false" && n.text != "null" &&
          n.text != "unreachable" && self.off(n.text) < 0 {
@@ -2605,7 +2630,9 @@ struct Arm {
       if n.text == "&" {
         self.vAddr(p, p.kid(i, 0))
       } else if n.text == "!" || n.text == "~" || n.text == "-" {
-        self.vExpr(p, p.kid(i, 0))
+        let opnd = p.kid(i, 0)
+        // -9223372036854775808 negates a literal of 2^63: the i64 minimum
+        if !(n.text == "-" && p.nodes[opnd].kind == NK.num) { self.vExpr(p, opnd) }
         if n.text != "!" && self.isFloat(self.exprType(p, p.kid(i, 0))) {
           self.bad(p, i, format("the prefix `{}` operator on a floating-point value", n.text))
         }
@@ -3362,10 +3389,13 @@ func charOrd(lit: string) -> i32 {
   return 0
 }
 
-// Value of an opossum integer literal: `_` separators are ignored and a
-// 0x / 0o / 0b prefix picks the base. The assembler understands neither `_`
-// nor `0o`, so the literal is always emitted as a plain decimal number.
-func intLitVal(lit: string) -> i64 {
+// The 64-bit pattern of an opossum integer literal as four 16-bit chunks,
+// least significant first: `_` separators are ignored and a 0x / 0o / 0b
+// prefix picks the base. The assembler understands neither `_` nor `0o`, so
+// the chunks are emitted as plain decimal numbers. The value is accumulated in
+// 16-bit limbs rather than one i64, so a u64 literal above the i64 maximum
+// (18446744073709551615) keeps its bits instead of overflowing on the way in.
+func intLitChunks(lit: string) -> List<i64> {
   var base: i64 = 10
   var i = 0
   if lit.len >= 2 && lit[0] == '0' {
@@ -3374,17 +3404,31 @@ func intLitVal(lit: string) -> i64 {
     else if p == 'o' || p == 'O' { base = 8; i = 2 }
     else if p == 'b' || p == 'B' { base = 2; i = 2 }
   }
-  var v: i64 = 0
+  var ch = List<i64>{}
+  var k = 0
+  while k < 4 {
+    ch.append(0)
+    k = k + 1
+  }
   while i < lit.len {
     let c = lit[i]
     var d: i64 = 0 - 1
     if c >= '0' && c <= '9' { d = c - '0' }
     else if c >= 'a' && c <= 'f' { d = c - 'a' + 10 }
     else if c >= 'A' && c <= 'F' { d = c - 'A' + 10 }
-    if d >= 0 && d < base { v = v * base + d }
+    if d >= 0 && d < base {
+      var carry = d                 // limbs = limbs * base + d, mod 2^64
+      var j = 0
+      while j < 4 {
+        let t = ch[j] * base + carry
+        ch[j] = t % 65536
+        carry = t / 65536
+        j = j + 1
+      }
+    }
     i = i + 1
   }
-  return v
+  return ch
 }
 
 // Strip `_` separators out of a float literal so the assembler accepts it.
@@ -3690,6 +3734,27 @@ test "emits an aarch64 function frame and arithmetic" {
   assert(io.out.contains("add\tx0, x0, x1"))
   assert(io.out.contains("Lret_add:"))
   assert(io.out.contains("ret"))
+}
+
+test "a literal wider than 16 bits loads with movz/movk, not a lossy mov" {
+  var io = FakeConsole{}
+  emitAsm("func run() -> i32 { let a = 100000\n let b = 0x1_0000_0002\n return 7 }", io)
+  assert(io.out.contains("movz\tx0, #34464"))         // 100000 = 1 * 65536 + 34464
+  assert(io.out.contains("movk\tx0, #1, lsl #16"))
+  assert(io.out.contains("movz\tx0, #2"))             // 0x1_0000_0002: chunk 1 is 0,
+  assert(io.out.contains("movk\tx0, #1, lsl #32"))    // so only chunk 2 needs a movk
+  assert(!io.out.contains("#100000"))
+  assert(io.out.contains("mov\tx0, #7"))              // a 16-bit literal is still one mov
+  // the i64 minimum is the negation of 2^63, whose bits load whole
+  var io2 = FakeConsole{}
+  emitAsm("func run() -> i32 { let m = -9223372036854775808\n return 0 }", io2)
+  assert(io2.out.contains("movk\tx0, #32768, lsl #48"))
+  // a u64 literal that large on its own would read as negative here: refused
+  var p = newParser("func run() -> i32 { let u = 18446744073709551615\n return 0 }")
+  let root = p.program()
+  let errs = checkProgram(&p, root, false, false)
+  assert(errs.len == 1)
+  assert(errs[0].contains("2^63 or more"))
 }
 
 test "emits a stack-machine push/pop for binary operands" {

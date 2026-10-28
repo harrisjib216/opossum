@@ -1632,10 +1632,10 @@ else
 fi
 # NATIVE aarch64 self-hosted backend (no C emitted): opossum → aarch64 asm → binary
 shcgarm=$(./build/opo test selfhost/codegen_arm.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shcgarm" = "46" ]; then
-  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (46)\n"
+if [ "$shcgarm" = "47" ]; then
+  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (47)\n"
 else
-  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/46 passed\n" "$shcgarm"; status=1
+  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/47 passed\n" "$shcgarm"; status=1
 fi
 if command -v clang >/dev/null 2>&1; then
   cat > $SCRATCH/opo_arm_prog.opo <<'PROG'
@@ -7554,6 +7554,71 @@ if clang $SCRATCH/imp_builtin.s -o $SCRATCH/imp_builtin_bin 2>/dev/null; then
 else
   printf "  FAIL  builtin-module import program did not assemble (%s)\n" \
          "$(head -1 $SCRATCH/imp_builtin.err)"; status=1
+fi
+
+echo
+echo "== F28: integer literals wider than 16 bits load whole in the self-hosted backend =="
+# Every integer literal was emitted as one `mov x0, #N`, which carries 16 bits:
+# clang refused `mov x0, #100000` outright, and selfhost/assembler.opo encoded
+# MOVZ with only the low 16 bits — 100000 silently became 34464. A wider literal
+# is now built with movz/movk, which both assemblers encode identically.
+if command -v clang >/dev/null 2>&1; then
+  cat > $SCRATCH/wl.opo <<'PROG'
+profile app
+func scale(x: i64) -> i64 { return x * 1000000 }
+func main(ctx: Context) {
+  let a = 100000
+  let b = 0x1_0000_0002
+  let c: i64 = 9223372036854775807
+  let m: i64 = -9223372036854775808
+  ctx.io.println(format("{} {} {} {} {} {}", a, b, c, m, 65536, 65535))
+  ctx.io.println(format("{} {}", scale(3), a * 3 + 4294967296))
+  ctx.io.println(format("{}", 1_000_000_000_000 / 7))
+}
+PROG
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/wl.opo > $SCRATCH/wl.s 2>$SCRATCH/wl.err || true
+  if clang $SCRATCH/wl.s -o $SCRATCH/wl_bin 2>/dev/null; then
+    wlgot=$($SCRATCH/wl_bin 2>&1 | tr '\n' ' ')
+    wlwant=$(./build/opo run $SCRATCH/wl.opo 2>&1 | tr '\n' ' ')
+    if [ "$wlgot" = "100000 4294967298 9223372036854775807 -9223372036854775808 65536 65535 3000000 4295267296 142857142857 " ] && \
+       [ "$wlgot" = "$wlwant" ]; then
+      printf "  ok    wide literals match the C backend: %s\n" "$wlgot"
+    else
+      printf "  FAIL  wide literals gave '%s' (C backend '%s')\n" "$wlgot" "$wlwant"; status=1
+    fi
+  else
+    printf "  FAIL  the wide-literal program did not assemble (%s)\n" "$(head -1 $SCRATCH/wl.err)"; status=1
+  fi
+  # the C-free path: our own assembler must encode the same words clang does
+  if command -v otool >/dev/null 2>&1; then
+    ./build/opo run selfhost/assembler.opo $SCRATCH/wl.s $SCRATCH/wl.bin >/dev/null 2>&1 || true
+    clang -c $SCRATCH/wl.s -o $SCRATCH/wl.o 2>/dev/null || true
+    od -An -tx4 -v $SCRATCH/wl.bin | tr -s ' ' '\n' | grep -v '^$' > $SCRATCH/wl_ours.txt || true
+    otool -s __TEXT __text $SCRATCH/wl.o | tail -n +3 | awk '{for(i=2;i<=NF;i++) print $i}' > $SCRATCH/wl_clang.txt
+    if [ -s $SCRATCH/wl_ours.txt ] && diff -q $SCRATCH/wl_ours.txt $SCRATCH/wl_clang.txt >/dev/null 2>&1; then
+      printf "  ok    our assembler encodes the movz/movk sequences exactly as clang does\n"
+    else
+      printf "  FAIL  our assembler differs from clang on the wide-literal program\n"; status=1
+    fi
+  else
+    printf "  --    skipped the wide-literal byte comparison (no otool)\n"
+  fi
+  # a u64 literal of 2^63 or more loads its bits, but this backend prints and
+  # compares in signed 64 bits: it would read as negative, so it is refused
+  printf 'profile app\nfunc main(ctx: Context) {\n  let u: u64 = 18446744073709551615\n  ctx.io.println(format("{}", u))\n}\n' \
+    > $SCRATCH/wl_u64.opo
+  set +e
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/wl_u64.opo > $SCRATCH/wl_u64.s 2> $SCRATCH/wl_u64.err
+  wurc=$?
+  set -e
+  if [ "$wurc" != "0" ] && [ ! -s $SCRATCH/wl_u64.s ] && \
+     grep -q "wl_u64.opo:[0-9]*:[0-9]*: error\[E9001\]: .*18446744073709551615" $SCRATCH/wl_u64.err; then
+    printf "  ok    a u64 literal of 2^63 or more is E9001, never printed as -1\n"
+  else
+    printf "  FAIL  u64 max literal: rc %s (%s)\n" "$wurc" "$(tr '\n' ' ' < $SCRATCH/wl_u64.err)"; status=1
+  fi
+else
+  printf "  skip  clang not installed — wide literals not exercised\n"
 fi
 
 echo
