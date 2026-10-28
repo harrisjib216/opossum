@@ -711,7 +711,7 @@ struct Arm {
       if n.text.len > 0 && self.off(n.text) < 0 {
         var ty = "i32"
         var kind = 0
-        var size = 8
+        var size: i32 = 8
         var elem = ""
         if n.kind == NK.param {
           ty = if n.typ != "" { n.typ } else { "i32" }
@@ -2930,7 +2930,7 @@ struct Arm {
     self.vExpr(p, subj)
     let st = self.exprType(p, subj)
     let isEnum = self.isEnumName(st)
-    var covered = 0
+    var covered: i32 = 0
     var hasElse = false
     var a: i32 = 1
     while a < nk {

@@ -9825,6 +9825,100 @@ else
 fi
 
 echo
+echo "== a method body has self's type, and a generic struct's methods are checked per instance =="
+# `self` was untyped in every method, so nothing a method body read through it
+# was checked: `-> i32 { return self.v }` with `v: i64` truncated, for a plain
+# struct as much as for a generic one. And a generic struct's methods were only
+# checked with `T` unknown, so `Box<i64>`'s `get(self) -> i32 { return self.v }`
+# printed 705032704 for v = 5000000000 in both backends. `self` is now a value
+# of its struct (`Box<T>`), a field or method result read through a receiver's
+# type arguments has the substituted type (`b.v` on a `Box<i64>` is an i64,
+# which also ends a false E0011 on `b.v + 1`), and a method called on a
+# receiver whose type arguments are known is checked again as monomorphization
+# will give it, its error reported at the call.
+GM_HDR='struct Box<T> {
+  v: T
+  func get(self) -> i32 { return self.v }
+  func get2(self) -> i64 { return i64(self.get()) }
+  func pget(self: *Box<T>) -> i32 { return self.v }
+  func put(self: *Box<T>, x: i64) { self.v = x }
+  func raw(self) -> T { return self.v }
+}
+struct P {
+  v: i64
+  func ok(self) -> i64 { return self.v }
+}
+func takes(x: i32) -> i64 { return i64(x) }'
+gm_rejects() {  # $1 = label, $2 = error code, $3 = line:col, $4 = declarations, $5 = body of main
+  printf '%s\n%s\nfunc main() {\n%s\n}\n' "$GM_HDR" "$4" "$5" > $SCRATCH/opo_gm.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_gm.opo >$SCRATCH/gm.txt 2>&1; fc=$?
+  ./build/opo run $SCRATCH/opo_gm.opo >/dev/null 2>&1; fr=$?
+  ./build/opo native $SCRATCH/opo_gm.opo >/dev/null 2>&1; fn=$?
+  set -e
+  if [ "$fc" -eq 0 ]; then
+    printf "  FAIL  %s was accepted\n" "$1"; status=1
+  elif ! grep -q "opo_gm.opo:$3: error\[$2\]" $SCRATCH/gm.txt; then
+    printf "  FAIL  %s: expected error[%s] at %s, got: %s\n" "$1" "$2" "$3" "$(tr '\n' ' ' < $SCRATCH/gm.txt)"; status=1
+  elif [ "$fr" -eq 0 ] || [ "$fn" -eq 0 ]; then
+    printf "  FAIL  %s was accepted by opo run or opo native\n" "$1"; status=1
+  else
+    printf "  ok    %s is error[%s] at %s\n" "$1" "$2" "$3"
+  fi
+}
+# line 14 is the declarations slot, main's body starts at line 16
+gm_rejects "Box<i64>'s get(self) -> i32 { return self.v }" E0012 17:13 '' '  let b = Box<i64>{ v: 5000000000 }
+  println(b.get())'
+gm_rejects "a method of Box<i64> that calls get" E0012 17:13 '' '  let b = Box<i64>{ v: 5000000000 }
+  println(b.get2())'
+gm_rejects "a *Box<T> receiver of a Box<i64>" E0012 17:13 '' '  var b = Box<i64>{ v: 5000000000 }
+  println(b.pget())'
+gm_rejects "an i64 stored into Box<i32>'s field" E0012 17:5 '' '  var b = Box<i32>{ v: 1 }
+  b.put(5000000000)'
+gm_rejects "Box<i64>'s field passed to an i32 parameter" E0012 17:17 '' '  let b = Box<i64>{ v: 5000000000 }
+  println(takes(b.v))'
+gm_rejects "Box<i64>'s -> T result passed to an i32 parameter" E0012 17:17 '' '  let b = Box<i64>{ v: 5000000000 }
+  println(takes(b.raw()))'
+gm_rejects "a plain struct's self.v returned as an i32" E0012 14:43 'extend P { func bad(self) -> i32 { return self.v } }' '  println(P{ v: 5000000000 }.bad())'
+# what stays legal: an instance the body fits, and fields and results read
+# at their substituted types
+cat > $SCRATCH/opo_gmok.opo <<'PROG'
+struct Box<T> {
+  v: T
+  func get(self) -> i32 { return self.v }
+  func raw(self) -> T { return self.v }
+  func put(self: *Box<T>, x: T) { self.v = x }
+  func twice(self) -> T { return self.raw() }
+}
+struct P {
+  v: i64
+  func get(self) -> i64 { return self.v + 1 }
+}
+func takes(x: i32) -> i64 { return i64(x) }
+func takel(x: i64) -> i64 { return x }
+func main() {
+  let a = Box<i32>{ v: 7 }
+  println(a.get())
+  println(takes(a.raw()))
+  var b = Box<i64>{ v: 5000000000 }
+  b.put(6000000000)
+  println(takel(b.raw()))
+  println(b.v + 1)
+  println(b.twice())
+  let p = P{ v: 41 }
+  println(p.get())
+}
+PROG
+for drv in run native; do
+  fo=$(./build/opo $drv $SCRATCH/opo_gmok.opo 2>&1 | tr '\n' ' ')
+  if [ "$fo" = "7 7 6000000000 6000000001 6000000000 42 " ]; then
+    printf "  ok    opo %s: generic methods at an instance their bodies fit, typed self\n" "$drv"
+  else
+    printf "  FAIL  opo %s: generic-method accept probe printed: %s\n" "$drv" "$fo"; status=1
+  fi
+done
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

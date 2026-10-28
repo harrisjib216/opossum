@@ -176,6 +176,10 @@ typedef struct {
   Token fn_name;   /* the function whose body is being checked, for messages */
   int fn_never;    /* it is declared `-> never`: it may not return (F34) */
   Node *fn_gens;   /* its ND_GENERICS (`<T: P>`), or NULL */
+  /* the type arguments `self` has in a method of a generic struct that is
+   * being re-checked for one instantiation (`Box<i64>`); NULL otherwise, and
+   * `self` then reads as `Box<T>` */
+  Node *self_targs;
 } Ctx;
 
 #define ERR(c, code, tok, ...)                                                  \
@@ -907,6 +911,10 @@ static Type default_type(Type t, Token at) {
   return (Type){t.kind == T_FLOAT ? T_FLOAT : T_INT, 0, name};
 }
 
+static StructSig *member_owner(Ctx *c, Node *recv, Type rt, Node **targs);
+static Type through_targs(Ctx *c, StructSig *s, Node *tn, Type t, Node *targs);
+static Node *ret_tnode(Node *fn);
+
 /* infer a type for an expression, checking it (and its children) as we go */
 static Type infer(Ctx *c, Node *n) {
   if (!n) return t_of(T_UNKNOWN);
@@ -920,7 +928,8 @@ static Type infer(Ctx *c, Node *n) {
     /* `loop { ... break v ... }` in value position: the type of its break value
      * (§8). Every break of one loop shares a type, so the first one decides. */
     case ND_LOOP: return infer(c, ast_loop_break_value(n));
-    case ND_IDENT: {
+    case ND_IDENT:
+    case ND_SELF: {
       Sym *s = scope_lookup(c->scope, n->tok);
       return s ? s->type : t_of(T_UNKNOWN);
     }
@@ -989,15 +998,17 @@ static Type infer(Ctx *c, Node *n) {
         FnSig *f = fn_lookup(c, callee->tok);
         if (f) return f->ret;
       }
-      /* method call recv.m(...): resolve the return type from the struct */
+      /* method call recv.m(...): resolve the return type from the struct,
+       * read through the receiver's type arguments (`-> T` on a `Box<i64>`) */
       if (callee->kind == ND_MEMBER) {
         Type rt = infer(c, callee->kids[0]);
-        if (rt.kind == T_NAMED) {
-          StructSig *s = struct_lookup(c, rt.name);
-          if (s)
-            for (int m = 0; m < s->nmethods; m++)
-              if (tok_eq(s->methods[m].name, callee->tok)) return s->methods[m].ret;
-        }
+        Node *targs = NULL;
+        StructSig *s = member_owner(c, callee->kids[0], rt, &targs);
+        if (s)
+          for (int m = 0; m < s->nmethods; m++)
+            if (tok_eq(s->methods[m].name, callee->tok))
+              return through_targs(c, s, ret_tnode(s->methods[m].decl),
+                                   s->methods[m].ret, targs);
       }
       return t_of(T_UNKNOWN);
     }
@@ -1006,13 +1017,14 @@ static Type infer(Ctx *c, Node *n) {
       return (Type){T_NAMED, 0, n->kids[0]->tok};
     case ND_MEMBER: {
       Type base = infer(c, n->kids[0]);
-      /* field access on a value of known struct type → the field's type */
-      if (base.kind == T_NAMED) {
-        StructSig *s = struct_lookup(c, base.name);
-        if (s)
-          for (int f = 0; f < s->nfields; f++)
-            if (tok_eq(s->fields[f].name, n->tok)) return s->fields[f].type;
-      }
+      /* field access on a value of known struct type (or a pointer to one) →
+       * the field's type, read through the value's type arguments */
+      Node *targs = NULL;
+      StructSig *s = member_owner(c, n->kids[0], base, &targs);
+      if (s)
+        for (int f = 0; f < s->nfields; f++)
+          if (tok_eq(s->fields[f].name, n->tok))
+            return through_targs(c, s, s->fields[f].tnode, s->fields[f].type, targs);
       return t_of(T_UNKNOWN);
     }
     case ND_INDEX:
@@ -1046,6 +1058,7 @@ static Type quiet_type(Ctx *c, Node *e) {
 }
 
 static StructSig *struct_of_expr(Ctx *c, Node *e);
+static Node *field_tnode(Ctx *c, StructSig *s, Node *tn, Node *recv);
 
 /* the declared type node of the storage an expression denotes, or NULL when
  * sema cannot tell (a call result, a `List`/`Map` element, an unannotated
@@ -1063,7 +1076,8 @@ static Node *storage_tnode(Ctx *c, Node *e) {
       StructSig *s = struct_of_expr(c, e->nkids ? e->kids[0] : NULL);
       if (!s) return NULL;
       for (int f = 0; f < s->nfields; f++)
-        if (tok_eq(s->fields[f].name, e->tok)) return s->fields[f].tnode;
+        if (tok_eq(s->fields[f].name, e->tok))
+          return field_tnode(c, s, s->fields[f].tnode, e->kids[0]);
       return NULL;
     }
     case ND_INDEX: {
@@ -1899,6 +1913,75 @@ static Node *recv_tnode(Ctx *c, Node *recv) {
   return tn;
 }
 
+/* the type variables of the struct a signature belongs to, or NULL */
+static Node *struct_gens(Ctx *c, StructSig *s) {
+  Node *st = top_decl(c, ND_STRUCT, s->name);
+  return st ? find_kid_kind(st, ND_GENERICS) : NULL;
+}
+
+/* The struct whose field or method `recv.name` reaches — by the receiver's
+ * type `rt`, or through a pointer to it — and in `*targs` the type arguments
+ * the receiver declares for it (`Box<i64>`), or NULL. */
+static StructSig *member_owner(Ctx *c, Node *recv, Type rt, Node **targs) {
+  *targs = NULL;
+  Node *tn = recv_tnode(c, recv);
+  StructSig *s = rt.kind == T_NAMED ? struct_lookup(c, rt.name) : NULL;
+  if (!s && tn && tn->kind == ND_TYPE_NAME) s = struct_lookup(c, tn->tok);
+  if (s && tn && tn->kind == ND_TYPE_NAME && tok_eq(tn->tok, s->name))
+    *targs = find_kid_kind(tn, ND_TYPE_ARGS);
+  return s;
+}
+
+/* A member's declared type `tn` (whose Type is `t`) as a receiver with type
+ * arguments `targs` sees it: in a generic struct, `v: T` on a `Box<i64>` is an
+ * `i64`. A type variable that does not resolve to a concrete type (a `Box<T>`
+ * inside its own methods) is unknown, as it always was there. */
+static Type through_targs(Ctx *c, StructSig *s, Node *tn, Type t, Node *targs) {
+  Node *gens = struct_gens(c, s);
+  if (!gens || !mentions_tvar(tn, gens, 0)) return t;
+  Node *sub = subst_tvars(tn, gens, targs);
+  return sub && !mentions_tvar(sub, gens, 0) ? type_of_typenode(sub) : t_of(T_UNKNOWN);
+}
+
+/* the declared type node of field `tn` of `s`, reached from `recv`: through
+ * the receiver's type arguments when it resolves, else as declared */
+static Node *field_tnode(Ctx *c, StructSig *s, Node *tn, Node *recv) {
+  Node *gens = struct_gens(c, s);
+  if (!gens || !mentions_tvar(tn, gens, 0)) return tn;
+  Node *rt = recv_tnode(c, recv);
+  Node *targs = rt && rt->kind == ND_TYPE_NAME && tok_eq(rt->tok, s->name)
+                    ? find_kid_kind(rt, ND_TYPE_ARGS) : NULL;
+  Node *sub = subst_tvars(tn, gens, targs);
+  return sub && !mentions_tvar(sub, gens, 0) ? sub : tn;
+}
+
+/* `self` written without a type, in a method of a struct, is a value of that
+ * struct: of `Box<T>` in a generic one, or of the instantiation being
+ * re-checked (`Box<i64>`, `c->self_targs`). It was untyped, so nothing in a
+ * method body that read `self.v` was checked: `-> i32 { return self.v }` with
+ * `v: i64` truncated. */
+static void type_self(Ctx *c, Scope *fscope, Node *fn) {
+  Node *sp = self_param(fn);
+  if (!sp || decl_type_node(sp) || !c->self_type.len) return;
+  Node *st = top_decl(c, ND_STRUCT, c->self_type);
+  Sym *s = st ? scope_find_local(fscope, sp->tok) : NULL;
+  if (!s) return;
+  Node *tn = node_new(ND_TYPE_NAME, st->tok);
+  Node *gens = find_kid_kind(st, ND_GENERICS);
+  if (gens) {
+    Node *ta = c->self_targs ? clone_type(c->self_targs, 0) : NULL;
+    if (!ta) {
+      ta = node_new(ND_TYPE_ARGS, st->tok);
+      for (int i = 0; i < gens->nkids; i++)
+        if (gens->kids[i]->kind == ND_GENERIC_PARAM)
+          node_add(ta, node_new(ND_TYPE_NAME, gens->kids[i]->tok));
+    }
+    node_add(tn, ta);
+  }
+  s->tnode = tn; /* not part of the tree: never freed with it */
+  s->type = (Type){T_NAMED, 0, st->tok};
+}
+
 static void check_func(Ctx *c, Node *fn);
 
 /* a type variable and the concrete type a call binds it to */
@@ -1935,9 +2018,24 @@ static void check_copy(Ctx *c, Node *decl, TBind *b, int nb, Diagnostics *into) 
   ic.d = into;
   ic.scope = c->t->module;
   ic.self_type = owner ? owner->tok : (Token){0};
+  ic.self_targs = NULL;
+  /* a method of `Box<T>` checked for `T` = `i64`: `self` is a `Box<i64>` */
+  Node *ogens = owner ? find_kid_kind(owner, ND_GENERICS) : NULL;
+  Node *ta = NULL;
+  for (int i = 0; ogens && nb && i < ogens->nkids; i++) {
+    Node *gp = ogens->kids[i];
+    if (gp->kind != ND_GENERIC_PARAM) continue;
+    int k = 0;
+    while (k < nb && !tok_eq(b[k].tv, gp->tok)) k++;
+    if (k == nb) { ta = NULL; break; }
+    if (!ta) ta = node_new(ND_TYPE_ARGS, owner->tok);
+    node_add(ta, node_new(ND_TYPE_NAME, b[k].concrete));
+  }
+  ic.self_targs = ta;
   if (decl->file) ic.cur_file = decl->file;
   check_func(&ic, copy);
   node_free(copy);
+  if (ta) node_free(ta);
 }
 
 /* Monomorphization gives a generic function one body per binding of its type
@@ -1984,9 +2082,12 @@ static void check_instantiation(Ctx *c, Node *decl, TBind *b, int nb, Token at) 
  * (`first(n_i64, small_i32)` printed a truncated `n`). The first argument of a
  * concrete type decides; a constant must fit what it decided. */
 static void check_generic_args(Ctx *c, Node *decl, Node *gens, Node *params[],
-                               Node *args[], int np, Token at) {
+                               Node *args[], int np, Token at, TBind *extra,
+                               int nextra) {
   TBind tb[8];
   int ntb = 0, all = 1;
+  /* the bindings the receiver already decided (`T` of a `Box<i64>`) */
+  for (int k = 0; k < nextra && ntb < 8; k++) tb[ntb++] = extra[k];
   static const char lit_i64[] = "i64", lit_f64[] = "f64", t_bool[] = "bool",
                     t_string[] = "string";
   for (int g = 0; g < gens->nkids; g++) {
@@ -2049,6 +2150,27 @@ static void check_generic_args(Ctx *c, Node *decl, Node *gens, Node *params[],
     ntb++;
   }
   if (all && ntb) check_instantiation(c, decl, tb, ntb, at);
+}
+
+/* The concrete types a receiver's type arguments bind its struct's type
+ * variables to (`Box<i64>`: `T` = `i64`). 0 unless every one is a plain type
+ * name that is no type variable itself; sema then has nothing to bind. */
+static int owner_binds(Ctx *c, Node *ogens, Node *otargs, TBind *out, int max) {
+  if (!ogens || !otargs) return 0;
+  int n = 0, k = 0;
+  for (int i = 0; i < ogens->nkids; i++) {
+    Node *gp = ogens->kids[i];
+    if (gp->kind != ND_GENERIC_PARAM) continue;
+    Node *ta = k < otargs->nkids ? otargs->kids[k] : NULL;
+    k++;
+    if (!ta || ta->kind != ND_TYPE_NAME || ta->nkids || n == max) return 0;
+    if (c->fn_gens && mentions_tvar(ta, c->fn_gens, 0)) return 0;
+    if (mentions_tvar(ta, ogens, 0)) return 0; /* `Box<T>` inside its own methods */
+    out[n].tv = gp->tok;
+    out[n].concrete = ta->tok;
+    n++;
+  }
+  return k == otargs->nkids ? n : 0;
 }
 
 /* A method a protocol declares, for a call through a value of protocol type
@@ -2164,6 +2286,8 @@ static void check_call_types(Ctx *c, Node *n) {
     if (rt && rt->kind == ND_TYPE_NAME && tok_eq(rt->tok, owner->tok))
       otargs = find_kid_kind(rt, ND_TYPE_ARGS);
   }
+  TBind ob[8];
+  int nob = owner_binds(c, ogens, otargs, ob, 8);
   for (int j = 0; j < np; j++) {
     if (args[j]->flags & F_DEFAULTED) continue;
     Node *tn = decl_type_node(params[j]);
@@ -2174,7 +2298,10 @@ static void check_call_types(Ctx *c, Node *n) {
              params[j]->tok.start, decl->tok.len, decl->tok.start);
     check_value_type(c, tn, arg_value(args[j]), what);
   }
-  if (gens) check_generic_args(c, decl, gens, params, args, np, callee->tok);
+  /* the method's body as monomorphization will give it for this receiver:
+   * `Box<i64>`'s `get(self) -> i32 { return self.v }` truncated */
+  if (gens) check_generic_args(c, decl, gens, params, args, np, callee->tok, ob, nob);
+  else if (nob) check_instantiation(c, decl, ob, nob, callee->tok);
 }
 
 /* ------------------------------------------------------------------ */
@@ -3479,6 +3606,7 @@ static void check_func(Ctx *c, Node *fn) {
 
   for (int i = 0; i < fn->nkids; i++)
     if (fn->kids[i]->kind == ND_PARAMS) define_params(&fc, fn->kids[i]);
+  type_self(c, &s, fn);
 
   /* a signature reaches for type names as much as a body does (§14) */
   for (int i = 0; i < fn->nkids; i++) {

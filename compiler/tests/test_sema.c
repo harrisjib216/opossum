@@ -403,6 +403,22 @@ int main(void) {
          "var g: i32 = 0\nfunc t(x: i32) {}\nfunc f(k: i32) { g = g + k\n t(g) }", 0);
   expect("a top-level const adapts ok", "const K = 7\nfunc t(x: i32) {}\nfunc f() { t(K) }", 0);
 
+  /* `self` is typed, and a generic struct's methods are checked per instance */
+#define BOX_T "struct Box<T> {\n v: T\n func get(self) -> i32 { return self.v }\n}\n"
+  expect("a self field returned at a narrower type",
+         "struct P {\n v: i64\n func get(self) -> i32 { return self.v }\n}", SEMA_E_ASSIGN_TYPE);
+  expect("a self field through *self",
+         "struct P {\n v: i64\n func get(self: *P) -> i32 { return self.v }\n}",
+         SEMA_E_ASSIGN_TYPE);
+  expect("a generic method wrong for its instance",
+         BOX_T "func f(b: Box<i64>) { let x = b.get() }", SEMA_E_ASSIGN_TYPE);
+  expect("a generic method right for its instance ok",
+         BOX_T "func f(b: Box<i32>) { let x = b.get() }", 0);
+  expect("a generic field read through its type arguments",
+         BOX_T "func t(x: i32) {}\nfunc f(b: Box<i64>) { t(b.v) }", SEMA_E_ASSIGN_TYPE);
+  expect("arithmetic on a generic field ok",
+         BOX_T "func f(b: Box<i64>) -> i64 { return b.v + 1 }", 0);
+
   if (failures == 0) {
     printf("  all sema unit tests passed\n");
     return 0;
