@@ -2685,8 +2685,8 @@ static Token default_nominal(Ctx *c, Node *n, Node **targs, int depth) {
 }
 
 /* the type of a constant expression; a top-level const is followed to its
- * declared type, or to its value, since sema leaves a module-level binding's
- * own type unknown */
+ * declared type, or to its value (read from the declaration, so the answer
+ * does not depend on the order top-level bindings are typed in) */
 static Type const_type(Ctx *c, Node *n, int depth) {
   if (n && n->kind == ND_IDENT && depth < 16) {
     Node *d = top_decl(c, ND_VARDECL, n->tok);
@@ -3091,6 +3091,47 @@ static void check_fn_body(Ctx *c, Node *fn, int is_method) {
         fn->tok.len, fn->tok.start);
 }
 
+/* ---- bindings: `let` / `var` / `const`, local or top-level -------------- */
+
+/* a declaration's annotation and initializer, either of which may be NULL */
+static void split_vardecl(Node *n, Node **typenode, Node **init) {
+  *typenode = *init = NULL;
+  for (int i = 0; i < n->nkids; i++) {
+    if (is_type_kind(n->kids[i]->kind)) *typenode = n->kids[i];
+    else *init = n->kids[i];
+  }
+}
+
+/* The type a binding gets: its annotation, else its initializer's. A `let` or
+ * `var` is a runtime binding (§3), so an untyped constant gives it the default
+ * type, as both backends do: `let n = 5000000000` is an `i64`, and `takes(n)`
+ * for `takes(x: i32)` is an error rather than a truncation. A `const` stays an
+ * untyped constant; each use of it is range-checked where it lands. */
+static Type binding_type(Ctx *c, Node *n, Node *typenode, Node *init, Type ity) {
+  if (typenode) return type_of_typenode(typenode);
+  if (init && !(n->flags & F_CONST) && ity.untyped && is_untyped_const(c, init, 0))
+    return default_type(ity, n->tok);
+  return ity;
+}
+
+/* An initializer against the binding's annotation, `ity` being its type. */
+static void check_binding_init(Ctx *c, Node *n, Node *typenode, Node *init, Type ity) {
+  if (!typenode || !init) return;
+  /* `value_fits` adds what `assignable` waves through: the payload of a `T?`
+   * (`let x: u8? = n` with `n: i64`) and a struct or enum of another name (F29) */
+  if (!assignable(type_of_typenode(typenode), ity) || !value_fits(c, typenode, ity, 0))
+    ERR(c, SEMA_E_ASSIGN_TYPE, n->tok,
+        "cannot initialize `%.*s` with a value of a different type", n->tok.len,
+        n->tok.start);
+  if (typenode->kind == ND_TYPE_FUNC) {
+    char what[160];
+    snprintf(what, sizeof what, "`%.*s`", n->tok.len, n->tok.start);
+    check_value_type(c, typenode, init, what);
+  }
+  /* `let c: i16 = 300`, `let a: [3]u8 = [1, 2, 300]` */
+  check_const_range(c, typenode, init);
+}
+
 static void check(Ctx *c, Node *n) {
   if (!n) return;
   switch (n->kind) {
@@ -3132,44 +3173,12 @@ static void check(Ctx *c, Node *n) {
     }
     case ND_VARDECL: {
       check_kids(c, n); /* effect checks (try/throw context, array lengths) */
-      Node *typenode = NULL, *init = NULL;
-      for (int i = 0; i < n->nkids; i++) {
-        NodeKind k = n->kids[i]->kind;
-        if (k == ND_TYPE_NAME || k == ND_TYPE_OPTIONAL || k == ND_TYPE_PTR ||
-            k == ND_TYPE_MANYPTR || k == ND_TYPE_SLICE || k == ND_TYPE_ARRAY ||
-            k == ND_TYPE_FUNC || k == ND_TYPE_MEMBER)
-          typenode = n->kids[i];
-        else
-          init = n->kids[i];
-      }
-      Type declared = type_of_typenode(typenode);
+      Node *typenode, *init;
+      split_vardecl(n, &typenode, &init);
       Type ity = init ? infer(c, init) : t_of(T_UNKNOWN);
-      /* `value_fits` adds what `assignable` waves through: the payload of a
-       * `T?` (`let x: u8? = n` with `n: i64`) and a struct or enum of another
-       * name (F29) */
-      if (typenode && init &&
-          (!assignable(declared, ity) || !value_fits(c, typenode, ity, 0)))
-        ERR(c, SEMA_E_ASSIGN_TYPE, n->tok,
-            "cannot initialize `%.*s` with a value of a different type",
-            n->tok.len, n->tok.start);
-      if (typenode && init && typenode->kind == ND_TYPE_FUNC) {
-        char what[160];
-        snprintf(what, sizeof what, "`%.*s`", n->tok.len, n->tok.start);
-        check_value_type(c, typenode, init, what);
-      }
-      /* `let c: i16 = 300`, `let a: [3]u8 = [1, 2, 300]` */
-      if (typenode && init) check_const_range(c, typenode, init);
-      /* the binding's type: the annotation, else inferred from the init. A
-       * `let`/`var` is a runtime binding (§3), so an untyped constant gives it
-       * the default type, as both backends do: `let n = 5000000000` is an
-       * `i64`, and `takes(n)` for `takes(x: i32)` is an error rather than a
-       * truncation. A `const` stays an untyped constant; each use of it is
-       * range-checked where it lands. */
-      Type bound = typenode ? declared : ity;
-      if (!typenode && init && !(n->flags & F_CONST) && ity.untyped &&
-          is_untyped_const(c, init, 0))
-        bound = default_type(ity, n->tok);
-      define_full(c, n->tok, n->flags, SEMA_E_DUP, bound, typenode);
+      check_binding_init(c, n, typenode, init, ity);
+      define_full(c, n->tok, n->flags, SEMA_E_DUP, binding_type(c, n, typenode, init, ity),
+                  typenode);
       if ((n->flags & F_CONST) && init) {
         Sym *cs = scope_find_local(c->scope, n->tok);
         if (cs && !cs->cinit) cs->cinit = init;
@@ -3552,14 +3561,22 @@ static void register_toplevel(Ctx *c, Node *item) {
       define(c, item->tok, item->flags, SEMA_E_DUP);
       note_module(c, item, before);
       return;
-    case ND_VARDECL:
+    case ND_VARDECL: {
       check_builtin_name(c, item->tok, (item->flags & F_CONST) ? "const" : "binding");
-      /* keep the annotation (`[4]i32`, `*T`, …) so the mutation rules can see
-       * through a module-level binding; its Type stays unknown on purpose */
-      define_full(c, item->tok, item->flags, SEMA_E_DUP, t_of(T_UNKNOWN),
-                  decl_type_node(item));
+      /* a module-level binding has its declared type wherever it is used, as
+       * a local does (`var g: i64 = …` passed to an `i32` parameter used to
+       * truncate). One without an annotation gets its initializer's type
+       * once every top-level name is known (type_toplevel_bindings). The
+       * annotation (`[4]i32`, `*T`, …) is kept for the mutation rules. */
+      Node *typenode, *init;
+      split_vardecl(item, &typenode, &init);
+      define_full(c, item->tok, item->flags, SEMA_E_DUP, type_of_typenode(typenode),
+                  typenode);
       note_module(c, item, before);
+      Sym *s = c->scope->n > before ? &c->scope->syms[c->scope->n - 1] : NULL;
+      if (s && (item->flags & F_CONST) && init) s->cinit = init;
       return;
+    }
     case ND_IMPORT: {
       int named = 0, aliased = 0;
       for (int i = 0; i < item->nkids; i++) {
@@ -3583,6 +3600,37 @@ static void register_toplevel(Ctx *c, Node *item) {
     default:
       return; /* PROFILE, EXTEND, TEST, FUZZ define no reusable name */
   }
+}
+
+/* A top-level binding without an annotation has its initializer's type, by
+ * the rule a local follows (binding_type). Inferred in declaration order once
+ * every top-level name is registered, and quietly: the initializer itself is
+ * checked, and reports, with the rest of its declaration (check_item). */
+static void type_toplevel_bindings(Ctx *c, Node *root) {
+  for (int i = 0; i < root->nkids; i++) {
+    Node *item = root->kids[i];
+    if (item->kind != ND_VARDECL) continue;
+    Node *typenode, *init;
+    split_vardecl(item, &typenode, &init);
+    if (typenode || !init) continue;
+    Sym *s = scope_find_local(c->scope, item->tok);
+    if (!s || s->tnode || s->type.kind != T_UNKNOWN) continue;
+    const char *saved_file = c->cur_file;
+    if (item->file) c->cur_file = item->file;
+    s->type = binding_type(c, item, NULL, init, quiet_type(c, init));
+    c->cur_file = saved_file;
+  }
+}
+
+/* A top-level `let`/`var`/`const`: its initializer is checked against its
+ * annotation exactly as a local's is (`var g: u8 = 300` was accepted). */
+static void check_toplevel_binding(Ctx *c, Node *item) {
+  check_kids(c, item);
+  Node *typenode, *init;
+  split_vardecl(item, &typenode, &init);
+  if (!init) return;
+  check_binding_init(c, item, typenode, init, infer(c, init));
+  check_mut_borrow(c, typenode, init);
 }
 
 /* check member initializers/defaults without (re)defining module names */
@@ -3635,7 +3683,7 @@ static void check_item_inner(Ctx *c, Node *item) {
       c->self_type = saved;
       break;
     }
-    case ND_VARDECL: check_kids(c, item); break; /* init only; already registered */
+    case ND_VARDECL: check_toplevel_binding(c, item); break; /* already registered */
     case ND_TEST:
     case ND_FUZZ: check_test(c, item); break;
     default: break;
@@ -3655,6 +3703,7 @@ int sema_analyze(const char *path, Node *root, Diagnostics *out) {
 
   collect_signatures(&c, root); /* slice 3: signatures first, for cross-item flow */
   for (int i = 0; i < root->nkids; i++) register_toplevel(&c, root->kids[i]);
+  type_toplevel_bindings(&c, root);
   for (int i = 0; i < root->nkids; i++) check_item(&c, root->kids[i]);
 
   scope_free(&module);

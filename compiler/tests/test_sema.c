@@ -391,6 +391,18 @@ int main(void) {
   expect("a local const that does not fit",
          "func t(x: i32) {}\nfunc f() { const K = 5000000000\n t(K) }", SEMA_E_INT_RANGE);
 
+  /* a top-level binding has its declared (or inferred) type where it is used */
+  expect("a typed top-level var to an i32 parameter",
+         "var g: i64 = 5\nfunc t(x: i32) {}\nfunc f() { t(g) }", SEMA_E_ASSIGN_TYPE);
+  expect("a literal-inferred top-level let to an i32 parameter",
+         "let g = 5\nfunc t(x: i32) {}\nfunc f() { t(g) }", SEMA_E_ASSIGN_TYPE);
+  expect("a top-level initializer of another type", "var g: i32 = \"s\"",
+         SEMA_E_ASSIGN_TYPE);
+  expect("a top-level constant that does not fit", "var g: u8 = 300", SEMA_E_INT_RANGE);
+  expect("a typed top-level var used at its type ok",
+         "var g: i32 = 0\nfunc t(x: i32) {}\nfunc f(k: i32) { g = g + k\n t(g) }", 0);
+  expect("a top-level const adapts ok", "const K = 7\nfunc t(x: i32) {}\nfunc f() { t(K) }", 0);
+
   if (failures == 0) {
     printf("  all sema unit tests passed\n");
     return 0;

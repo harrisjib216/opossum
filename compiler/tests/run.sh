@@ -9761,6 +9761,70 @@ for drv in run native; do
 done
 
 echo
+echo "== a top-level let/var/const has its type wherever it is used =="
+# Sema registered every top-level binding with an unknown type and checked
+# only its initializer's expressions, so `var g: i64 = 5000000000` passed to an
+# `i32` parameter printed 705032704, `var u: u8 = 300` and `var s: i32 = "x"`
+# passed `opo check`, and `let w = 5000000000` adapted like a literal. A
+# top-level binding now has its annotation's type, or its initializer's by the
+# rule a local follows, and its initializer is checked against the annotation.
+top_rejects() {  # $1 = label, $2 = error code, $3 = line:col, $4 = declarations, $5 = body of main
+  printf 'func takes(x: i32) -> i64 { return i64(x) }\n%s\nfunc main() {\n%s\n}\n' "$4" "$5" > $SCRATCH/opo_top.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_top.opo >$SCRATCH/top.txt 2>&1; fc=$?
+  ./build/opo run $SCRATCH/opo_top.opo >/dev/null 2>&1; fr=$?
+  ./build/opo native $SCRATCH/opo_top.opo >/dev/null 2>&1; fn=$?
+  set -e
+  if [ "$fc" -eq 0 ]; then
+    printf "  FAIL  %s was accepted\n" "$1"; status=1
+  elif ! grep -q "opo_top.opo:$3: error\[$2\]" $SCRATCH/top.txt; then
+    printf "  FAIL  %s: expected error[%s] at %s, got: %s\n" "$1" "$2" "$3" "$(tr '\n' ' ' < $SCRATCH/top.txt)"; status=1
+  elif [ "$fr" -eq 0 ] || [ "$fn" -eq 0 ]; then
+    printf "  FAIL  %s was accepted by opo run or opo native\n" "$1"; status=1
+  else
+    printf "  ok    %s is error[%s] at %s\n" "$1" "$2" "$3"
+  fi
+}
+top_rejects "a top-level var: i64 passed to an i32 parameter" E0012 4:17 'var g: i64 = 5000000000' '  println(takes(g))'
+top_rejects "a top-level let: i64 passed to an i32 parameter" E0012 4:17 'let g: i64 = 5000000000' '  println(takes(g))'
+top_rejects "a top-level let = 5000000000 passed to an i32 parameter" E0012 4:17 'let g = 5000000000' '  println(takes(g))'
+top_rejects "a top-level var = 1.5 bound to an f32" E0012 4:7 'var fl = 1.5' '  let f: f32 = fl'
+top_rejects "a top-level var: u8 = 300" E0044 2:13 'var u: u8 = 300' '  println(u)'
+top_rejects "a top-level var: i32 = \"x\"" E0012 2:5 'var s: i32 = "x"' '  println(s)'
+top_rejects "an i32 assigned to a top-level var = 0" E0012 5:3 'var acc = 0' '  let k: i32 = 3
+  acc = k'
+# what stays legal (C only: the native backend has no top-level var yet)
+cat > $SCRATCH/opo_topok.opo <<'PROG'
+var count: i32 = 0
+let big: i64 = 5000000000
+let w = 5000000000
+var fl = 1.5
+const S = 7
+let small: u8 = 200
+func takes(x: i32) -> i64 { return i64(x) }
+func takel(x: i64) -> i64 { return x }
+func takeu(x: u8) -> i64 { return i64(x) }
+func bump(k: i32) { count = count + k }
+func main() {
+  bump(3)
+  bump(S)
+  println(takes(count))
+  println(takel(big))
+  println(takel(w + 1))
+  let d: f64 = fl * 2
+  println(d)
+  println(takes(S))
+  println(takeu(small))
+}
+PROG
+fo=$(./build/opo run $SCRATCH/opo_topok.opo 2>&1 | tr '\n' ' ')
+if [ "$fo" = "10 5000000000 5000000001 3 7 200 " ]; then
+  printf "  ok    C: top-level bindings used at their declared and inferred types\n"
+else
+  printf "  FAIL  C: top-level binding accept probe printed: %s\n" "$fo"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else
