@@ -2648,6 +2648,16 @@ struct Arm {
     if body >= 0 && p.nodes[body].kind == NK.block { self.vBlock(p, body) }
     self.vScopeFn(p, i)
   }
+  // ---- optionals of float type -----------------------------------------------
+  // An optional is its payload here, with null the 0 sentinel (the parser
+  // drops the `?`). For a float, a present 0.0 is that sentinel too, so
+  // `v orelse d`, `if let x = v` and `v == null` would take it for null, and
+  // an if-let binding read the payload's bits as an integer. Refuse them.
+  func vFloatOpt(self: *Arm, p: *Parser, v: i32, at: i32) {
+    if v >= 0 && self.isFloat(self.exprType(p, v)) {
+      self.bad(p, at, "an optional of float type (null is the 0 sentinel here, and so is a present 0.0)")
+    }
+  }
   // ---- F30: arrays are values -----------------------------------------------
   // `[N]T` is a value type (§5): a copy has elements of its own. Here arrays are
   // heap lists shared by reference, so `var ys = xs` (or `ys = xs`, or a copy of
@@ -2887,6 +2897,7 @@ struct Arm {
     } else if n.kind == NK.ret {
       if p.kidCount(i) > 0 { self.vExpr(p, p.kid(i, 0)) }
     } else if n.kind == NK.ifst {
+      if n.text != "" { self.vFloatOpt(p, p.kid(i, 0), i) }
       self.vExpr(p, p.kid(i, 0))
       if n.text != "" && self.off(n.text) < 0 { self.bad(p, i, format("the if-let binding `{}`", n.text)) }
       self.vBlockOrStmt(p, p.kid(i, 1))
@@ -3178,6 +3189,7 @@ struct Arm {
       return
     }
     if op == "orelse" {
+      self.vFloatOpt(p, p.kid(i, 0), i)
       self.vExpr(p, p.kid(i, 0))
       self.vBlockOrExpr(p, p.kid(i, 1))
       return
@@ -3188,6 +3200,7 @@ struct Arm {
     let rt = self.exprType(p, p.kid(i, 1))
     if (op == "==" || op == "!=") &&
        (self.isNullLit(p, p.kid(i, 0)) || self.isNullLit(p, p.kid(i, 1))) {
+      if self.isNullLit(p, p.kid(i, 0)) { self.vFloatOpt(p, p.kid(i, 1), i) } else { self.vFloatOpt(p, p.kid(i, 0), i) }
       return                                   // a presence test, whatever the type
     }
     if op == "==" || op == "!=" {

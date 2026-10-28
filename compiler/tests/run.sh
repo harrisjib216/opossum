@@ -10917,6 +10917,107 @@ else
 fi
 
 echo
+echo "== an optional of float type keeps its payload a float (C, native, self-hosted) =="
+# Natively an f64? stored whatever x0 held after a float expression (the
+# value was in d0), and `orelse` and an if-let binding read the payload word
+# as an integer: `let v: f64? = 2.5; v orelse 0.25` printed 1, a `-> f64?`
+# function's 1.5 printed 1 and its null 0, an f32? 0.1 printed 4, and an
+# `f64?` parameter got 2.5 as the integer 2. The payload word now holds the
+# double's bits, and orelse, if-let, lets, assignments, returns and
+# parameters take it through the float registers. C was right. The
+# self-hosted backend's null is the 0 sentinel, so a present 0.0 read as null
+# (`orelse` gave the default, `== null` was true) and an if-let binding read
+# the bits as an integer; a presence test on a float is now E9001 there.
+cat > $SCRATCH/opo_optfloat.opo <<'PROG'
+profile app
+struct Gauge {
+  scale: f64
+  func read(self: Gauge, n: i64) -> f64? {
+    if n > 0 { return self.scale * 1.5 }
+    return null
+  }
+}
+func half(n: i64) -> f64? {
+  if n > 0 { return 2.5 }
+  return null
+}
+func pass(n: i64) -> f64? { return half(n) }
+func keep(x: f64?) -> f64? { return x }
+func keep32(x: f32?) -> f32? { return x }
+func third(n: i64) -> f32? {
+  if n > 0 { return 0.1 }
+  return null
+}
+func main(ctx: Context) {
+  let v: f64? = 2.5
+  let w: f64? = null
+  ctx.io.println(format("{} {}", v orelse 0.25, w orelse 0.25))
+  var m: f64? = null
+  let m0 = m orelse 0.5
+  m = 3.75
+  let m1 = m orelse 0.5
+  m = half(1)
+  let m2 = m orelse 0.5
+  m = half(0)
+  ctx.io.println(format("{} {} {} {}", m0, m1, m2, m orelse 0.125))
+  ctx.io.println(format("{} {} {} {}", half(1) orelse 0.25, half(0) orelse 0.25, pass(1) orelse 0.25, pass(0) orelse 0.25))
+  ctx.io.println(keep(4.5) orelse 0.25)
+  let g = Gauge{ scale: 3.0 }
+  ctx.io.println(format("{} {}", g.read(1) orelse 0.25, g.read(0) orelse 0.25))
+  if let x = v {
+    ctx.io.println(x * 2.0)
+  }
+  if let y = half(1) {
+    ctx.io.println(y + 0.25)
+  } else {
+    ctx.io.println("none")
+  }
+  if let z = w {
+    ctx.io.println(z)
+  } else {
+    ctx.io.println("none")
+  }
+  let i: f64? = 2
+  ctx.io.println((i orelse 0.5) / 4.0)
+  let t: f32? = 0.1
+  let t2 = third(1)
+  ctx.io.println(format("{} {} {}", t orelse 0.5, t2 orelse 0.5, third(0) orelse 0.5))
+  ctx.io.println(f64(t orelse 0.5) == f64(f32(0.1)))
+  let zero: f64? = 0.0
+  ctx.io.println(format("{} {}", zero orelse 9.5, keep32(0.1) orelse 0.5))
+}
+PROG
+cat > $SCRATCH/opo_optfloatsh.opo <<'PROG'
+profile app
+func main(ctx: Context) {
+  let z: f64? = 0.0
+  ctx.io.println(z orelse 9.5)
+  if let x = z {
+    ctx.io.println(x * 2.0)
+  }
+  if z == null {
+    ctx.io.println("null")
+  }
+}
+PROG
+for b in run native; do
+  bl=C; [ "$b" = native ] && bl=native
+  ofo=$(./build/opo $b $SCRATCH/opo_optfloat.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$ofo" = "2.5 0.25|0.5 3.75 2.5 0.125|2.5 0.25 2.5 0.25|4.5|4.5 0.25|5|2.75|none|0.5|0.1 0.1 0.5|true|0 0.1|" ]; then
+    printf "  ok    %s: f64? and f32? lets, orelse, if-let, returns and parameters\n" "$bl"
+  else
+    printf "  FAIL  %s float optionals: %s (want 2.5 0.25|0.5 3.75 2.5 0.125|2.5 0.25 2.5 0.25|4.5|4.5 0.25|5|2.75|none|0.5|0.1 0.1 0.5|true|0 0.1|)\n" "$bl" "$ofo"; status=1
+  fi
+done
+./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_optfloatsh.opo > $SCRATCH/optfloatsh.s 2>$SCRATCH/optfloatsh.err || true
+ofn=$(grep -c "error\[E9001\].*an optional of float type" $SCRATCH/optfloatsh.err || true)
+if [ "$ofn" = "3" ] && [ ! -s $SCRATCH/optfloatsh.s ]; then
+  printf "  ok    self-hosted: orelse, if-let and == null on a float optional are E9001\n"
+else
+  printf "  FAIL  self-hosted float optional: %s E9001s, %s bytes of assembly (want 3, 0)\n" "$ofn" "$(wc -c < $SCRATCH/optfloatsh.s)"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

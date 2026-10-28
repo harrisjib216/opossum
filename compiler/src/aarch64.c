@@ -339,6 +339,11 @@ static int type_is_bool(Node *t) {
   return t && t->kind == ND_TYPE_NAME && name_is(t->tok, "bool");
 }
 static int type_is_optional(Node *t) { return t && t->kind == ND_TYPE_OPTIONAL; }
+/* `f32?` / `f64?`: the payload word holds a double's bits, and it travels
+ * through the float registers wherever it is not an optional any more */
+static int type_is_float_opt(Node *t) {
+  return type_is_optional(t) && t->nkids && type_is_float(t->kids[0]);
+}
 static int type_is_slice(Node *t) {
   return t && (t->kind == ND_TYPE_SLICE || t->kind == ND_TYPE_ARRAY);
 }
@@ -598,7 +603,8 @@ static void record_struct(Asm *a, Node *st) {
       int np = ps ? ps->nkids : 0;
       s->mnp[s->nm] = np;
       for (int k = 0; k < np && k < 8; k++)
-        s->mpf[s->nm][k] = type_is_float(decl_type(ps->kids[k])); /* self → 0 */
+        s->mpf[s->nm][k] = type_is_float(decl_type(ps->kids[k])) || /* self → 0 */
+                           type_is_float_opt(decl_type(ps->kids[k]));
       s->methods[s->nm++] = m->tok;
     }
   }
@@ -812,6 +818,12 @@ static int is_slice_expr(Asm *a, Node *n, int *elemf, int *elems) {
 static Token expr_struct(Asm *a, Node *n); /* fwd */
 
 /* the scalar class (int/float) an expression evaluates to */
+static Token opt_nty(Asm *a, Node *n);
+/* is a numeric type token f32 or f64? */
+static int nty_is_float(Token t) {
+  const NumK *k = numk(t);
+  return k && k->is_float;
+}
 static Ty expr_type(Asm *a, Node *n) {
   switch (n->kind) {
     case ND_FLOAT: return T_FLOAT;
@@ -886,6 +898,11 @@ static Ty expr_type(Asm *a, Node *n) {
       Ty t = expr_type(a, bv);
       a->nvis = sv;
       return t;
+    }
+    case ND_ORELSE: { /* the payload's class: `v orelse 0.25` on an f64? is a float */
+      Token e = opt_nty(a, n->kids[0]);
+      if (e.len) return nty_is_float(e) ? T_FLOAT : T_INT;
+      return expr_type(a, n->kids[1]);
     }
     case ND_TRY:   /* `try f()` has the guarded call's class... */
     case ND_CATCH: /* ...and so does `f() catch v`, else the fallback's */
@@ -2435,12 +2452,14 @@ static void gen_expr(Asm *a, Node *n) {
     }
     case ND_ORELSE: { /* opt orelse default → present ? opt.val : default */
       int def = a->label++, end = a->label++;
+      /* an f32?/f64? payload word holds a double's bits: the result is in d0 */
+      int isf = expr_type(a, n) == T_FLOAT;
       gen_optional(a, n->kids[0]);       /* x0=has, x1=val */
       bfmt(&a->text, "\tcbz\tx0, Lor%d\n", def);
-      bput(&a->text, "\tmov\tx0, x1\n"); /* result = payload */
+      bput(&a->text, isf ? "\tfmov\td0, x1\n" : "\tmov\tx0, x1\n"); /* result = payload */
       bfmt(&a->text, "\tb\tLor%d\n", end);
       bfmt(&a->text, "Lor%d:\n", def);
-      gen_expr(a, n->kids[1]);
+      gen_as(a, n->kids[1], isf ? T_FLOAT : T_INT);
       bfmt(&a->text, "Lor%d:\n", end);
       return;
     }
@@ -2636,6 +2655,20 @@ static int loop_find(Asm *a, Node *n) {
   return -1;
 }
 
+/* A present value as an optional's payload word, in x0. An f32?/f64?
+ * payload is computed in d0 and kept as its bits (an f32 rounded to single
+ * first): taking x0 after a float expression stored whatever x0 held, so
+ * `let v: f64? = 2.5` read back 1. */
+static void gen_opt_payload(Asm *a, Node *v, Token pnty) {
+  if (nty_is_float(pnty)) {
+    gen_as(a, v, T_FLOAT);
+    emit_round_f32(a, pnty);
+    bput(&a->text, "\tfmov\tx0, d0\n");
+  } else {
+    gen_expr(a, v);
+  }
+}
+
 /* `let`/`var`: its initializer is evaluated in the enclosing scope (where the
  * name still means any outer declaration), then stored into local `li` */
 static void gen_vardecl(Asm *a, Node *n, int li) {
@@ -2743,7 +2776,7 @@ static void gen_vardecl(Asm *a, Node *n, int li) {
       bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off);
       bfmt(&a->text, "\tstr\tx1, [x29, #%d]\n", off + 8);
     } else {
-      gen_expr(a, init);
+      gen_opt_payload(a, init, li >= 0 ? a->loptn[li] : (Token){0});
       bput(&a->text, "\tmov\tx1, #1\n");
       bfmt(&a->text, "\tstr\tx1, [x29, #%d]\n", off);
       bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off + 8);
@@ -2870,7 +2903,7 @@ static void gen_stmt(Asm *a, Node *n) {
           bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off);
           bfmt(&a->text, "\tstr\tx1, [x29, #%d]\n", off + 8);
         } else {
-          gen_expr(a, n->kids[1]);
+          gen_opt_payload(a, n->kids[1], a->loptn[li]);
           bput(&a->text, "\tmov\tx1, #1\n");
           bfmt(&a->text, "\tstr\tx1, [x29, #%d]\n", off);
           bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off + 8);
@@ -2986,7 +3019,7 @@ static void gen_stmt(Asm *a, Node *n) {
           emit_defers(a, 0);
           bput(&a->text, "\tldp\tx0, x1, [sp], #16\n");
         } else {
-          gen_expr(a, n->kids[0]);
+          gen_opt_payload(a, n->kids[0], opt_payload_nty(a->cur_ret_type));
           push_x0(a); emit_defers(a, 0); bput(&a->text, "\tldr\tx0, [sp], #16\n");
           bput(&a->text, "\tmov\tx1, x0\n\tmov\tx0, #1\n");
         }
@@ -3314,7 +3347,13 @@ static void collect_locals(Asm *a, Node *n) {
     case ND_IFLET: { /* [value, then, else?]: the name is in scope in `then` */
       collect_locals(a, n->kids[0]);
       int sv = a->nvis;
-      vis_push(a, decl_add(a, n, n->tok, 1, (Token){0}, 0));
+      int li = decl_add(a, n, n->tok, 1, (Token){0}, 0);
+      Token e = opt_nty(a, n->kids[0]);
+      if (li >= 0 && nty_is_float(e)) { /* it holds an f32?/f64? payload's bits */
+        a->lfloat[li] = 1;
+        a->lnty[li] = e;
+      }
+      vis_push(a, li);
       collect_locals(a, n->kids[1]);
       a->nvis = sv;
       for (int i = 2; i < n->nkids; i++) collect_locals(a, n->kids[i]);
@@ -3605,10 +3644,13 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
     } else {
       li = decl_add(a, p, p->tok, 1, (Token){0}, 0);
       if (li >= 0) {
-        a->lfloat[li] = type_is_float(pt);
+        /* a `T?` parameter is one word: only a present value can be passed
+         * (a null or optional argument is E9001), so an `f64?` one is a float
+         * like an `f64` one — passed as an integer, 2.5 arrived as 2 */
+        a->lfloat[li] = type_is_float(pt) || type_is_float_opt(pt);
         a->lstr[li] = type_is_string(pt);
         a->lbool[li] = type_is_bool(pt);
-        a->lnty[li] = type_nty(pt);
+        a->lnty[li] = type_is_float_opt(pt) ? opt_payload_nty(pt) : type_nty(pt);
       }
     }
     vis_push(a, li); /* parameters are in scope for the whole body */
@@ -3787,7 +3829,8 @@ char *codegen_asm(Node *root, Diagnostics *out) {
     int np = ps ? ps->nkids : 0;
     a->fnp[a->nfn] = np;
     for (int k = 0; k < np && k < 8; k++)
-      a->fpf[a->nfn][k] = type_is_float(decl_type(ps->kids[k]));
+      a->fpf[a->nfn][k] = type_is_float(decl_type(ps->kids[k])) ||
+                          type_is_float_opt(decl_type(ps->kids[k]));
     a->nfn++;
   }
 
