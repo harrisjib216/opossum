@@ -10372,6 +10372,127 @@ if command -v clang >/dev/null 2>&1; then
 fi
 
 echo
+echo "== a call returning T? is an optional where an optional is wanted (all backends) =="
+# Natively `let mv: i64? = f()`, with f declared `-> T?`, wrapped f's
+# {has, val} as a present value whose payload was the presence flag: mv
+# printed 1 for f's 7, `orelse 99` gave 0 for its null, and so did an
+# assignment and `return f(n)`. C did not recognise a free function's T? and
+# wrapped the Opt_T in another one, which clang rejected, for lets, arguments,
+# struct fields and returns; an unannotated `let w = f()` was E9001 in both.
+# Natively an optional is still one word as an argument or a field, so an
+# optional value there is E9001 instead of its flag.
+cat > $SCRATCH/opo_optcall.opo <<'PROG'
+profile app
+func f(n: i64) -> i64? {
+  if n > 0 { return n }
+  return null
+}
+func g(n: i64) -> i64? { return f(n) }
+func h(n: i64) -> i64? {
+  let v: i64? = f(n)
+  return v
+}
+func main(ctx: Context) {
+  let mv: i64? = f(7)
+  let nv: i64? = f(-1)
+  ctx.io.println(format("{} {}", mv orelse 99, nv orelse 99))
+  var av: i64? = null
+  av = f(3)
+  let a1 = av orelse 99
+  av = f(-3)
+  ctx.io.println(format("{} {}", a1, av orelse 98))
+  ctx.io.println(format("{} {} {} {}", g(5) orelse 99, g(-5) orelse 99, h(6) orelse 99, h(-6) orelse 99))
+  if let x = mv { ctx.io.println(x) }
+}
+PROG
+cat > $SCRATCH/opo_optcall2.opo <<'PROG'
+profile app
+struct Box1 {
+  k: i64
+  func get(self: Box1, n: i64) -> i64? {
+    if n > 0 { return n + self.k }
+    return null
+  }
+}
+func f(n: i64) -> i64? {
+  if n > 0 { return n }
+  return null
+}
+func main(ctx: Context) {
+  let w = f(9)
+  let z = f(-9)
+  let w2 = w
+  ctx.io.println(format("{} {} {}", w orelse 99, z orelse 97, w2 orelse 96))
+  if let x = f(8) { ctx.io.println(x) }
+  let b = Box1{ k: 100 }
+  let m: i64? = b.get(5)
+  let m2: i64? = b.get(-5)
+  ctx.io.println(format("{} {} {}", m orelse 9, m2 orelse 9, b.get(6) orelse 8))
+  let um = b.get(1)
+  ctx.io.println(um orelse 7)
+}
+PROG
+cat > $SCRATCH/opo_optcallc.opo <<'PROG'
+profile app
+struct Holder { v: i64? }
+func f(n: i64) -> i64? {
+  if n > 0 { return n }
+  return null
+}
+func take(x: i64?) -> i64 { return x orelse 99 }
+func main(ctx: Context) {
+  ctx.io.println(format("{} {}", take(f(4)), take(f(-4))))
+  let hh = Holder{ v: f(6) }
+  let h2 = Holder{ v: f(-6) }
+  ctx.io.println(format("{} {}", hh.v orelse 99, h2.v orelse 97))
+}
+PROG
+cat > $SCRATCH/opo_optcalln.opo <<'PROG'
+profile app
+func f(n: i64) -> i64? {
+  if n > 0 { return n }
+  return null
+}
+func pass(x: i64?) -> i64? { return x }
+func main(ctx: Context) {
+  ctx.io.println(pass(f(-4)) orelse 99)
+}
+PROG
+for b in run native; do
+  bl=C; [ "$b" = native ] && bl=native
+  oco=$(./build/opo $b $SCRATCH/opo_optcall.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$oco" = "7 99|3 98|5 99 6 99|7|" ]; then
+    printf "  ok    %s: a T? call into an annotated let, an assignment and a return\n" "$bl"
+  else
+    printf "  FAIL  %s T? call into an optional: %s (want 7 99|3 98|5 99 6 99|7|)\n" "$bl" "$oco"; status=1
+  fi
+  oco=$(./build/opo $b $SCRATCH/opo_optcall2.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$oco" = "9 97 9|8|105 9 106|101|" ]; then
+    printf "  ok    %s: unannotated lets of T? calls, and methods returning T?\n" "$bl"
+  else
+    printf "  FAIL  %s T? lets and methods: %s (want 9 97 9|8|105 9 106|101|)\n" "$bl" "$oco"; status=1
+  fi
+done
+oco=$(./build/opo run $SCRATCH/opo_optcallc.opo 2>&1 | tr '\n' '|' || true)
+if [ "$oco" = "4 99|6 97|" ]; then
+  printf "  ok    C: a T? call as a T? argument and a T? struct field\n"
+else
+  printf "  FAIL  C T? call as an argument or field: %s (want 4 99|6 97|)\n" "$oco"; status=1
+fi
+oco=$(./build/opo native $SCRATCH/opo_optcalln.opo 2>&1 || true)
+if echo "$oco" | grep -q "opo_optcalln.opo:8:24: error\[E9001\].*passing an optional value as an argument"; then
+  printf "  ok    native: an optional argument is E9001, not its presence flag\n"
+else
+  printf "  FAIL  native optional argument: %s\n" "$(echo "$oco" | head -2 | tr '\n' ' ')"; status=1
+fi
+oco=$(./build/opo native $SCRATCH/opo_optcallc.opo 2>&1 || true)
+if echo "$oco" | grep -q "opo_optcallc.opo:10:24: error\[E9001\].*an optional value in a struct field"; then
+  printf "  ok    native: an optional value in a struct field is E9001\n"
+else
+  printf "  FAIL  native optional field: %s\n" "$(echo "$oco" | head -2 | tr '\n' ' ')"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

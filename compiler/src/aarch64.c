@@ -81,6 +81,8 @@ typedef struct {
   int mret_str[256];   /* method returns string */
   int mret_bool[256];  /* method returns bool */
   Token mret_nty[256]; /* method's sized numeric return type ({0} if none) */
+  int mret_opt[256];   /* method returns an optional T? (has in x0, val in x1) */
+  Token mret_optn[256]; /* ...and T's sized numeric type ({0} if none) */
   int mnp[256];              /* param count (incl. self) */
   unsigned char mpf[256][8]; /* per-param: 1 if float */
   int nm;
@@ -557,6 +559,8 @@ static void record_struct(Asm *a, Node *st) {
       s->mret_str[s->nm] = ret && type_is_string(ret->kids[0]);
       s->mret_bool[s->nm] = ret && type_is_bool(ret->kids[0]);
       s->mret_nty[s->nm] = ret ? type_nty(ret->kids[0]) : (Token){0};
+      s->mret_opt[s->nm] = ret && type_is_optional(ret->kids[0]);
+      s->mret_optn[s->nm] = ret ? opt_payload_nty(ret->kids[0]) : (Token){0};
       Node *ps = find_kid(m, ND_PARAMS);
       int np = ps ? ps->nkids : 0;
       s->mnp[s->nm] = np;
@@ -962,6 +966,7 @@ static Node *block_value(Node *n); /* fwd */
  * two agree on which operand type an operator computes in. */
 /* the payload's numeric type of an optional-valued expression — the forms
  * gen_optional lowers: an optional local, a call of a function returning `T?` */
+static StructI *method_opt_ret(Asm *a, Node *call, int *mi); /* fwd */
 static Token opt_nty(Asm *a, Node *n) {
   if (n->kind == ND_IDENT) {
     int i = local_idx(a, n->tok);
@@ -970,6 +975,9 @@ static Token opt_nty(Asm *a, Node *n) {
   if (n->kind == ND_CALL && n->kids[0]->kind == ND_IDENT)
     for (int i = 0; i < a->nfn; i++)
       if (tok_eq(a->fnames[i], n->kids[0]->tok)) return a->fret_optn[i];
+  int mi;
+  StructI *s = method_opt_ret(a, n, &mi);
+  if (s) return s->mret_optn[mi];
   return (Token){0};
 }
 static Token num_ty(Asm *a, Node *n) {
@@ -1786,6 +1794,19 @@ static void gen_slice(Asm *a, Node *n) {
   unsupported(a, n->tok, "this slice expression");
 }
 
+/* `recv.m(...)` where `m` is declared `-> T?`: its struct, with *mi = the
+ * method's index; NULL for anything else */
+static StructI *method_opt_ret(Asm *a, Node *call, int *mi) {
+  if (call->kind != ND_CALL || call->kids[0]->kind != ND_MEMBER) return NULL;
+  Node *callee = call->kids[0];
+  StructI *s = struct_find(a, expr_struct(a, callee->kids[0]));
+  if (s)
+    for (int i = 0; i < s->nm; i++)
+      if (tok_eq(s->methods[i], callee->tok) && s->mret_opt[i]) { *mi = i; return s; }
+  return NULL;
+}
+static void gen_method_call(Asm *a, Node *call); /* fwd */
+
 /* evaluate an optional-valued expression: presence flag → x0, payload → x1 */
 static void gen_optional(Asm *a, Node *n) {
   if (n->kind == ND_NULLLIT) { bput(&a->text, "\tmov\tx0, #0\n"); return; }
@@ -1802,7 +1823,28 @@ static void gen_optional(Asm *a, Node *n) {
     gen_call_func(a, n); /* convention: returns has in x0, val in x1 */
     return;
   }
+  int mi;
+  if (method_opt_ret(a, n, &mi)) { /* a method returns it the same way */
+    gen_method_call(a, n);
+    return;
+  }
   unsupported(a, n->tok, "this optional expression");
+}
+/* Does an expression already yield an optional {has, val} — an optional
+ * local, or a call of a function or method declared `-> T?`? Stored into an
+ * optional slot it is copied whole; wrapping it as a present value stored its
+ * presence flag as the payload (`let v: i64? = f()` read 1 for f's 7, and 0
+ * for null). */
+static int is_opt_expr(Asm *a, Node *n) {
+  if (!n) return 0;
+  if (n->kind == ND_IDENT) {
+    int i = local_idx(a, n->tok);
+    return i >= 0 && a->lopt[i];
+  }
+  int mi;
+  if (method_opt_ret(a, n, &mi)) return 1;
+  return n->kind == ND_CALL && n->kids[0]->kind == ND_IDENT &&
+         func_returns_opt(a, n->kids[0]->tok);
 }
 
 /* a print/println call on a capability receiver, e.g. ctx.io.println(x) */
@@ -1965,6 +2007,10 @@ static void gen_call_func(Asm *a, Node *call) {
       push_x0(a); wreg[nw] = ii++; wf[nw++] = 0;
       bput(&a->text, "\tmov\tx0, x1\n"); push_x0(a); wreg[nw] = ii++; wf[nw++] = 0;
     } else {
+      if (is_opt_expr(a, v)) { /* a parameter is one word here: it would get the flag */
+        unsupported(a, v->tok, "passing an optional value as an argument");
+        return;
+      }
       int ag = is_agg_type(a, expr_struct(a, v));
       int f = ag ? 0 : (pf && argn < 8 && argn < nfp) ? pf[argn] : (expr_type(a, v) == T_FLOAT);
       if (ag) load_struct_addr(a, v);
@@ -2000,6 +2046,10 @@ static void gen_method_call(Asm *a, Node *call) {
   for (int i = 1; i < call->nkids && n < 16; i++) {
     if (call->kids[i]->kind != ND_ARG) continue;
     Node *v = call->kids[i]->kids[call->kids[i]->nkids - 1];
+    if (is_opt_expr(a, v)) {
+      unsupported(a, v->tok, "passing an optional value as an argument");
+      return;
+    }
     int f = (pf && pidx < 8 && pidx < mnp) ? pf[pidx] : (expr_type(a, v) == T_FLOAT);
     self[n] = 0; vals[n] = v; isf[n] = f; reg[n] = f ? fi++ : ii++; n++; pidx++;
   }
@@ -2465,6 +2515,10 @@ static void gen_struct_store(Asm *a, StructI *s, Node *lit, int off) {
       return;
     }
     set[k] = 1;
+    if (is_opt_expr(a, val)) { /* a field is one word here: it would get the flag */
+      unsupported(a, val->tok, "an optional value in a struct field");
+      return;
+    }
     if (s->ffloat[k]) { gen_as(a, val, T_FLOAT); emit_round_f32(a, type_nty(s->ftype[k])); push_d0(a); }
     else { gen_as(a, val, T_INT); emit_narrow(a, type_nty(s->ftype[k])); push_x0(a); }
     idx[nv++] = k;
@@ -2489,9 +2543,10 @@ static int loop_value_scalar(Asm *a, Node *bv) {
     return 0;
   if (is_slice_expr(a, bv, NULL, NULL)) return 0;
   if (expr_struct(a, bv).len) return 0;
+  if (is_opt_expr(a, bv)) return 0; /* an optional local, or a call of an `-> T?` */
   if (bv->kind == ND_IDENT) {
     int i = local_idx(a, bv->tok);
-    if (i >= 0 && (a->lopt[i] || a->lslice[i] || a->lstruct[i].len)) return 0;
+    if (i >= 0 && (a->lslice[i] || a->lstruct[i].len)) return 0;
   }
   return 1;
 }
@@ -2623,10 +2678,15 @@ static void gen_vardecl(Asm *a, Node *n, int li) {
   }
   /* optional variable: {has, val} */
   Node *dtype = decl_type(n);
-  if (type_is_optional(dtype) || (init && init->kind == ND_NULLLIT)) {
+  if (type_is_optional(dtype) || (init && init->kind == ND_NULLLIT) ||
+      (li >= 0 && a->lopt[li])) {
     int off = loff(a, li);
     if (!init || init->kind == ND_NULLLIT) {
       bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", off);
+    } else if (is_opt_expr(a, init)) {
+      gen_optional(a, init); /* has → x0, val → x1 */
+      bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off);
+      bfmt(&a->text, "\tstr\tx1, [x29, #%d]\n", off + 8);
     } else {
       gen_expr(a, init);
       bput(&a->text, "\tmov\tx1, #1\n");
@@ -2750,6 +2810,10 @@ static void gen_stmt(Asm *a, Node *n) {
       if (li >= 0 && a->lopt[li] && n->tok.kind == TOK_EQ) {
         if (n->kids[1]->kind == ND_NULLLIT) {
           bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", off);
+        } else if (is_opt_expr(a, n->kids[1])) {
+          gen_optional(a, n->kids[1]); /* has → x0, val → x1 */
+          bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off);
+          bfmt(&a->text, "\tstr\tx1, [x29, #%d]\n", off + 8);
         } else {
           gen_expr(a, n->kids[1]);
           bput(&a->text, "\tmov\tx1, #1\n");
@@ -2861,6 +2925,11 @@ static void gen_stmt(Asm *a, Node *n) {
         if (n->nkids == 0 || n->kids[0]->kind == ND_NULLLIT) {
           emit_defers(a, 0);
           bput(&a->text, "\tmov\tx0, #0\n");
+        } else if (is_opt_expr(a, n->kids[0])) { /* already {has, val}: pass it on */
+          gen_optional(a, n->kids[0]);
+          bput(&a->text, "\tstp\tx0, x1, [sp, #-16]!\n");
+          emit_defers(a, 0);
+          bput(&a->text, "\tldp\tx0, x1, [sp], #16\n");
         } else {
           gen_expr(a, n->kids[0]);
           push_x0(a); emit_defers(a, 0); bput(&a->text, "\tldr\tx0, [sp], #16\n");
@@ -3123,11 +3192,12 @@ static void collect_vardecl(Asm *a, Node *n) {
         a->lelemn[li] = slice_elem_nty(a, init);
       }
     }
-  } else if (type_is_optional(type) || (init && init->kind == ND_NULLLIT)) {
+  } else if (type_is_optional(type) || (init && init->kind == ND_NULLLIT) ||
+             (!type && is_opt_expr(a, init))) { /* `let v = f()`, f -> T? */
     li = decl_add(a, n, n->tok, 2, (Token){0}, 0); /* {has, val} */
     if (li < 0) return;
     a->lopt[li] = 1;
-    a->loptn[li] = opt_payload_nty(type);
+    a->loptn[li] = type ? opt_payload_nty(type) : opt_nty(a, init);
   } else if (s) {
     li = decl_add(a, n, n->tok, s->nf, s->name, 0);
   } else {

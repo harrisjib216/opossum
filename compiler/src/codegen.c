@@ -1141,6 +1141,15 @@ static Token opt_elem_of(Gen *g, Node *n) {
     if (m && m->ret_type && m->ret_type->kind == ND_TYPE_OPTIONAL)
       return m->ret_type->kids[0]->tok;
   }
+  /* a free function declared `-> T?` (not a lambda local of that name): its
+   * call is already an Opt_T. Without this, `let v: i64? = f()` wrapped the
+   * returned Opt_i64 in another one, which clang rejected. */
+  if (n->kind == ND_CALL && n->kids[0]->kind == ND_IDENT && !var_find(g, n->kids[0]->tok)) {
+    FuncInfo *fi = func_info(g, n->kids[0]->tok);
+    Node *rt = fi && !fi->throws ? fi->res_type : NULL;
+    if (rt && rt->kind == ND_TYPE_OPTIONAL && rt->nkids && rt->kids[0]->kind == ND_TYPE_NAME)
+      return rt->kids[0]->tok;
+  }
   return (Token){0};
 }
 
@@ -4523,6 +4532,20 @@ static void gen_stmt(Gen *g, Node *n) {
         if (init) { bemit(&g->out, " = "); gen_expr(g, init); }
         bemit(&g->out, ";\n");
         var_set(g, n->tok, TY_UNK, mk_tok("Arena"), 0);
+        return;
+      }
+      /* an unannotated `let` of an optional value (`let v = f()` with `f`
+       * declared `-> T?`, or a copy of another optional) is that optional */
+      if (!type && init && opt_elem_of(g, init).len) {
+        Token elem = opt_elem_of(g, init);
+        bemit(&g->out, "Opt_");
+        bemit_tok(&g->out, elem);
+        bemit(&g->out, " ");
+        bemit_tok(&g->out, n->tok);
+        bemit(&g->out, " = ");
+        gen_expr(g, init);
+        bemit(&g->out, ";\n");
+        var_set_opt(g, n->tok, ty_from_name(elem), elem);
         return;
       }
       /* optional-typed variable: `var x: T? = null | value` */
