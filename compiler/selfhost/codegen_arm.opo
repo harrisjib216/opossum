@@ -131,6 +131,10 @@ struct Arm {
     if n.kind == NK.call {
       if n.text.len > 0 { return self.fnElem(n.text) }
       let callee = n.first
+      if p.nodes[callee].text == "alloc" {          // arena.alloc(T, n) → element T
+        let ta = p.nodes[callee].next
+        if ta >= 0 && self.exprType(p, p.kid(callee, 0)) == "Arena" { return p.nodes[ta].text }
+      }
       return self.fnElem(p.nodes[callee].text)      // method call
     }
     return ""
@@ -456,6 +460,7 @@ struct Arm {
       }
       if mn == "has" { return "bool" }
       if mn == "init" && p.nodes[cbase].kind == NK.name && p.nodes[cbase].text == "Arena" { return "Arena" }
+      if mn == "alloc" && self.exprType(p, cbase) == "Arena" { return "List" }
       return self.fnRet(mn)
     }
     if n.kind == NK.binop {
@@ -1155,9 +1160,18 @@ struct Arm {
           return
         }
         if st == "Arena" && mname == "alloc" {
-          self.genExpr(p, p.nodes[p.nodes[callee].next].next, io)  // count (2nd arg) → x0
-          io.println("\tlsl\tx0, x0, #3")             // *8 (8-byte slots)
-          io.println("\tbl\t_malloc")
+          // arena.alloc(T, n) — the FIRST argument is a type, the second a count.
+          // It used to be a bare malloc(n*8): the result was then indexed, looped
+          // over and .len-ed as a slice, so _opo_list_len read the first element
+          // as a length and the loop produced garbage. It now returns a real
+          // zero-filled n-element slice, which is what []T means here.
+          let ta = p.nodes[callee].next
+          var et = ""
+          if ta >= 0 { et = p.nodes[ta].text }
+          self.genExpr(p, p.nodes[ta].next, io)       // count → x0
+          io.println("\tmov\tx1, x0")
+          io.println(format("\tmov\tx0, #{}", self.elemSize(et)))
+          io.println("\tbl\t_opo_list_zeros")
           return
         }
         if st == "Arena" && mname == "deinit" { return }   // no-op (leak; short-lived)
@@ -1936,6 +1950,27 @@ struct Arm {
     io.println("\tldr\tx0, [x0, #8]")
     io.println("\tret")
     // (x0=list, x1=lo, x2=hi) -> a NEW list holding elements [lo,hi)
+    io.println("\t.p2align 2")
+    io.println("_opo_list_zeros:")             // (x0=esz, x1=n) -> n zeroed elements
+    io.println("\tstp\tx29, x30, [sp, #-48]!")
+    io.println("\tmov\tx29, sp")
+    io.println("\tstr\tx1, [x29, #16]")            // n
+    io.println("\tbl\t_opo_list_new")
+    io.println("\tstr\tx0, [x29, #24]")            // the list header
+    io.println("\tldr\tx0, [x29, #16]")
+    io.println("\tcbz\tx0, Lzeros_done")
+    io.println("\tldr\tx1, [x29, #24]")
+    io.println("\tldr\tx1, [x1, #24]")             // esz
+    io.println("\tbl\t_calloc")                    // calloc(n, esz): zero-filled
+    io.println("\tldr\tx1, [x29, #24]")
+    io.println("\tstr\tx0, [x1]")                  // data
+    io.println("\tldr\tx2, [x29, #16]")
+    io.println("\tstr\tx2, [x1, #8]")              // len = n
+    io.println("\tstr\tx2, [x1, #16]")             // cap = n
+    io.println("Lzeros_done:")
+    io.println("\tldr\tx0, [x29, #24]")
+    io.println("\tldp\tx29, x30, [sp], #48")
+    io.println("\tret")
     io.println("\t.p2align 2")
     io.println("_opo_list_slice:")
     io.println("\tstp\tx29, x30, [sp, #-64]!")
@@ -3344,17 +3379,6 @@ func countTests(p: *Parser, root: i32) -> i32 {
   return n
 }
 
-// does this source declare `profile core` (freestanding, no libc)?
-func isCoreProfile(src: string) -> bool {
-  let ts = lex(src)
-  var i = 0
-  while i + 1 < ts.len {
-    if ts[i].text == "profile" && ts[i + 1].text == "core" { return true }
-    i = i + 1
-  }
-  return false
-}
-
 // Verify before emitting. Diagnostics are collected on a throwaway Arm so the
 // tables are built without a byte reaching stdout: an unsupported program gets
 // error[E9001] on stderr and NO assembly, never a wrong program.
@@ -3386,14 +3410,12 @@ func reportErrs(errs: List<string>) {
 func emitAsm(src: string, io: Console) {
   var p = newParser(src)
   let root = p.program()
-  let free = isCoreProfile(src)
-  let errs = checkProgram(&p, root, free, wantRunner(&p, root, false))
+  let errs = checkProgram(&p, root, false, wantRunner(&p, root, false))
   if errs.len > 0 {
     reportErrs(errs)
     return
   }
   var a = newArm()
-  a.freestanding = free
   a.genProgram(&p, root, io)
 }
 
@@ -3541,14 +3563,22 @@ struct Merger {
   }
 }
 
-// codegen_arm [--test] <file.opo> [module.opo]
+// codegen_arm [--test] [--free] <file.opo> [module.opo]
 //   --test  emit a runner main that runs every `test` block, printing exactly
 //           what `opo test` prints (this is the `opo test` half of parity)
+//   --free  bare metal: no libc, `_start` as the entry, output over the PL011
+//           UART. This is a property of the TARGET, not of the source: the
+//           bootstrap only sets it for `opo elf` (codegen_set_freestanding in
+//           src/main.c). Keying it off `profile core` was wrong — profile core
+//           is an ordinary hosted program that just keeps to the core library,
+//           and examples/lib/arena.opo and ring_buffer.opo are exactly that;
+//           they were compiled with no libc and would not even link.
 func main(ctx: Context) throws {
   var src = "func fib(n: i32) -> i32 { if n < 2 { return n }\n return fib(n - 1) + fib(n - 2) }\nfunc run() -> i32 { return fib(10) }"
   var path = ""
   var path2 = ""
   var wantTest = false
+  var wantFree = false
   var ai = 1
   var more = true
   while more {
@@ -3557,6 +3587,7 @@ func main(ctx: Context) throws {
       more = false
     } else {
       if arg == "--test" { wantTest = true }
+      else if arg == "--free" { wantFree = true }
       else if path.len == 0 { path = arg }
       else if path2.len == 0 { path2 = arg }
       ai = ai + 1
@@ -3574,14 +3605,13 @@ func main(ctx: Context) throws {
   m.addTokens(src, false, path)                  // the root keeps its main/tests
   var p = Parser{ toks: m.toks, pos: 0, nodes: List<Node>{}, nsl: false, lastTypeArg: "" }
   let root = p.program()
-  let free = isCoreProfile(src)
-  let errs = checkProgram(&p, root, free, wantRunner(&p, root, wantTest))
+  let errs = checkProgram(&p, root, wantFree, wantRunner(&p, root, wantTest))
   if errs.len > 0 {
     reportErrs(errs)                  // stderr, so stdout stays empty
     throw error.unsupported            // …and the exit status is non-zero
   }
   var a = newArm()
-  a.freestanding = free
+  a.freestanding = wantFree
   a.testMode = wantTest
   a.genProgram(&p, root, ctx.io)
 }
@@ -3779,6 +3809,34 @@ test "assigns through struct fields and list elements (real lvalues)" {
   emitAsm("struct S { n: i32 }\nfunc run() -> i32 { var s = S{n: 1}\n s.n = 7\n s.n += 2\n return s.n }", io3)
   assert(io3.out.contains("str\tx0, [x1]"))       // field store
   assert(io3.out.contains("ldr\tx2, [x1]"))       // read-modify-write for +=
+}
+
+test "--free is the bare-metal target; `profile core` alone is hosted" {
+  var p = newParser("func main() { println(\"hi\") }")
+  let root = p.program()
+  var a = newArm()
+  a.freestanding = true
+  var io = FakeConsole{}
+  a.genProgram(&p, root, io)
+  assert(io.out.contains(".globl\t_start"))
+  assert(io.out.contains("_opo_uart_puts:"))
+  assert(!io.out.contains("bl\t_printf"))
+  // `profile core` is an ordinary hosted program — it keeps to the core library,
+  // it does not give up libc (examples/lib/arena.opo is one)
+  var io2 = FakeConsole{}
+  emitAsm("profile core\nfunc main() { println(\"hi\") }", io2)
+  assert(io2.out.contains(".globl\t_main"))
+  assert(io2.out.contains("bl\t_printf"))
+  assert(!io2.out.contains(".globl\t_start"))
+}
+
+test "arena.alloc(T, n) is a zero-filled n-element slice" {
+  var io = FakeConsole{}
+  emitAsm("func run() -> i32 { var a = Arena.init(0)\n var xs: []i32 = a.alloc(i32, 4)\n xs[2] = 9\n var t = 0\n for v in xs { t += v }\n return t + xs.len }", io)
+  assert(io.out.contains("bl\t_opo_list_zeros"))   // a real slice header…
+  assert(io.out.contains("bl\t_calloc"))           // …over zeroed storage
+  assert(io.out.contains("bl\t_opo_list_len"))     // so .len and for-in work
+  assert(io.out.contains("bl\t_opo_list_addr"))    // …and xs[2] is a real lvalue
 }
 
 test "test blocks become a runner main in test mode, dead code otherwise" {

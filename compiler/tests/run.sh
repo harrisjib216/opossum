@@ -1632,10 +1632,10 @@ else
 fi
 # NATIVE aarch64 self-hosted backend (no C emitted): opossum → aarch64 asm → binary
 shcgarm=$(./build/opo test selfhost/codegen_arm.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shcgarm" = "43" ]; then
-  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (43)\n"
+if [ "$shcgarm" = "45" ]; then
+  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (45)\n"
 else
-  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/43 passed\n" "$shcgarm"; status=1
+  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/45 passed\n" "$shcgarm"; status=1
 fi
 if command -v clang >/dev/null 2>&1; then
   cat > $SCRATCH/opo_arm_prog.opo <<'PROG'
@@ -2164,7 +2164,9 @@ if [ "$elft" = "4" ]; then
 else
   printf "  FAIL  selfhost/elf.opo tests: %s/4 passed\n" "$elft"; status=1
 fi
-./build/opo run selfhost/codegen_arm.opo ../examples/kernel/hello_bare.opo > $SCRATCH/opo_free.s 2>/dev/null || true
+# --free asks for the bare-metal target (no libc, _start, UART); `profile core`
+# alone does not imply it — arena.opo and ring_buffer.opo are hosted programs.
+./build/opo run selfhost/codegen_arm.opo --free ../examples/kernel/hello_bare.opo > $SCRATCH/opo_free.s 2>/dev/null || true
 ./build/opo run selfhost/elf.opo $SCRATCH/opo_free.s $SCRATCH/opo_free.elf >/dev/null 2>&1 || true
 if [ -s $SCRATCH/opo_free.elf ] && file $SCRATCH/opo_free.elf | grep -q "ELF 64-bit LSB executable, ARM aarch64"; then
   printf "  ok    hello_bare.opo → ELF with no C toolchain (our codegen, assembler, linker)\n"
@@ -7065,6 +7067,97 @@ if ./build/opo check $SCRATCH/opo_fconv_wt.opo 2>&1 | grep -q "opo_fconv_wt.opo:
 else
   printf "  FAIL  wrapTruncate of a float variable: %s\n" \
          "$(./build/opo check $SCRATCH/opo_fconv_wt.opo 2>&1 | tr '\n' ' ')"; status=1
+fi
+
+echo
+echo "== F28: profile core is hosted; arena.alloc is a real slice =="
+# Two wrongs met in examples/lib/arena.opo. The self-hosted backend read
+# `profile core` as "bare metal, no libc" — a target property the bootstrap only
+# sets for `opo elf` — so a perfectly ordinary hosted program was compiled with
+# _start, UART output and no libc, and did not even link. And arena.alloc(T, n)
+# was a bare malloc(n*8), which the program then indexed, looped over and .len-ed
+# as a slice: _opo_list_len read the first element as a length, so the loop ran a
+# garbage number of times. It compiled, it exited 0, and the answer was wrong.
+if command -v clang >/dev/null 2>&1; then
+  for ex in arena; do
+    ./build/opo run selfhost/codegen_arm.opo "../examples/lib/$ex.opo" \
+        > "$SCRATCH/ar_$ex.s" 2> "$SCRATCH/ar_$ex.err" || true
+    if clang "$SCRATCH/ar_$ex.s" -o "$SCRATCH/ar_${ex}_bin" 2>"$SCRATCH/ar_$ex.ld"; then
+      set +e
+      "$SCRATCH/ar_${ex}_bin" > "$SCRATCH/ar_$ex.got" 2>&1; arrc=$?
+      set -e
+      ./build/opo run "../examples/lib/$ex.opo" > "$SCRATCH/ar_$ex.want" 2>&1
+      if [ "$arrc" = "0" ] && diff -q "$SCRATCH/ar_$ex.got" "$SCRATCH/ar_$ex.want" >/dev/null; then
+        printf "  ok    examples/lib/%s.opo native output matches opo run (%s)\n" "$ex" \
+               "$(tr '\n' ' ' < "$SCRATCH/ar_$ex.got")"
+      else
+        printf "  FAIL  %s.opo native '%s' rc %s vs C '%s'\n" "$ex" \
+               "$(tr '\n' ' ' < "$SCRATCH/ar_$ex.got")" "$arrc" \
+               "$(tr '\n' ' ' < "$SCRATCH/ar_$ex.want")"; status=1
+      fi
+    else
+      printf "  FAIL  %s.opo did not link (%s)\n" "$ex" \
+             "$(tr '\n' ' ' < "$SCRATCH/ar_$ex.ld" | cut -c1-90)"; status=1
+    fi
+    ./build/opo run selfhost/codegen_arm.opo --test "../examples/lib/$ex.opo" \
+        > "$SCRATCH/art_$ex.s" 2>/dev/null || true
+    if clang "$SCRATCH/art_$ex.s" -o "$SCRATCH/art_${ex}_bin" 2>/dev/null; then
+      set +e
+      "$SCRATCH/art_${ex}_bin" > "$SCRATCH/art_$ex.got" 2>&1; atrc=$?
+      ./build/opo test "../examples/lib/$ex.opo" > "$SCRATCH/art_$ex.want" 2>&1; atwrc=$?
+      set -e
+      if [ "$atrc" = "$atwrc" ] && diff -q "$SCRATCH/art_$ex.got" "$SCRATCH/art_$ex.want" >/dev/null; then
+        printf "  ok    examples/lib/%s.opo --test matches opo test exactly\n" "$ex"
+      else
+        printf "  FAIL  %s.opo --test '%s' rc %s vs opo test '%s' rc %s\n" "$ex" \
+               "$(tr '\n' ' ' < "$SCRATCH/art_$ex.got")" "$atrc" \
+               "$(tr '\n' ' ' < "$SCRATCH/art_$ex.want")" "$atwrc"; status=1
+      fi
+    else
+      printf "  FAIL  %s.opo --test did not assemble\n" "$ex"; status=1
+    fi
+  done
+  # the arena slice itself: length, zero fill, indexing and for-in, all four of
+  # which the old malloc block got wrong while exiting 0
+  cat > $SCRATCH/ar_slice.opo <<'PROG'
+profile core
+pub func fill(n: i32) -> i32 {
+  var arena = Arena.init(std.testing.allocator)
+  defer arena.deinit()
+  var xs: []i32 = arena.alloc(i32, n)
+  var zeroes = 0
+  for v in xs { if v == 0 { zeroes += 1 } }
+  for i in 0..<n { xs[i] = i * i }
+  var total = 0
+  for v in xs { total += v }
+  return total * 100 + zeroes * 10 + xs.len
+}
+func main(ctx: Context) {
+  ctx.io.println(format("{} {} {}", fill(5), fill(1), fill(4)))
+}
+PROG
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/ar_slice.opo > $SCRATCH/ar_slice.s 2>/dev/null || true
+  if clang $SCRATCH/ar_slice.s -o $SCRATCH/ar_slice_bin 2>/dev/null; then
+    slgot=$($SCRATCH/ar_slice_bin 2>&1 | tr '\n' ' ')
+    slwant=$(./build/opo run $SCRATCH/ar_slice.opo 2>&1 | tr '\n' ' ')
+    # 0+1+4+9+16=30 → 3055, 0 → 11, 0+1+4+9=14 → 1444
+    if [ "$slgot" = "3055 11 1444 " ] && [ "$slgot" = "$slwant" ]; then
+      printf "  ok    an arena slice is n zeroed elements: %s\n" "$slgot"
+    else
+      printf "  FAIL  arena slice gave '%s' (C backend '%s'), want '3055 11 1444 '\n" \
+             "$slgot" "$slwant"; status=1
+    fi
+  else
+    printf "  FAIL  the arena slice probe did not assemble\n"; status=1
+  fi
+  # a `profile core` program is hosted: it links against libc and has a _main
+  if grep -q "	.globl	_main" $SCRATCH/ar_slice.s && ! grep -q "	.globl	_start" $SCRATCH/ar_slice.s; then
+    printf "  ok    profile core emits a hosted _main, not a bare-metal _start\n"
+  else
+    printf "  FAIL  profile core was still compiled bare-metal\n"; status=1
+  fi
+else
+  printf "  skip  clang not installed — arena slices not exercised\n"
 fi
 
 echo
