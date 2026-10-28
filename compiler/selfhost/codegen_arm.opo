@@ -28,6 +28,8 @@ struct Arm {
   fnRets: List<string>
   fnElems: List<string>      // …and the return type's type argument (List<Token> → "Token")
   structNames: List<string>  // declared struct names
+  smStruct: List<string>     // static methods (no `self` receiver): (struct, name)
+  smName: List<string>
   sfStruct: List<string>     // struct-field table: (struct, field, type, index) parallel
   sfField: List<string>
   sfType: List<string>
@@ -215,6 +217,104 @@ struct Arm {
       i = i + 1
     }
     return "i32"
+  }
+  // is `Type.name(…)` a static method — one the struct declares without `self`?
+  func isStaticMethod(self: *Arm, sn: string, mn: string) -> bool {
+    var i = 0
+    while i < self.smStruct.len {
+      if self.smStruct[i] == sn && self.smName[i] == mn { return true }
+      i = i + 1
+    }
+    return false
+  }
+  // the numeric types an explicit conversion T(x) may name: c_prim() in
+  // src/codegen.c minus bool/string/void, which are not casts
+  func isPrimType(self: *Arm, t: string) -> bool {
+    return t == "i8" || t == "i16" || t == "i32" || t == "i64" ||
+           t == "u8" || t == "u16" || t == "u32" || t == "u64" ||
+           t == "byte" || t == "usize" || t == "isize" || t == "char" ||
+           t == "f32" || t == "f64"
+  }
+  func isUnsignedType(self: *Arm, t: string) -> bool {
+    return t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "usize" ||
+           t == "byte" || t == "char"
+  }
+  // an integer literal, possibly negated: the front end has already proven it
+  // fits (error[E0044]), so like the C backend it converts with no check
+  func isIntLitArg(self: *Arm, p: *Parser, i: i32) -> bool {
+    var a = i
+    if p.nodes[a].kind == NK.unop && p.nodes[a].text == "-" { a = p.kid(a, 0) }
+    return p.nodes[a].kind == NK.num && !self.isFloatLit(p.nodes[a].text) &&
+           p.nodes[a].text[0] != '\''
+  }
+  // T(x) to a number type (SYNTAX.md 6). To f64: scvtf, or ucvtf from a u64.
+  // To an integer type the conversion is CHECKED, exactly as the C backend's
+  // opo_i2s/opo_i2u/opo_u2s/opo_u2u: narrow a copy and compare, plus a sign
+  // test where the width alone cannot tell, and trap with the same message at
+  // the same file:line:col. A float source never gets here (it is E9001).
+  func convTo(self: *Arm, p: *Parser, i: i32, want: string, have: string, lit: bool, io: Console) {
+    if self.isFloat(want) {
+      if !self.isFloat(have) {
+        if have == "u64" || have == "usize" { io.println("\tucvtf\td0, x0") }
+        else { io.println("\tscvtf\td0, x0") }
+        io.println("\tfmov\tx0, d0")
+      }
+      return
+    }
+    if lit { return }
+    // a u64/usize source with its top bit set is 2^63 or more, which only a
+    // u64/usize target holds
+    let fromU64 = have == "u64" || have == "usize"
+    let k = self.nextLbl()
+    var checked = true
+    if want == "u64" || want == "usize" {
+      if self.isUnsignedType(have) { checked = false }
+      else {
+        io.println("\tcmp\tx0, #0")
+        io.println(format("\tb.lt\tLcvbad{}", k))
+      }
+    } else if want == "i64" || want == "isize" {
+      if fromU64 {
+        io.println("\tcmp\tx0, #0")
+        io.println(format("\tb.lt\tLcvbad{}", k))
+      } else { checked = false }
+    } else {
+      if want == "i8" { io.println("\tsxtb\tx1, w0") }
+      else if want == "i16" { io.println("\tsxth\tx1, w0") }
+      else if want == "i32" { io.println("\tsxtw\tx1, w0") }
+      else if want == "u8" || want == "byte" { io.println("\tand\tx1, x0, #0xff") }
+      else if want == "u16" { io.println("\tand\tx1, x0, #0xffff") }
+      else { io.println("\tmov\tw1, w0") }                 // u32, char
+      io.println("\tcmp\tx1, x0")
+      io.println(format("\tb.ne\tLcvbad{}", k))
+      if fromU64 {
+        io.println("\tcmp\tx0, #0")
+        io.println(format("\tb.lt\tLcvbad{}", k))
+      }
+    }
+    if !checked { return }
+    io.println(format("\tb\tLcvok{}", k))
+    io.println(format("Lcvbad{}:", k))
+    var tn = want
+    if want == "byte" { tn = "u8" }                         // the runtime names u8
+    var f = "<input>"
+    if p.nodes[i].file.len > 0 { f = p.nodes[i].file }
+    io.println("\t.section __TEXT,__cstring,cstring_literals")
+    io.println(format("Lcvmsg{}:\t.asciz \"opossum: value does not fit in {} at {}:{}:{}\"",
+                      k, tn, f, p.nodes[i].line, p.nodes[i].col))
+    io.println("\t.text")
+    io.println(format("\tadrp\tx0, Lcvmsg{}@PAGE", k))
+    io.println(format("\tadd\tx0, x0, Lcvmsg{}@PAGEOFF", k))
+    if self.freestanding {
+      io.println("\tbl\t_opo_uart_puts")
+      io.println(format("Lcvhalt{}:", k))
+      io.println(format("\tb\tLcvhalt{}", k))
+    } else {
+      io.println("\tmov\tx1, #1")
+      io.println("\tbl\t_opo_eputs")
+      io.println("\tbl\t_abort")
+    }
+    io.println(format("Lcvok{}:", k))
   }
   func isStructName(self: *Arm, t: string) -> bool {
     var i = 0
@@ -437,6 +537,8 @@ struct Arm {
     }
     if n.kind == NK.member {
       let base = p.kid(i, 0)
+      if p.nodes[base].kind == NK.name && p.nodes[base].text == "error" &&
+         self.hasErrVariant(n.text) { return "error" }
       if p.nodes[base].kind == NK.name && self.isEnumName(p.nodes[base].text) {
         return p.nodes[base].text                  // Enum.Variant has the enum's type
       }
@@ -444,6 +546,8 @@ struct Arm {
     }
     if n.kind == NK.call {
       if n.text == "format" { return "string" }
+      if self.isPrimType(n.text) && p.kidCount(i) == 1 { return n.text }
+      if n.text == "wrapTruncate" && p.kidCount(i) == 2 { return p.nodes[p.kid(i, 0)].text }
       if n.text.len > 0 { return self.fnRet(n.text) }
       // method call: recv.m(...) → the method's return type (keyed by method name)
       let callee = n.first
@@ -481,6 +585,13 @@ struct Arm {
     return "i32"
   }
   func isFloat(self: *Arm, t: string) -> bool { return t == "f64" || t == "f32" }
+  // the literal `null` — comparing an optional against it asks whether the value
+  // is present, so it must be a pointer test; the field-wise struct compare used
+  // to dereference the 0 and crash
+  func isNullLit(self: *Arm, p: *Parser, i: i32) -> bool {
+    if i < 0 { return false }
+    return p.nodes[i].kind == NK.name && p.nodes[i].text == "null"
+  }
   // an untyped int literal adapts to a float target (Rect{ width: 3 })
   func coerce(self: *Arm, p: *Parser, val: i32, want: string, io: Console) {
     if self.isFloat(want) && !self.isFloat(self.exprType(p, val)) {
@@ -734,6 +845,7 @@ struct Arm {
     else if t == "u32" || t == "char" { io.println("\tmov\tw0, w0") }
     else if t == "i8" { io.println("\tsxtb\tx0, w0") }
     else if t == "i16" { io.println("\tsxth\tx0, w0") }
+    else if t == "i32" { io.println("\tsxtw\tx0, w0") }       // (wrapTruncate only)
   }
   func binOp(self: *Arm, op: string, io: Console) {
     if op == "+" { io.println("\tadd\tx0, x0, x1") }
@@ -800,7 +912,10 @@ struct Arm {
       }
     } else if n.kind == NK.member {
       let base = p.kid(i, 0)
-      if p.nodes[base].kind == NK.name && self.isEnumName(p.nodes[base].text) {
+      if p.nodes[base].kind == NK.name && p.nodes[base].text == "error" &&
+         self.hasErrVariant(n.text) {
+        io.println(format("\tmov\tx0, #{}", self.errCode(n.text)))      // error.Variant → its code
+      } else if p.nodes[base].kind == NK.name && self.isEnumName(p.nodes[base].text) {
         io.println(format("\tmov\tx0, #{}", self.variantOrd(n.text)))   // Enum.Variant → ordinal
       } else if n.text == "len" && self.exprType(p, base) == "List" {
         self.genExpr(p, base, io)                  // list ptr → x0
@@ -939,6 +1054,18 @@ struct Arm {
     } else if n.kind == NK.switchst {
       self.genSwitch(p, i, io)                      // switch is also an expression
     } else if n.kind == NK.binop {
+      if (n.text == "==" || n.text == "!=") && self.isNullLit(p, p.kid(i, 0)) {
+        self.genExpr(p, p.kid(i, 1), io)          // null == x: presence, not contents
+        io.println("\tcmp\tx0, #0")
+        if n.text == "==" { io.println("\tcset\tx0, eq") } else { io.println("\tcset\tx0, ne") }
+        return
+      }
+      if (n.text == "==" || n.text == "!=") && self.isNullLit(p, p.kid(i, 1)) {
+        self.genExpr(p, p.kid(i, 0), io)
+        io.println("\tcmp\tx0, #0")
+        if n.text == "==" { io.println("\tcset\tx0, eq") } else { io.println("\tcset\tx0, ne") }
+        return
+      }
       if (n.text == "==" || n.text == "!=") && self.isStructName(self.exprType(p, p.kid(i, 0))) {
         // two struct values compare field by field; both operands are
         // addresses, so a pointer compare would answer the wrong question
@@ -1064,6 +1191,18 @@ struct Arm {
     } else if n.kind == NK.call {
       if n.text == "format" {
         self.genFmt(p, i, io)
+        return
+      }
+      if self.isPrimType(n.text) && p.kidCount(i) == 1 {
+        let ca = p.kid(i, 0)                       // explicit conversion T(x)
+        self.genExpr(p, ca, io)
+        self.convTo(p, i, n.text, self.exprType(p, ca), self.isIntLitArg(p, ca), io)
+        return
+      }
+      if n.text == "wrapTruncate" && p.kidCount(i) == 2 {
+        // wrapTruncate(T, x): the explicit opt-in to keeping the low bits (§6)
+        self.genExpr(p, p.kid(i, 1), io)
+        self.wrapTo(p.nodes[p.kid(i, 0)].text, io)
         return
       }
       if n.text == "assert" {
@@ -1199,6 +1338,26 @@ struct Arm {
           return
         }
         // ARC: Box.new(v) / b.get(); arenas: Arena.init / arena.alloc / arena.deinit
+        // Type.method(args) where `method` declares no `self`: a plain call
+        if p.nodes[recv].kind == NK.name && self.isStructName(p.nodes[recv].text) &&
+           self.isStaticMethod(p.nodes[recv].text, mname) {
+          var sa = p.nodes[callee].next
+          var sargc = 0
+          while sa != -1 {
+            self.genExpr(p, sa, io)
+            self.coerce(p, sa, self.paramType(mname, sargc), io)
+            io.println("\tstr\tx0, [sp, #-16]!")
+            sargc = sargc + 1
+            sa = p.nodes[sa].next
+          }
+          var sk = sargc - 1
+          while sk >= 0 {
+            io.println(format("\tldr\tx{}, [sp], #16", sk))
+            sk = sk - 1
+          }
+          io.println(format("\tbl\t_{}_{}", p.nodes[recv].text, mname))
+          return
+        }
         if p.nodes[recv].kind == NK.name && p.nodes[recv].text == "Box" && mname == "new" {
           self.genExpr(p, p.nodes[callee].next, io)   // value → x0
           io.println("\tbl\t_opo_box_new")
@@ -2415,6 +2574,7 @@ struct Arm {
       if p.nodes[g].kind == NK.unsup {
         self.bad(p, g, format("the generic function `{}` (type parameters need monomorphization)", n.text))
       }
+      if p.nodes[g].kind == NK.reqd { self.vExpr(p, p.kid(g, 0)) }   // `requires <cond>`
       g = p.nodes[g].next
     }
     let body = p.kid(i, p.kidCount(i) - 1)
@@ -2694,6 +2854,12 @@ struct Arm {
   func vMember(self: *Arm, p: *Parser, i: i32) {
     let n = p.nodes[i]
     let base = p.kid(i, 0)
+    if p.nodes[base].kind == NK.name && p.nodes[base].text == "error" {
+      if !self.hasErrVariant(n.text) {
+        self.bad(p, i, format("`error.{}` (no error set declares that variant)", n.text))
+      }
+      return
+    }
     if p.nodes[base].kind == NK.name && self.isEnumName(p.nodes[base].text) {
       if self.variantOrd(n.text) < 0 {
         self.bad(p, i, format("`{}.{}` (enum `{}` has no such variant)", p.nodes[base].text, n.text, p.nodes[base].text))
@@ -2733,6 +2899,10 @@ struct Arm {
     self.vExpr(p, p.kid(i, 1))
     let lt = self.exprType(p, p.kid(i, 0))
     let rt = self.exprType(p, p.kid(i, 1))
+    if (op == "==" || op == "!=") &&
+       (self.isNullLit(p, p.kid(i, 0)) || self.isNullLit(p, p.kid(i, 1))) {
+      return                                   // a presence test, whatever the type
+    }
     if op == "==" || op == "!=" {
       if self.isStructName(lt) && self.fieldCount(lt) == 0 {
         self.bad(p, i, format("comparing `{}` values (the struct has no fields to compare)", lt))
@@ -2778,6 +2948,48 @@ struct Arm {
       while fa < p.kidCount(i) {
         self.vExpr(p, p.kid(i, fa))
         fa = fa + 1
+      }
+      return
+    }
+    if self.isPrimType(n.text) {
+      if p.kidCount(i) != 1 {
+        self.bad(p, i, format("`{}(…)` with {} arguments (a conversion takes one value)", n.text, p.kidCount(i)))
+        return
+      }
+      self.vExpr(p, p.kid(i, 0))
+      let ct = self.exprType(p, p.kid(i, 0))
+      if ct == "string" || self.isStructName(ct) || self.isEnumName(ct) {
+        self.bad(p, i, format("converting a `{}` to `{}`", ct, n.text))
+      } else if n.text == "f32" {
+        // every float here is a double: f32(0.1) would keep precision an f32
+        // does not have, and compare equal to 0.1 where the C backend says no
+        self.bad(p, i, "converting to `f32` (this backend keeps every float in double precision)")
+      } else if self.isFloat(ct) && !self.isFloat(n.text) {
+        // the C backend truncates toward zero and range-checks the double;
+        // that check is not here, and fcvtzs alone would saturate silently
+        self.bad(p, i, format("converting a float to `{}` (the range check on a float is not implemented here)", n.text))
+      }
+      return
+    }
+    if n.text == "wrapTruncate" {
+      if p.kidCount(i) != 2 {
+        self.bad(p, i, format("wrapTruncate() with {} arguments (it takes a type and a value)", p.kidCount(i)))
+        return
+      }
+      let tn = p.kid(i, 0)
+      let tt = p.nodes[tn].text
+      if p.nodes[tn].kind != NK.name || !self.isPrimType(tt) || self.isFloat(tt) {
+        self.bad(p, i, format("wrapTruncate to `{}` (the first argument must be an integer type)", tt))
+        return
+      }
+      self.vExpr(p, p.kid(i, 1))
+      let wt = self.exprType(p, p.kid(i, 1))
+      if self.isFloat(wt) || wt == "string" || self.isStructName(wt) || self.isEnumName(wt) {
+        self.bad(p, i, format("wrapTruncate of a `{}` value", wt))
+      } else if (tt == "u64" || tt == "usize") && !self.isUnsignedType(wt) {
+        // the low 64 bits of a negative value are 2^64 - |x| as a u64, which
+        // this backend would print and compare as the negative number again
+        self.bad(p, i, format("wrapTruncate({}, …) of a signed value (a u64 of 2^63 or more would read as negative here)", tt))
       }
       return
     }
@@ -2840,6 +3052,12 @@ struct Arm {
       if na != self.variantArity(mname) {
         self.bad(p, i, format("`{}` with {} payload arguments (it declares {})", mname, na, self.variantArity(mname)))
       }
+      return
+    }
+    if p.nodes[recv].kind == NK.name && self.isStructName(p.nodes[recv].text) &&
+       self.isStaticMethod(p.nodes[recv].text, mname) {
+      let nsm = self.vArgs(p, a0)          // Type.method(args): no receiver
+      if nsm > 8 { self.bad(p, i, format("a call with {} arguments (only 8 fit in registers)", nsm)) }
       return
     }
     if p.nodes[recv].kind == NK.name && p.nodes[recv].text == "Box" && mname == "new" {
@@ -2939,6 +3157,19 @@ struct Arm {
         pi = pi + 1
       }
       c = p.nodes[c].next
+    }
+    // `requires <cond>` is an entry assertion — the same lowering emit_requires()
+    // gives it in the C backend. (`ensures` is parsed and dropped in both.)
+    var rq = n.first
+    while rq != -1 {
+      if p.nodes[rq].kind == NK.reqd {
+        let rok = self.nextLbl()
+        self.genExpr(p, p.kid(rq, 0), io)
+        io.println(format("\tcbnz\tx0, Lasrt{}", rok))
+        self.genTrap(p, rq, "assertion failed", io)
+        io.println(format("Lasrt{}:", rok))
+      }
+      rq = p.nodes[rq].next
     }
     let body = p.kid(i, p.kidCount(i) - 1)
     if body >= 0 && p.nodes[body].kind == NK.block { self.genBlock(p, body, io) }
@@ -3188,6 +3419,14 @@ struct Arm {
             self.fnRets.append(p.nodes[m].typ)
             self.fnElems.append(p.nodes[m].typ2)
             self.noteParams(p, m, p.nodes[m].text)
+            // `func from(v: i32) -> T?` inside a struct has no `self`: it is a
+            // STATIC method, called as Type.from(v) with no receiver at all
+            var p0 = p.nodes[m].first
+            while p0 != -1 && p.nodes[p0].kind != NK.param { p0 = p.nodes[p0].next }
+            if p0 == -1 || p.nodes[p0].text != "self" {
+              self.smStruct.append(n.text)
+              self.smName.append(p.nodes[m].text)
+            }
           }
           m = p.nodes[m].next
         }
@@ -3494,7 +3733,8 @@ func newArm() -> Arm {
     tmpNodes: List<i32>{}, tmpOffs: List<i32>{},
     defNodes: List<i32>{}, defOffs: List<i32>{}, cursor: 16,
     fnNames: List<string>{}, fnRets: List<string>{}, fnElems: List<string>{},
-    structNames: List<string>{}, sfStruct: List<string>{}, sfField: List<string>{},
+    structNames: List<string>{}, smStruct: List<string>{}, smName: List<string>{},
+    sfStruct: List<string>{}, sfField: List<string>{},
     sfType: List<string>{}, sfElem: List<string>{}, sfIndex: List<i32>{},
     fpFn: List<string>{}, fpIdx: List<i32>{}, fpType: List<string>{},
     errNames: List<string>{}, errCodes: List<i32>{},
@@ -3998,6 +4238,47 @@ test "assigns through struct fields and list elements (real lvalues)" {
   emitAsm("struct S { n: i32 }\nfunc run() -> i32 { var s = S{n: 1}\n s.n = 7\n s.n += 2\n return s.n }", io3)
   assert(io3.out.contains("str\tx0, [x1]"))       // field store
   assert(io3.out.contains("ldr\tx2, [x1]"))       // read-modify-write for +=
+}
+
+test "a static method takes no receiver; `== null` is a presence test" {
+  var io = FakeConsole{}
+  emitAsm("struct Pos { v: i32\n pub func of(x: i32) -> Pos? { if x <= 0 { return null }\n return Pos{ v: x } } }\nfunc run() -> i32 { let p = Pos.of(7) orelse unreachable\n if Pos.of(0) == null { return p.v }\n return 0 }", io)
+  assert(io.out.contains("bl\t_Pos_of"))
+  // the argument arrives in x0: `of` declares no self, so nothing is prepended
+  assert(io.out.contains("mov\tx0, #7"))
+  // …and the null test is a pointer compare, not a walk over Pos's fields
+  assert(io.out.contains("cmp\tx0, #0"))
+  assert(io.out.contains("cset\tx0, eq"))
+}
+
+test "T(x) is checked like the C backend; wrapTruncate keeps the low bits" {
+  var io = FakeConsole{}
+  emitAsm("func run() -> i32 { var n = 300\n let a = u8(n)\n let b = i16(n)\n let c = u64(n)\n let d = f64(n)\n let w = wrapTruncate(u8, n)\n return 0 }", io)
+  assert(io.out.contains("and\tx1, x0, #0xff"))     // u8: narrow a copy…
+  assert(io.out.contains("cmp\tx1, x0"))            // …and compare
+  assert(io.out.contains("sxth\tx1, w0"))           // i16
+  assert(io.out.contains("opossum: value does not fit in u8 at"))
+  assert(io.out.contains("opossum: value does not fit in u64 at"))   // a negative into u64
+  assert(io.out.contains("scvtf\td0, x0"))          // f64 never traps
+  assert(io.out.contains("and\tx0, x0, #0xff"))     // wrapTruncate: the low bits, no check
+  // a literal is proven by the front end: no check, as in C
+  var io2 = FakeConsole{}
+  emitAsm("func run() -> i32 { let a = u8(200)\n return 0 }", io2)
+  assert(!io2.out.contains("does not fit"))
+  // a float source has no range check here, and f32 has no single precision
+  var p = newParser("func run() -> i32 { let f = 2.5\n let a = i32(f)\n let b = f32(f)\n return 0 }")
+  let root = p.program()
+  let errs = checkProgram(&p, root, false, false)
+  assert(errs.len == 2)
+}
+
+test "requires is an entry assertion; error.Variant is a value" {
+  var io = FakeConsole{}
+  emitAsm("error E { Bad }\nfunc f(lo: i32, hi: i32) -> i32\n  requires lo <= hi\n  ensures  result >= lo\n{\n return lo\n}\nfunc run() -> i32 { let e = error.Bad\n if e == error.Bad { return f(1, 2) }\n return 0 }", io)
+  assert(io.out.contains("opossum: assertion failed at"))   // the precondition traps
+  assert(io.out.contains("cbnz\tx0, Lasrt"))
+  assert(io.out.contains("bl\t_f"))                         // the body still runs
+  assert(io.out.contains("mov\tx0, #1"))                    // error.Bad is code 1
 }
 
 test "string toInt throws, contains searches, and catch reads only the flag" {

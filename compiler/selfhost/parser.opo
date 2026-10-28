@@ -13,7 +13,7 @@ pub enum NK {
   prog, fn, param, letd, ret, estmt, call, binop, num, name, str_, block,
   ifst, whilest, forst, switchst, arm, structd, field, enumd, variant, brk, cont, assign,
   member, index, structlit, fieldinit, range, lambda, unop, defr, errd, throwst, tryx,
-  arraylit, unsup, testd
+  arraylit, unsup, testd, reqd
 }
 
 // child/sibling arena node: `first` = first child, `next` = next sibling (-1 = none)
@@ -67,6 +67,7 @@ func nkName(k: NK) -> string {
     NK.tryx     => "try"
     NK.unsup    => "unsupported"
     NK.testd    => "test"
+    NK.reqd     => "requires"
     else        => "fieldinit"
   }
 }
@@ -318,10 +319,18 @@ pub struct Parser {
         self.addKid(m, e)
         e = m
       } else if t == "(" {
+        let nameTok = self.pos - 1           // a bare call's callee is the token before `(`
         self.advance()
         var c = -1
         if self.nodes[e].kind == NK.name {
           c = self.mk(NK.call, self.nodes[e].text)   // bare call: text = name, kids = args
+          if nameTok >= 0 {
+            // stamped at the callee's own token, where the bootstrap reports a
+            // call (a checked conversion's trap quotes it as file:line:col)
+            self.nodes[c].file = self.toks[nameTok].file
+            self.nodes[c].line = self.toks[nameTok].line
+            self.nodes[c].col = self.toks[nameTok].col
+          }
         } else {
           c = self.mk(NK.call, "")                    // method/other: callee is the first kid
           self.addKid(c, e)
@@ -682,7 +691,27 @@ pub struct Parser {
       self.nodes[f].typ = self.typeBase()  // capture the return base type
       self.nodes[f].typ2 = self.lastTypeArg
     }
-    while self.curText() != "{" && self.curText() != "" { self.advance() }
+    // `throws`, `requires <expr>`, `ensures <expr>` sit between the signature and
+    // the body. A `requires` clause becomes an entry assertion, exactly as
+    // emit_requires() lowers it in the C backend; `ensures` (which names
+    // `result`) is parsed and dropped there too, so it is dropped here.
+    while self.curText() != "{" && self.curText() != "" {
+      if self.curText() == "requires" || self.curText() == "ensures" {
+        let isReq = self.curText() == "requires"
+        let rq = self.mk(NK.reqd, "")      // stamped at the clause keyword
+        self.advance()
+        let save = self.nsl
+        self.nsl = true                    // the body's `{` is not a struct literal
+        let cond = self.expr(1)
+        self.nsl = save
+        if isReq {
+          self.addKid(rq, cond)
+          self.addKid(f, rq)
+        }
+      } else {
+        self.advance()
+      }
+    }
     self.addKid(f, self.block())
     return f
   }

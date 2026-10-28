@@ -1632,10 +1632,10 @@ else
 fi
 # NATIVE aarch64 self-hosted backend (no C emitted): opossum → aarch64 asm → binary
 shcgarm=$(./build/opo test selfhost/codegen_arm.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shcgarm" = "48" ]; then
-  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (48)\n"
+if [ "$shcgarm" = "51" ]; then
+  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (51)\n"
 else
-  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/48 passed\n" "$shcgarm"; status=1
+  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/51 passed\n" "$shcgarm"; status=1
 fi
 if command -v clang >/dev/null 2>&1; then
   cat > $SCRATCH/opo_arm_prog.opo <<'PROG'
@@ -6740,6 +6740,27 @@ else
 fi
 # every conversion that cannot hold its value traps, in both backends, with the
 # same message and the opossum source location -- never a wrong number
+# (the cases are kept in a file: the self-hosted backend is held to them too)
+cat > $SCRATCH/opo_conv_cases.txt <<'CVCASES'
+let n: i64 = 5000000000|i32(n)
+let n: i64 = 2147483648|i32(n)
+let n: i64 = 256|u8(n)
+let n: i64 = -1|u8(n)
+let n: i64 = -1|u32(n)
+let n: i64 = -1|u64(n)
+let n: i64 = -1|usize(n)
+let n: i32 = 70000|u16(n)
+let n: u8 = 200|i8(n)
+let n: u32 = 40000|i16(n)
+let n: u32 = 3000000000|i32(n)
+let n: u64 = 18446744073709551615|i64(n)
+let n: u64 = 9223372036854775808|isize(n)
+let n: u64 = 4294967295|i32(n)
+let n: u16 = 300|byte(n)
+let n: i64 = -1|char(n)
+let n: i64 = 4294967296|char(n)
+let n: char = 'a'|i8(n + 100)
+CVCASES
 cvtc=0; cvtn=0; cvtotal=0
 while IFS='|' read -r cvdecl cvexpr; do
   [ -n "$cvexpr" ] || continue
@@ -6774,26 +6795,7 @@ EOF
     printf "  FAIL  %s did not trap natively (rc=%s out=%s)\n" "$cvexpr" "$cvrc" \
            "$(tr '\n' ' ' < $SCRATCH/cvt.nout)"; status=1
   fi
-done <<'CVCASES'
-let n: i64 = 5000000000|i32(n)
-let n: i64 = 2147483648|i32(n)
-let n: i64 = 256|u8(n)
-let n: i64 = -1|u8(n)
-let n: i64 = -1|u32(n)
-let n: i64 = -1|u64(n)
-let n: i64 = -1|usize(n)
-let n: i32 = 70000|u16(n)
-let n: u8 = 200|i8(n)
-let n: u32 = 40000|i16(n)
-let n: u32 = 3000000000|i32(n)
-let n: u64 = 18446744073709551615|i64(n)
-let n: u64 = 9223372036854775808|isize(n)
-let n: u64 = 4294967295|i32(n)
-let n: u16 = 300|byte(n)
-let n: i64 = -1|char(n)
-let n: i64 = 4294967296|char(n)
-let n: char = 'a'|i8(n + 100)
-CVCASES
+done < $SCRATCH/opo_conv_cases.txt
 if [ "$cvtc" = "$cvtotal" ]; then
   printf "  ok    all %s out-of-range conversions trap in the C backend (u8(-1), i64 of the u64 max, …)\n" "$cvtotal"
 fi
@@ -6840,21 +6842,82 @@ else
   printf "  FAIL  constant conversions: expected 6 E0044 (1 on line 8), got %s (%s): %s\n" "$cvn44" "$cvf44" \
          "$(./build/opo check $SCRATCH/opo_conv_const.opo 2>&1 | tr '\n' ' ')"; status=1
 fi
-# the self-hosted aarch64 backend has no checked conversion, so it must refuse
-# T(x) under F28's contract -- error[E9001], no assembly -- and never emit the
-# old truncating program
-printf 'profile app\nfunc run() -> i32 {\n  let n: i64 = 5000000000\n  return i32(n)\n}\n' \
-  > $SCRATCH/opo_conv_sh.opo
-set +e
-./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_conv_sh.opo > $SCRATCH/opo_conv_sh.s 2> $SCRATCH/cvsh.txt
-cvshrc=$?
-set -e
-if [ "$cvshrc" != "0" ] && [ ! -s $SCRATCH/opo_conv_sh.s ] &&
-   grep -qE "opo_conv_sh\.opo:4:[0-9]+: error\[E9001\]: self-hosted backend does not support .*i32" $SCRATCH/cvsh.txt; then
-  printf "  ok    the self-hosted aarch64 backend refuses i32(n) with E9001 instead of truncating\n"
+# the self-hosted aarch64 backend checks T(x) the same way (F28): each case
+# above that it can compile traps with the C backend's exact message, file:line:col
+# and exit status. The two whose source is a u64 literal of 2^63 or more are
+# E9001 there instead -- it computes in signed 64 bits, so such a literal would
+# read as negative -- and never a truncated number.
+./build/opo build selfhost/codegen_arm.opo -o $SCRATCH/opo_cg_bin >/dev/null 2>&1 || true
+cvss=0; cvse=0
+while IFS='|' read -r cvdecl cvexpr; do
+  [ -n "$cvexpr" ] || continue
+  printf 'profile app\nfunc main(ctx: Context) {\n  %s\n  ctx.io.println(%s)\n}\n' "$cvdecl" "$cvexpr" \
+    > $SCRATCH/opo_conv_s.opo
+  ./build/opo build $SCRATCH/opo_conv_s.opo -o $SCRATCH/opo_conv_s_c >/dev/null 2>&1 || true
+  set +e
+  { sh -c '"$0" > "$1" 2> "$2"' $SCRATCH/opo_conv_s_c $SCRATCH/cvs.cout $SCRATCH/cvs.cerr; cvsc=$?; } 2>/dev/null
+  $SCRATCH/opo_cg_bin $SCRATCH/opo_conv_s.opo > $SCRATCH/opo_conv_s.s 2> $SCRATCH/cvs.serr; cvsr=$?
+  set -e
+  if [ "$cvsr" != "0" ]; then
+    if [ ! -s $SCRATCH/opo_conv_s.s ] && grep -qF "(2^63 or more: a u64 this large would read as negative here)" $SCRATCH/cvs.serr; then
+      cvse=$((cvse + 1))
+    else
+      printf "  FAIL  self-hosted %s was refused: %s\n" "$cvexpr" "$(head -1 $SCRATCH/cvs.serr)"; status=1
+    fi
+  elif clang $SCRATCH/opo_conv_s.s -o $SCRATCH/opo_conv_s_n 2>/dev/null; then
+    set +e
+    { sh -c '"$0" > "$1" 2> "$2"' $SCRATCH/opo_conv_s_n $SCRATCH/cvs.nout $SCRATCH/cvs.nerr; cvsn=$?; } 2>/dev/null
+    set -e
+    if [ "$cvsn" = "$cvsc" ] && [ "$cvsn" != "0" ] && cmp -s $SCRATCH/cvs.cerr $SCRATCH/cvs.nerr && \
+       cmp -s $SCRATCH/cvs.cout $SCRATCH/cvs.nout; then
+      cvss=$((cvss + 1))
+    else
+      printf "  FAIL  self-hosted %s: rc %s err '%s' (C rc %s err '%s')\n" "$cvexpr" "$cvsn" \
+             "$(tr '\n' ' ' < $SCRATCH/cvs.nerr)" "$cvsc" "$(tr '\n' ' ' < $SCRATCH/cvs.cerr)"; status=1
+    fi
+  else
+    printf "  FAIL  self-hosted %s did not assemble\n" "$cvexpr"; status=1
+  fi
+done < $SCRATCH/opo_conv_cases.txt
+if [ "$cvss" = "16" ] && [ "$cvse" = "2" ]; then
+  printf "  ok    self-hosted: 16 out-of-range T(x) trap exactly as in C (message, file:line:col, exit); 2 u64-literal cases are E9001\n"
 else
-  printf "  FAIL  self-hosted i32(n): rc=%s, %s bytes of assembly, %s\n" "$cvshrc" \
-         "$(wc -c < $SCRATCH/opo_conv_sh.s | tr -d ' ')" "$(head -2 $SCRATCH/cvsh.txt | tr '\n' ' ')"; status=1
+  printf "  FAIL  self-hosted checked conversions: %s/16 identical traps, %s/2 E9001\n" "$cvss" "$cvse"; status=1
+fi
+# …and a conversion that fits, or an explicit wrapTruncate, prints what C prints
+cat > $SCRATCH/opo_conv_sin.opo <<'CVEOF'
+profile app
+func bucket(h: u64) -> u16 { return wrapTruncate(u16, h) }
+func main(ctx: Context) {
+  let n: i64 = 1234
+  let b: u8 = 200
+  ctx.io.println(format("{} {} {} {}", i32(n), u16(n), i64(b), u64(b)))
+  let s: i8 = -5
+  ctx.io.println(format("{} {} {}", i64(s), i16(s), i32(s)))
+  let big: u64 = 9223372036854775807
+  ctx.io.println(format("{} {}", i64(big), f64(big)))
+  let z: u32 = 4294967295
+  ctx.io.println(format("{} {} {}", u64(z), i64(z), f64(z)))
+  let c: char = 'a'
+  ctx.io.println(format("{} {} {}", u8(c), i32(c), char(b)))
+  let m: i64 = -9223372036854775808
+  ctx.io.println(format("{} {}", i64(m), f64(m)))
+  ctx.io.println(format("{} {} {}", bucket(70000), bucket(65535), wrapTruncate(i8, n)))
+  ctx.io.println(format("{} {} {}", wrapTruncate(u8, 0 - 1), wrapTruncate(i32, 5000000000), wrapTruncate(i64, big)))
+}
+CVEOF
+$SCRATCH/opo_cg_bin $SCRATCH/opo_conv_sin.opo > $SCRATCH/opo_conv_sin.s 2> $SCRATCH/cvsin.err || true
+if clang $SCRATCH/opo_conv_sin.s -o $SCRATCH/opo_conv_sin_n 2>/dev/null; then
+  cvsig=$($SCRATCH/opo_conv_sin_n 2>&1 | tr '\n' ' ')
+  cvsiw=$(./build/opo run $SCRATCH/opo_conv_sin.opo 2>&1 | tr '\n' ' ')
+  if [ "$cvsig" = "1234 1234 200 200 -5 -5 -5 9223372036854775807 9.22337e+18 4294967295 4294967295 4.29497e+09 97 97 200 -9223372036854775808 -9.22337e+18 4464 65535 -46 255 705032704 9223372036854775807 " ] && \
+     [ "$cvsig" = "$cvsiw" ]; then
+    printf "  ok    self-hosted: in-range conversions and wrapTruncate match the C backend\n"
+  else
+    printf "  FAIL  self-hosted in-range conversions: '%s' (C '%s')\n" "$cvsig" "$cvsiw"; status=1
+  fi
+else
+  printf "  FAIL  self-hosted in-range conversions did not assemble (%s)\n" "$(head -1 $SCRATCH/cvsin.err)"; status=1
 fi
 
 echo
@@ -7067,6 +7130,164 @@ if ./build/opo check $SCRATCH/opo_fconv_wt.opo 2>&1 | grep -q "opo_fconv_wt.opo:
 else
   printf "  FAIL  wrapTruncate of a float variable: %s\n" \
          "$(./build/opo check $SCRATCH/opo_fconv_wt.opo 2>&1 | tr '\n' ' ')"; status=1
+fi
+
+echo
+echo "== F28: safe_math.opo parity — static methods, contracts, conversions =="
+# examples/lib/safe_math.opo needed four things the self-hosted backend refused:
+# a static constructor (`NonZero.from(2)` — it would have passed a bogus receiver
+# in x0 and shifted every argument along), `x == null` on a struct-typed optional
+# (the field-wise compare dereferenced the 0), explicit conversions u8()/u64()
+# (checked as in the C backend) and wrapTruncate(T, x), and `requires` (which the C backend lowers to an entry assertion, so ignoring
+# it meant a violated precondition trapped under one backend and returned a value
+# under the other). All four now work, and the example matches byte for byte.
+if command -v clang >/dev/null 2>&1; then
+  ./build/opo run selfhost/codegen_arm.opo ../examples/lib/safe_math.opo \
+      > $SCRATCH/smp.s 2>$SCRATCH/smp.err || true
+  ./build/opo run selfhost/codegen_arm.opo --test ../examples/lib/safe_math.opo \
+      > $SCRATCH/smpt.s 2>/dev/null || true
+  if clang $SCRATCH/smp.s -o $SCRATCH/smp_bin 2>/dev/null && \
+     clang $SCRATCH/smpt.s -o $SCRATCH/smpt_bin 2>/dev/null; then
+    set +e
+    $SCRATCH/smp_bin > $SCRATCH/smp.got 2>&1; smrc=$?
+    $SCRATCH/smpt_bin > $SCRATCH/smpt.got 2>&1; smtrc=$?
+    ./build/opo run ../examples/lib/safe_math.opo > $SCRATCH/smp.want 2>&1; smwrc=$?
+    ./build/opo test ../examples/lib/safe_math.opo > $SCRATCH/smpt.want 2>&1; smtwrc=$?
+    set -e
+    if [ "$smrc" = "$smwrc" ] && diff -q $SCRATCH/smp.got $SCRATCH/smp.want >/dev/null; then
+      printf "  ok    examples/lib/safe_math.opo native output matches opo run (3 tests, exit %s)\n" "$smrc"
+    else
+      printf "  FAIL  safe_math.opo native '%s' rc %s vs C '%s' rc %s\n" \
+             "$(tr '\n' ' ' < $SCRATCH/smp.got)" "$smrc" \
+             "$(tr '\n' ' ' < $SCRATCH/smp.want)" "$smwrc"; status=1
+    fi
+    if [ "$smtrc" = "$smtwrc" ] && diff -q $SCRATCH/smpt.got $SCRATCH/smpt.want >/dev/null; then
+      printf "  ok    examples/lib/safe_math.opo --test matches opo test exactly\n"
+    else
+      printf "  FAIL  safe_math.opo --test '%s' rc %s vs opo test '%s' rc %s\n" \
+             "$(tr '\n' ' ' < $SCRATCH/smpt.got)" "$smtrc" \
+             "$(tr '\n' ' ' < $SCRATCH/smpt.want)" "$smtwrc"; status=1
+    fi
+  else
+    printf "  FAIL  safe_math.opo did not assemble (%s)\n" "$(head -1 $SCRATCH/smp.err)"; status=1
+  fi
+  # each ingredient on its own, against the C backend as the oracle
+  cat > $SCRATCH/sm_feat.opo <<'PROG'
+profile app
+error E { Empty, Bad }
+struct Pos {
+  v: i32
+  pub func of(x: i32) -> Pos? {
+    if x <= 0 { return null }
+    return Pos{ v: x }
+  }
+  func doubled(self: *Pos) -> i32 { return self.v * 2 }
+}
+func widen(b: i32) -> i32 { return i32(wrapTruncate(u8, b)) }
+func fails(t: string) throws -> i32 {
+  if t.len == 0 { throw error.Empty }
+  let n = t.toInt() catch { throw error.Bad }
+  return n
+}
+func clampTo(x: i32, lo: i32, hi: i32) -> i32
+  requires lo <= hi
+  ensures  result >= lo && result <= hi
+{
+  if x < lo { return lo }
+  if x > hi { return hi }
+  return x
+}
+func main(ctx: Context) {
+  let p = Pos.of(21) orelse unreachable
+  ctx.io.println(format("{} {}", p.v, p.doubled()))
+  ctx.io.println(format("{} {}", Pos.of(0) == null, Pos.of(3) == null))
+  ctx.io.println(format("{} {} {}", wrapTruncate(u8, 300), i32(0 - 1), u16(1000)))
+  ctx.io.println(format("{}", f64(7) / 2.0))
+  fails("") catch (e) { ctx.io.println(format("empty {}", e == error.Empty)) }
+  fails("zz") catch (e) { ctx.io.println(format("bad {}", e == error.Bad)) }
+  ctx.io.println(format("{} {} {}", widen(511), clampTo(99, 0, 10), clampTo(0 - 5, 0, 10)))
+}
+PROG
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/sm_feat.opo > $SCRATCH/sm_feat.s 2>$SCRATCH/sm_feat.err || true
+  if clang $SCRATCH/sm_feat.s -o $SCRATCH/sm_feat_bin 2>/dev/null; then
+    set +e
+    $SCRATCH/sm_feat_bin > $SCRATCH/sm_feat.got 2>&1; sfrc=$?
+    set -e
+    ./build/opo run $SCRATCH/sm_feat.opo > $SCRATCH/sm_feat.want 2>&1
+    sfgot=$(tr '\n' ' ' < $SCRATCH/sm_feat.got)
+    if [ "$sfrc" = "0" ] && \
+       [ "$sfgot" = "21 42 true false 44 -1 1000 3.5 empty true bad true 255 10 0 " ] && \
+       diff -q $SCRATCH/sm_feat.got $SCRATCH/sm_feat.want >/dev/null; then
+      printf "  ok    static ctor, null test, checked casts and wrapTruncate, error values: %s\n" "$sfgot"
+    else
+      printf "  FAIL  safe_math ingredients gave '%s' rc %s (C backend '%s')\n" "$sfgot" "$sfrc" \
+             "$(tr '\n' ' ' < $SCRATCH/sm_feat.want)"; status=1
+    fi
+  else
+    printf "  FAIL  the safe_math ingredient probe did not assemble (%s)\n" "$(head -1 $SCRATCH/sm_feat.err)"; status=1
+  fi
+  # a VIOLATED precondition must trap under both backends, not return a value
+  cat > $SCRATCH/sm_req.opo <<'PROG'
+profile app
+func clampTo(x: i32, lo: i32, hi: i32) -> i32
+  requires lo <= hi
+{
+  if x < lo { return lo }
+  if x > hi { return hi }
+  return x
+}
+func main(ctx: Context) {
+  ctx.io.println(format("{}", clampTo(5, 0, 10)))
+  ctx.io.println(format("{}", clampTo(5, 10, 0)))
+  ctx.io.println("never")
+}
+PROG
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/sm_req.opo > $SCRATCH/sm_req.s 2>/dev/null || true
+  ./build/opo build $SCRATCH/sm_req.opo -o $SCRATCH/sm_req_c >/dev/null 2>&1 || true
+  if clang $SCRATCH/sm_req.s -o $SCRATCH/sm_req_bin 2>/dev/null; then
+    set +e
+    { sh -c '"$0" > "$1" 2> "$2"' $SCRATCH/sm_req_bin \
+         $SCRATCH/sm_req.nout $SCRATCH/sm_req.nerr; rqn=$?; } 2>/dev/null
+    { sh -c '"$0" > "$1" 2> "$2"' $SCRATCH/sm_req_c \
+         $SCRATCH/sm_req.cout $SCRATCH/sm_req.cerr; rqc=$?; } 2>/dev/null
+    set -e
+    if [ "$rqn" = "$rqc" ] && [ "$rqn" != "0" ] && \
+       diff -q $SCRATCH/sm_req.nout $SCRATCH/sm_req.cout >/dev/null && \
+       grep -q "^opossum: assertion failed at " $SCRATCH/sm_req.nerr && \
+       ! grep -q never $SCRATCH/sm_req.nout; then
+      printf '  ok    a violated "requires" traps under both backends (exit %s)\n' "$rqn"
+    else
+      printf "  FAIL  violated requires: native rc %s out '%s' err '%s'; C rc %s out '%s'\n" \
+             "$rqn" "$(tr '\n' ' ' < $SCRATCH/sm_req.nout)" \
+             "$(tr '\n' ' ' < $SCRATCH/sm_req.nerr)" "$rqc" \
+             "$(tr '\n' ' ' < $SCRATCH/sm_req.cout)"; status=1
+    fi
+  else
+    printf "  FAIL  the precondition probe did not assemble\n"; status=1
+  fi
+  # a conversion of something that is not a number is still refused, loudly
+  cat > $SCRATCH/sm_badconv.opo <<'PROG'
+profile app
+struct P { x: i64, y: i64 }
+func main(ctx: Context) {
+  var q = P{ x: 1, y: 2 }
+  ctx.io.println(format("{}", u8(q)))
+}
+PROG
+  set +e
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/sm_badconv.opo \
+      > $SCRATCH/sm_badconv.s 2> $SCRATCH/sm_badconv.err
+  bcrc=$?
+  set -e
+  if [ "$bcrc" != "0" ] && [ ! -s $SCRATCH/sm_badconv.s ] && \
+     grep -q "error\[E9001\]: self-hosted backend does not support converting a .P. to .u8." $SCRATCH/sm_badconv.err; then
+    printf "  ok    converting a struct to u8 is still E9001, and emits nothing\n"
+  else
+    printf "  FAIL  struct-to-u8 conversion: rc %s (%s)\n" "$bcrc" \
+           "$(tr '\n' ' ' < $SCRATCH/sm_badconv.err)"; status=1
+  fi
+else
+  printf "  skip  clang not installed — safe_math parity not exercised\n"
 fi
 
 echo
