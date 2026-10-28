@@ -412,6 +412,12 @@ pub struct Parser {
       let op = self.curText()
       let p = prec(op)
       if p == 0 || p < minPrec { break }
+      // a newline ends a statement (SYNTAX.md §2): an operator that starts a
+      // line begins the next one, as in parse_binary (parser.c). Reading it as
+      // a continuation made `log(e)` and `-1` on the next line one expression,
+      // `log(e) - 1`. `catch` may still start a line, as in parse_expr.
+      if op != "catch" && self.pos > 0 && self.pos < self.toks.len &&
+         self.toks[self.pos].line > self.toks[self.pos - 1].line { break }
       self.advance()
       if op == "catch" && self.curText() == "(" {
         self.advance()                       // '('

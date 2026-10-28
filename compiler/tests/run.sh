@@ -10283,6 +10283,43 @@ if command -v clang >/dev/null 2>&1; then
 fi
 
 echo
+echo "== self-hosted: an operator that starts a line begins the next statement =="
+# SYNTAX.md §2: a newline ends a statement, and parse_binary (parser.c) stops
+# at an operator on a new line. The self-hosted parser read it as a
+# continuation: a catch handler's `log(e)` then `-1` became `log(e) - 1`, and
+# `var c: i64 = b` then `-4` initialized c to b - 4.
+cat > $SCRATCH/opo_nlop.opo <<'PROG'
+profile app
+error E { Bad }
+func f(n: i64) throws -> i64 {
+  if n < 0 { throw error.Bad }
+  return n
+}
+func main(ctx: Context) {
+  var logged: i64 = 0
+  let got: i64 = f(-1) catch (e) {
+    logged += 1
+    -1
+  }
+  let b: i64 = 10
+  var c: i64 = b
+  -4
+  c += 1
+  ctx.io.println(format("got={} logged={} c={}", got, logged, c))
+}
+PROG
+if command -v clang >/dev/null 2>&1; then
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_nlop.opo > $SCRATCH/nlop.s 2>$SCRATCH/nlop.err || true
+  clang $SCRATCH/nlop.s -o $SCRATCH/nlop_bin 2>/dev/null || true
+  nlo=$($SCRATCH/nlop_bin 2>&1 | tr '\n' '|' || true)
+  if [ "$nlo" = "got=-1 logged=1 c=11|" ]; then
+    printf "  ok    self-hosted: a leading -1 is its own statement, in a catch handler and after a let\n"
+  else
+    printf "  FAIL  self-hosted leading operator: %s (want got=-1 logged=1 c=11|) %s\n" "$nlo" "$(head -2 $SCRATCH/nlop.err | tr '\n' ' ')"; status=1
+  fi
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else
