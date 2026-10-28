@@ -1632,10 +1632,10 @@ else
 fi
 # NATIVE aarch64 self-hosted backend (no C emitted): opossum → aarch64 asm → binary
 shcgarm=$(./build/opo test selfhost/codegen_arm.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shcgarm" = "42" ]; then
-  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (42)\n"
+if [ "$shcgarm" = "43" ]; then
+  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (43)\n"
 else
-  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/42 passed\n" "$shcgarm"; status=1
+  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/43 passed\n" "$shcgarm"; status=1
 fi
 if command -v clang >/dev/null 2>&1; then
   cat > $SCRATCH/opo_arm_prog.opo <<'PROG'
@@ -7065,6 +7065,145 @@ if ./build/opo check $SCRATCH/opo_fconv_wt.opo 2>&1 | grep -q "opo_fconv_wt.opo:
 else
   printf "  FAIL  wrapTruncate of a float variable: %s\n" \
          "$(./build/opo check $SCRATCH/opo_fconv_wt.opo 2>&1 | tr '\n' ' ')"; status=1
+fi
+
+echo
+echo "== F28: the self-hosted backend runs test blocks (--test) =="
+# `test "…" { … }` was thrown away by the self-hosted parser, so no self-hosted
+# program could be tested and a file that holds only tests compiled to nothing at
+# all (an empty object with no entry point). Test blocks are now declarations, and
+# `--test` — or having no entry point of its own, which is what `opo run` does —
+# emits a runner main whose output is byte-for-byte what `opo test` prints.
+if command -v clang >/dev/null 2>&1; then
+  # 1. a library example: --test output must equal `opo test` exactly
+  ./build/opo run selfhost/codegen_arm.opo --test ../examples/lib/stdlib.opo \
+      > $SCRATCH/tm_stdlib.s 2>$SCRATCH/tm_stdlib.err || true
+  if clang $SCRATCH/tm_stdlib.s -o $SCRATCH/tm_stdlib_bin 2>/dev/null; then
+    set +e
+    $SCRATCH/tm_stdlib_bin > $SCRATCH/tm_stdlib.got 2>&1; tmrc=$?
+    ./build/opo test ../examples/lib/stdlib.opo > $SCRATCH/tm_stdlib.want 2>&1; tmwrc=$?
+    set -e
+    if [ "$tmrc" = "$tmwrc" ] && diff -q $SCRATCH/tm_stdlib.got $SCRATCH/tm_stdlib.want >/dev/null; then
+      printf "  ok    stdlib.opo --test prints exactly what opo test prints (exit %s)\n" "$tmrc"
+    else
+      printf "  FAIL  stdlib.opo --test: '%s' rc %s vs opo test '%s' rc %s\n" \
+             "$(tr '\n' ' ' < $SCRATCH/tm_stdlib.got)" "$tmrc" \
+             "$(tr '\n' ' ' < $SCRATCH/tm_stdlib.want)" "$tmwrc"; status=1
+    fi
+  else
+    printf "  FAIL  stdlib.opo --test did not assemble (%s)\n" "$(head -1 $SCRATCH/tm_stdlib.err)"; status=1
+  fi
+  # 2. a test-only file: no main, no run — it used to emit no entry point at all
+  cat > $SCRATCH/tm_only.opo <<'PROG'
+profile app
+func triple(n: i32) -> i32 { return n * 3 }
+test "triple multiplies by three" {
+  assert(triple(4) == 12)
+  assert(triple(0) == 0)
+}
+test "triple of a negative" {
+  assert(triple(0 - 2) == 0 - 6)
+}
+PROG
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/tm_only.opo \
+      > $SCRATCH/tm_only.s 2>$SCRATCH/tm_only.err || true
+  if clang $SCRATCH/tm_only.s -o $SCRATCH/tm_only_bin 2>/dev/null; then
+    set +e
+    $SCRATCH/tm_only_bin > $SCRATCH/tm_only.got 2>&1; orc=$?
+    set -e
+    ./build/opo run $SCRATCH/tm_only.opo > $SCRATCH/tm_only.want 2>&1
+    if [ "$orc" = "0" ] && diff -q $SCRATCH/tm_only.got $SCRATCH/tm_only.want >/dev/null; then
+      printf "  ok    a test-only file runs its tests with no flag, like opo run (2 tests)\n"
+    else
+      printf "  FAIL  test-only file: '%s' rc %s (opo run '%s')\n" \
+             "$(tr '\n' ' ' < $SCRATCH/tm_only.got)" "$orc" \
+             "$(tr '\n' ' ' < $SCRATCH/tm_only.want)"; status=1
+    fi
+  else
+    printf "  FAIL  the test-only file did not assemble (%s)\n" "$(head -1 $SCRATCH/tm_only.err)"; status=1
+  fi
+  # 3. a failing test: FAIL on stderr, the count on stderr, exit 1 — and the
+  #    passing tests around it still report, in order
+  cat > $SCRATCH/tm_fail.opo <<'PROG'
+profile app
+error Boom { bad }
+func risky(n: i32) throws -> i32 {
+  if n < 0 { throw error.bad }
+  return n * 2
+}
+test "a passing test" { assert((risky(3) catch 0) == 6) }
+test "a throwing test fails" {
+  let v = try risky(0 - 1)
+  assert(v == 0)
+}
+test "another passing test" { assert((risky(5) catch 0) == 10) }
+PROG
+  ./build/opo run selfhost/codegen_arm.opo --test $SCRATCH/tm_fail.opo \
+      > $SCRATCH/tm_fail.s 2>$SCRATCH/tm_fail.cerr || true
+  if clang $SCRATCH/tm_fail.s -o $SCRATCH/tm_fail_bin 2>/dev/null; then
+    set +e
+    $SCRATCH/tm_fail_bin > $SCRATCH/tm_fail.out 2> $SCRATCH/tm_fail.errout; frc=$?
+    ./build/opo test $SCRATCH/tm_fail.opo > $SCRATCH/tm_fail.cout 2> $SCRATCH/tm_fail.cerrout; fcrc=$?
+    set -e
+    if [ "$frc" = "1" ] && [ "$fcrc" = "1" ] && \
+       diff -q $SCRATCH/tm_fail.out $SCRATCH/tm_fail.cout >/dev/null && \
+       diff -q $SCRATCH/tm_fail.errout $SCRATCH/tm_fail.cerrout >/dev/null; then
+      printf "  ok    a failing test reports FAIL on stderr and exits 1, exactly as opo test does\n"
+    else
+      printf "  FAIL  failing test: rc %s/%s out '%s' err '%s' (C out '%s' err '%s')\n" \
+             "$frc" "$fcrc" "$(tr '\n' ' ' < $SCRATCH/tm_fail.out)" \
+             "$(tr '\n' ' ' < $SCRATCH/tm_fail.errout)" \
+             "$(tr '\n' ' ' < $SCRATCH/tm_fail.cout)" \
+             "$(tr '\n' ' ' < $SCRATCH/tm_fail.cerrout)"; status=1
+    fi
+  else
+    printf "  FAIL  the failing-test file did not assemble (%s)\n" "$(head -1 $SCRATCH/tm_fail.cerr)"; status=1
+  fi
+  # 4. without --test a program with main runs main, and the test blocks are gone
+  cat > $SCRATCH/tm_both.opo <<'PROG'
+profile app
+func twice(n: i32) -> i32 { return n + n }
+test "twice doubles" { assert(twice(21) == 42) }
+func main(ctx: Context) { ctx.io.println(format("main {}", twice(4))) }
+PROG
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/tm_both.opo > $SCRATCH/tm_both.s 2>/dev/null || true
+  ./build/opo run selfhost/codegen_arm.opo --test $SCRATCH/tm_both.opo > $SCRATCH/tm_both_t.s 2>/dev/null || true
+  if clang $SCRATCH/tm_both.s -o $SCRATCH/tm_both_bin 2>/dev/null && \
+     clang $SCRATCH/tm_both_t.s -o $SCRATCH/tm_both_tbin 2>/dev/null; then
+    bgot=$($SCRATCH/tm_both_bin 2>&1 | tr '\n' ' ')
+    bwant=$(./build/opo run $SCRATCH/tm_both.opo 2>&1 | tr '\n' ' ')
+    tgot=$($SCRATCH/tm_both_tbin 2>&1 | tr '\n' ' ')
+    twant=$(./build/opo test $SCRATCH/tm_both.opo 2>&1 | tr '\n' ' ')
+    if [ "$bgot" = "main 8 " ] && [ "$bgot" = "$bwant" ] && \
+       [ "$tgot" = "ok   twice doubles all 1 tests passed " ] && [ "$tgot" = "$twant" ]; then
+      printf "  ok    the same file runs main by default and its tests under --test\n"
+    else
+      printf "  FAIL  main-vs-test: default '%s' (C '%s'), --test '%s' (C '%s')\n" \
+             "$bgot" "$bwant" "$tgot" "$twant"; status=1
+    fi
+  else
+    printf "  FAIL  the main+test file did not assemble\n"; status=1
+  fi
+  # 5. the payoff: the self-hosted front end's OWN test suites, run natively
+  for comp in lexer parser; do
+    ./build/opo run selfhost/codegen_arm.opo --test "selfhost/$comp.opo" \
+        > "$SCRATCH/tm_$comp.s" 2>/dev/null || true
+    if clang "$SCRATCH/tm_$comp.s" -o "$SCRATCH/tm_${comp}_bin" 2>/dev/null; then
+      set +e
+      "$SCRATCH/tm_${comp}_bin" > "$SCRATCH/tm_$comp.got" 2>&1
+      set -e
+      ./build/opo test "selfhost/$comp.opo" > "$SCRATCH/tm_$comp.want" 2>&1
+      if diff -q "$SCRATCH/tm_$comp.got" "$SCRATCH/tm_$comp.want" >/dev/null; then
+        printf "  ok    selfhost/%s.opo's own tests run natively with identical output\n" "$comp"
+      else
+        printf "  FAIL  selfhost/%s.opo native test output differs from opo test\n" "$comp"; status=1
+      fi
+    else
+      printf "  FAIL  selfhost/%s.opo --test did not assemble\n" "$comp"; status=1
+    fi
+  done
+else
+  printf "  skip  clang not installed — the self-hosted test runner is not exercised\n"
 fi
 
 echo

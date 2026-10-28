@@ -49,15 +49,26 @@ struct Arm {
   fltNodes: List<i32>        // AST indices of float literals → .double label = position
   strNodes: List<i32>        // AST indices of string literals → label = position
   lamNodes: List<i32>        // AST indices of lambdas → hoisted _opo_lam<k> (k = position)
-  freestanding: bool         // `profile core`: no libc, UART output, _start entry
+  freestanding: bool         // `--free`: bare metal, no libc, UART output, _start entry
+  testMode: bool             // `--test`: emit a runner main that runs every test block
   loopId: i32                // innermost enclosing loop's label id (0 = none)
   loopKind: i32              // 1 = while, 2 = for — selects the label names
   curStruct: string          // owning struct of the current method ("" for free fns) — stable
   fnName: string             // current function/method name (stable AST text)
+  fnTest: i32                // inside test block k: k+1 (0 = an ordinary function)
   lbl: i32                   // label counter
   errs: List<string>         // E9001 diagnostics from verify() — empty = safe to emit
 
   func nextLbl(self: *Arm) -> i32 { self.lbl = self.lbl + 1  return self.lbl }
+  // The label every exit of the current function branches to. A test block is
+  // `opo_test<k>`, and its index travels in fnTest rather than in fnName,
+  // because fnName has to be a STABLE string: format() hands out slots of a
+  // small ring buffer, so a name built with it is overwritten a few calls later.
+  func retLbl(self: *Arm) -> string {
+    if self.curStruct != "" { return format("Lret_{}_{}", self.curStruct, self.fnName) }
+    if self.fnTest > 0 { return format("Lret_{}{}", self.fnName, self.fnTest - 1) }
+    return format("Lret_{}", self.fnName)
+  }
   func off(self: *Arm, name: string) -> i32 {
     var i = 0
     while i < self.scopeNames.len {
@@ -486,7 +497,14 @@ struct Arm {
     return 0 - 1
   }
   // collect float-literal node indices in traversal order (label = position)
+  // A `test` block is only compiled in test mode. Every collector stops at one
+  // otherwise, so a test-only string literal, float or lambda neither reaches
+  // the data section nor gets hoisted and verified as live code.
+  func skipTest(self: *Arm, p: *Parser, i: i32) -> bool {
+    return p.nodes[i].kind == NK.testd && !self.testMode
+  }
   func collectFlts(self: *Arm, p: *Parser, i: i32) {
+    if self.skipTest(p, i) { return }
     if p.nodes[i].kind == NK.num && self.isFloatLit(p.nodes[i].text) { self.fltNodes.append(i) }
     var c = p.nodes[i].first
     while c != -1 {
@@ -496,6 +514,7 @@ struct Arm {
   }
   // collect string-literal node indices in traversal order (label = position)
   func collectStrs(self: *Arm, p: *Parser, i: i32) {
+    if self.skipTest(p, i) { return }
     if p.nodes[i].kind == NK.str_ { self.strNodes.append(i) }
     var c = p.nodes[i].first
     while c != -1 {
@@ -505,6 +524,7 @@ struct Arm {
   }
   // collect lambda node indices → each hoisted to _opo_lam<position>
   func collectLambdas(self: *Arm, p: *Parser, i: i32) {
+    if self.skipTest(p, i) { return }
     if p.nodes[i].kind == NK.lambda { self.lamNodes.append(i) }
     var c = p.nodes[i].first
     while c != -1 {
@@ -850,11 +870,7 @@ struct Arm {
       let ok = self.nextLbl()
       self.loadErr(io)
       io.println(format("\tcbz\tx1, Ltry{}", ok))
-      if self.curStruct != "" {
-        io.println(format("\tb\tLret_{}_{}", self.curStruct, self.fnName))
-      } else {
-        io.println(format("\tb\tLret_{}", self.fnName))
-      }
+      io.println(format("\tb\t{}", self.retLbl()))
       io.println(format("Ltry{}:", ok))
     } else if n.kind == NK.ifst {
       // `let k = if c { A } else { B }` — the statement form already leaves the
@@ -1291,11 +1307,7 @@ struct Arm {
         self.genExpr(p, p.kid(i, 0), io)
         self.coerce(p, p.kid(i, 0), self.fnRet(self.fnName), io)
       }
-      if self.curStruct != "" {
-        io.println(format("\tb\tLret_{}_{}", self.curStruct, self.fnName))
-      } else {
-        io.println(format("\tb\tLret_{}", self.fnName))
-      }
+      io.println(format("\tb\t{}", self.retLbl()))
     } else if n.kind == NK.ifst {
       let id = self.nextLbl()
       self.genExpr(p, p.kid(i, 0), io)
@@ -1343,11 +1355,7 @@ struct Arm {
       io.println("\tadd\tx2, x2, _opo_err@PAGEOFF")
       io.println("\tstr\tx0, [x2]")
       io.println("\tmov\tx0, #0")             // no value on the error path
-      if self.curStruct != "" {
-        io.println(format("\tb\tLret_{}_{}", self.curStruct, self.fnName))
-      } else {
-        io.println(format("\tb\tLret_{}", self.fnName))
-      }
+      io.println(format("\tb\t{}", self.retLbl()))
     } else if n.kind == NK.defr {
       let o = self.defOff(i)                    // reaching it arms the cleanup;
       if o >= 0 {                               // the body runs at function exit
@@ -2198,6 +2206,7 @@ struct Arm {
   }
 
   func verify(self: *Arm, p: *Parser, root: i32) {
+    var nt = 0
     var c = p.nodes[root].first
     while c != -1 {
       let n = p.nodes[c]
@@ -2211,6 +2220,11 @@ struct Arm {
             self.bad(p, c, format("the generic struct `{}` (type parameters need monomorphization)", n.text))
           }
           m = p.nodes[m].next
+        }
+      } else if n.kind == NK.testd {
+        if self.testMode {
+          self.vTest(p, c, nt)
+          nt = nt + 1
         }
       } else if n.kind == NK.unsup {
         self.bad(p, c, format("a top-level `{}` declaration", n.text))
@@ -2227,6 +2241,7 @@ struct Arm {
       let lam = self.lamNodes[lk]
       self.curStruct = ""
       self.fnName = ""
+      self.fnTest = 0
       self.resetFrame()
       self.collect(p, lam)
       self.vBlockOrExpr(p, p.kid(lam, p.kidCount(lam) - 1))
@@ -2237,6 +2252,7 @@ struct Arm {
     let n = p.nodes[i]
     self.curStruct = structName
     if structName == "" && n.text == "main" { self.fnName = "opo_usermain" } else { self.fnName = n.text }
+    self.fnTest = 0
     self.resetFrame()
     self.collect(p, i)
     var np = 0
@@ -2256,6 +2272,17 @@ struct Arm {
       g = p.nodes[g].next
     }
     let body = p.kid(i, p.kidCount(i) - 1)
+    if body >= 0 && p.nodes[body].kind == NK.block { self.vBlock(p, body) }
+  }
+  // a test block is a throws-void function of its own: same frame, same
+  // pending-error flag, so `throw`/`try`/`catch` inside one verify like any body
+  func vTest(self: *Arm, p: *Parser, i: i32, k: i32) {
+    self.curStruct = ""
+    self.fnName = "opo_test"
+    self.fnTest = k + 1
+    self.resetFrame()
+    self.collect(p, i)
+    let body = p.kid(i, 0)
     if body >= 0 && p.nodes[body].kind == NK.block { self.vBlock(p, body) }
   }
   func vBlock(self: *Arm, p: *Parser, i: i32) {
@@ -2702,6 +2729,7 @@ struct Arm {
     // a free `func main(ctx)` becomes _opo_usermain — the real C `_main` entry
     // (with argc/argv) is emitted separately and calls it.
     if structName == "" && n.text == "main" { self.fnName = "opo_usermain" } else { self.fnName = n.text }
+    self.fnTest = 0
     self.scopeNames = List<string>{}
     self.scopeOffs = List<i32>{}
     self.scopeTypes = List<string>{}
@@ -2741,11 +2769,7 @@ struct Arm {
     }
     let body = p.kid(i, p.kidCount(i) - 1)
     if body >= 0 && p.nodes[body].kind == NK.block { self.genBlock(p, body, io) }
-    if structName != "" {
-      io.println(format("Lret_{}_{}:", structName, n.text))
-    } else {
-      io.println(format("Lret_{}:", self.fnName))
-    }
+    io.println(format("{}:", self.retLbl()))
     // every exit funnels through here, so the armed defers run once, in reverse
     // (LIFO) order, around the return value
     if self.defOffs.len > 0 {
@@ -2774,11 +2798,162 @@ struct Arm {
     io.println("\tret")
   }
 
+  // A `test "name" { … }` block becomes _opo_test<k>(), a throws-void function:
+  // `throw`/`try` leave their code in the pending-error word, which the runner
+  // reads to decide pass or fail, and a failed assert aborts the whole run —
+  // exactly the contract gen_test_func() gives the C backend's runner.
+  func genTest(self: *Arm, p: *Parser, i: i32, k: i32, io: Console) {
+    self.curStruct = ""
+    self.fnName = "opo_test"
+    self.fnTest = k + 1
+    self.resetFrame()
+    self.collect(p, i)
+    var frame = (self.cursor + 15) / 16 * 16
+    if frame < 16 { frame = 16 }
+    io.println("\t.p2align 2")
+    io.println(format("_opo_test{}:", k))
+    io.println(format("\tstp\tx29, x30, [sp, #-{}]!", frame))
+    io.println("\tmov\tx29, sp")
+    var di = 0
+    while di < self.defOffs.len {
+      io.println(format("\tstr\txzr, [x29, #{}]", self.defOffs[di]))
+      di = di + 1
+    }
+    let body = p.kid(i, 0)
+    if body >= 0 && p.nodes[body].kind == NK.block { self.genBlock(p, body, io) }
+    io.println(format("{}:", self.retLbl()))
+    if self.defOffs.len > 0 {                    // the same LIFO defer epilogue
+      io.println("\tstr\tx0, [sp, #-16]!")
+      var dj = self.defNodes.len - 1
+      while dj >= 0 {
+        let dn = self.defNodes[dj]
+        let skip = self.nextLbl()
+        io.println(format("\tldr\tx0, [x29, #{}]", self.defOffs[dj]))
+        io.println(format("\tcbz\tx0, Ldef{}", skip))
+        if p.nodes[dn].text == "err" {
+          self.loadErr(io)
+          io.println(format("\tcbz\tx1, Ldef{}", skip))
+        }
+        let db = p.kid(dn, 0)
+        if db >= 0 {
+          if p.nodes[db].kind == NK.block { self.genBlock(p, db, io) } else { self.genStmt(p, db, io) }
+        }
+        io.println(format("Ldef{}:", skip))
+        dj = dj - 1
+      }
+      io.println("\tldr\tx0, [sp], #16")
+    }
+    io.println("\tmov\tsp, x29")
+    io.println(format("\tldp\tx29, x30, [sp], #{}", frame))
+    io.println("\tret")
+  }
+
+  // The runner `main`, byte-for-byte the output gen_test_func()'s caller prints:
+  //   ok   <name>            on stdout, per passing test
+  //   FAIL <name>            on stderr, per failing one
+  //   all N tests passed     on stdout, exit 0
+  //   N test(s) failed       on stderr, exit 1
+  // The name is never a format string (a test called "…%s…" would otherwise read
+  // the varargs list), so it travels as a %s argument or through write(2).
+  func genTestMain(self: *Arm, p: *Parser, root: i32, io: Console) {
+    io.println("\t.section __TEXT,__cstring,cstring_literals")
+    io.println("Lfmt_tok:\t.asciz \"ok   %s\\n\"")
+    io.println("Lfmt_tfail:\t.asciz \"FAIL \"")
+    io.println("Lfmt_tnf:\t.asciz \"%lld test(s) failed\"")
+    var nt = 0
+    var c = p.nodes[root].first
+    while c != -1 {
+      if p.nodes[c].kind == NK.testd {
+        io.println(format("Ltname{}:\t.asciz {}", nt, p.nodes[c].text))
+        nt = nt + 1
+      }
+      c = p.nodes[c].next
+    }
+    io.println(format("Lfmt_tall:\t.asciz \"all {} tests passed\\n\"", nt))
+    io.println("\t.section __DATA,__data")
+    io.println("\t.p2align 3")
+    io.println("_opo_testbuf:\t.space 64")
+    io.println("\t.text")
+    io.println("\t.p2align 2")
+    io.println("\t.globl\t_main")
+    io.println("_main:")
+    io.println("\tstp\tx29, x30, [sp, #-32]!")
+    io.println("\tmov\tx29, sp")
+    io.println("\tadrp\tx9, _opo_argc@PAGE")
+    io.println("\tadd\tx9, x9, _opo_argc@PAGEOFF")
+    io.println("\tstr\tx0, [x9]")
+    io.println("\tadrp\tx9, _opo_argv@PAGE")
+    io.println("\tadd\tx9, x9, _opo_argv@PAGEOFF")
+    io.println("\tstr\tx1, [x9]")
+    io.println("\tstr\txzr, [x29, #16]")            // failure count
+    var k = 0
+    while k < nt {
+      io.println("\tadrp\tx9, _opo_err@PAGE")       // no error pending on entry
+      io.println("\tadd\tx9, x9, _opo_err@PAGEOFF")
+      io.println("\tstr\txzr, [x9]")
+      io.println(format("\tbl\t_opo_test{}", k))
+      io.println("\tadrp\tx9, _opo_err@PAGE")
+      io.println("\tadd\tx9, x9, _opo_err@PAGEOFF")
+      io.println("\tldr\tx9, [x9]")
+      io.println(format("\tcbnz\tx9, Ltbad{}", k))
+      io.println("\tsub\tsp, sp, #16")
+      io.println(format("\tadrp\tx0, Ltname{}@PAGE", k))
+      io.println(format("\tadd\tx0, x0, Ltname{}@PAGEOFF", k))
+      io.println("\tstr\tx0, [sp]")
+      io.println("\tadrp\tx0, Lfmt_tok@PAGE")
+      io.println("\tadd\tx0, x0, Lfmt_tok@PAGEOFF")
+      io.println("\tbl\t_printf")
+      io.println("\tadd\tsp, sp, #16")
+      io.println(format("\tb\tLtnext{}", k))
+      io.println(format("Ltbad{}:", k))
+      io.println("\tadrp\tx0, Lfmt_tfail@PAGE")
+      io.println("\tadd\tx0, x0, Lfmt_tfail@PAGEOFF")
+      io.println("\tmov\tx1, #0")
+      io.println("\tbl\t_opo_eputs")
+      io.println(format("\tadrp\tx0, Ltname{}@PAGE", k))
+      io.println(format("\tadd\tx0, x0, Ltname{}@PAGEOFF", k))
+      io.println("\tmov\tx1, #1")
+      io.println("\tbl\t_opo_eputs")
+      io.println("\tldr\tx9, [x29, #16]")
+      io.println("\tadd\tx9, x9, #1")
+      io.println("\tstr\tx9, [x29, #16]")
+      io.println(format("Ltnext{}:", k))
+      k = k + 1
+    }
+    io.println("\tldr\tx9, [x29, #16]")
+    io.println("\tcbz\tx9, Ltallok")
+    io.println("\tadrp\tx0, _opo_testbuf@PAGE")     // "<n> test(s) failed" → stderr
+    io.println("\tadd\tx0, x0, _opo_testbuf@PAGEOFF")
+    io.println("\tmov\tx1, #64")
+    io.println("\tadrp\tx2, Lfmt_tnf@PAGE")
+    io.println("\tadd\tx2, x2, Lfmt_tnf@PAGEOFF")
+    io.println("\tsub\tsp, sp, #16")
+    io.println("\tldr\tx9, [x29, #16]")
+    io.println("\tstr\tx9, [sp]")
+    io.println("\tbl\t_snprintf")
+    io.println("\tadd\tsp, sp, #16")
+    io.println("\tadrp\tx0, _opo_testbuf@PAGE")
+    io.println("\tadd\tx0, x0, _opo_testbuf@PAGEOFF")
+    io.println("\tmov\tx1, #1")
+    io.println("\tbl\t_opo_eputs")
+    io.println("\tmov\tw0, #1")
+    io.println("\tldp\tx29, x30, [sp], #32")
+    io.println("\tret")
+    io.println("Ltallok:")
+    io.println("\tadrp\tx0, Lfmt_tall@PAGE")
+    io.println("\tadd\tx0, x0, Lfmt_tall@PAGEOFF")
+    io.println("\tbl\t_printf")
+    io.println("\tmov\tw0, #0")
+    io.println("\tldp\tx29, x30, [sp], #32")
+    io.println("\tret")
+  }
+
   // a hoisted lambda body: _opo_lam<k>(params) { return <body-expr> }
   // (non-capturing; the body's value is left in x0, then we return)
   func genLambda(self: *Arm, p: *Parser, i: i32, k: i32, io: Console) {
     self.curStruct = ""
     self.fnName = ""
+    self.fnTest = 0
     self.scopeNames = List<string>{}
     self.scopeOffs = List<i32>{}
     self.scopeTypes = List<string>{}
@@ -2884,6 +3059,12 @@ struct Arm {
 
   func genProgram(self: *Arm, p: *Parser, root: i32, io: Console) {
     self.declare(p, root)
+    // `opo test`, and `opo run` on a file with no entry point of its own, both
+    // run the tests; anything else runs main, and test bodies are dead code.
+    // This is settled FIRST: the collectors below skip a test block unless
+    // testMode says it is live.
+    let runner = wantRunner(p, root, self.testMode)
+    self.testMode = runner
     var c = 0 - 1
     // read-only data: printf formats + every string literal
     self.collectStrs(p, root)
@@ -2919,7 +3100,7 @@ struct Arm {
     while c != -1 {
       let n = p.nodes[c]
       if n.kind == NK.fn {
-        self.genFunc(p, c, "", io)
+        if !(runner && n.text == "main") { self.genFunc(p, c, "", io) }
         if n.text == "run" { hasRun = true  if n.typ != "" { runVoid = false } }
         if n.text == "main" { hasMain = true }
       } else if n.kind == NK.structd {
@@ -2932,6 +3113,17 @@ struct Arm {
         }
       }
       c = p.nodes[c].next
+    }
+    if runner {                                  // one function per test block
+      var tk = 0
+      c = p.nodes[root].first
+      while c != -1 {
+        if p.nodes[c].kind == NK.testd {
+          self.genTest(p, c, tk, io)
+          tk = tk + 1
+        }
+        c = p.nodes[c].next
+      }
     }
     // bare metal: our own entry point, then halt; plus the PL011 puts helper
     if self.freestanding {
@@ -2955,8 +3147,9 @@ struct Arm {
       io.println("Lopo_puts_done:")
       io.println("\tret")
     }
+    if runner && !self.freestanding { self.genTestMain(p, root, io) }
     // C entry: stash argc/argv (capabilities), then call user main(ctx) or run()
-    if (hasMain || hasRun) && !self.freestanding {
+    if !runner && (hasMain || hasRun) && !self.freestanding {
       io.println("\t.p2align 2")
       io.println("\t.globl\t_main")
       io.println("_main:")
@@ -3118,9 +3311,37 @@ func newArm() -> Arm {
     enumNames: List<string>{}, evEnum: List<string>{}, evName: List<string>{}, evOrd: List<i32>{}, evArity: List<i32>{},
     vfVar: List<string>{}, vfIdx: List<i32>{}, vfType: List<string>{},
     fltNodes: List<i32>{}, strNodes: List<i32>{}, lamNodes: List<i32>{},
-    freestanding: false, loopId: 0, loopKind: 0, curStruct: "", fnName: "", lbl: 0,
+    freestanding: false, testMode: false,
+    loopId: 0, loopKind: 0, curStruct: "", fnName: "", fnTest: 0, lbl: 0,
     errs: List<string>{}
   }
+}
+
+// does this program declare `func main` / `func run` at top level?
+func hasMainOf(p: *Parser, root: i32) -> bool {
+  var c = p.nodes[root].first
+  while c != -1 {
+    if p.nodes[c].kind == NK.fn && p.nodes[c].text == "main" { return true }
+    c = p.nodes[c].next
+  }
+  return false
+}
+func hasRunOf(p: *Parser, root: i32) -> bool {
+  var c = p.nodes[root].first
+  while c != -1 {
+    if p.nodes[c].kind == NK.fn && p.nodes[c].text == "run" { return true }
+    c = p.nodes[c].next
+  }
+  return false
+}
+func countTests(p: *Parser, root: i32) -> i32 {
+  var n = 0
+  var c = p.nodes[root].first
+  while c != -1 {
+    if p.nodes[c].kind == NK.testd { n = n + 1 }
+    c = p.nodes[c].next
+  }
+  return n
 }
 
 // does this source declare `profile core` (freestanding, no libc)?
@@ -3137,12 +3358,21 @@ func isCoreProfile(src: string) -> bool {
 // Verify before emitting. Diagnostics are collected on a throwaway Arm so the
 // tables are built without a byte reaching stdout: an unsupported program gets
 // error[E9001] on stderr and NO assembly, never a wrong program.
-func checkProgram(p: *Parser, root: i32, freestanding: bool) -> List<string> {
+func checkProgram(p: *Parser, root: i32, freestanding: bool, testMode: bool) -> List<string> {
   var v = newArm()
   v.freestanding = freestanding
+  v.testMode = testMode
   v.declare(p, root)
   v.verify(p, root)
   return v.errs
+}
+
+// `opo test` semantics: the runner owns main when asked for, and also when the
+// file has no entry point of its own but does have tests (which is what
+// `opo run examples/lib/safe_math.opo` does).
+func wantRunner(p: *Parser, root: i32, testMode: bool) -> bool {
+  if testMode { return true }
+  return !hasMainOf(p, root) && !hasRunOf(p, root) && countTests(p, root) > 0
 }
 
 func reportErrs(errs: List<string>) {
@@ -3156,13 +3386,14 @@ func reportErrs(errs: List<string>) {
 func emitAsm(src: string, io: Console) {
   var p = newParser(src)
   let root = p.program()
-  let errs = checkProgram(&p, root, isCoreProfile(src))
+  let free = isCoreProfile(src)
+  let errs = checkProgram(&p, root, free, wantRunner(&p, root, false))
   if errs.len > 0 {
     reportErrs(errs)
     return
   }
   var a = newArm()
-  a.freestanding = isCoreProfile(src)
+  a.freestanding = free
   a.genProgram(&p, root, io)
 }
 
@@ -3180,7 +3411,7 @@ func emitTwo(modSrc: string, mainSrc: string, io: Console) {
   }
   var p = Parser{ toks: toks, pos: 0, nodes: List<Node>{}, nsl: false, lastTypeArg: "" }
   let root = p.program()
-  let errs = checkProgram(&p, root, false)
+  let errs = checkProgram(&p, root, false, wantRunner(&p, root, false))
   if errs.len > 0 {
     reportErrs(errs)
     return
@@ -3310,11 +3541,28 @@ struct Merger {
   }
 }
 
+// codegen_arm [--test] <file.opo> [module.opo]
+//   --test  emit a runner main that runs every `test` block, printing exactly
+//           what `opo test` prints (this is the `opo test` half of parity)
 func main(ctx: Context) throws {
   var src = "func fib(n: i32) -> i32 { if n < 2 { return n }\n return fib(n - 1) + fib(n - 2) }\nfunc run() -> i32 { return fib(10) }"
-  let path = ctx.args.get(1) orelse ""
+  var path = ""
+  var path2 = ""
+  var wantTest = false
+  var ai = 1
+  var more = true
+  while more {
+    let arg = ctx.args.get(ai) orelse ""
+    if arg.len == 0 {
+      more = false
+    } else {
+      if arg == "--test" { wantTest = true }
+      else if path.len == 0 { path = arg }
+      else if path2.len == 0 { path2 = arg }
+      ai = ai + 1
+    }
+  }
   if path.len > 0 { src = ctx.fs.readAll(path) catch src }
-  let path2 = ctx.args.get(2) orelse ""
   if path2.len > 0 {
     let mod = ctx.fs.readAll(path2) catch ""     // explicit module: codegen_arm main.opo mod.opo
     emitTwo(mod, src, ctx.io)
@@ -3326,13 +3574,15 @@ func main(ctx: Context) throws {
   m.addTokens(src, false, path)                  // the root keeps its main/tests
   var p = Parser{ toks: m.toks, pos: 0, nodes: List<Node>{}, nsl: false, lastTypeArg: "" }
   let root = p.program()
-  let errs = checkProgram(&p, root, isCoreProfile(src))
+  let free = isCoreProfile(src)
+  let errs = checkProgram(&p, root, free, wantRunner(&p, root, wantTest))
   if errs.len > 0 {
     reportErrs(errs)                  // stderr, so stdout stays empty
     throw error.unsupported            // …and the exit status is non-zero
   }
   var a = newArm()
-  a.freestanding = isCoreProfile(src)
+  a.freestanding = free
+  a.testMode = wantTest
   a.genProgram(&p, root, ctx.io)
 }
 
@@ -3529,6 +3779,30 @@ test "assigns through struct fields and list elements (real lvalues)" {
   emitAsm("struct S { n: i32 }\nfunc run() -> i32 { var s = S{n: 1}\n s.n = 7\n s.n += 2\n return s.n }", io3)
   assert(io3.out.contains("str\tx0, [x1]"))       // field store
   assert(io3.out.contains("ldr\tx2, [x1]"))       // read-modify-write for +=
+}
+
+test "test blocks become a runner main in test mode, dead code otherwise" {
+  var p = newParser("func f() -> i32 { return 1 }\ntest \"one\" { assert(f() == 1) }")
+  let root = p.program()
+  var a = newArm()
+  a.testMode = true
+  var io = FakeConsole{}
+  a.genProgram(&p, root, io)
+  assert(io.out.contains("_opo_test0:"))         // one function per test block
+  assert(io.out.contains("bl\t_opo_test0"))      // …called by the runner
+  assert(io.out.contains("ok   %s"))             // the exact lines `opo test` prints
+  assert(io.out.contains("test(s) failed"))
+  assert(io.out.contains("all 1 tests passed"))
+
+  // the default mode runs main: a test body must not reach the output at all
+  var q = newParser("func run() -> i32 { return 1 }\ntest \"one\" { assert(run() == 2) }")
+  let r2 = q.program()
+  var b = newArm()
+  var io2 = FakeConsole{}
+  b.genProgram(&q, r2, io2)
+  assert(!io2.out.contains("_opo_test0:"))
+  assert(!io2.out.contains("all 1 tests passed"))
+  assert(io2.out.contains("bl\t_run"))
 }
 
 test "assert and unreachable trap with the C runtime's wording" {

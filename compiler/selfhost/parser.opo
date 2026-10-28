@@ -13,7 +13,7 @@ pub enum NK {
   prog, fn, param, letd, ret, estmt, call, binop, num, name, str_, block,
   ifst, whilest, forst, switchst, arm, structd, field, enumd, variant, brk, cont, assign,
   member, index, structlit, fieldinit, range, lambda, unop, defr, errd, throwst, tryx,
-  arraylit, unsup
+  arraylit, unsup, testd
 }
 
 // child/sibling arena node: `first` = first child, `next` = next sibling (-1 = none)
@@ -66,6 +66,7 @@ func nkName(k: NK) -> string {
     NK.throwst  => "throw"
     NK.tryx     => "try"
     NK.unsup    => "unsupported"
+    NK.testd    => "test"
     else        => "fieldinit"
   }
 }
@@ -794,8 +795,16 @@ pub struct Parser {
         self.addKid(prog, self.enumDecl())
       } else if t == "error" && self.peekText(2) == "{" {
         self.addKid(prog, self.errorDecl())
+      } else if t == "test" && self.peekKind(1) == TokKind.strlit {
+        // a named `test "…" { … }` block: kept as a declaration of its own, so a
+        // backend can run it. It is NOT part of the program a `main` entry runs.
+        self.advance()                     // `test`
+        let td = self.mk(NK.testd, self.curText())   // the name, still quoted
+        self.advance()                     // the name literal
+        self.addKid(td, self.block())
+        self.addKid(prog, td)
       } else if t == "test" {
-        self.skipBraced()                  // a test block is not part of the program
+        self.skipBraced()                  // `test { … }` with no name: not a test
       } else if t == "pub" && (self.peekText(1) == "func" || self.peekText(1) == "struct" || self.peekText(1) == "enum") {
         self.advance()                     // `pub` on a top-level decl
       } else if t == "union" || t == "extend" || t == "protocol" || t == "comp" {
@@ -1005,8 +1014,12 @@ test "AST nodes carry a source position, and skipped top-level decls are recorde
   assert(q.nodes[q.kid(r2, 2)].kind == NK.fn && q.nodes[q.kid(r2, 2)].text == "run")
   assert(q.kidCount(r2) == 3)              // the union body did not leak extra decls
 
-  // a `test` block is skipped whole — its body must not become top-level decls
+  // a `test` block becomes one declaration holding its body — its statements
+  // must not leak out as top-level decls
   var t = newParser("test \"x\" { let a = 1 }\nfunc run() -> i32 { return 0 }")
   let r3 = t.program()
-  assert(t.kidCount(r3) == 1 && t.nodes[t.kid(r3, 0)].text == "run")
+  assert(t.kidCount(r3) == 2)
+  assert(t.nodes[t.kid(r3, 0)].kind == NK.testd && t.nodes[t.kid(r3, 0)].text == "\"x\"")
+  assert(t.nodes[t.kid(t.kid(r3, 0), 0)].kind == NK.block)
+  assert(t.nodes[t.kid(r3, 1)].text == "run")
 }
