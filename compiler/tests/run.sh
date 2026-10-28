@@ -2936,6 +2936,32 @@ else
 fi
 
 echo
+echo "== native: a function name of any length =="
+# aarch64.c built each function's label in a 160-byte buffer, while every call
+# spelled the name whole: a name over 159 characters defined a label nothing
+# called and failed to link, and two names sharing their first 159 characters
+# defined the same label twice. Lines past 511 bytes were cut short as well.
+lnp=$(printf '%0159d' 0 | tr 0 a)
+lnq=$(printf '%0600d' 0 | tr 0 q)
+printf 'profile core\nfunc %s_one(n: i64) -> i64 { return n + 1 }\nfunc %s_two(n: i64) -> i64 { return n + 2 }\nstruct Thing {\n  v: i64\n  func %s_get(self: Thing) -> i64 { return self.v }\n}\nfunc main() {\n  let t = Thing{ v: 7 }\n  println(%s_one(40))\n  println(%s_two(40))\n  println(t.%s_get())\n}\n' \
+  "$lnp" "$lnp" "$lnp" "$lnp" "$lnp" "$lnp" > $SCRATCH/opo_lname.opo
+printf 'profile core\nfunc %s(n: i64) -> i64 { return n * 3 }\nfunc main() {\n  println(%s(14))\n}\n' \
+  "$lnq" "$lnq" > $SCRATCH/opo_lname600.opo
+lnout=$(./build/opo native $SCRATCH/opo_lname.opo 2>&1 | tr '\n' ' ' | cut -c1-300)
+lnout6=$(./build/opo native $SCRATCH/opo_lname600.opo 2>&1 | tr '\n' ' ' | cut -c1-300)
+if [ "$lnout" = "41 42 7 " ] && [ "$lnout6" = "42 " ]; then
+  printf "  ok    opo native: 163- and 600-character function names link, and a shared 159-character prefix does not collide\n"
+else
+  printf "  FAIL  long function names under opo native printed: %s / %s\n" "$lnout" "$lnout6"; status=1
+fi
+lnobj=$(./build/opo obj $SCRATCH/opo_lname.opo 2>&1 | tr '\n' ' ' | cut -c1-300)
+if [ "$lnobj" = "41 42 7 " ]; then
+  printf "  ok    opo obj: 163-character names sharing a 159-character prefix stay two symbols\n"
+else
+  printf "  FAIL  long function names under opo obj printed: %s\n" "$lnobj"; status=1
+fi
+
+echo
 echo "== F24: per-process scratch paths (concurrent compiles) =="
 # Two programs whose outputs cannot be confused. If one compile clobbers
 # another's intermediate, a run prints the *other* program's answer (or dies),

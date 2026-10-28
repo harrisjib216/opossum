@@ -32,13 +32,37 @@ static void bput(Buf *b, const char *s) {
   b->n += l;
   b->s[b->n] = '\0';
 }
+/* a line longer than tmp (a long function name) is written whole: cut short,
+ * a label lost its colon or a call its target */
 static void bfmt(Buf *b, const char *fmt, ...) {
   char tmp[512];
   va_list ap;
   va_start(ap, fmt);
-  vsnprintf(tmp, sizeof(tmp), fmt, ap);
+  int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
   va_end(ap);
-  bput(b, tmp);
+  if (n < 0) return;
+  if ((size_t)n < sizeof(tmp)) { bput(b, tmp); return; }
+  char *big = malloc((size_t)n + 1);
+  va_start(ap, fmt);
+  vsnprintf(big, (size_t)n + 1, fmt, ap);
+  va_end(ap);
+  bput(b, big);
+  free(big);
+}
+/* a formatted string of any length, on the heap */
+static char *afmt(const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(NULL, 0, fmt, ap);
+  va_end(ap);
+  char *s = malloc(n > 0 ? (size_t)n + 1 : 1);
+  s[0] = 0;
+  if (n > 0) {
+    va_start(ap, fmt);
+    vsnprintf(s, (size_t)n + 1, fmt, ap);
+    va_end(ap);
+  }
+  return s;
 }
 
 /* ------------------------------------------------------------------ */
@@ -3706,13 +3730,12 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
   a->frame = frame;
   if (frame > FRAME_MAX) unsupported(a, fn->tok, "a stack frame over 16 MB");
 
-  char label[160];
-  if (sname.len)
-    snprintf(label, sizeof(label), "%.*s_%.*s", sname.len, sname.start, fn->tok.len, fn->tok.start);
-  else
-    snprintf(label, sizeof(label), "%.*s", fn->tok.len, fn->tok.start);
-  char retlbl[176];
-  snprintf(retlbl, sizeof(retlbl), "Lret_%s", label);
+  /* the symbol, whatever its length: a 160-byte buffer cut a longer name
+   * short, so calls (which spell it whole) linked to nothing, and two names
+   * sharing their first 159 bytes were the same label */
+  char *label = sname.len ? afmt("%.*s_%.*s", sname.len, sname.start, fn->tok.len, fn->tok.start)
+                          : afmt("%.*s", fn->tok.len, fn->tok.start);
+  char *retlbl = afmt("Lret_%s", label);
   a->ret_label = retlbl;
 
   bput(&a->text, "\t.p2align 2\n");
@@ -3815,18 +3838,20 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
   }
   bput(&a->text, "\tret\n");
   if (g_freestanding) { /* where the stack check branches: nothing is written yet */
-    char loc[512], msg[700];
+    char loc[512];
     trap_loc(a, fn->tok, loc, sizeof(loc));
-    if (sname.len)
-      snprintf(msg, sizeof(msg), "opossum: stack overflow entering `%.*s.%.*s` at %s",
-               sname.len, sname.start, fn->tok.len, fn->tok.start, loc);
-    else
-      snprintf(msg, sizeof(msg), "opossum: stack overflow entering `%.*s` at %s",
-               fn->tok.len, fn->tok.start, loc);
+    char *msg = sname.len ? afmt("opossum: stack overflow entering `%.*s.%.*s` at %s",
+                                 sname.len, sname.start, fn->tok.len, fn->tok.start, loc)
+                          : afmt("opossum: stack overflow entering `%.*s` at %s",
+                                 fn->tok.len, fn->tok.start, loc);
     bfmt(&a->text, "Lso%d:\n", so);
     emit_trap_msg(a, msg);
+    free(msg);
   }
   bput(&a->text, "\n");
+  a->ret_label = NULL;
+  free(retlbl);
+  free(label);
 }
 
 /* ------------------------------------------------------------------ */
