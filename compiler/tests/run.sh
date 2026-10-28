@@ -8577,6 +8577,17 @@ for b in run native; do
     printf "  FAIL  %s scoping: %s (want %s)\n" "$bl" "$sco" "$scexp"; status=1
   fi
 done
+# an inner `let x` and a later outer `let x: i64?` (two slots) shared one
+# 1-slot frame slot natively, so the optional's flag overwrote the next local
+printf 'profile app\nfunc main(ctx: Context) {\n  if true {\n    let x = 5\n    ctx.io.println(x)\n  }\n  let x: i64? = 9\n  let y = 100\n  ctx.io.println((x orelse 0) + y)\n}\n' > $SCRATCH/opo_scope_opt.opo
+for b in run native obj; do
+  sco=$(./build/opo $b $SCRATCH/opo_scope_opt.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$sco" = "5|109|" ]; then
+    printf "  ok    opo %s: a sibling scope's 1-slot x and a later optional x keep their own slots\n" "$b"
+  else
+    printf "  FAIL  opo %s: 1-slot x then optional x: %s (want 5|109|)\n" "$b" "$sco"; status=1
+  fi
+done
 # a deferred statement runs at a later exit, where an inner declaration may
 # hide a name it reads: native resolves it where it was written; C emits it as
 # text at the exit, so it refuses rather than print the inner one
