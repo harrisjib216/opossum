@@ -131,10 +131,10 @@ else
   status=1
 fi
 smout=$(./build/opo run ../examples/lib/safe_math.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$smout" = "4" ]; then
-  printf "  ok    safe_math.opo tests pass (slices, string.toInt, optional-of-struct, contracts, wrapping operators, test runner)\n"
+if [ "$smout" = "5" ]; then
+  printf "  ok    safe_math.opo tests pass (slices, string.toInt, optional-of-struct, contracts, wrapping operators, wrapTruncate, test runner)\n"
 else
-  printf "  FAIL  safe_math.opo passed %s/4 tests\n" "$smout"
+  printf "  FAIL  safe_math.opo passed %s/5 tests\n" "$smout"
   status=1
 fi
 iniout=$(./build/opo run ../examples/lib/ini.opo 2>/dev/null | grep -c "^ok  ")
@@ -6676,6 +6676,72 @@ if [ "$mo" = "1 v 1 w|" ]; then
   printf "  ok    C: a Map<string, string> local and field still put and get\n"
 else
   printf "  FAIL  Map<string, string> printed: %s (want 1 v 1 w|)\n" "$mo"; status=1
+fi
+
+echo
+echo "== §6: wrapTruncate(T, x) opts into truncation explicitly (both backends) =="
+# SYNTAX.md §6 gives a narrowing conversion two halves: `i32(n)` is checked and
+# `wrapTruncate(i32, n)` keeps the low bits. Only the silent half existed: the
+# builtin was unknown, so the C backend emitted a call to an undefined
+# `wrapTruncate()` and `opo native` refused the program -- there was no way to
+# ask for truncation, and no way to tell asking for it from forgetting.
+cat > $SCRATCH/opo_wrapt.opo <<'WTEOF'
+profile app
+func main(ctx: Context) {
+  let n: i64 = 5_000_000_000
+  ctx.io.println(wrapTruncate(i32, n))
+  ctx.io.println(wrapTruncate(u16, 70000))
+  let w: i64 = -1
+  ctx.io.println(wrapTruncate(u64, w))
+  ctx.io.println(wrapTruncate(u32, w))
+  ctx.io.println(wrapTruncate(i8, u8(200)))
+  let q: u16 = 65535
+  ctx.io.println(wrapTruncate(u16, i32(q) + 1))
+  ctx.io.println(wrapTruncate(u8, 300) + 1)
+  ctx.io.println(wrapTruncate(byte, 511))
+  ctx.io.println(wrapTruncate(i64, w))
+}
+WTEOF
+wtexp="705032704 4464 18446744073709551615 4294967295 -56 0 45 255 -1 "
+wtc=$(./build/opo run $SCRATCH/opo_wrapt.opo 2>/dev/null | tr '\n' ' ')
+if [ "$wtc" = "$wtexp" ]; then
+  printf "  ok    wrapTruncate keeps the low bits and the target's signedness (C)\n"
+else
+  printf "  FAIL  wrapTruncate (C backend) printed: %s\n" "$wtc"; status=1
+fi
+wtn=$(./build/opo native $SCRATCH/opo_wrapt.opo 2>/dev/null | tr '\n' ' ')
+if [ "$wtn" = "$wtexp" ]; then
+  printf "  ok    wrapTruncate keeps the low bits and the target's signedness (native)\n"
+else
+  printf "  FAIL  wrapTruncate (native) printed: %s\n" "$wtn"; status=1
+fi
+# the old behaviour is gone: neither backend may reach an undefined function
+if ./build/opo run $SCRATCH/opo_wrapt.opo 2>&1 >/dev/null | grep -qi "wrapTruncate"; then
+  printf "  FAIL  wrapTruncate still reaches C as an undefined call\n"; status=1
+else
+  printf "  ok    wrapTruncate no longer lowers to an undefined C function\n"
+fi
+if ./build/opo native $SCRATCH/opo_wrapt.opo >/dev/null 2>$SCRATCH/wt.nerr; then
+  printf "  ok    native lowers wrapTruncate instead of refusing it with E9001\n"
+else
+  printf "  FAIL  native still refuses wrapTruncate: %s\n" "$(tr '\n' ' ' < $SCRATCH/wt.nerr)"; status=1
+fi
+# a misuse is a diagnostic, never a guess: the type must be a sized integer
+cat > $SCRATCH/opo_wrapt_bad.opo <<'WTEOF'
+profile app
+func main(ctx: Context) {
+  ctx.io.println(wrapTruncate(f32, 1))
+  ctx.io.println(wrapTruncate(300))
+  ctx.io.println(wrapTruncate(i32, 1.5))
+}
+WTEOF
+wtb=$(./build/opo check $SCRATCH/opo_wrapt_bad.opo 2>&1 | tr '\n' ' ')
+wt48=$(./build/opo check $SCRATCH/opo_wrapt_bad.opo 2>&1 | grep -c "error\[E0048\]" || true)
+wt45=$(./build/opo check $SCRATCH/opo_wrapt_bad.opo 2>&1 | grep -c "error\[E0045\]" || true)
+if [ "$wt48" = "2" ] && [ "$wt45" = "1" ]; then
+  printf "  ok    wrapTruncate(f32, …) and a missing type are E0048; a float value is E0045\n"
+else
+  printf "  FAIL  wrapTruncate misuse diagnostics: %s\n" "$wtb"; status=1
 fi
 
 echo

@@ -66,6 +66,7 @@ enum {
                                * from another module */
   SEMA_E_PRIVATE_MEMBER = 47, /* a non-`pub` field or method of another module's
                                * struct (also in a struct literal, §17) */
+  SEMA_E_WRAPTRUNC = 48,      /* `wrapTruncate(T, x)` used with a non-integer T or bad arity */
 };
 
 #endif /* OPO_SEMA_H */

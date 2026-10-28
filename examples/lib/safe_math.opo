@@ -56,6 +56,13 @@ pub func mix(seed: u32, x: u32) -> u32 {
   return seed *% 31 +% x -% 1
 }
 
+// --- A narrowing conversion is checked; truncation has to be asked for. ---
+// `u16(h)` would trap on a hash that does not fit 16 bits, which is right
+// everywhere except here: a bucket index wants the low bits and says so.
+pub func bucket(h: u64) -> u16 {
+  return wrapTruncate(u16, h)
+}
+
 // --- Environmental failure (defense) vs. a bug (offense). ---
 error ParseError { Empty, NotANumber }
 
@@ -77,6 +84,11 @@ test "wrapping operators wrap at the type's width" {
   let data: []byte = [200, 100]
   assert(checksum(data) == 44)              // 300 mod 256
   assert(mix(4294967295, 2) == 4294967266)  // (2^32-1)*31 mod 2^32 = 4294967265
+}
+
+test "wrapTruncate keeps the low bits a checked conversion would refuse" {
+  assert(bucket(70000) == 4464)             // 70000 mod 65536
+  assert(bucket(65535) == 65535)            // already in range: unchanged
 }
 
 test "clamp honors its contract" {

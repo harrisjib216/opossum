@@ -806,6 +806,33 @@ static void check_untyped_operands(Ctx *c, Node *n, Type r, Type a, Type b) {
     check_int_const_fits(c, n->kids[1], r.name);
 }
 
+/* the value of the `i`th ND_ARG of a call, or NULL */
+static Node *call_arg(Node *n, int i) {
+  int k = 0;
+  for (int j = 1; j < n->nkids; j++)
+    if (n->kids[j]->kind == ND_ARG && k++ == i) return arg_value(n->kids[j]);
+  return NULL;
+}
+
+/* `wrapTruncate(T, x)` (§6) — the explicit opt-in to silent truncation, the
+ * one conversion that keeps the low bits instead of trapping. `T` names a
+ * sized integer type and the result has that type; a float has no low bits to
+ * keep, so `wrapTruncate(f32, x)` and `wrapTruncate(i32, 1.5)` are errors. */
+static Type check_wrap_truncate(Ctx *c, Node *n, int nargs) {
+  Node *t = call_arg(n, 0), *v = call_arg(n, 1);
+  if (nargs != 2 || !t || t->kind != ND_IDENT || !is_int_name(t->tok)) {
+    ERR(c, SEMA_E_WRAPTRUNC, n->kids[0]->tok,
+        "`wrapTruncate(T, x)` takes a sized integer type and a value "
+        "(§6: `wrapTruncate(i32, n)`)");
+    return t_of(T_UNKNOWN);
+  }
+  if (v && is_float_const(c, v, 0)) {
+    err_float_at_int(c, first_tok(v), t->tok);
+    return (Type){T_INT, 0, t->tok};
+  }
+  return (Type){T_INT, 0, t->tok};
+}
+
 /* infer a type for an expression, checking it (and its children) as we go */
 static Type infer(Ctx *c, Node *n) {
   if (!n) return t_of(T_UNKNOWN);
@@ -868,6 +895,8 @@ static Type infer(Ctx *c, Node *n) {
         else infer(c, n->kids[i]); /* check other children */
       if (callee->kind == ND_IDENT) {
         if (name_is(callee->tok, "format")) return t_of(T_STRING);
+        if (name_is(callee->tok, "wrapTruncate"))
+          return check_wrap_truncate(c, n, nargs);
         if (is_int_name(callee->tok)) return (Type){T_INT, 0, callee->tok};
         if (is_float_name(callee->tok)) return (Type){T_FLOAT, 0, callee->tok};
         if (name_is(callee->tok, "bool")) return t_of(T_BOOL);

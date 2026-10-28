@@ -685,6 +685,7 @@ static Ty expr_type(Asm *a, Node *n) {
       if (callee->kind == ND_IDENT) {
         if (fname_is_float(callee->tok)) return T_FLOAT;  /* f32(x)/f64(x) */
         if (fname_is_num(callee->tok)) return T_INT;      /* other T(x) */
+        if (name_is(callee->tok, "wrapTruncate")) return T_INT; /* §6 */
         return func_returns_float(a, callee->tok) ? T_FLOAT : T_INT;
       }
       if (callee->kind == ND_MEMBER) {
@@ -785,6 +786,14 @@ static int call_argc(Node *n) {
     if (n->kids[i]->kind == ND_ARG) c++;
   return c;
 }
+/* the value of the `i`th ND_ARG of a call, or NULL */
+static Node *call_arg_n(Node *n, int i) {
+  int k = 0;
+  for (int j = 1; j < n->nkids; j++)
+    if (n->kids[j]->kind == ND_ARG && k++ == i)
+      return n->kids[j]->kids[n->kids[j]->nkids - 1];
+  return NULL;
+}
 static Node *block_value(Node *n); /* fwd */
 
 /* The sized numeric type an expression evaluates to, or len 0 when it is
@@ -819,6 +828,11 @@ static Token num_ty(Asm *a, Node *n) {
       if (callee->kind == ND_IDENT) {
         /* an explicit conversion T(x) has type T */
         if (call_argc(n) == 1 && numk(callee->tok)) return nty_of_name(callee->tok);
+        /* and so does `wrapTruncate(T, x)` (§6) */
+        if (name_is(callee->tok, "wrapTruncate") && call_argc(n) == 2) {
+          Node *t = call_arg_n(n, 0);
+          if (t && t->kind == ND_IDENT && numk(t->tok)) return nty_of_name(t->tok);
+        }
         return func_ret_nty(a, callee->tok);
       }
       if (callee->kind == ND_MEMBER)
@@ -1874,6 +1888,20 @@ static void gen_expr(Asm *a, Node *n) {
       }
       if (n->kids[0]->kind == ND_IDENT && name_is(n->kids[0]->tok, "format")) {
         gen_format(a, n);
+        return;
+      }
+      /* wrapTruncate(T, x) (§6): keep the low bits of `x` and reinterpret them
+       * in `T` — the one integer conversion that never traps. */
+      if (n->kids[0]->kind == ND_IDENT && name_is(n->kids[0]->tok, "wrapTruncate") &&
+          call_argc(n) == 2) {
+        Node *t = call_arg_n(n, 0), *v = call_arg_n(n, 1);
+        const NumK *k = (t && t->kind == ND_IDENT) ? numk(t->tok) : NULL;
+        if (k && !k->is_float && v) {
+          gen_as(a, v, T_INT);
+          emit_narrow(a, nty_of_name(t->tok));
+          return;
+        }
+        unsupported(a, n->kids[0]->tok, "this wrapTruncate");
         return;
       }
       /* numeric conversion T(x) */

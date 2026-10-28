@@ -761,6 +761,7 @@ static Ty infer(Gen *g, Node *n) {
       Node *callee = n->kids[0];
       if (callee->kind == ND_IDENT) {
         if (name_is(callee->tok, "format")) return TY_STR;
+        if (name_is(callee->tok, "wrapTruncate")) return TY_INT; /* §6 */
         if (name_is(callee->tok, "typeName")) return TY_STR; /* reflection */
         if (name_is(callee->tok, "sizeOf") || name_is(callee->tok, "alignOf") ||
             name_is(callee->tok, "fieldCount"))
@@ -1310,6 +1311,7 @@ static Token map_result_elem(Gen *g, Node *call) {
  * behaviour. Operators, printing and untyped `let`s consult this so a `u64`
  * compares unsigned, an `i8` wraps at 8 bits, and so on. */
 static int call_argc(Node *n);
+static Node *call_arg_n(Node *n, int i);
 static Token num_ty(Gen *g, Node *n) {
   if (!n) return (Token){0};
   switch (n->kind) {
@@ -1341,6 +1343,12 @@ static Token num_ty(Gen *g, Node *n) {
       /* an explicit conversion T(x) has type T */
       if (callee->kind == ND_IDENT && call_argc(n) == 1 && num_info(callee->tok))
         return num_canon(callee->tok);
+      /* so does `wrapTruncate(T, x)` (§6) */
+      if (callee->kind == ND_IDENT && name_is(callee->tok, "wrapTruncate") &&
+          call_argc(n) == 2) {
+        Node *t = call_arg_n(n, 0);
+        if (t && t->kind == ND_IDENT && num_info(t->tok)) return num_canon(t->tok);
+      }
       Node *rt = call_ret_type_node(g, n);
       if (rt && rt->kind == ND_TYPE_NAME) return num_canon(rt->tok);
       return (Token){0};
@@ -1652,6 +1660,13 @@ static int call_argc(Node *n) {
     if (n->kids[i]->kind == ND_ARG) c++;
   return c;
 }
+/* the value of the `i`th ND_ARG of a call, or NULL */
+static Node *call_arg_n(Node *n, int i) {
+  int k = 0;
+  for (int j = 1; j < n->nkids; j++)
+    if (n->kids[j]->kind == ND_ARG && k++ == i) return arg_value(n->kids[j]);
+  return NULL;
+}
 
 static void gen_call(Gen *g, Node *n) {
   Node *callee = n->kids[0];
@@ -1660,6 +1675,23 @@ static void gen_call(Gen *g, Node *n) {
   if (callee->kind == ND_IDENT && name_is(callee->tok, "format")) {
     gen_format(g, n);
     return;
+  }
+
+  /* wrapTruncate(T, x) (§6): the explicit opt-in to silent truncation — keep
+   * the low bits of `x` and reinterpret them in `T`. This is the one integer
+   * conversion that never traps, so it lowers to a bare C cast. */
+  if (callee->kind == ND_IDENT && name_is(callee->tok, "wrapTruncate") &&
+      call_argc(n) == 2) {
+    Node *t = call_arg_n(n, 0), *v = call_arg_n(n, 1);
+    const char *cty = (t && t->kind == ND_IDENT) ? c_prim(t->tok) : NULL;
+    if (cty && num_info(t->tok) && !num_info(t->tok)->is_float) {
+      bemit(&g->out, "(");
+      bemit(&g->out, cty);
+      bemit(&g->out, ")(");
+      gen_expr(g, v);
+      bemit(&g->out, ")");
+      return;
+    }
   }
 
   /* explicit numeric conversion: T(x) where T is a primitive number type.
