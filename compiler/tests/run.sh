@@ -7917,6 +7917,299 @@ else
 fi
 
 echo
+echo "== §7: named and default arguments bind by name and fill in (both backends) =="
+# A named argument was bound by position and its name never read, so
+# `f(1, c: 5, b: 2)` printed 152 in both backends and `g(1, zz: 5, qq: 2)` on a
+# function of three required parameters compiled. An omitted defaulted argument
+# was never filled in: C called `f` one argument short (a clang error), native
+# read whatever the registers held (67786353828), and a string default
+# segfaulted with no message. Sema now binds every call it can resolve to the
+# declaration's parameters and rewrites it positional, splicing in a copy of
+# each omitted default, so every backend sees one argument per parameter.
+argsout=$(./build/opo run ../examples/args.opo 2>&1 | tr '\n' ' ')
+argsnat=$(./build/opo native ../examples/args.opo 2>&1 | tr '\n' ' ')
+if [ "$argsout" = "125 100 409 0 -7 item done! 7 " ] && [ "$argsnat" = "$argsout" ]; then
+  printf "  ok    examples/args.opo prints 125 100 409 0 -7 item done! 7 in both backends\n"
+else
+  printf "  FAIL  examples/args.opo printed: C [%s] native [%s]\n" "$argsout" "$argsnat"; status=1
+fi
+cat > $SCRATCH/opo_args.opo <<'PROG'
+profile app
+error Bad { negative }
+enum Color { red, green, blue }
+const BASE: i64 = 7
+const TAG = "tag"
+struct Box<T> {
+  v: T
+  func scaled(self: Box<T>, k: i64 = 2) -> i64 { return k * 10 }
+}
+struct Acc {
+  total: i64
+  func add(self: *Acc, n: i64, times: i64 = 1, note: string = "none") -> string {
+    self.total = self.total + n * times
+    return note
+  }
+  func get(self: Acc, scale: i64 = 1, off: i64 = 0) -> i64 { return self.total * scale + off }
+  func twice(self: Acc) -> i64 { return self.get(scale: 2) + self.get() }
+}
+func f(a: i64, b: i64 = 0, c: i64 = 0) -> i64 { return a * 100 + b * 10 + c }
+func neg(n: i64 = -3, m: i64 = BASE) -> i64 { return n * 1000 + m }
+func greet(who: string = "world", tag: string = TAG) -> string { return format("{}-{}", who, tag) }
+func pick(c: Color = Color.green) -> i64 {
+  if c == Color.red { return 1 }
+  if c == Color.green { return 2 }
+  return 3
+}
+func avg(x: f64, w: f64 = 0.5) -> f64 { return x * w }
+func rep<T>(x: T, n: i64 = 3, sep: i64 = 0) -> i64 { return n * 10 + sep }
+func half(n: i64, by: i64 = 2) throws -> i64 {
+  if n < 0 { throw error.negative }
+  return n / by
+}
+func lim(n: i64, cap: i64 = 10) -> i64 requires cap > 0 {
+  if n > cap { return cap }
+  return n
+}
+func main(ctx: Context) {
+  ctx.io.println(f(1, c: 5, b: 2))
+  ctx.io.println(f(1))
+  ctx.io.println(f(c: 9, a: 4))
+  ctx.io.println(f(1, 2))
+  ctx.io.println(neg())
+  let BASE = 1000
+  ctx.io.println(neg(n: 0))
+  ctx.io.println(greet())
+  ctx.io.println(greet(tag: "x", who: "me"))
+  ctx.io.println(pick())
+  ctx.io.println(pick(c: Color.blue))
+  ctx.io.println(avg(3.0))
+  ctx.io.println(rep(1.5))
+  ctx.io.println(rep("s", sep: 4))
+  ctx.io.println(rep(n: 5, x: 7))
+  var acc = Acc{ total: 0 }
+  ctx.io.println(acc.add(3))
+  ctx.io.println(acc.add(2, note: "n"))
+  ctx.io.println(acc.add(times: 10, n: 1))
+  ctx.io.println(acc.get(off: 1, scale: 2))
+  ctx.io.println(acc.twice())
+  let b = Box<i64>{ v: 3 }
+  ctx.io.println(b.scaled())
+  ctx.io.println(b.scaled(k: 4))
+  ctx.io.println(half(by: 5, n: 10) catch 0)
+  ctx.io.println(half(-1) catch -9)
+  ctx.io.println(lim(50))
+  ctx.io.println(comp f(1, c: 2))
+  ctx.io.println(BASE)
+}
+PROG
+# named out of order, every kind of default (negative, const, string, enum,
+# float), a local that shadows the const a default names, a generic function
+# (specialized after sema's rewrite), methods through a value, `*self` and
+# `self`, a generic struct's method, throws + catch, a contract, and `comp`
+argswant="125 100 409 120 -2993 7 world-tag me-x 2 3 1.5 30 34 50 none n none 31 45 20 40 2 -9 10 102 1000 "
+for drv in run native; do
+  ao=$(./build/opo $drv $SCRATCH/opo_args.opo 2>&1 | tr '\n' ' ')
+  if [ "$ao" = "$argswant" ]; then
+    printf "  ok    opo %s: defaults filled and names bound in functions, methods and generics\n" "$drv"
+  else
+    printf "  FAIL  opo %s: named/default probe printed: %s\n" "$drv" "$ao"; status=1
+  fi
+done
+# `Type.make(…)`, `Type.method(value, …)`, a struct-literal default (direct and
+# through a const) and an optional parameter's default: right in C; the native
+# backend lowers none of these shapes and must say so rather than guess
+cat > $SCRATCH/opo_args_c.opo <<'PROG'
+profile app
+const ORIGIN = Point{ x: 1 }
+struct Point {
+  x: i64
+  y: i64 = 7
+}
+struct Acc {
+  total: i64
+  func make(start: i64 = 5, mult: i64 = 2) -> Acc { return Acc{ total: start * mult } }
+  func get(self: Acc, scale: i64 = 1, off: i64 = 0) -> i64 { return self.total * scale + off }
+}
+func px(p: Point = Point{ x: 2 }) -> i64 { return p.x * 10 + p.y }
+func po(p: Point = ORIGIN) -> i64 { return p.x * 10 + p.y }
+func opt(x: i64? = 7, y: i64? = 5) -> i64 { return (x orelse 100) + (y orelse 1000) }
+func main(ctx: Context) {
+  ctx.io.println(Acc.make().total)
+  ctx.io.println(Acc.make(mult: 3).total)
+  let a = Acc{ total: 4 }
+  ctx.io.println(Acc.get(a))
+  ctx.io.println(Acc.get(a, off: 1, scale: 3))
+  ctx.io.println(px())
+  ctx.io.println(px(p: Point{ x: 3, y: 1 }))
+  ctx.io.println(po())
+  ctx.io.println(opt())
+  ctx.io.println(opt(y: 1))
+}
+PROG
+aco=$(./build/opo run $SCRATCH/opo_args_c.opo 2>&1 | tr '\n' ' ')
+if [ "$aco" = "10 15 4 13 27 31 17 12 8 " ]; then
+  printf "  ok    C: static and Type.method calls, struct-literal and optional defaults\n"
+else
+  printf "  FAIL  C: static/struct-literal/optional defaults printed: %s\n" "$aco"; status=1
+fi
+set +e; ./build/opo native $SCRATCH/opo_args_c.opo >$SCRATCH/argsn.txt 2>&1; anrc=$?; set -e
+if [ "$anrc" -ne 0 ] && grep -q "error\[E9001\]" $SCRATCH/argsn.txt; then
+  printf "  ok    native: the shapes it cannot lower are E9001, not miscompiled\n"
+else
+  printf "  FAIL  native: static/struct-literal defaults gave: %s\n" "$(tr '\n' ' ' < $SCRATCH/argsn.txt)"; status=1
+fi
+# across an import, in every spelling of one: the defaults name a private const
+# and a private enum of the module, which the caller could not name itself, and
+# a local of the same name as that const must not capture it
+cat > $SCRATCH/opo_argmod.opo <<'PROG'
+profile app
+const BASE: i64 = 7
+enum Mode { slow, fast }
+pub func mix(a: i64, b: i64 = BASE, c: i64 = -1) -> i64 { return a * 100 + b * 10 + c }
+pub func speed(m: Mode = Mode.fast) -> i64 {
+  if m == Mode.fast { return 2 }
+  return 1
+}
+PROG
+cat > $SCRATCH/opo_argmain.opo <<'PROG'
+profile app
+import opo_argmod
+import opo_argmod as am
+import { mix } from opo_argmod
+
+func main(ctx: Context) {
+  let BASE = 1000
+  ctx.io.println(mix(1))
+  ctx.io.println(opo_argmod.mix(2, c: 3))
+  ctx.io.println(am.mix(c: 4, a: 3))
+  ctx.io.println(opo_argmod.speed())
+  ctx.io.println(BASE)
+}
+PROG
+for drv in run native; do
+  ao=$(./build/opo $drv $SCRATCH/opo_argmain.opo 2>&1 | tr '\n' ' ')
+  if [ "$ao" = "169 273 374 2 1000 " ]; then
+    printf "  ok    opo %s: defaults and names across an import (whole, aliased, selective)\n" "$drv"
+  else
+    printf "  FAIL  opo %s: imported defaults printed: %s\n" "$drv" "$ao"; status=1
+  fi
+done
+# every misuse is a diagnostic at the call (or the default), in every driver
+ARGS_HDR='enum Color { red, green }
+struct P {
+  x: i64
+  func m(self: P, k: i64 = 1) -> i64 { return self.x * k }
+}
+func f(a: i64, b: i64 = 0, c: i64 = 0) -> i64 { return a * 100 + b * 10 + c }
+func g(a: i64, b: i64, c: i64) -> i64 { return a + b + c }
+func seed() -> i64 { return 1 }'
+args_rejects() {  # $1 = label, $2 = error code, $3 = line:col, $4 = program
+  printf '%s\n' "$4" > $SCRATCH/opo_args_bad.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_args_bad.opo >$SCRATCH/argsb.txt 2>&1; abc=$?
+  ./build/opo run $SCRATCH/opo_args_bad.opo >/dev/null 2>&1; abr=$?
+  ./build/opo native $SCRATCH/opo_args_bad.opo >/dev/null 2>&1; abn=$?
+  set -e
+  if [ "$abc" -eq 0 ]; then
+    printf "  FAIL  %s was accepted\n" "$1"; status=1
+  elif ! grep -q "opo_args_bad.opo:$3: error\[$2\]" $SCRATCH/argsb.txt; then
+    printf "  FAIL  %s: expected error[%s] at %s, got: %s\n" "$1" "$2" "$3" "$(tr '\n' ' ' < $SCRATCH/argsb.txt)"; status=1
+  elif [ "$abr" -eq 0 ] || [ "$abn" -eq 0 ]; then
+    printf "  FAIL  %s was accepted by opo run or opo native\n" "$1"; status=1
+  else
+    printf "  ok    %s is error[%s] at %s\n" "$1" "$2" "$3"
+  fi
+}
+args_rejects "a name that is no parameter" E0050 9:28 "$ARGS_HDR
+func main() { println(f(1, zz: 5)) }"
+args_rejects "names on a function of three required parameters" E0050 9:28 "$ARGS_HDR
+func main() { println(g(1, zz: 5, qq: 2)) }"
+args_rejects "a parameter given twice" E0051 9:28 "$ARGS_HDR
+func main() { println(f(1, a: 5)) }"
+args_rejects "a positional argument after a named one" E0052 9:31 "$ARGS_HDR
+func main() { println(f(a: 1, 2)) }"
+args_rejects "a required parameter left out" E0013 9:23 "$ARGS_HDR
+func main() { println(f(c: 1)) }"
+args_rejects "one argument too many" E0013 9:23 "$ARGS_HDR
+func main() { println(f(1, 2, 3, 4)) }"
+args_rejects "a name that is no parameter of a method" E0050 11:15 "$ARGS_HDR
+func main() {
+  let p = P{ x: 2 }
+  println(p.m(j: 2))
+}"
+args_rejects "Type.method(value, …) binding one twice" E0051 11:24 "$ARGS_HDR
+func main() {
+  let p = P{ x: 2 }
+  println(P.m(p, k: 3, k: 2))
+}"
+args_rejects "a named argument to a builtin" E0050 9:26 "$ARGS_HDR
+func main() { println(1, x: 2) }"
+args_rejects "a named argument to a function value" E0050 11:13 "$ARGS_HDR
+func main() {
+  let k = (x: i64) => x
+  println(k(x: 1))
+}"
+args_rejects "a call as a parameter default" E0053 9:17 "$ARGS_HDR
+func h(a: i64 = seed()) -> i64 { return a }
+func main() { println(h()) }"
+args_rejects "another parameter as a default" E0053 9:25 "$ARGS_HDR
+func h(a: i64, b: i64 = a) -> i64 { return b }
+func main() { println(h(1)) }"
+args_rejects "a default for a type-variable parameter" E0053 9:24 "$ARGS_HDR
+func h<T>(x: T, y: T = 1) -> T { return y }
+func main() { println(h(2.5)) }"
+args_rejects "an enum case as an i64 default" E0012 9:17 "$ARGS_HDR
+func h(a: i64 = Color.red) -> i64 { return a }
+func main() { println(h()) }"
+args_rejects "an integer as an enum default" E0012 9:19 "$ARGS_HDR
+func h(c: Color = 3) -> i64 { return 1 }
+func main() { println(h()) }"
+args_rejects "a default that does not fit its u8" E0044 9:16 "$ARGS_HDR
+func h(a: u8 = 300) -> u8 { return a }
+func main() { println(h()) }"
+args_rejects "Channel<T>(size: n) for (buffer: n)" E0050 11:23 "profile app
+$ARGS_HDR
+func main(ctx: Context) {
+  let ch = Channel<P>(size: 3)
+}"
+# a call sema cannot resolve (here: a method on a List element, whose type sema
+# does not track) is left as written — and then a backend must refuse a short
+# argument list rather than pass one; C used to stop at a clang error
+cat > $SCRATCH/opo_args_unres.opo <<'PROG'
+profile app
+struct Acc {
+  total: i64
+  func get(self: Acc, scale: i64 = 1) -> i64 { return self.total * scale }
+}
+func main(ctx: Context) {
+  var xs = List<Acc>{}
+  xs.append(Acc{ total: 2 })
+  ctx.io.println(xs[0].get())
+}
+PROG
+set +e; ./build/opo run $SCRATCH/opo_args_unres.opo >$SCRATCH/argsu.txt 2>&1; aurc=$?; set -e
+if [ "$aurc" -ne 0 ] && grep -q "opo_args_unres.opo:9:27: error\[E9001\].*\`get\` takes 1, this call passes 0" $SCRATCH/argsu.txt \
+   && ! grep -q "too few arguments" $SCRATCH/argsu.txt; then
+  printf "  ok    C: a short call sema could not resolve is E9001, not a clang error\n"
+else
+  printf "  FAIL  C: unresolved short call gave: %s\n" "$(tr '\n' ' ' < $SCRATCH/argsu.txt)"; status=1
+fi
+set +e; ./build/opo native $SCRATCH/opo_args_unres.opo >$SCRATCH/argsu.txt 2>&1; aurc=$?; set -e
+if [ "$aurc" -ne 0 ] && grep -q "error\[E9001\]" $SCRATCH/argsu.txt; then
+  printf "  ok    native: the same call is E9001, not a read of stale registers\n"
+else
+  printf "  FAIL  native: unresolved short call gave: %s\n" "$(tr '\n' ' ' < $SCRATCH/argsu.txt)"; status=1
+fi
+# opo fmt never runs sema: it prints the names and defaults as written
+./build/opo fmt ../examples/args.opo > $SCRATCH/args_fmt.opo
+if grep -q "mix(1, c: 5, b: 2)" $SCRATCH/args_fmt.opo && grep -q "func mix(a: i64, b: i64 = 0, c: i64 = 0)" $SCRATCH/args_fmt.opo \
+   && grep -q "level: Level = Level.mid" $SCRATCH/args_fmt.opo && grep -q "by: i64 = -STEP" $SCRATCH/args_fmt.opo; then
+  printf "  ok    opo fmt keeps named arguments and parameter defaults as written\n"
+else
+  printf "  FAIL  opo fmt rewrote named arguments or defaults\n"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

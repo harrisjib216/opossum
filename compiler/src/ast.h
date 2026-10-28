@@ -55,6 +55,13 @@ enum {
   F_ELSE = 1 << 12,
   F_NAMED = 1 << 13,
   F_LOOPVAL = 1 << 14, /* a `loop` parsed in value position (§8) */
+  /* Set by sema, never by the parser, so `opo ast` and `opo fmt` — which never
+   * run sema — never see them (§7). F_ARGSFILLED: this call's arguments have
+   * been bound to parameters and put in positional order. F_DEFAULTED: this
+   * ND_ARG is a copy of the parameter's default, spliced in for an omitted
+   * argument; it was checked at the declaration, not at the call. */
+  F_ARGSFILLED = 1 << 15,
+  F_DEFAULTED = 1 << 16,
 };
 
 typedef struct Node Node;

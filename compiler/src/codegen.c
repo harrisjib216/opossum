@@ -157,6 +157,7 @@ typedef struct {
 typedef struct {
   Token name;
   int has_self, self_ptr;
+  int nargs;      /* parameters after the receiver — what a call must pass */
   Ty ret;
   Node *ret_type; /* return type node (NULL if void) — for struct/optional info */
   int throws;     /* the method is declared `throws` */
@@ -1696,6 +1697,25 @@ static Node *call_arg_n(Node *n, int i) {
   return NULL;
 }
 
+/* Sema binds every call it can resolve to its declaration (§7): named
+ * arguments go to their parameters and omitted ones get their defaults, so a
+ * call reaches a backend with exactly one argument per parameter. A call sema
+ * could not resolve — a method on a receiver whose type it cannot tell — is
+ * left as written, and passing it on short would read missing arguments from
+ * nowhere. `want` is what the declaration takes; 1 when the counts agree. */
+static int call_arity_ok(Gen *g, Node *call, Token name, int want) {
+  int have = call_argc(call);
+  if (have == want) return 1;
+  char what[256];
+  snprintf(what, sizeof what,
+           "a call sema could not resolve whose arguments do not match "
+           "(`%.*s` takes %d, this call passes %d; declare the receiver's type, "
+           "`let r: T = ...`, so sema can fill in defaults)",
+           name.len, name.start, want, have);
+  unsupported(g, call->tok, what);
+  return 0;
+}
+
 static void gen_call(Gen *g, Node *n) {
   Node *callee = n->kids[0];
 
@@ -2281,6 +2301,8 @@ static void gen_call(Gen *g, Node *n) {
     MethodInfo *m = s ? method_find(s, callee->tok) : NULL;
     if (s && m) {
       int associated = (recv->kind == ND_IDENT && !var_find(g, recv->tok));
+      if (!call_arity_ok(g, n, m->name, m->nargs + (m->has_self && associated)))
+        return;
       Binding *rb = (recv->kind == ND_IDENT) ? var_find(g, recv->tok) : NULL;
       int recv_ptr = rb ? rb->is_ptr : (recv->kind == ND_SELF ? g->self_ptr : 0);
       bemit_tok(&g->out, s->name);
@@ -2331,6 +2353,10 @@ static void gen_call(Gen *g, Node *n) {
   if (callee->kind == ND_IDENT) {
     FuncInfo *fi = func_info(g, callee->tok);
     Node *params = fi && fi->decl ? find_kid(fi->decl, ND_PARAMS) : NULL;
+    /* a local of the same name (a lambda) hides the function, as in C */
+    if (params && !var_find(g, callee->tok) &&
+        !call_arity_ok(g, n, callee->tok, params->nkids))
+      return;
     bemit_tok(&g->out, callee->tok);
     bemit(&g->out, "(");
     int printed = 0, pi = 0;
@@ -5900,6 +5926,7 @@ static void record_method(Gen *g, StructInfo *si, Node *m) {
     Node *pt = param_type(params->kids[0]);
     mi->self_ptr = (pt && pt->kind == ND_TYPE_PTR);
   }
+  mi->nargs = params ? params->nkids - mi->has_self : 0;
 }
 
 static void record_struct(Gen *g, Node *st) {

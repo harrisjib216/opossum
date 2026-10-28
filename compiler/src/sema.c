@@ -110,8 +110,6 @@ static void scope_add(Scope *s, Token t, int flags, Type type, Node *tnode) {
 typedef struct {
   Token name;
   Type ret;
-  int nreq;    /* parameters without a default (minimum arg count) */
-  int nparams; /* total parameters (maximum arg count) */
   Node *decl;  /* the ND_FUNC node, for per-parameter type nodes */
 } FnSig;
 
@@ -309,19 +307,6 @@ static int param_has_default(Node *p) {
   return 0;
 }
 
-static void fnsig_of(Node *fn, int *nreq, int *nparams) {
-  *nreq = *nparams = 0;
-  for (int i = 0; i < fn->nkids; i++) {
-    if (fn->kids[i]->kind != ND_PARAMS) continue;
-    Node *ps = fn->kids[i];
-    for (int j = 0; j < ps->nkids; j++) {
-      if (ps->kids[j]->kind != ND_PARAM) continue;
-      (*nparams)++;
-      if (!param_has_default(ps->kids[j])) (*nreq)++;
-    }
-  }
-}
-
 static FnSig *fn_lookup(Ctx *c, Token name) {
   for (int i = 0; i < c->t->nfns; i++)
     if (tok_eq(c->t->fns[i].name, name)) return &c->t->fns[i];
@@ -357,7 +342,6 @@ static void collect_signatures(Ctx *c, Node *root) {
        * concrete after monomorphization, so don't type-check against it here */
       for (int j = 0; j < it->nkids; j++)
         if (it->kids[j]->kind == ND_GENERICS) { f->ret = t_of(T_UNKNOWN); break; }
-      fnsig_of(it, &f->nreq, &f->nparams);
     } else if (it->kind == ND_ENUM && c->t->nenums < 128) {
       c->t->enums[c->t->nenums].name = it->tok;
       c->t->enums[c->t->nenums].decl = it;
@@ -934,22 +918,12 @@ static Type infer(Ctx *c, Node *n) {
         }
         if (is_float_name(callee->tok)) return (Type){T_FLOAT, 0, callee->tok};
         if (name_is(callee->tok, "bool")) return t_of(T_BOOL);
-        /* a call to a known top-level function: arity-check + return type */
+        /* a call to a known top-level function: its return type. The argument
+         * count is checked once, by check_call_args, which knows about defaults
+         * and named arguments (§7) — counting raw arguments here would both
+         * miss `f(y: 2)` and double-report `f(1, 2, 3)`. */
         FnSig *f = fn_lookup(c, callee->tok);
-        if (f) {
-          if (nargs < f->nreq || nargs > f->nparams) {
-            if (f->nreq == f->nparams)
-              ERR(c, SEMA_E_ARITY, callee->tok,
-                  "`%.*s` takes %d argument%s but %d were given",
-                  callee->tok.len, callee->tok.start, f->nparams,
-                  f->nparams == 1 ? "" : "s", nargs);
-            else
-              ERR(c, SEMA_E_ARITY, callee->tok,
-                  "`%.*s` takes %d to %d arguments but %d were given",
-                  callee->tok.len, callee->tok.start, f->nreq, f->nparams, nargs);
-          }
-          return f->ret;
-        }
+        if (f) return f->ret;
       }
       /* method call recv.m(...): resolve the return type from the struct */
       if (callee->kind == ND_MEMBER) {
@@ -1248,6 +1222,281 @@ static Node *nth_param(Node *ps, int n) {
   return NULL;
 }
 
+/* ---- default and named arguments (§7) ---------------------------------- */
+
+#define MAX_CALL_PARAMS 64
+
+/* Is `t` bound nearer than the module scope — a local or a parameter? Such a
+ * binding hides the top-level declaration of the same name, so `f(…)` then
+ * calls the local's value and the function's parameter list says nothing. */
+static int is_local_name(Ctx *c, Token t) {
+  for (Scope *s = c->scope; s; s = s->parent)
+    if (scope_find_local(s, t)) return s->parent != NULL;
+  return 0;
+}
+
+/* The declaration a call names, when sema can resolve it: a top-level function
+ * (an imported one too — `resolve_imports` splices modules into one tree, and
+ * strips `mod.` qualifiers), a method on a receiver of known struct type, or a
+ * function reached through its type's name (`Type.make(…)`). `*with_self` is 1
+ * for `Type.method(value, …)`, which hands the receiver over as the first
+ * argument; a receiver written before the dot is never one of the arguments.
+ *
+ * NULL means "sema cannot tell": a builtin, a function value held in a local,
+ * a collection or string method, a receiver whose type sema does not know.
+ * Such a call is left exactly as written (check_unbound_args). */
+static Node *call_target(Ctx *c, Node *n, int *with_self) {
+  *with_self = 0;
+  Node *callee = n->nkids ? n->kids[0] : NULL;
+  if (!callee) return NULL;
+  /* ND_GENERIC is `f<T>(…)`: its token is still the function's name */
+  if (callee->kind == ND_IDENT || callee->kind == ND_GENERIC) {
+    if (is_local_name(c, callee->tok)) return NULL;
+    FnSig *f = fn_lookup(c, callee->tok);
+    return f ? f->decl : NULL;
+  }
+  if (callee->kind != ND_MEMBER && callee->kind != ND_OPTMEMBER) return NULL;
+  Node *recv = callee->nkids ? callee->kids[0] : NULL;
+  if (!recv) return NULL;
+  int assoc = 0;
+  StructSig *s = struct_of_expr(c, recv);
+  if (!s && recv->kind == ND_IDENT && !is_local_name(c, recv->tok)) {
+    s = struct_lookup(c, recv->tok);
+    assoc = 1;
+  }
+  if (!s) return NULL;
+  for (int m = 0; m < s->nmethods; m++) {
+    if (!tok_eq(s->methods[m].name, callee->tok)) continue;
+    Node *d = s->methods[m].decl;
+    if (!d) return NULL;
+    *with_self = assoc && self_param(d) != NULL;
+    return d;
+  }
+  return NULL;
+}
+
+/* The parameters a call binds, in order: the declaration's, without the
+ * receiver unless the call passes it (`with_self`). -1 when there are more
+ * than this pass tracks. */
+static int bindable_params(Node *decl, int with_self, Node *out[], int max) {
+  Node *ps = fn_params(decl);
+  int np = 0;
+  if (!ps) return 0;
+  for (int j = 0; j < ps->nkids; j++) {
+    if (ps->kids[j]->kind != ND_PARAM) continue;
+    if (ps->kids[j]->tok.kind == TOK_KW_SELF && !with_self) continue;
+    if (np == max) return -1;
+    out[np++] = ps->kids[j];
+  }
+  return np;
+}
+
+/* E0013 still speaks in argument counts, now over the *bindable* range: a
+ * defaulted parameter widens the low end. */
+static void arity_err(Ctx *c, Token at, Token fname, Node *params[], int np,
+                      int nargs) {
+  int nreq = 0;
+  for (int j = 0; j < np; j++)
+    if (!param_has_default(params[j])) nreq++;
+  if (nreq == np)
+    ERR(c, SEMA_E_ARITY, at, "`%.*s` takes %d argument%s but %d were given",
+        fname.len, fname.start, np, np == 1 ? "" : "s", nargs);
+  else
+    ERR(c, SEMA_E_ARITY, at, "`%.*s` takes %d to %d arguments but %d were given",
+        fname.len, fname.start, nreq, np, nargs);
+}
+
+/* Bind a call's arguments to parameters (§7): positional arguments first, in
+ * order, then named ones in any order among themselves; each parameter at most
+ * once, and every parameter without a default exactly once. `slot[j]` comes
+ * back holding the ND_ARG bound to parameter j, or NULL (its default applies).
+ * Errors point at the call (`at`); `fname` is the declaration's name. Returns
+ * 1 only when the binding is complete and legal. */
+static int bind_args(Ctx *c, Node *n, Node *params[], int np, Node *slot[],
+                     Token at, Token fname) {
+  for (int j = 0; j < np; j++) slot[j] = NULL;
+  int pos = 0, named = 0, nargs = 0, ok = 1, arity_said = 0;
+  for (int i = 1; i < n->nkids; i++)
+    if (n->kids[i]->kind == ND_ARG) nargs++;
+  for (int i = 1; i < n->nkids; i++) {
+    Node *a = n->kids[i];
+    if (a->kind != ND_ARG) continue;
+    if (!(a->flags & F_NAMED)) {
+      if (named) {
+        ok = 0;
+        ERR(c, SEMA_E_ARG_ORDER, first_tok(arg_value(a)),
+            "a positional argument cannot follow a named one (in a call to "
+            "`%.*s`); name it too, or move it before the named ones",
+            fname.len, fname.start);
+      } else if (pos >= np) {
+        ok = 0;
+        if (!arity_said) arity_err(c, at, fname, params, np, nargs);
+        arity_said = 1;
+      } else {
+        slot[pos] = a;
+      }
+      pos++;
+      continue;
+    }
+    named = 1;
+    int idx = -1;
+    for (int j = 0; j < np && idx < 0; j++)
+      if (tok_eq(params[j]->tok, a->tok)) idx = j;
+    if (idx < 0) {
+      ok = 0;
+      ERR(c, SEMA_E_NO_PARAM, a->tok, "`%.*s` has no parameter named `%.*s`",
+          fname.len, fname.start, a->tok.len, a->tok.start);
+    } else if (slot[idx]) {
+      ok = 0;
+      ERR(c, SEMA_E_DUP_ARG, a->tok,
+          "parameter `%.*s` of `%.*s` is given a value more than once",
+          a->tok.len, a->tok.start, fname.len, fname.start);
+    } else {
+      slot[idx] = a;
+    }
+  }
+  /* a parameter with neither an argument nor a default: still an arity error
+   * (E0013), now naming what is missing */
+  for (int j = 0; j < np; j++) {
+    if (slot[j] || param_has_default(params[j])) continue;
+    ok = 0;
+    if (arity_said) continue;
+    ERR(c, SEMA_E_ARITY, at,
+        "call to `%.*s` gives no value for parameter `%.*s`, which has no "
+        "default",
+        fname.len, fname.start, params[j]->tok.len, params[j]->tok.start);
+    arity_said = 1; /* one arity error per call is enough */
+  }
+  return ok;
+}
+
+/* the numeric type names a `const` may carry into a copied default as a
+ * conversion — the same list fill_field_defaults uses (mono.c) */
+static int is_conv_num_name(Token t) {
+  return (is_int_name(t) && !name_is(t, "char")) || is_float_name(t);
+}
+
+/* A copy of a parameter's default for one call site. The default is a constant
+ * expression (check_param_default), but copied verbatim it would be read where
+ * the *call* is, and a local `LIMIT` there would hide the top-level `const
+ * LIMIT` it names. So each top-level const is replaced by its value, and one
+ * declared with a numeric type keeps that type as a conversion (`i64(40)`) —
+ * exactly how fill_field_defaults copies a field default. Every node remembers
+ * the module it came from, as the original did. */
+static Node *clone_default(Ctx *c, Node *n, int depth) {
+  if (n->kind == ND_IDENT && depth < 16) {
+    Node *d = top_decl(c, ND_VARDECL, n->tok);
+    Node *init = (d && (d->flags & F_CONST)) ? value_kid(d) : NULL;
+    if (init) {
+      Node *v = clone_default(c, init, depth + 1);
+      Node *ty = decl_type_node(d);
+      if (!ty || ty->kind != ND_TYPE_NAME || ty->nkids || !is_conv_num_name(ty->tok))
+        return v;
+      Node *call = node_new(ND_CALL, n->tok);
+      Node *conv = node_new(ND_IDENT, ty->tok);
+      Node *arg = node_new(ND_ARG, n->tok);
+      call->file = conv->file = arg->file = n->file;
+      call->flags |= F_ARGSFILLED; /* a conversion: nothing to bind */
+      node_add(arg, v);
+      node_add(call, conv);
+      node_add(call, arg);
+      return call;
+    }
+  }
+  Node *k = node_new(n->kind, n->tok);
+  k->flags = n->flags;
+  k->label = n->label;
+  k->file = n->file;
+  for (int i = 0; i < n->nkids; i++) node_add(k, clone_default(c, n->kids[i], depth));
+  return k;
+}
+
+/* Rewrite a bound call into plain positional form: a named argument moves to
+ * its parameter's position and every omitted defaulted parameter gets its own
+ * copy of the default. Both backends (and monomorphization, which runs inside
+ * them, after sema) then only ever see an ordinary positional call, so none of
+ * them has to know that §7 exists. */
+static void fill_call_args(Ctx *c, Node *n, Node *params[], int np, Node *slot[]) {
+  Node *ordered[MAX_CALL_PARAMS];
+  for (int j = 0; j < np; j++) {
+    Node *a = slot[j];
+    if (a) {
+      a->flags &= ~F_NAMED; /* it is positional now; `tok` stays for diagnostics */
+      ordered[j] = a;
+      continue;
+    }
+    Node *def = value_kid(params[j]);
+    if (!def) return; /* cannot happen: bind_args proved every hole has a default */
+    Node *arg = node_new(ND_ARG, params[j]->tok);
+    arg->file = params[j]->file;
+    arg->flags |= F_DEFAULTED;
+    node_add(arg, clone_default(c, def, 0));
+    ordered[j] = arg;
+  }
+  Node *callee = n->kids[0];
+  n->nkids = 0; /* the old children are all in `ordered` (or are the callee) */
+  node_add(n, callee);
+  for (int j = 0; j < np; j++) node_add(n, ordered[j]);
+}
+
+/* A call sema cannot resolve is left exactly as written, so a backend would
+ * bind its arguments by position — a name on one of them would be read by no
+ * one (`f(1, c: 5, b: 2)` computed with b = 5). That is an error instead. The
+ * exceptions: a payload enum case, `Shape.rect(width: 3, height: 4)`, whose
+ * labels are the payload's own and positional by definition; and the one
+ * builtin with a named parameter, `Channel<T>(buffer: n)` (§16). */
+static void check_unbound_args(Ctx *c, Node *n) {
+  Node *callee = n->kids[0];
+  if (callee->kind == ND_MEMBER && callee->nkids &&
+      callee->kids[0]->kind == ND_IDENT && !is_local_name(c, callee->kids[0]->tok) &&
+      (enum_lookup(c, callee->kids[0]->tok) || top_decl(c, ND_UNION, callee->kids[0]->tok)))
+    return;
+  int chan = (callee->kind == ND_GENERIC || callee->kind == ND_IDENT) &&
+             name_is(callee->tok, "Channel") && !is_local_name(c, callee->tok) &&
+             !struct_lookup(c, callee->tok);
+  int nargs = 0;
+  for (int i = 1; i < n->nkids; i++) {
+    Node *a = n->kids[i];
+    if (a->kind != ND_ARG) continue;
+    if (chan && ++nargs == 2)
+      ERR(c, SEMA_E_ARITY, callee->tok,
+          "`Channel` takes at most one argument, its `buffer` size");
+    if (!(a->flags & F_NAMED)) continue;
+    if (chan) {
+      if (!name_is(a->tok, "buffer"))
+        ERR(c, SEMA_E_NO_PARAM, a->tok,
+            "`Channel` has no parameter named `%.*s` (its one parameter is "
+            "`buffer`)",
+            a->tok.len, a->tok.start);
+      continue;
+    }
+    ERR(c, SEMA_E_NO_PARAM, a->tok,
+        "cannot match the named argument `%.*s`: the parameters of `%.*s` are "
+        "not known here (a builtin, a function value, or a method on a value "
+        "whose type sema cannot tell); pass it by position",
+        a->tok.len, a->tok.start, callee->tok.len, callee->tok.start);
+  }
+}
+
+/* A call: check the §7 binding rules, and when they hold, normalize the call
+ * so everything after sema sees positional arguments only. Runs once per call
+ * — `F_ARGSFILLED` makes a second visit a no-op. */
+static void check_call_args(Ctx *c, Node *n) {
+  if (!n->nkids || (n->flags & F_ARGSFILLED)) return;
+  n->flags |= F_ARGSFILLED;
+  int with_self = 0;
+  Node *decl = call_target(c, n, &with_self);
+  if (!decl) { check_unbound_args(c, n); return; }
+  Node *params[MAX_CALL_PARAMS], *slot[MAX_CALL_PARAMS];
+  int np = bindable_params(decl, with_self, params, MAX_CALL_PARAMS);
+  if (np < 0) { check_unbound_args(c, n); return; }
+  /* only ND_ARG children are reordered; a call shaped some other way is left be */
+  for (int i = 1; i < n->nkids; i++)
+    if (n->kids[i]->kind != ND_ARG) { check_unbound_args(c, n); return; }
+  if (!bind_args(c, n, params, np, slot, n->kids[0]->tok, decl->tok)) return;
+  fill_call_args(c, n, params, np, slot);
+}
+
 /* a call: the receiver of a mutating method must be mutable, every `&x` passed
  * to a mutable `*T` parameter must name a mutable place, and a constant
  * argument must fit its parameter's type */
@@ -1300,7 +1549,7 @@ static void check_mut_call(Ctx *c, Node *n) {
       p = nth_param(ps, base + pos);
       pos++;
     }
-    if (p) {
+    if (p && !(a->flags & F_DEFAULTED)) { /* a default was checked at its declaration */
       check_mut_borrow(c, decl_type_node(p), arg_value(a));
       /* `take(300)` where `take(x: u8)`: the constant must fit the parameter */
       check_const_range(c, decl_type_node(p), arg_value(a));
@@ -1771,6 +2020,138 @@ static void check_field_default(Ctx *c, Node *st, Node *field) {
   check_const_range(c, decl_type_node(field), def); /* `n: i8 = 200` */
 }
 
+/* Does type node `t` mention one of the type variables declared by `gens` (an
+ * ND_GENERICS)? `T`, `[]T`, `List<T>`, `*T` all do. */
+static int mentions_tvar(Node *t, Node *gens, int depth) {
+  if (!t || !gens || depth > 16) return 0;
+  if (t->kind == ND_TYPE_NAME)
+    for (int i = 0; i < gens->nkids; i++)
+      if (gens->kids[i]->kind == ND_GENERIC_PARAM && tok_eq(gens->kids[i]->tok, t->tok))
+        return 1;
+  for (int i = 0; i < t->nkids; i++)
+    if (mentions_tvar(t->kids[i], gens, depth + 1)) return 1;
+  return 0;
+}
+
+static Node *find_kid_kind(Node *n, NodeKind k) {
+  if (!n) return NULL;
+  for (int i = 0; i < n->nkids; i++)
+    if (n->kids[i]->kind == k) return n->kids[i];
+  return NULL;
+}
+
+/* two type nodes spell the same type (`List<i64>` and `List<i64>`) */
+static int same_type_node(Node *a, Node *b, int depth) {
+  if (!a || !b) return a == b;
+  if (depth > 16 || a->kind != b->kind || a->nkids != b->nkids) return 0;
+  if (a->kind == ND_TYPE_NAME && !tok_eq(a->tok, b->tok)) return 0;
+  for (int i = 0; i < a->nkids; i++)
+    if (!same_type_node(a->kids[i], b->kids[i], depth + 1)) return 0;
+  return 1;
+}
+
+/* The declared struct or enum — or the `List`/`Map` — a constant default is a
+ * value of: `Point{ … }`, `Color.red`, `List<i64>{}`, or a top-level const
+ * bound to one. `*targs` gets the literal's type arguments, if any. A zero
+ * token when the default is a plain literal (a number, string, bool, null). */
+static Token default_nominal(Ctx *c, Node *n, Node **targs, int depth) {
+  Token none = {0};
+  *targs = NULL;
+  if (!n || depth > 16) return none;
+  if (n->kind == ND_STRUCTLIT && n->nkids) {
+    Node *h = n->kids[0];
+    if (h->kind == ND_GENERIC) *targs = find_kid_kind(h, ND_TYPE_ARGS);
+    return (h->kind == ND_IDENT || h->kind == ND_GENERIC) ? h->tok : none;
+  }
+  if (n->kind == ND_MEMBER && n->nkids == 1 && n->kids[0]->kind == ND_IDENT &&
+      enum_lookup(c, n->kids[0]->tok))
+    return n->kids[0]->tok;
+  if (n->kind == ND_IDENT) {
+    Node *d = top_decl(c, ND_VARDECL, n->tok);
+    if (!d || !(d->flags & F_CONST)) return none;
+    Node *t = decl_type_node(d);
+    if (t && t->kind == ND_TYPE_NAME) {
+      if (!struct_lookup(c, t->tok) && !enum_lookup(c, t->tok)) return none;
+      *targs = find_kid_kind(t, ND_TYPE_ARGS);
+      return t->tok;
+    }
+    return default_nominal(c, value_kid(d), targs, depth + 1);
+  }
+  return none;
+}
+
+/* the type of a constant expression; a top-level const is followed to its
+ * declared type, or to its value, since sema leaves a module-level binding's
+ * own type unknown */
+static Type const_type(Ctx *c, Node *n, int depth) {
+  if (n && n->kind == ND_IDENT && depth < 16) {
+    Node *d = top_decl(c, ND_VARDECL, n->tok);
+    if (d && (d->flags & F_CONST)) {
+      Node *t = decl_type_node(d);
+      return t ? type_of_typenode(t) : const_type(c, value_kid(d), depth + 1);
+    }
+  }
+  return quiet_type(c, n);
+}
+
+/* `p: T = default` in a parameter list (§7). The default is *copied into every
+ * call* that omits the argument, so — exactly as for a field default — it has
+ * to mean the same thing wherever it lands: a constant expression, of the
+ * parameter's type. A parameter typed by a type variable (`x: T`, `xs: []T`)
+ * cannot have one: a default has a single type, and `T` stands for many — it
+ * would decide `T` at a call that never mentions it. (`fn` is the function;
+ * `owner` is the struct a method belongs to, whose type variables count too.)
+ * The range of an integer default (`n: u8 = 300`) is checked by define_params. */
+static void check_param_default(Ctx *c, Node *fn, Node *owner, Node *param) {
+  Node *def = value_kid(param);
+  if (!def) return;
+  if (!is_const_expr(c, def, 0)) {
+    ERR(c, SEMA_E_PARAM_DEFAULT, first_tok(def),
+        "the default value of parameter `%.*s` must be a constant expression "
+        "(literals, operators over them, enum cases, struct literals of "
+        "those, top-level `const`s)",
+        param->tok.len, param->tok.start);
+    return;
+  }
+  Node *tn = decl_type_node(param);
+  Node *gens[2] = {find_kid_kind(fn, ND_GENERICS), find_kid_kind(owner, ND_GENERICS)};
+  for (int g = 0; g < 2; g++)
+    if (mentions_tvar(tn, gens[g], 0)) {
+      ERR(c, SEMA_E_PARAM_DEFAULT, first_tok(def),
+          "parameter `%.*s` cannot have a default: its type names a type "
+          "variable, and a default has just one type",
+          param->tok.len, param->tok.start);
+      return;
+    }
+  if (!tn) return;
+  /* a struct, enum, List or Map parameter takes a default of exactly that
+   * type (or `null`, when it is optional): `assignable` alone would let any
+   * named type through, and an enum case where an i64 is wanted */
+  Node *tt = (tn->kind == ND_TYPE_OPTIONAL && tn->nkids) ? tn->kids[0] : tn;
+  Node *dargs = NULL;
+  Token nom = default_nominal(c, def, &dargs, 0);
+  int bad;
+  if (tt->kind == ND_TYPE_NAME &&
+      (struct_lookup(c, tt->tok) || enum_lookup(c, tt->tok) ||
+       name_is(tt->tok, "List") || name_is(tt->tok, "Map"))) {
+    if (def->kind == ND_NULLLIT)
+      bad = tn->kind != ND_TYPE_OPTIONAL;
+    else
+      bad = !nom.len || !tok_eq(nom, tt->tok) ||
+            !same_type_node(dargs, find_kid_kind(tt, ND_TYPE_ARGS), 0);
+  } else if (nom.len) {
+    bad = 1;
+  } else if (tt->kind == ND_TYPE_NAME && is_int_name(tt->tok) && is_float_const(c, def, 0)) {
+    bad = 0; /* `n: i64 = 2.5` is E0045, reported by define_params */
+  } else {
+    bad = !assignable(type_of_typenode(tn), const_type(c, def, 0));
+  }
+  if (bad)
+    ERR(c, SEMA_E_ASSIGN_TYPE, first_tok(def),
+        "the default value of parameter `%.*s` does not have the parameter's type",
+        param->tok.len, param->tok.start);
+}
+
 /* `Type{ … }` of a declared struct: every named field exists and is set at
  * most once; positional values come first and do not outnumber the fields.
  * (Omitted fields take their default, or zero — see fill_field_defaults.) */
@@ -2007,8 +2388,16 @@ static void check(Ctx *c, Node *n) {
       return;
     }
     case ND_CALL:
+      /* bind arguments to parameters first (§7): everything after it — the
+       * mutation rules, the constant-range rules, the backends — then works on
+       * a call whose arguments are plain and positional */
+      check_call_args(c, n);
       check_mut_call(c, n);
-      check_kids(c, n);
+      /* a spliced-in default was checked where it is declared, in its own
+       * module; read here it could only produce false errors (a private enum
+       * named by a `pub` function's default, say) */
+      for (int i = 0; i < n->nkids; i++)
+        if (!(n->kids[i]->flags & F_DEFAULTED)) check(c, n->kids[i]);
       return;
     case ND_BREAK:
     case ND_CONTINUE:
@@ -2156,6 +2545,22 @@ static void check(Ctx *c, Node *n) {
     case ND_SWITCH: /* in value position (statement switches go through check_stmt) */
       check_switch(c, n, 1);
       return;
+    case ND_ARM:
+      /* a payload pattern, `circle(r)` or `Shape.circle(r)`, has the shape of
+       * a call but binds the case's payload: it names no function's
+       * parameters, even where a function of the same name exists (§7) */
+      for (int i = 0; i + 1 < n->nkids; i++) {
+        Node *p = n->kids[i];
+        Node *h = (p->kind == ND_CALL && p->nkids) ? p->kids[0] : NULL;
+        if (h && h->kind == ND_MEMBER && h->nkids && h->kids[0]->kind == ND_IDENT &&
+            enum_lookup(c, h->kids[0]->tok))
+          p->flags |= F_ARGSFILLED;
+        if (h && h->kind == ND_IDENT)
+          for (int e = 0; e < c->t->nenums; e++)
+            if (enum_has_variant(&c->t->enums[e], h->tok)) p->flags |= F_ARGSFILLED;
+      }
+      check_kids(c, n);
+      return;
     case ND_DEFER:
     case ND_ERRDEFER:
       for (int i = 0; i < n->nkids; i++) check_stmt(c, n->kids[i]);
@@ -2212,6 +2617,15 @@ static void check_func(Ctx *c, Node *fn) {
     for (int j = 0; j < ps->nkids; j++)
       check_type_visible(&fc, decl_type_node(ps->kids[j]), 0);
   }
+
+  /* `p: T = default` (§7). Checked in the enclosing scope, not the function's:
+   * a default is a constant, so it can never mean "another parameter". */
+  Node *owner = c->self_type.len ? top_decl(c, ND_STRUCT, c->self_type) : NULL;
+  for (int i = 0; i < fn->nkids; i++)
+    if (fn->kids[i]->kind == ND_PARAMS)
+      for (int j = 0; j < fn->kids[i]->nkids; j++)
+        if (fn->kids[i]->kids[j]->kind == ND_PARAM)
+          check_param_default(c, fn, owner, fn->kids[i]->kids[j]);
 
   for (int i = 0; i < fn->nkids; i++) {
     NodeKind k = fn->kids[i]->kind;

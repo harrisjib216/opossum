@@ -264,6 +264,11 @@ func greet(name: string) {        // no `-> T` means returns void
   func open(fs: FileSystem, path: string, write: bool = false) throws -> File { ... }
   open(fs, "a.txt", write: true)
   ```
+  Positional arguments come first, in order; named ones follow, in any order, and each
+  parameter gets at most one value. A default is a constant expression of the parameter's
+  type (a literal, an enum case, a top-level `const`, a struct literal of those), copied into
+  every call that leaves the parameter out — so it means the same thing at every call site.
+  A parameter typed by a type variable (`x: T`) cannot have a default.
 
 ### Lambdas (anonymous functions)
 A lambda is written with `=>`. The arrow form returns a single expression; for multiple

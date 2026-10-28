@@ -1613,6 +1613,25 @@ static int gen_print(Asm *a, Node *call) {
 
 /* a call to a free function: f(args...) — args go to x0.. (int) / d0.. (float)
  * by class, coerced to each parameter's declared type. */
+/* Sema binds every call it can resolve to its declaration (§7): named
+ * arguments go to their parameters and omitted ones get their defaults, so a
+ * call arrives here with one argument per parameter. A call sema could not
+ * resolve — a method on a receiver whose type it cannot tell — is left as
+ * written, and lowering it short would read the missing arguments from
+ * whatever the registers held. `want` excludes the receiver. */
+static int call_arity_ok(Asm *a, Node *call, Token name, int want) {
+  int have = call_argc(call);
+  if (have == want) return 1;
+  char what[256];
+  snprintf(what, sizeof what,
+           "a call sema could not resolve whose arguments do not match "
+           "(`%.*s` takes %d, this call passes %d; declare the receiver's type, "
+           "`let r: T = ...`, so sema can fill in defaults)",
+           name.len, name.start, want, have);
+  unsupported(a, call->tok, what);
+  return 0;
+}
+
 static void gen_call_func(Asm *a, Node *call) {
   /* only a direct call to a named function lowers to `bl _name`; a method call
    * here (try s.toFloat(), catch on p.area()) used to branch to an unrelated
@@ -1623,9 +1642,12 @@ static void gen_call_func(Asm *a, Node *call) {
   }
   Node *callee = call->kids[0];
   unsigned char *pf = NULL;
-  int nfp = 0;
+  int nfp = 0, known = 0;
   for (int i = 0; i < a->nfn; i++)
-    if (tok_eq(a->fnames[i], callee->tok)) { pf = a->fpf[i]; nfp = a->fnp[i]; }
+    if (tok_eq(a->fnames[i], callee->tok)) { pf = a->fpf[i]; nfp = a->fnp[i]; known = 1; }
+  /* a local of the same name hides the function */
+  if (known && local_off(a, callee->tok) < 0 && !call_arity_ok(a, call, callee->tok, nfp))
+    return;
   /* flat list of pushed words, each with its destination register + class */
   int wreg[32], wf[32], nw = 0, ii = 0, fi = 0, argn = 0;
   for (int i = 1; i < call->nkids; i++) {
@@ -1658,8 +1680,11 @@ static void gen_method_call(Asm *a, Node *call) {
   unsigned char *pf = NULL;
   int mnp = 0;
   StructI *s = struct_find(a, st);
+  int known = 0;
   if (s) for (int i = 0; i < s->nm; i++)
-    if (tok_eq(s->methods[i], callee->tok)) { pf = s->mpf[i]; mnp = s->mnp[i]; }
+    if (tok_eq(s->methods[i], callee->tok)) { pf = s->mpf[i]; mnp = s->mnp[i]; known = 1; }
+  /* the receiver is always passed, as the first argument */
+  if (known && !call_arity_ok(a, call, callee->tok, mnp - 1)) return;
   Node *vals[16];
   int isf[16], reg[16], self[16], n = 0, ii = 0, fi = 0;
   self[0] = 1; vals[0] = recv; isf[0] = 0; reg[0] = ii++; n = 1; /* self: int arg 0 */

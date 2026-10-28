@@ -1,0 +1,57 @@
+// Named and default arguments (§7). A parameter may declare `= <constant
+// expression>`, and a call may then leave it out. An argument may be passed by
+// name, `name: value` — after the positional ones, in any order among
+// themselves. The compiler binds every call to the parameters it names and
+// fills in the defaults, so `mix(1, c: 5, b: 2)` is exactly `mix(1, 2, 5)`.
+profile app
+
+enum Level {
+  low
+  mid
+  high
+}
+
+const STEP: i64 = 10
+
+func mix(a: i64, b: i64 = 0, c: i64 = 0) -> i64 {
+  return a * 100 + b * 10 + c
+}
+
+// a default is a constant: a literal, a negative number, a string, an enum
+// case, a top-level `const`, or a struct literal built from those
+func shift(by: i64 = -STEP, from: i64 = STEP) -> i64 {
+  return from + by
+}
+
+func label(text: string = "item", level: Level = Level.mid) -> string {
+  if level == Level.high {
+    return format("{}!", text)
+  }
+  if level == Level.low {
+    return format("{}.", text)
+  }
+  return text
+}
+
+struct Counter {
+  n: i64
+
+  // methods take defaults and names the same way
+  func bump(self: *Counter, by: i64 = 1, times: i64 = 1) {
+    self.n = self.n + by * times
+  }
+}
+
+func main(ctx: Context) {
+  ctx.io.println(mix(1, c: 5, b: 2))  // 125: a name binds by name, not position
+  ctx.io.println(mix(1))  // 100: b and c take their defaults
+  ctx.io.println(mix(c: 9, a: 4))  // 409
+  ctx.io.println(shift())  // 0
+  ctx.io.println(shift(from: 3))  // -7
+  ctx.io.println(label())  // item
+  ctx.io.println(label(level: Level.high, text: "done"))  // done!
+  var k = Counter{ n: 0 }
+  k.bump()
+  k.bump(times: 3, by: 2)
+  ctx.io.println(k.n)  // 7
+}
