@@ -70,8 +70,9 @@ struct Node {
   Token tok; /* name/operator/literal — also the source location */
   /* Loop label (§8). On WHILE/FOR/LOOP it is the name the loop was declared
    * with (`outer: for ...`); on BREAK/CONTINUE the name it targets
-   * (`break :outer`). Length 0 when there is none. Kept out of `tok` so the
-   * node still points at its own keyword for diagnostics. */
+   * (`break :outer`). On the payload type of an enum case it is the payload's
+   * label (`w` in `rect(w: f64)`). Length 0 when there is none. Kept out of
+   * `tok` so the node still points at its own keyword for diagnostics. */
   Token label;
   int flags;
   /* the file this node was parsed from, i.e. the module it belongs to. Set by

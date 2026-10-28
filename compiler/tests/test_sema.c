@@ -363,6 +363,19 @@ int main(void) {
   expect("a const named u8", "const u8 = 5", SEMA_E_BUILTIN_NAME);
   expect("a function named bytes ok", "func bytes(b: i64) -> i64 { return b }", 0);
 
+  /* F31: an enum case's payload binds by its labels */
+#define F31_SHAPE "enum Shape { rect(w: f64, h: f64), tri(f64, f64) }\n"
+  expect("payload labels out of order ok",
+         F31_SHAPE "func f() { let s = Shape.rect(h: 4.0, w: 3.0) }", 0);
+  expect("a name that is no label", F31_SHAPE "func f() { let s = Shape.rect(w: 1.0, x: 2.0) }",
+         SEMA_E_NO_PARAM);
+  expect("a label given twice", F31_SHAPE "func f() { let s = Shape.rect(w: 1.0, w: 2.0) }",
+         SEMA_E_DUP_ARG);
+  expect("a payload left out", F31_SHAPE "func f() { let s = Shape.rect(w: 1.0) }",
+         SEMA_E_ARITY);
+  expect("a label on an unlabelled payload",
+         F31_SHAPE "func f() { let s = Shape.tri(a: 1.0, b: 2.0) }", SEMA_E_NO_PARAM);
+
   if (failures == 0) {
     printf("  all sema unit tests passed\n");
     return 0;

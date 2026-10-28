@@ -986,11 +986,16 @@ static Node *parse_enum(P *p, int flags) {
     expect(p, TOK_IDENT, "expected variant name");
     if (match(p, TOK_LPAREN)) { /* payload */
       do {
+        Token label = {0};
         if (at(p, TOK_IDENT) && peek(p, 1).kind == TOK_COLON) {
-          advance(p); /* label */
+          label = advance(p);
           advance(p); /* ':' */
         }
-        node_add(v, parse_type(p));
+        /* the label rides on the payload's type node: `rect(w: f64, h: f64)`
+         * binds `Shape.rect(h: 4.0, w: 3.0)` by it (F31) */
+        Node *ty = parse_type(p);
+        if (ty) ty->label = label;
+        node_add(v, ty);
       } while (match(p, TOK_COMMA));
       expect(p, TOK_RPAREN, "expected ')' after payload");
     }

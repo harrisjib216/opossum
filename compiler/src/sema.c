@@ -1455,9 +1455,9 @@ static void fill_call_args(Ctx *c, Node *n, Node *params[], int np, Node *slot[]
 /* A call sema cannot resolve is left exactly as written, so a backend would
  * bind its arguments by position — a name on one of them would be read by no
  * one (`f(1, c: 5, b: 2)` computed with b = 5). That is an error instead. The
- * exceptions: a payload enum case, `Shape.rect(width: 3, height: 4)`, whose
- * labels are the payload's own and positional by definition; and the one
- * builtin with a named parameter, `Channel<T>(buffer: n)` (§16). */
+ * exceptions: a case of a union or of an enum sema cannot see (a declared
+ * enum's case is bound by bind_payload); and the one builtin with a named
+ * parameter, `Channel<T>(buffer: n)` (§16). */
 static void check_unbound_args(Ctx *c, Node *n) {
   Node *callee = n->kids[0];
   if (callee->kind == ND_MEMBER && callee->nkids &&
@@ -1491,6 +1491,58 @@ static void check_unbound_args(Ctx *c, Node *n) {
   }
 }
 
+/* The case of a declared enum that `Shape.rect(…)` constructs, or NULL. */
+static Node *payload_case(Ctx *c, Node *n) {
+  Node *callee = n->kids[0];
+  if (callee->kind != ND_MEMBER || !callee->nkids || callee->kids[0]->kind != ND_IDENT ||
+      is_local_name(c, callee->kids[0]->tok))
+    return NULL;
+  EnumSig *e = enum_lookup(c, callee->kids[0]->tok);
+  for (int i = 0; e && i < e->decl->nkids; i++)
+    if (e->decl->kids[i]->kind == ND_VARIANT && tok_eq(e->decl->kids[i]->tok, callee->tok))
+      return e->decl->kids[i];
+  return NULL;
+}
+
+/* a token for text sema made up (a name for a message), owned for good */
+static Token owned_tok(Token at, const char *text) {
+  size_t n = strlen(text);
+  char *buf = malloc(n + 1);
+  memcpy(buf, text, n + 1);
+  at.start = buf;
+  at.len = (int)n;
+  return at;
+}
+
+/* `Shape.rect(h: 4.0, w: 3.0)` for `rect(w: f64, h: f64)`: a payload binds like
+ * a function's parameters (§7) — by position, then by label — and was bound by
+ * position only, so that call built w = 4, h = 3 (F31). Each payload slot
+ * becomes a parameter named by its label; an unlabeled one has a name no
+ * argument can spell, so it binds by position only. */
+static void bind_payload(Ctx *c, Node *n, Node *v) {
+  Node *params[MAX_CALL_PARAMS], *slot[MAX_CALL_PARAMS];
+  int np = 0;
+  for (int i = 1; i < n->nkids; i++)
+    if (n->kids[i]->kind != ND_ARG) return;
+  for (int i = 0; i < v->nkids; i++) {
+    Node *t = v->kids[i];
+    if (!is_type_kind(t->kind)) continue;
+    if (np == MAX_CALL_PARAMS) return;
+    char name[32];
+    snprintf(name, sizeof name, "payload %d", np + 1);
+    Node *p = node_new(ND_PARAM, t->label.len ? t->label : owned_tok(t->tok, name));
+    p->file = v->file;
+    node_add(p, t); /* shares the type node; `p` is never freed */
+    params[np++] = p;
+  }
+  Node *callee = n->kids[0];
+  char full[160];
+  snprintf(full, sizeof full, "%.*s.%.*s", callee->kids[0]->tok.len,
+           callee->kids[0]->tok.start, callee->tok.len, callee->tok.start);
+  if (!bind_args(c, n, params, np, slot, callee->tok, owned_tok(v->tok, full))) return;
+  fill_call_args(c, n, params, np, slot);
+}
+
 /* A call: check the §7 binding rules, and when they hold, normalize the call
  * so everything after sema sees positional arguments only. Runs once per call
  * — `F_ARGSFILLED` makes a second visit a no-op. */
@@ -1499,7 +1551,12 @@ static void check_call_args(Ctx *c, Node *n) {
   n->flags |= F_ARGSFILLED;
   int with_self = 0;
   Node *decl = call_target(c, n, &with_self);
-  if (!decl) { check_unbound_args(c, n); return; }
+  if (!decl) {
+    Node *v = payload_case(c, n);
+    if (v) bind_payload(c, n, v);
+    else check_unbound_args(c, n);
+    return;
+  }
   Node *params[MAX_CALL_PARAMS], *slot[MAX_CALL_PARAMS];
   int np = bindable_params(decl, with_self, params, MAX_CALL_PARAMS);
   if (np < 0) { check_unbound_args(c, n); return; }
@@ -2019,8 +2076,14 @@ static void check_call_types(Ctx *c, Node *n) {
       for (int i = 0; i < v->nkids; i++) {
         if (!is_type_kind(v->kids[i]->kind)) continue;
         if (k < na) {
-          snprintf(what, sizeof what, "payload %d of `%.*s.%.*s`", k + 1, recv->tok.len,
-                   recv->tok.start, callee->tok.len, callee->tok.start);
+          Token lab = v->kids[i]->label;
+          if (lab.len)
+            snprintf(what, sizeof what, "payload `%.*s` of `%.*s.%.*s`", lab.len,
+                     lab.start, recv->tok.len, recv->tok.start, callee->tok.len,
+                     callee->tok.start);
+          else
+            snprintf(what, sizeof what, "payload %d of `%.*s.%.*s`", k + 1,
+                     recv->tok.len, recv->tok.start, callee->tok.len, callee->tok.start);
           check_value_type(c, v->kids[i], arg_value(args[k]), what);
         }
         k++;

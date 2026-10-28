@@ -959,6 +959,10 @@ static void fmt_variant(F *f, Node *n) {
       Node *k = n->kids[j];
       if (k == value) continue;
       if (p++) emit(&f->out, ", ");
+      if (k->label.len) { /* `rect(w: f64, h: f64)`: the label is part of it */
+        emit_tok(&f->out, k->label);
+        emit(&f->out, ": ");
+      }
       fmt_type(f, k);
     }
     emit(&f->out, ")");

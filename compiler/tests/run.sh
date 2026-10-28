@@ -8697,6 +8697,77 @@ for drv in run native; do
 done
 
 echo
+echo "== F31: an enum case's payload binds by its labels =="
+# The parser read `rect(w: f64, h: f64)` and dropped the labels, so
+# `Shape.rect(h: 4.0, w: 3.0)` bound by position and built w = 4, h = 3; a name
+# that is no label, a label given twice, or a payload left out all compiled,
+# and `opo fmt` printed the case as `rect(f64, f64)`. A payload now binds like
+# a function's parameters (§7): by position first, then by label.
+cat > $SCRATCH/opo_f31.opo <<'PROG'
+enum Shape { circle(r: f64), rect(w: f64, h: f64), tri(f64, f64) }
+func code(s: Shape) -> f64 {
+  return switch s {
+    circle(r) => r
+    rect(w, h) => w * 10.0 + h
+    tri(a, b) => a * 100.0 + b
+  }
+}
+func main() {
+  let a = Shape.rect(h: 4.0, w: 3.0)
+  let b = Shape.rect(w: 3.0, h: 4.0)
+  let c = Shape.rect(3.0, h: 4.0)
+  let d = Shape.tri(1.0, 2.0)
+  let e = Shape.circle(r: 5.0)
+  println(code(a))
+  println(code(b))
+  println(code(c))
+  println(code(d))
+  println(code(e))
+}
+PROG
+for drv in run native; do
+  fo=$(./build/opo $drv $SCRATCH/opo_f31.opo 2>&1 | tr '\n' ' ')
+  if [ "$fo" = "34 34 34 102 5 " ]; then
+    printf "  ok    opo %s: Shape.rect(h: 4.0, w: 3.0) is w = 3, h = 4\n" "$drv"
+  else
+    printf "  FAIL  opo %s: labelled payload probe printed: %s\n" "$drv" "$fo"; status=1
+  fi
+done
+f31_rejects() {  # $1 = label, $2 = error code, $3 = line:col, $4 = body of main
+  printf 'enum Shape { circle(r: f64), rect(w: f64, h: f64), tri(f64, f64), point }\nfunc main() {\n%s\n}\n' "$4" > $SCRATCH/opo_f31b.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_f31b.opo >$SCRATCH/f31.txt 2>&1; fc=$?
+  ./build/opo run $SCRATCH/opo_f31b.opo >/dev/null 2>&1; fr=$?
+  ./build/opo native $SCRATCH/opo_f31b.opo >/dev/null 2>&1; fn=$?
+  set -e
+  if [ "$fc" -eq 0 ]; then
+    printf "  FAIL  %s was accepted\n" "$1"; status=1
+  elif ! grep -q "opo_f31b.opo:$3: error\[$2\]" $SCRATCH/f31.txt; then
+    printf "  FAIL  %s: expected error[%s] at %s, got: %s\n" "$1" "$2" "$3" "$(tr '\n' ' ' < $SCRATCH/f31.txt)"; status=1
+  elif [ "$fr" -eq 0 ] || [ "$fn" -eq 0 ]; then
+    printf "  FAIL  %s was accepted by opo run or opo native\n" "$1"; status=1
+  else
+    printf "  ok    %s is error[%s] at %s\n" "$1" "$2" "$3"
+  fi
+}
+f31_rejects "a name that is no label" E0050 3:30 '  let s = Shape.rect(w: 3.0, hh: 4.0)'
+f31_rejects "a label given twice" E0051 3:30 '  let s = Shape.rect(w: 3.0, w: 4.0)'
+f31_rejects "a positional payload after a labelled one" E0052 3:30 '  let s = Shape.rect(w: 3.0, 4.0)'
+f31_rejects "a payload left out" E0013 3:17 '  let s = Shape.rect(w: 3.0)'
+f31_rejects "one payload too many" E0013 3:17 '  let s = Shape.rect(3.0, 4.0, 5.0)'
+f31_rejects "a label on an unlabelled payload" E0050 3:21 '  let s = Shape.tri(a: 1.0, b: 2.0)'
+f31_rejects "a payload for a case without one" E0013 3:17 '  let s = Shape.point(1.0)'
+f31_rejects "a labelled payload of the wrong type" E0012 4:25 '  let n: i64 = 5
+  let s = Shape.rect(h: n, w: 1.0)'
+# opo fmt never runs sema, and keeps the labels of the declaration
+./build/opo fmt ../examples/geometry.opo > $SCRATCH/f31_fmt.opo
+if grep -q "rect(width: f32, height: f32)" $SCRATCH/f31_fmt.opo && grep -q "circle(radius: f32)" $SCRATCH/f31_fmt.opo; then
+  printf "  ok    opo fmt keeps an enum case's payload labels\n"
+else
+  printf "  FAIL  opo fmt dropped payload labels: %s\n" "$(grep -E 'circle|rect' $SCRATCH/f31_fmt.opo | head -2 | tr '\n' ' ')"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else
