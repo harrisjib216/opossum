@@ -1632,10 +1632,10 @@ else
 fi
 # NATIVE aarch64 self-hosted backend (no C emitted): opossum → aarch64 asm → binary
 shcgarm=$(./build/opo test selfhost/codegen_arm.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shcgarm" = "41" ]; then
-  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (41)\n"
+if [ "$shcgarm" = "42" ]; then
+  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (42)\n"
 else
-  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/41 passed\n" "$shcgarm"; status=1
+  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/42 passed\n" "$shcgarm"; status=1
 fi
 if command -v clang >/dev/null 2>&1; then
   cat > $SCRATCH/opo_arm_prog.opo <<'PROG'
@@ -7065,6 +7065,116 @@ if ./build/opo check $SCRATCH/opo_fconv_wt.opo 2>&1 | grep -q "opo_fconv_wt.opo:
 else
   printf "  FAIL  wrapTruncate of a float variable: %s\n" \
          "$(./build/opo check $SCRATCH/opo_fconv_wt.opo 2>&1 | tr '\n' ' ')"; status=1
+fi
+
+echo
+echo "== F28: assert and unreachable trap in the self-hosted backend =="
+# `assert(cond)` used to be reported as "a call to `assert`, which is defined
+# nowhere" and `unreachable` as an undefined name, so no program that states an
+# invariant could be compiled self-hosted at all. Both are now trapping builtins
+# with the C runtime's wording and its exit status (abort → 134).
+cat > $SCRATCH/trap_as.opo <<'PROG'
+profile app
+func half(n: i32) -> i32 {
+  assert(n % 2 == 0)
+  return n / 2
+}
+func main(ctx: Context) {
+  ctx.io.println(format("half {}", half(10)))
+  ctx.io.println(format("half {}", half(7)))
+  ctx.io.println("never printed")
+}
+PROG
+cat > $SCRATCH/trap_un.opo <<'PROG'
+profile app
+func sign(x: i32) -> i32 {
+  if x > 0 { return 1 }
+  if x < 0 { return 0 - 1 }
+  unreachable
+}
+func main(ctx: Context) {
+  ctx.io.println(format("sign {}", sign(5)))
+  ctx.io.println(format("sign {}", sign(0)))
+}
+PROG
+trap_diff() {   # $1 = probe, $2 = the message opo_fail() prints
+  ./build/opo run selfhost/codegen_arm.opo "$SCRATCH/$1.opo" \
+      > "$SCRATCH/$1.s" 2> "$SCRATCH/$1.cerr" || true
+  if [ ! -s "$SCRATCH/$1.s" ]; then
+    printf "  FAIL  %s: the self-hosted backend still refuses it (%s)\n" "$1" \
+           "$(head -1 "$SCRATCH/$1.cerr")"; status=1
+    return
+  fi
+  if ! clang "$SCRATCH/$1.s" -o "$SCRATCH/${1}_bin" 2>/dev/null; then
+    printf "  FAIL  %s: the emitted assembly did not link\n" "$1"; status=1
+    return
+  fi
+  ./build/opo build "$SCRATCH/$1.opo" -o "$SCRATCH/${1}_c" >/dev/null 2>&1 || true
+  # both binaries die on SIGABRT; the `{ … } 2>/dev/null` keeps the shell's
+  # "Abort trap: 6" job notice out of this log without hiding their own stderr
+  set +e
+  { sh -c '"$0" > "$1" 2> "$2"' "$SCRATCH/${1}_bin" \
+       "$SCRATCH/$1.nout" "$SCRATCH/$1.nerr"; nrc=$?; } 2>/dev/null
+  { sh -c '"$0" > "$1" 2> "$2"' "$SCRATCH/${1}_c" \
+       "$SCRATCH/$1.cout" "$SCRATCH/$1.cerr2"; crc=$?; } 2>/dev/null
+  set -e
+  if [ "$nrc" != "$crc" ]; then
+    printf "  FAIL  %s: native exit %s, C backend exit %s\n" "$1" "$nrc" "$crc"; status=1
+  elif [ "$nrc" = "0" ]; then
+    printf "  FAIL  %s: the trap did not fire (exit 0)\n" "$1"; status=1
+  elif ! diff -q "$SCRATCH/$1.nout" "$SCRATCH/$1.cout" >/dev/null; then
+    printf "  FAIL  %s: stdout before the trap differs ('%s' vs '%s')\n" "$1" \
+           "$(tr '\n' ' ' < "$SCRATCH/$1.nout")" "$(tr '\n' ' ' < "$SCRATCH/$1.cout")"; status=1
+  elif ! grep -q "^opossum: $2 at " "$SCRATCH/$1.nerr"; then
+    printf "  FAIL  %s: native trap message was '%s'\n" "$1" \
+           "$(tr '\n' ' ' < "$SCRATCH/$1.nerr")"; status=1
+  elif ! grep -q "^opossum: $2 at " "$SCRATCH/$1.cerr2"; then
+    printf "  FAIL  %s: the C backend's own message changed ('%s')\n" "$1" \
+           "$(tr '\n' ' ' < "$SCRATCH/$1.cerr2")"; status=1
+  else
+    printf "  ok    %s traps identically under both backends (exit %s, \"%s\")\n" "$1" "$nrc" "$2"
+  fi
+}
+if command -v clang >/dev/null 2>&1; then
+  trap_diff trap_as "assertion failed"
+  trap_diff trap_un "reached unreachable code"
+  # the trap names the .opo source, not the generated C file
+  if grep -q "trap_as\.opo:3" $SCRATCH/trap_as.nerr; then
+    printf "  ok    the self-hosted trap quotes the opossum source line (trap_as.opo:3)\n"
+  else
+    printf "  FAIL  the trap did not name the .opo source (%s)\n" \
+           "$(tr '\n' ' ' < $SCRATCH/trap_as.nerr)"; status=1
+  fi
+  # a satisfied assertion must cost nothing observable: same output, exit 0
+  cat > $SCRATCH/trap_ok.opo <<'PROG'
+profile app
+func main(ctx: Context) {
+  var t = 0
+  for i in 1..=4 {
+    assert(i > 0)
+    t += i
+  }
+  assert(t == 10)
+  ctx.io.println(format("t {}", t))
+}
+PROG
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/trap_ok.opo > $SCRATCH/trap_ok.s 2>/dev/null || true
+  if clang $SCRATCH/trap_ok.s -o $SCRATCH/trap_ok_bin 2>/dev/null; then
+    set +e
+    $SCRATCH/trap_ok_bin > $SCRATCH/trap_ok.got 2>&1; okrc=$?
+    set -e
+    okgot=$(tr '\n' ' ' < $SCRATCH/trap_ok.got)
+    okwant=$(./build/opo run $SCRATCH/trap_ok.opo 2>&1 | tr '\n' ' ')
+    if [ "$okrc" = "0" ] && [ "$okgot" = "t 10 " ] && [ "$okgot" = "$okwant" ]; then
+      printf "  ok    satisfied assertions do not trap: %s\n" "$okgot"
+    else
+      printf "  FAIL  satisfied assertions: got '%s' rc %s (C backend '%s')\n" "$okgot" "$okrc" "$okwant"; status=1
+    fi
+  else
+    printf "  FAIL  the satisfied-assertion program did not assemble\n"; status=1
+  fi
+else
+  printf "  skip  clang not installed — assert/unreachable traps not exercised\n"
 fi
 
 echo
