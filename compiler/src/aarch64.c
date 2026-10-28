@@ -1135,6 +1135,10 @@ static Token num_ty(Asm *a, Node *n) {
       return (Token){0};
     case ND_TRY: case ND_CATCH: /* `f() catch v` has the call's success type */
       return n->kids[0]->kind == ND_CALL ? num_ty(a, n->kids[0]) : (Token){0};
+    case ND_LOOP: { /* a `loop` value has its `break` value's sized type */
+      int li = loop_slot_idx(a, n);
+      return li >= 0 ? a->lnty[li] : (Token){0};
+    }
     case ND_ORELSE: {
       /* the optional's payload type first, as in the C backend: `o orelse 0`
        * on a `u64?` is a u64, whatever the untyped default says */
@@ -3424,6 +3428,7 @@ static void collect_locals(Asm *a, Node *n) {
           a->lfloat[li] = expr_type(a, bv) == T_FLOAT;
           a->lstr[li] = is_str_expr(a, bv);
           a->lbool[li] = is_bool_expr(a, bv);
+          a->lnty[li] = num_ty(a, bv); /* `break big` on a u64 keeps it unsigned */
           a->nvis = sv;
         }
         return;

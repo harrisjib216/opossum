@@ -1005,6 +1005,22 @@ static Ty loop_value_ty(Gen *g, Node *n) {
   }
   return TY_UNK;
 }
+/* ...and its sized numeric type, the same way: an untyped literal `break 0`
+ * says nothing, so the first sized value decides (`break big` on a u64 keeps
+ * the loop unsigned; typed as a long long it printed -1) */
+static Token loop_value_nty(Gen *g, Node *n) {
+  Node *bvs[32];
+  Node *body = ast_loop_body(n);
+  int nb = ast_loop_break_values(n, bvs, 32);
+  for (int i = 0; i < nb; i++) {
+    int save = g->nvars;
+    bind_scope_path(g, body, bvs[i]);
+    Token t = num_ty(g, bvs[i]);
+    g->nvars = save;
+    if (t.len) return t;
+  }
+  return (Token){0};
+}
 
 /* emit the C type for a slice/array element named by `elem` */
 static void emit_elem_ctype(Gen *g, Token elem) {
@@ -1500,6 +1516,8 @@ static Token num_ty(Gen *g, Node *n) {
       return (Token){0};
     case ND_SWITCH: /* a switch expression has its arms' sized type */
       return switch_value_nty(g, n);
+    case ND_LOOP: /* ...and a `loop` expression its `break` values' */
+      return loop_value_nty(g, n);
     case ND_ORELSE: {
       Token e = opt_elem_of(g, n->kids[0]);
       if (!e.len) { /* `f() orelse 0` where `f` returns `T?` is a T */
@@ -3532,7 +3550,10 @@ static void gen_expr(Gen *g, Node *n) {
     }
     case ND_LOOP: { /* `loop { ... break v ... }` as a value (§8) */
       Node *bv = ast_loop_break_value(n);
-      const char *ct = c_from_ty(infer(g, n));
+      Ty lt = infer(g, n);
+      const char *ct = c_from_ty(lt);
+      Token lnt = lt == TY_INT ? num_ty(g, n) : (Token){0};
+      if (lnt.len && c_prim(lnt)) ct = c_prim(lnt); /* a sized integer keeps its width */
       if (!bv || !ct) {
         unsupported(g, n->tok, "a `loop` value of this type");
         return;

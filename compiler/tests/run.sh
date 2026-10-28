@@ -11168,6 +11168,46 @@ else
 fi
 
 echo
+echo "== a \`loop\` value keeps its break value's sized type (C, native) =="
+# A value loop was typed int, float, bool or string, never sized: `break big`
+# on a u64 printed -1 and compared below 0 in both backends.
+cat > $SCRATCH/opo_loopsized.opo <<'PROG'
+profile app
+func main(ctx: Context) {
+  let big: u64 = 18446744073709551615
+  let r = loop {
+    break big
+  }
+  ctx.io.println(r)
+  ctx.io.println(r > 0)
+  let k: i64 = 3
+  var n: i64 = 0
+  let s = loop {
+    n += 1
+    if n > 2 {
+      let k: u64 = 18446744073709551614
+      break k
+    }
+  }
+  ctx.io.println(format("{} {} {}", s, s > 1, k))
+  let w: u32 = 4000000000
+  let t = loop {
+    break w
+  }
+  ctx.io.println(t)
+}
+PROG
+for b in run native; do
+  bl=C; [ "$b" = native ] && bl=native
+  lso=$(./build/opo $b $SCRATCH/opo_loopsized.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$lso" = "18446744073709551615|true|18446744073709551614 true 3|4000000000|" ]; then
+    printf "  ok    %s: a u64 loop value prints and compares unsigned\n" "$bl"
+  else
+    printf "  FAIL  %s sized loop value: %s (want 18446744073709551615|true|18446744073709551614 true 3|4000000000|)\n" "$bl" "$lso"; status=1
+  fi
+done
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else
