@@ -8231,6 +8231,221 @@ fi
 fmt_sh_diags "uart.opo" ../examples/kernel/uart.opo ""
 
 echo
+echo "== F35: a switch expression is a value of its arms' type (all backends) =="
+# C typed every switch expression as a string: format() handed an int, bool or
+# float switch to %s (a segfault that lost earlier output) and `let x = switch`
+# was E9001. Natively a string arm printed its pointer and a bool arm 1/0. A
+# switch now takes its arms' type -- with payload names bound and block-arm
+# locals resolved -- as a let initializer, an argument, a format() or println
+# argument and a return value; and a block arm runs its statements before
+# yielding its value (natively they were skipped, so `q * 2` read garbage).
+cat > $SCRATCH/opo_swval.opo <<'PROG'
+profile app
+enum Color { red, green, blue }
+func name(c: Color) -> string {
+  return switch c {
+    Color.red => "R"
+    Color.green => "G"
+    Color.blue => "B"
+  }
+}
+func weight(n: i64) -> i64 {
+  return switch n {
+    0 => 10
+    1 => 20
+    else => 30
+  }
+}
+func half(n: i64) -> f64 {
+  return switch n {
+    0 => 0.5
+    else => 1.5
+  }
+}
+func isRed(c: Color) -> bool {
+  return switch c {
+    Color.red => true
+    else => false
+  }
+}
+func show(s: string) -> string { return format("<{}>", s) }
+func twice(n: i64) -> i64 { return n * 2 }
+func main(ctx: Context) {
+  let c = Color.green
+  let n: i64 = 1
+  let a = switch c {
+    Color.red => 1
+    Color.green => 2
+    Color.blue => 3
+  }
+  let b = switch c {
+    Color.red => "red"
+    Color.green => "green"
+    Color.blue => "blue"
+  }
+  let d = switch n {
+    0 => false
+    else => true
+  }
+  let e = switch n {
+    0 => 0.25
+    else => 2.75
+  }
+  ctx.io.println(format("{} {} {} {}", a, b, d, e))
+  ctx.io.println(format("{} {}", switch c {
+    Color.red => 1
+    else => 7
+  }, switch c {
+    Color.red => "x"
+    else => "y"
+  }))
+  ctx.io.println(format("{} {}", switch n {
+    1 => true
+    else => false
+  }, switch n {
+    1 => 3.5
+    else => 0.0
+  }))
+  ctx.io.println(switch c {
+    Color.green => "println-str"
+    else => "no"
+  })
+  ctx.io.println(switch n {
+    1 => 42
+    else => 0
+  })
+  ctx.io.println(switch n {
+    1 => true
+    else => false
+  })
+  ctx.io.println(switch n {
+    1 => 1.25
+    else => 0.0
+  })
+  ctx.io.println(format("{} {} {} {}", name(c), weight(n), half(n), isRed(c)))
+  ctx.io.println(show(switch c {
+    Color.red => "r"
+    else => "notred"
+  }))
+  ctx.io.println(twice(switch n {
+    1 => 21
+    else => 0
+  }))
+}
+PROG
+swexp="2 green true 2.75|7 y|true 3.5|println-str|42|true|1.25|G 20 1.5 false|<notred>|42|"
+cat > $SCRATCH/opo_swval2.opo <<'PROG'
+profile app
+enum Tag { a(s: string), b(t: string) }
+enum Flag { on(x: bool), off(y: bool) }
+enum Shape { circle(r: f64), rect(w: f64, h: f64) }
+func main(ctx: Context) {
+  let n: i64 = 1
+  let tg = Tag.b(t: "bee")
+  let ts = switch tg {
+    a(s) => s
+    b(t) => t
+  }
+  ctx.io.println(ts)
+  ctx.io.println(format("[{}]", switch tg {
+    a(s) => s
+    b(t) => t
+  }))
+  let fl = Flag.on(x: true)
+  ctx.io.println(format("{}", switch fl {
+    on(x) => x
+    off(y) => y
+  }))
+  let sh = Shape.circle(r: 2.0)
+  ctx.io.println(format("{}", switch sh {
+    circle(r) => r
+    rect(w, h) => w + h
+  }))
+  ctx.io.println(switch sh {
+    circle(r) => r
+    rect(w, h) => w + h
+  })
+  let blk = switch n {
+    1 => {
+      let q = 3
+      q * 2
+    }
+    else => 0
+  }
+  ctx.io.println(format("blk={}", blk))
+  let blks = switch n {
+    1 => {
+      let q2 = "inner"
+      q2
+    }
+    else => "outer"
+  }
+  ctx.io.println(format("blks={}", blks))
+  ctx.io.println(format("{}", switch n {
+    1 => {
+      let z = 2.5
+      z * 2.0
+    }
+    else => 0.0
+  }))
+  let big: u64 = 18446744073709551615
+  let u = switch n {
+    0 => 0
+    else => big
+  }
+  ctx.io.println(format("{} {}", u, switch n {
+    0 => 0
+    else => big
+  }))
+}
+PROG
+swexp2="bee|[bee]|true|2|2|blk=6|blks=inner|5|18446744073709551615 18446744073709551615|"
+for b in run native; do
+  bl=C; [ "$b" = native ] && bl=native
+  swo=$(./build/opo $b $SCRATCH/opo_swval.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$swo" = "$swexp" ]; then
+    printf "  ok    %s: int, string, bool and float switches as lets, arguments, format() and returns\n" "$bl"
+  else
+    printf "  FAIL  %s switch values: %s (want %s)\n" "$bl" "$swo" "$swexp"; status=1
+  fi
+  swo=$(./build/opo $b $SCRATCH/opo_swval2.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$swo" = "$swexp2" ]; then
+    printf "  ok    %s: payload-binding arms, block arms and a u64 switch keep their type\n" "$bl"
+  else
+    printf "  FAIL  %s switch values (payloads, blocks): %s (want %s)\n" "$bl" "$swo" "$swexp2"; status=1
+  fi
+done
+# a struct-valued switch is a struct local in C (natively, returning a struct
+# from an expression is still E9001)
+printf 'profile app\nstruct P { x: i64 }\nfunc main(ctx: Context) {\n  let n: i64 = 1\n  let q = switch n {\n    1 => P{ x: 5 }\n    else => P{ x: 6 }\n  }\n  ctx.io.println(q.x)\n}\n' > $SCRATCH/opo_swval_st.opo
+swo=$(./build/opo run $SCRATCH/opo_swval_st.opo 2>&1 | tr '\n' '|' || true)
+if [ "$swo" = "5|" ]; then
+  printf "  ok    C: a switch over struct literals initializes a struct local\n"
+else
+  printf "  FAIL  C struct-valued switch: %s (want 5|)\n" "$swo"; status=1
+fi
+if command -v clang >/dev/null 2>&1; then
+  # the self-hosted backend typed a switch by its first arm alone, before the
+  # arm's payload names or the block's locals were known: a string from a block
+  # arm printed as its pointer
+  sed -e 's/let tg = Tag/let tg: Tag = Tag/' -e 's/let fl = Flag/let fl: Flag = Flag/' \
+      -e 's/let sh = Shape/let sh: Shape = Shape/' \
+      -e 's/let big: u64 = 18446744073709551615/let big: i64 = 77/' $SCRATCH/opo_swval2.opo > $SCRATCH/opo_swval_sh.opo
+  swexp3="bee|[bee]|true|2|2|blk=6|blks=inner|5|77 77|"
+  for f in opo_swval opo_swval_sh; do
+    ./build/opo run selfhost/codegen_arm.opo $SCRATCH/$f.opo > $SCRATCH/$f.s 2>$SCRATCH/$f.err || true
+    clang $SCRATCH/$f.s -o $SCRATCH/${f}_bin 2>/dev/null || true
+    swo=$($SCRATCH/${f}_bin 2>&1 | tr '\n' '|' || true)
+    want="$swexp"; [ "$f" = opo_swval_sh ] && want="$swexp3"
+    if [ "$swo" = "$want" ]; then
+      printf "  ok    self-hosted: %s switch values match\n" "$f"
+    else
+      printf "  FAIL  self-hosted %s: %s (want %s) %s\n" "$f" "$swo" "$want" "$(head -2 $SCRATCH/$f.err | tr '\n' ' ')"; status=1
+    fi
+  done
+fi
+
+echo
 echo "== §7: named and default arguments bind by name and fill in (both backends) =="
 # A named argument was bound by position and its name never read, so
 # `f(1, c: 5, b: 2)` printed 152 in both backends and `g(1, zz: 5, qq: 2)` on a

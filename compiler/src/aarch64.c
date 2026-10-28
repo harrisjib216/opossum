@@ -62,6 +62,8 @@ typedef struct {
   Token variants[16];
   int vnf[16];              /* payload field count per variant */
   unsigned char vff[16][4]; /* payload field float flags */
+  unsigned char vfs[16][4]; /* payload field string flags */
+  unsigned char vfb[16][4]; /* payload field bool flags */
   Token vfn[16][4];         /* payload field sized numeric type ({0} if none) */
   int nv;
   int payload_slots;        /* max payload fields across variants */
@@ -397,6 +399,8 @@ static void record_tagged(Asm *a, Node *en) {
     for (int j = 0; j < v->nkids && nf < 4; j++)
       if (v->kids[j]->kind == ND_TYPE_NAME) {
         t->vff[t->nv][nf] = type_is_float(v->kids[j]);
+        t->vfs[t->nv][nf] = type_is_string(v->kids[j]);
+        t->vfb[t->nv][nf] = type_is_bool(v->kids[j]);
         t->vfn[t->nv][nf] = type_nty(v->kids[j]);
         nf++;
       }
@@ -708,10 +712,12 @@ static Ty expr_type(Asm *a, Node *n) {
       return elemf ? T_FLOAT : T_INT;
     }
     case ND_SWITCH:
-      /* type of an arm's value (all arms share a type) */
+      /* all arms share a type (sema checks it), but one may not be classifiable
+       * on its own — a payload binding, a block arm — so any float arm decides */
       for (int i = 1; i < n->nkids; i++)
-        if (n->kids[i]->kind == ND_ARM)
-          return expr_type(a, n->kids[i]->kids[n->kids[i]->nkids - 1]);
+        if (n->kids[i]->kind == ND_ARM &&
+            expr_type(a, block_value(n->kids[i]->kids[n->kids[i]->nkids - 1])) == T_FLOAT)
+          return T_FLOAT;
       return T_INT;
     case ND_LOOP: { /* a `loop` used as a value has its break value's class */
       Node *bv = ast_loop_break_value(n);
@@ -727,10 +733,21 @@ static Ty expr_type(Asm *a, Node *n) {
   }
 }
 
+/* does any arm of a switch expression produce a value `pred` accepts? Every
+ * arm has the same type, so one recognisable arm types the whole switch. */
+static int switch_arm_any(Asm *a, Node *sw, int (*pred)(Asm *, Node *)) {
+  for (int i = 1; i < sw->nkids; i++)
+    if (sw->kids[i]->kind == ND_ARM &&
+        pred(a, block_value(sw->kids[i]->kids[sw->kids[i]->nkids - 1])))
+      return 1;
+  return 0;
+}
+
 /* is an expression string-typed? (literal, string local/param, string field,
  * format(), or a string-returning free function / method) */
 static int is_str_expr(Asm *a, Node *n) {
   if (n->kind == ND_STRING) return 1;
+  if (n->kind == ND_SWITCH) return switch_arm_any(a, n, is_str_expr);
   if (n->kind == ND_LOOP) { /* a `loop` used as a value (§8) */
     Node *bv = ast_loop_break_value(n);
     return bv && is_str_expr(a, bv);
@@ -870,10 +887,13 @@ static Token num_ty(Asm *a, Node *n) {
       return slice_elem_nty(a, n->kids[0]);
     case ND_IF:
       return n->nkids > 1 ? num_ty(a, block_value(n->kids[1])) : (Token){0};
-    case ND_SWITCH:
+    case ND_SWITCH: /* an untyped literal arm (`0 => 0`) says nothing: the
+                       first arm with a sized type decides */
       for (int i = 1; i < n->nkids; i++)
-        if (n->kids[i]->kind == ND_ARM)
-          return num_ty(a, block_value(n->kids[i]->kids[n->kids[i]->nkids - 1]));
+        if (n->kids[i]->kind == ND_ARM) {
+          Token t = num_ty(a, block_value(n->kids[i]->kids[n->kids[i]->nkids - 1]));
+          if (t.len) return t;
+        }
       return (Token){0};
     case ND_TRY: case ND_CATCH: /* `f() catch v` has the call's success type */
       return n->kids[0]->kind == ND_CALL ? num_ty(a, n->kids[0]) : (Token){0};
@@ -997,6 +1017,16 @@ static void emit_switch_trap(Asm *a, Node *sw) {
   emit_trap_msg(a, msg);
 }
 
+/* a `=>` arm body in value position: a block runs its statements, then
+ * yields its last expression. Taking only the last expression skipped the
+ * statements before it, so a local they declare was read uninitialized. */
+static void gen_stmt(Asm *a, Node *n);
+static void gen_arm_value(Asm *a, Node *body) {
+  if (body->kind == ND_BLOCK)
+    for (int i = 0; i + 1 < body->nkids; i++) gen_stmt(a, body->kids[i]);
+  gen_expr(a, block_value(body));
+}
+
 /* a `switch` used as an expression: result (int or string address) in x0 */
 static void gen_switch_expr(Asm *a, Node *sw) {
   Node *subj = sw->kids[0];
@@ -1011,7 +1041,7 @@ static void gen_switch_expr(Asm *a, Node *sw) {
   /* without an `else` every arm is tested and a subject no arm names traps */
   int nconds;
   Node *fallback = NULL;
-  if (elsearm) { nconds = na; fallback = block_value(elsearm->kids[elsearm->nkids - 1]); }
+  if (elsearm) { nconds = na; fallback = elsearm->kids[elsearm->nkids - 1]; }
   else if (na > 0) nconds = na;
   else { unsupported(a, sw->tok, "empty switch"); return; }
 
@@ -1037,11 +1067,11 @@ static void gen_switch_expr(Asm *a, Node *sw) {
     }
     bfmt(&a->text, "\tb\tLsw%d\n", next);
     bfmt(&a->text, "Lsw%d:\n", hit);
-    gen_expr(a, block_value(arm->kids[arm->nkids - 1]));
+    gen_arm_value(a, arm->kids[arm->nkids - 1]);
     bfmt(&a->text, "\tb\tLsw%d\n", end);
     bfmt(&a->text, "Lsw%d:\n", next);
   }
-  if (fallback) gen_expr(a, fallback);
+  if (fallback) gen_arm_value(a, fallback);
   else emit_switch_trap(a, sw);
   bfmt(&a->text, "Lsw%d:\n", end);
 }
@@ -1348,7 +1378,7 @@ static void emit_tagged_arm(Asm *a, TaggedI *t, Node *subj, Node *arm) {
       p++;
     }
   }
-  gen_expr(a, block_value(arm->kids[arm->nkids - 1]));
+  gen_arm_value(a, arm->kids[arm->nkids - 1]);
 }
 
 /* a `switch` on a tagged union in expression position (result in x0/d0) */
@@ -1378,7 +1408,7 @@ static void gen_tagged_switch(Asm *a, Node *sw, TaggedI *t) {
     bfmt(&a->text, "\tb\tLts%d\n", end);
     bfmt(&a->text, "Lts%d:\n", next);
   }
-  if (fallback) gen_expr(a, block_value(fallback->kids[fallback->nkids - 1]));
+  if (fallback) gen_arm_value(a, fallback->kids[fallback->nkids - 1]);
   else emit_switch_trap(a, sw);
   bfmt(&a->text, "Lts%d:\n", end);
 }
@@ -1386,6 +1416,7 @@ static void gen_tagged_switch(Asm *a, Node *sw, TaggedI *t) {
 /* an expression whose natural rendering is "true"/"false" */
 static int is_bool_expr(Asm *a, Node *n) {
   if (n->kind == ND_BOOL) return 1;
+  if (n->kind == ND_SWITCH) return switch_arm_any(a, n, is_bool_expr);
   if (n->kind == ND_LOOP) { /* a `loop` used as a value (§8) */
     Node *bv = ast_loop_break_value(n);
     return bv && is_bool_expr(a, bv);
@@ -2731,6 +2762,9 @@ static void collect_locals(Asm *a, Node *n) {
     Node *init = vardecl_init(n);
     Node *type = decl_type(n);
     int vidx;
+    /* the initializer's own locals first — a switch arm's payload bindings, a
+     * block arm's `let` — so classifying this one can see their types */
+    if (init) collect_locals(a, init);
     TaggedI *tc = init ? tagged_ctor(a, init, &vidx) : NULL;
     StructI *s = (init && init->kind == ND_STRUCTLIT) ? struct_find(a, init->kids[0]->tok) : NULL;
     int is_sl = type_is_slice(type) || (init && is_slice_expr(a, init, NULL, NULL));
@@ -2844,10 +2878,13 @@ static void collect_locals(Asm *a, Node *n) {
           int bi = local_idx(a, bind->tok);
           Token want = (vi >= 0 && p < 4) ? t->vfn[vi][p] : (Token){0};
           int wantf = (vi >= 0 && p < 4) ? t->vff[vi][p] : 0;
+          int wants = (vi >= 0 && p < 4) ? t->vfs[vi][p] : 0;
+          int wantb = (vi >= 0 && p < 4) ? t->vfb[vi][p] : 0;
           /* one frame slot per name: binding the same name to a different type
            * in another arm would read the payload back at the wrong width, so
            * say so instead of answering wrongly */
-          if (existed && (nty_eq(a->lnty[bi], want) == 0 || a->lfloat[bi] != wantf)) {
+          if (existed && (nty_eq(a->lnty[bi], want) == 0 || a->lfloat[bi] != wantf ||
+                          a->lstr[bi] != wants || a->lbool[bi] != wantb)) {
             a->had_error = 1;
             diag_add(a->d, DIAG_ERROR, 9001, bind->tok,
                      "native backend gives one frame slot per name, so binding "
@@ -2856,13 +2893,17 @@ static void collect_locals(Asm *a, Node *n) {
                      bind->tok.len, bind->tok.start);
           } else {
             a->lfloat[bi] = wantf;
+            a->lstr[bi] = wants;
+            a->lbool[bi] = wantb;
             a->lnty[bi] = want;
           }
           p++;
         }
       }
   }
-  for (int i = 0; i < n->nkids; i++) collect_locals(a, n->kids[i]);
+  Node *done = n->kind == ND_VARDECL ? vardecl_init(n) : NULL; /* collected above */
+  for (int i = 0; i < n->nkids; i++)
+    if (n->kids[i] != done) collect_locals(a, n->kids[i]);
 }
 
 /* Frame layout. x29 = sp after the prologue; the saved x29/x30 pair sits at

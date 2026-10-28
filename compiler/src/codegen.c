@@ -745,6 +745,9 @@ static Token coll_name(Gen *g, Node *n);
 
 /* the Ty of a `loop`'s break value (§8) — see loop_value_ty below */
 static Ty loop_value_ty(Gen *g, Node *n);
+/* the Ty / sized type of a `switch` expression's value — see switch_value_ty */
+static Ty switch_value_ty(Gen *g, Node *sw);
+static Token switch_value_nty(Gen *g, Node *sw);
 
 static Ty infer(Gen *g, Node *n) {
   switch (n->kind) {
@@ -859,6 +862,8 @@ static Ty infer(Gen *g, Node *n) {
       return n->nkids > 1 ? infer(g, block_value(n->kids[1])) : TY_UNK;
     case ND_LOOP: /* loop-expression: the type of its `break` value (§8) */
       return loop_value_ty(g, n);
+    case ND_SWITCH: /* switch-expression: the type its arms produce */
+      return switch_value_ty(g, n);
     case ND_TRY: /* `try f()` has the call's success type */
       return infer(g, n->kids[0]);
     case ND_CATCH: { /* `f() catch v`: the success value, or the fallback's */
@@ -1107,6 +1112,12 @@ static Token expr_struct_name(Gen *g, Node *n) {
     if (e.len && (struct_find(g, e) || tagged_find(g, e))) return e;
     return expr_struct_name(g, n->kids[1]); /* else the default's type */
   }
+  if (n->kind == ND_SWITCH) /* a switch whose arms produce one struct type */
+    for (int i = 1; i < n->nkids; i++)
+      if (n->kids[i]->kind == ND_ARM) {
+        Token t = expr_struct_name(g, block_value(n->kids[i]->kids[n->kids[i]->nkids - 1]));
+        if (t.len) return t;
+      }
   if (n->kind == ND_CALL && n->kids[0]->kind == ND_MEMBER) {
     Node *callee = n->kids[0];
     StructInfo *s = recv_struct(g, callee->kids[0]);
@@ -1396,11 +1407,8 @@ static Token num_ty(Gen *g, Node *n) {
     }
     case ND_IF:
       return n->nkids > 1 ? num_ty(g, block_value(n->kids[1])) : (Token){0};
-    case ND_SWITCH: /* a switch expression has its first arm's type */
-      for (int i = 1; i < n->nkids; i++)
-        if (n->kids[i]->kind == ND_ARM)
-          return num_ty(g, block_value(n->kids[i]->kids[n->kids[i]->nkids - 1]));
-      return (Token){0};
+    case ND_SWITCH: /* a switch expression has its arms' sized type */
+      return switch_value_nty(g, n);
     case ND_ORELSE: {
       Token e = opt_elem_of(g, n->kids[0]);
       if (!e.len) { /* `f() orelse 0` where `f` returns `T?` is a T */
@@ -1565,6 +1573,14 @@ static int reject_unprintable(Gen *g, Node *a) {
   return 1;
 }
 
+/* A switch expression whose value type nothing here can tell would be printed
+ * as a string whatever it holds; refuse it rather than guess. */
+static int reject_untyped_switch(Gen *g, Node *a) {
+  if (!a || a->kind != ND_SWITCH || infer(g, a) != TY_UNK) return 0;
+  unsupported(g, a->tok, "printing a switch expression whose value type cannot be inferred");
+  return 1;
+}
+
 /* format("..{}..", a, b) -> opo_format("..%lld..", (long long)a, ...) */
 static void gen_format(Gen *g, Node *n) {
   Node *args[64];
@@ -1576,7 +1592,7 @@ static void gen_format(Gen *g, Node *n) {
     return;
   }
   for (int i = 1; i < na; i++)
-    if (reject_unprintable(g, args[i])) return;
+    if (reject_unprintable(g, args[i]) || reject_untyped_switch(g, args[i])) return;
   int flen;
   char *fb = lex_string_bytes(args[0]->tok, &flen); /* escapes decoded */
   bemit(&g->out, "opo_format(\"");
@@ -2086,7 +2102,7 @@ static void gen_call(Gen *g, Node *n) {
       Node *arg = NULL;
       for (int i = 1; i < n->nkids; i++)
         if (n->kids[i]->kind == ND_ARG) { arg = arg_value(n->kids[i]); break; }
-      if (reject_unprintable(g, arg)) return;
+      if (reject_unprintable(g, arg) || reject_untyped_switch(g, arg)) return;
       Ty t = arg ? infer(g, arg) : TY_STR;
       const NumInfo *nk = arg ? num_of(g, arg) : NULL;
       const char *suffix = "";
@@ -4955,6 +4971,77 @@ static TaggedInfo *subject_tagged(Gen *g, Node *subj) {
   return NULL;
 }
 
+/* bind a tagged pattern's payload names (`rect(w, h)`) to their declared
+ * types, without emitting anything */
+static void bind_tagged_types(Gen *g, TaggedInfo *ti, Node *pat) {
+  if (pat->kind != ND_CALL) return;
+  int vi = tagged_variant(ti, pat->kids[0]->tok);
+  if (vi < 0) return;
+  int f = 0;
+  for (int i = 1; i < pat->nkids; i++) {
+    if (pat->kids[i]->kind != ND_ARG) continue;
+    Node *name = arg_value(pat->kids[i]);
+    Node *pft = f < ti->arity[vi] ? ti->ftype[vi][f] : NULL;
+    var_set_n(g, name->tok, pft ? ty_from_typename(pft) : TY_UNK, (Token){0}, 0,
+              (pft && pft->kind == ND_TYPE_NAME) ? pft->tok : (Token){0});
+    f++;
+  }
+}
+
+/* A switch expression's value type. Every arm has the same type (sema checks
+ * it), but not every arm can be typed on its own here: a payload name is not a
+ * binding until its arm is emitted, and a block arm's value can read a local
+ * the block itself declares. Each arm is typed with its payload bound and its
+ * block's declarations resolved, and the first arm that resolves decides.
+ * Without this the C format() took the switch for a string, so an int, bool
+ * or float switch was handed to %s. */
+static Ty switch_value_ty(Gen *g, Node *sw) {
+  TaggedInfo *ti = subject_tagged(g, sw->kids[0]);
+  for (int i = 1; i < sw->nkids; i++) {
+    Node *arm = sw->kids[i];
+    if (arm->kind != ND_ARM) continue;
+    Node *body = arm->kids[arm->nkids - 1];
+    int save = g->nvars;
+    if (ti && arm->nkids - 1 == 1) bind_tagged_types(g, ti, arm->kids[0]);
+    Ty t = break_value_ty(g, block_value(body), body, 0);
+    g->nvars = save;
+    if (t != TY_UNK) return t;
+  }
+  return TY_UNK;
+}
+/* ...and its sized numeric type: an untyped literal arm (`0 => 0`) says
+ * nothing, so the first arm with a sized type decides (`else => big` on a
+ * u64 keeps the switch unsigned) */
+static Token switch_value_nty(Gen *g, Node *sw) {
+  TaggedInfo *ti = subject_tagged(g, sw->kids[0]);
+  for (int i = 1; i < sw->nkids; i++) {
+    Node *arm = sw->kids[i];
+    if (arm->kind != ND_ARM) continue;
+    int save = g->nvars;
+    if (ti && arm->nkids - 1 == 1) bind_tagged_types(g, ti, arm->kids[0]);
+    Token t = num_ty(g, block_value(arm->kids[arm->nkids - 1]));
+    g->nvars = save;
+    if (t.len) return t;
+  }
+  return (Token){0};
+}
+
+/* a `=>` arm body in value position: a block runs its statements, then
+ * yields its last expression (a GNU statement-expression). Taking only the
+ * last expression dropped the statements before it. */
+static void gen_arm_value(Gen *g, Node *body) {
+  if (body->kind == ND_BLOCK && body->nkids > 1) {
+    int save = g->nvars;
+    bemit(&g->out, "({\n");
+    for (int i = 0; i + 1 < body->nkids; i++) gen_stmt(g, body->kids[i]);
+    gen_expr(g, block_value(body));
+    bemit(&g->out, ";\n})");
+    g->nvars = save;
+    return;
+  }
+  gen_expr(g, block_value(body));
+}
+
 /* the variant name token of a tagged pattern (`circle` or `circle(r)`) */
 static Token pattern_variant(Node *pat) {
   if (pat->kind == ND_CALL) return pat->kids[0]->tok;
@@ -5009,17 +5096,9 @@ static void emit_tagged_cond(Gen *g, Node *subj, TaggedInfo *ti, Node *arm) {
 
 /* pick a C result type for a tagged switch-expression by scanning all arms */
 static const char *tagged_result_ctype(Gen *g, Node *sw) {
-  int any_str = 0, any_int = 0, any_bool = 0;
-  for (int i = 1; i < sw->nkids; i++) {
-    Node *a = sw->kids[i];
-    if (a->kind != ND_ARM) continue;
-    Ty t = infer(g, a->kids[a->nkids - 1]);
-    if (t == TY_FLOAT) return "double";
-    if (t == TY_STR) any_str = 1;
-    if (t == TY_BOOL) any_bool = 1;
-    if (t == TY_INT) any_int = 1;
-  }
-  return any_str ? "const char*" : any_bool ? "bool" : any_int ? "long long" : "long long";
+  Ty t = switch_value_ty(g, sw);
+  return t == TY_FLOAT ? "double" : t == TY_STR ? "const char*"
+       : t == TY_BOOL ? "bool" : "long long";
 }
 
 /* the trap a switch expression runs when no arm matched. Sema rejects a
@@ -5050,17 +5129,19 @@ static void emit_tagged_switch(Gen *g, Node *sw, TaggedInfo *ti) {
     bemit(&g->out, k == 0 ? "if " : "else if ");
     emit_tagged_cond(g, subj, ti, arms[k]);
     bemit(&g->out, " {\n");
+    int save = g->nvars;
     if (arms[k]->nkids - 1 == 1) emit_tagged_bindings(g, subj, ti, arms[k]->kids[0]);
     bemit(&g->out, res);
     bemit(&g->out, " = (");
-    gen_expr(g, arms[k]->kids[arms[k]->nkids - 1]);
+    gen_arm_value(g, arms[k]->kids[arms[k]->nkids - 1]);
     bemit(&g->out, ");\n}\n");
+    g->nvars = save; /* the payload names end with their arm */
   }
   if (else_arm) {
     bemit(&g->out, na ? "else {\n" : "{\n");
     bemit(&g->out, res);
     bemit(&g->out, " = (");
-    gen_expr(g, else_arm->kids[else_arm->nkids - 1]);
+    gen_arm_value(g, else_arm->kids[else_arm->nkids - 1]);
     bemit(&g->out, ");\n}\n");
   } else {
     bemit(&g->out, na ? "else { " : "{ ");
@@ -5089,7 +5170,7 @@ static void emit_switch_ternary(Gen *g, Node *sw) {
   for (int k = 0; k < conds; k++) {
     emit_arm_cond(g, subj, arms[k]);
     bemit(&g->out, " ? (");
-    gen_expr(g, arms[k]->kids[arms[k]->nkids - 1]);
+    gen_arm_value(g, arms[k]->kids[arms[k]->nkids - 1]);
     bemit(&g->out, ") : ");
   }
   if (!else_arm) {
@@ -5100,12 +5181,12 @@ static void emit_switch_ternary(Gen *g, Node *sw) {
     bemit(&g->out, " ? (void)0 : ");
     emit_switch_fail(g, sw);
     bemit(&g->out, "), (");
-    gen_expr(g, fallback);
+    gen_arm_value(g, fallback);
     bemit(&g->out, "))");
     return;
   }
   bemit(&g->out, "(");
-  gen_expr(g, fallback);
+  gen_arm_value(g, fallback);
   bemit(&g->out, ")");
 }
 
