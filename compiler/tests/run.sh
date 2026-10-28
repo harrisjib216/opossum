@@ -2521,6 +2521,45 @@ if ./build/opo elf $SCRATCH/opo_f36.opo -o $SCRATCH/opo_f36.elf >/dev/null 2>&1;
 else
   printf "  FAIL  opo elf rejected the big-frame program\n"; status=1
 fi
+# Hosted, a stack overflow is caught by the guard page below the stack only if
+# something touches that page. `sub sp, sp, #9, lsl #12; sub sp, sp, #3184` then
+# `stp x29, x30, [sp]` jumped 40 KB in one step, clean over a guard page, so an
+# overflow wrote into whatever lay below instead of faulting. A frame past a page
+# now moves sp a page at a time and stores to each page. The check walks the
+# assembly: from a function's entry, no `sub sp` may leave sp more than 4096
+# bytes below the last store at [sp]. Run on the F36 frames and a 1 MB one.
+cat > $SCRATCH/opo_probe.opo <<'PROBEEOF'
+profile core
+func big(n: i64) -> i64 {
+  var a: [131000]i64
+  var i = 0
+  while i < 131000 { a[i] = n; i += 1 }
+  var s = 0
+  for x in a { s += x }
+  return s
+}
+func main() {
+  if big(2) == 262000 { println("1 MB frame ok") }
+}
+PROBEEOF
+prgot=""
+for drv in native obj; do
+  prgot="$prgot$(./build/opo $drv $SCRATCH/opo_probe.opo 2>&1 | tr '\n' ' ')"
+done
+OPO_TMP_PREFIX=$SCRATCH/opo_probe_g ./build/opo native $SCRATCH/opo_probe.opo >/dev/null 2>&1 || true
+OPO_TMP_PREFIX=$SCRATCH/opo_probe_f ./build/opo native $SCRATCH/opo_f36.opo >/dev/null 2>&1 || true
+prworst=$(cat $SCRATCH/opo_probe_g.s $SCRATCH/opo_probe_f.s 2>/dev/null | awk '
+  /^_[A-Za-z0-9_]*:$/ { gap = 0 }
+  /^\tsub\tsp, sp, #/ { split($0, f, "#"); n = f[2] + 0; if ($0 ~ /lsl #12/) n *= 4096
+                        gap += n; if (gap > worst) worst = gap; next }
+  /^\t(str|stp)\t.*\[sp\]$/ || /^\t(str|stp)\t.*\[sp, #-[0-9]+\]!$/ { gap = 0 }
+  END { print worst + 0 }')
+if [ "$prgot" = "1 MB frame ok 1 MB frame ok " ] && [ "$prworst" -gt 0 ] && [ "$prworst" -le 4096 ] && \
+   grep -q "cbnz" $SCRATCH/opo_probe_g.s; then
+  printf "  ok    opo native/obj probe a frame past 4 KB page by page (largest unprobed step %s bytes)\n" "$prworst"
+else
+  printf "  FAIL  stack probe: largest unprobed step %s bytes; native+obj printed '%s'\n" "$prworst" "$prgot"; status=1
+fi
 # past two imm12 steps (16 MB) the frame is refused, not wrapped
 printf 'profile core\nfunc main() {\n  var a: [2100000]i64\n  a[0] = 1\n  if a[0] == 1 { println("one") }\n}\n' \
   > $SCRATCH/opo_f36_16m.opo

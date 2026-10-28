@@ -3350,6 +3350,33 @@ static void emit_sp_adjust(Asm *a, const char *op, int n) {
   if (n & 0xfff) bfmt(&a->text, "\t%s\tsp, sp, #%d\n", op, n & 0xfff);
 }
 
+/* A hosted stack ends in a guard page, and an overflow faults only if it
+ * touches that page. A frame moved in one step can jump clean over it and
+ * land in whatever is mapped below, so a frame over PROBE_STEP bytes moves sp
+ * a page at a time and stores to each page on the way down (what clang's
+ * `___chkstk_darwin` and -fstack-clash-protection do). No step goes more than
+ * PROBE_STEP below the last store: the remainder comes last and the stp of
+ * x29/x30 at the new sp touches it. Smaller frames need no probe, because that
+ * stp already lands within PROBE_STEP of the caller's sp. */
+#define PROBE_STEP 4096
+
+static void emit_prologue(Asm *a, int frame) {
+  if (frame <= 504) {
+    bfmt(&a->text, "\tstp\tx29, x30, [sp, #-%d]!\n", frame);
+  } else if (frame <= PROBE_STEP || g_freestanding) { /* bare metal: no guard page to probe for */
+    emit_sp_adjust(a, "sub", frame);
+    bput(&a->text, "\tstp\tx29, x30, [sp]\n");
+  } else {
+    int top = a->label++;
+    bfmt(&a->text, "\tmov\tx16, #%d\n", frame / PROBE_STEP); /* x16: pages left to probe */
+    bfmt(&a->text, "Lprobe%d:\n\tsub\tsp, sp, #%d, lsl #12\n\tstr\txzr, [sp]\n", top, PROBE_STEP >> 12);
+    bfmt(&a->text, "\tsub\tx16, x16, #1\n\tcbnz\tx16, Lprobe%d\n", top);
+    if (frame % PROBE_STEP) bfmt(&a->text, "\tsub\tsp, sp, #%d\n", frame % PROBE_STEP);
+    bput(&a->text, "\tstp\tx29, x30, [sp]\n");
+  }
+  bput(&a->text, "\tmov\tx29, sp\n");
+}
+
 /* is `m` (the mnemonic at the start of `s`, `len` bytes) a single-register
  * load or store, whose unsigned offset can take the low 12 bits of a local's
  * offset? Anything else (ldp/stp, ldur …) gets the whole offset folded into x16. */
@@ -3494,14 +3521,9 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
   bput(&a->text, "\t.p2align 2\n");
   bfmt(&a->text, "\t.globl\t_%s\n", label);
   bfmt(&a->text, "_%s:\n", label);
-  /* prologue — see emit_sp_adjust for frames past stp's reach */
-  if (frame <= 504) {
-    bfmt(&a->text, "\tstp\tx29, x30, [sp, #-%d]!\n", frame);
-  } else {
-    emit_sp_adjust(a, "sub", frame);
-    bput(&a->text, "\tstp\tx29, x30, [sp]\n");
-  }
-  bput(&a->text, "\tmov\tx29, sp\n");
+  /* prologue — see emit_sp_adjust for frames past stp's reach, and
+   * emit_prologue for the probe of a frame past a page */
+  emit_prologue(a, frame);
   size_t body_at = a->text.n;
   /* spill incoming register params — int-class from x0.., float-class from d0.. */
   {

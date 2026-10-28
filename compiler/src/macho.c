@@ -34,7 +34,7 @@ static void bpad(Bytes *o, size_t to) { while (o->n < to) b8(o, 0); }
 typedef struct { char name[NAMEMAX]; int sect; /* 1=text 2=cstr 3=data */ uint64_t off; int global; } Label;
 typedef struct { uint32_t addr; char sym[NAMEMAX]; int type; int pcrel; } Reloc; /* type: 2 B26,3 PAGE21,4 PAGEOFF12 */
 /* a branch to a local label, patched once every label offset is known.
- * kind: 'b' B, 'c' B.cond, 'z' CBZ */
+ * kind: 'b' B, 'c' B.cond, 'z' CBZ, 'n' CBNZ */
 typedef struct { uint32_t addr; int kind; int cond; int rt; int sf; char target[NAMEMAX]; } Branch;
 
 typedef struct {
@@ -367,12 +367,12 @@ static int gpr3(Ops *o, Reg *d, Reg *n, Reg *m) {
          d->k == n->k && n->k == m->k;
 }
 
-/* the cbz/b/b.cond family: record the branch, emit a placeholder for pass 3 */
+/* the cbz/cbnz/b/b.cond family: record the branch, emit a placeholder for pass 3 */
 static void enc_branch(Asm *a, const char *line, Ops *o, int kind, int cond) {
   Reg rt = {0};
   const char *tgt;
-  if (kind == 'z') {
-    if (o->n != 2 || !gpr(o->op[0], &rt, 0, 1)) BAD("cbz takes a register and a label");
+  if (kind == 'z' || kind == 'n') {
+    if (o->n != 2 || !gpr(o->op[0], &rt, 0, 1)) BAD("cbz/cbnz take a register and a label");
     tgt = o->op[1];
   } else {
     if (o->n != 1) BAD("branch takes one label");
@@ -618,6 +618,7 @@ static void encode(Asm *a, const char *line) {
   /* control flow to local labels — resolved in pass 3 */
   if (!strcmp(mn, "b")) { enc_branch(a, line, &o, 'b', 0); return; }
   if (!strcmp(mn, "cbz")) { enc_branch(a, line, &o, 'z', 0); return; }
+  if (!strcmp(mn, "cbnz")) { enc_branch(a, line, &o, 'n', 0); return; }
   if (mn[0] == 'b' && mn[1]) { /* b.cond, or the older bcond spelling */
     int cc = cond_code(mn[1] == '.' ? mn + 2 : mn + 1);
     if (cc >= 0) { enc_branch(a, line, &o, 'c', cc); return; }
@@ -838,8 +839,9 @@ static int assemble(const char *asm_text, Asm *a) {
       w = 0x14000000u | ((uint32_t)words & 0x3FFFFFF);
     } else {
       if (words < -(1L << 18) || words >= (1L << 18)) { failr(a, br->target, "conditional branch out of range (+/-1MB)"); break; }
-      if (br->kind == 'z') /* the register width selects the opcode: X → 0xB4, W → 0x34 */
-        w = (br->sf ? 0xB4000000u : 0x34000000u) | (((uint32_t)words & 0x7FFFF) << 5) | (uint32_t)br->rt;
+      if (br->kind == 'z' || br->kind == 'n') /* X → 0xB4/0xB5, W → 0x34/0x35; bit 24 is "not zero" */
+        w = (br->sf ? 0xB4000000u : 0x34000000u) | (br->kind == 'n' ? 0x01000000u : 0) |
+            (((uint32_t)words & 0x7FFFF) << 5) | (uint32_t)br->rt;
       else
         w = 0x54000000u | (((uint32_t)words & 0x7FFFF) << 5) | (uint32_t)br->cond;
     }
