@@ -2535,9 +2535,11 @@ else
   printf "  FAIL  16 MB frame: rc %s, %s\n" "$f36rc" "$(tr '\n' ' ' < $SCRATCH/opo_f36_16m.err)"; status=1
 fi
 # end to end, a refusal is a non-zero exit with the encoder's reason and no file.
-# (ucvtf is simply outside the encoder's set today; if it is added, use another.)
-printf 'profile core\nfunc conv(u: u64) -> f64 { return f64(u) }\nfunc main() {\n  if conv(5) == 5.0 { println("five") }\n}\n' \
-  > $SCRATCH/opo_f36_uc.opo
+# The encoder now covers every instruction the backend emits, so the line it
+# refuses is a symbol longer than the 255 characters it holds.
+f36long=$(printf 'f%.0s' $(seq 1 300))
+printf 'profile core\nfunc %s(u: i64) -> i64 { return u + 1 }\nfunc main() {\n  if %s(4) == 5 { println("five") }\n}\n' \
+  "$f36long" "$f36long" > $SCRATCH/opo_f36_uc.opo
 for drv in obj elf; do
   rm -f $SCRATCH/opo_f36_uc.elf
   set +e
@@ -2549,12 +2551,50 @@ for drv in obj elf; do
   f36rc=$?
   set -e
   if [ "$f36rc" != "0" ] && [ ! -e $SCRATCH/opo_f36_uc.elf ] && ! grep -q "five" $SCRATCH/opo_f36_uc.out && \
-     grep -q "can't encode: ucvtf.*(unknown mnemonic)" $SCRATCH/opo_f36_uc.err; then
+     grep -q "can't encode: .*_ffffffffffff.* (" $SCRATCH/opo_f36_uc.err; then
     printf "  ok    opo %s exits 1 with the encoder's reason when it cannot encode a line\n" "$drv"
   else
     printf "  FAIL  opo %s on an unencodable line: rc %s, %s\n" "$drv" "$f36rc" "$(tr '\n' ' ' < $SCRATCH/opo_f36_uc.err)"; status=1
   fi
 done
+# Whole programs, word for word. Each is linked twice: `opo native` from clang's
+# assembly of our .s, `opo obj` from our own object. clang resolves a call to a
+# function of the same file where we leave a relocation, so the objects differ;
+# the linked __text must not. The set is every example that runs natively, the
+# F36 frames, and a u64/float conversion, which our encoder could not encode
+# (ucvtf, fcvtzu), so `opo obj` refused any program that made one.
+cat > $SCRATCH/opo_bi_conv.opo <<'BICEOF'
+profile core
+func tof(u: u64) -> f64 { return f64(u) }
+func tou(f: f64) -> u64 { return u64(f) }
+func main() {
+  if tof(18446744073709551615) > 18000000000000000000.0 { println("ucvtf ok") }
+  if tou(18446744073709549568.0) == 18446744073709549568 { println("fcvtzu ok") }
+}
+BICEOF
+if command -v otool >/dev/null 2>&1; then
+  bitotal=0; bibad=""
+  for bisrc in hello fib colors rect optionals errors geometry args defer generics lib/stdlib lib/typesvalues \
+               $SCRATCH/opo_f36 $SCRATCH/opo_bi_conv; do
+    case $bisrc in /*) ;; *) bisrc=../examples/$bisrc ;; esac
+    bitotal=$((bitotal + 1))
+    rm -f $SCRATCH/opo_bi_n_native $SCRATCH/opo_bi_o_obj
+    OPO_TMP_PREFIX=$SCRATCH/opo_bi_n ./build/opo native $bisrc.opo >/dev/null 2>&1 || true
+    OPO_TMP_PREFIX=$SCRATCH/opo_bi_o ./build/opo obj $bisrc.opo >/dev/null 2>&1 || true
+    otool -s __TEXT __text $SCRATCH/opo_bi_n_native 2>/dev/null | tail -n +3 > $SCRATCH/opo_bi_n.txt
+    otool -s __TEXT __text $SCRATCH/opo_bi_o_obj 2>/dev/null | tail -n +3 > $SCRATCH/opo_bi_o.txt
+    if [ ! -s $SCRATCH/opo_bi_n.txt ] || ! cmp -s $SCRATCH/opo_bi_n.txt $SCRATCH/opo_bi_o.txt; then
+      bibad="$bibad $(basename $bisrc)"
+    fi
+  done
+  if [ -z "$bibad" ]; then
+    printf "  ok    opo obj links to the same __text as clang's assembly on all %s programs\n" "$bitotal"
+  else
+    printf "  FAIL  opo obj and clang differ (or one refused) on:%s\n" "$bibad"; status=1
+  fi
+else
+  printf "  --    skipped the whole-program byte comparison (no otool)\n"
+fi
 
 echo
 echo "== F24: per-process scratch paths (concurrent compiles) =="
@@ -7307,6 +7347,14 @@ if [ "$fcn" = "$fcexp" ]; then
   printf "  ok    a float that fits truncates toward zero; a u64 converts to float unsigned (native)\n"
 else
   printf "  FAIL  float conversions (native) printed: %s\n" "$fcn"; status=1
+fi
+# our own encoder had no ucvtf or fcvtzu, so `opo obj` refused every program
+# that converts between a u64 and a float ("can't encode: ucvtf d0, x0")
+fco=$(./build/opo obj $SCRATCH/opo_fconv_ok.opo 2>&1 | tr '\n' ' ')
+if [ "$fco" = "$fcexp" ]; then
+  printf "  ok    a float that fits truncates toward zero; a u64 converts to float unsigned (opo obj)\n"
+else
+  printf "  FAIL  float conversions (opo obj) printed: %s\n" "$fco"; status=1
 fi
 fct=0; fctotal=0
 while IFS='|' read -r fcdecl fcexpr; do

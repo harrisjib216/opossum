@@ -574,13 +574,16 @@ static void encode(Asm *a, const char *line) {
     if (o.n != 2 || !fpr(o.op[0], &n, 'd') || !fpr(o.op[1], &m, 'd')) BAD("fcmp takes two D registers");
     OUT(0x1E602000u | ((uint32_t)m.n << 16) | ((uint32_t)n.n << 5));
   }
-  if (!strcmp(mn, "scvtf")) { /* Xn → Dd */
-    if (o.n != 2 || !fpr(o.op[0], &d, 'd') || !gpr(o.op[1], &n, 0, 1) || n.k != 'x') BAD("scvtf takes Dd, Xn");
-    OUT(0x9E620000u | ((uint32_t)n.n << 5) | (uint32_t)d.n);
+  /* integer → double: SCVTF reads Xn as signed, UCVTF (a u64 source) as unsigned */
+  if (!strcmp(mn, "scvtf") || !strcmp(mn, "ucvtf")) { /* Xn → Dd */
+    if (o.n != 2 || !fpr(o.op[0], &d, 'd') || !gpr(o.op[1], &n, 0, 1) || n.k != 'x') BAD("scvtf/ucvtf take Dd, Xn");
+    OUT((mn[0] == 's' ? 0x9E620000u : 0x9E630000u) | ((uint32_t)n.n << 5) | (uint32_t)d.n);
   }
-  if (!strcmp(mn, "fcvtzs")) { /* Dn → Xd (toward zero) */
-    if (o.n != 2 || !gpr(o.op[0], &d, 0, 1) || d.k != 'x' || !fpr(o.op[1], &n, 'd')) BAD("fcvtzs takes Xd, Dn");
-    OUT(0x9E780000u | ((uint32_t)n.n << 5) | (uint32_t)d.n);
+  /* double → integer, toward zero: FCVTZS to a signed result, FCVTZU (a u64
+     target) to an unsigned one */
+  if (!strcmp(mn, "fcvtzs") || !strcmp(mn, "fcvtzu")) { /* Dn → Xd */
+    if (o.n != 2 || !gpr(o.op[0], &d, 0, 1) || d.k != 'x' || !fpr(o.op[1], &n, 'd')) BAD("fcvtzs/fcvtzu take Xd, Dn");
+    OUT((mn[5] == 's' ? 0x9E780000u : 0x9E790000u) | ((uint32_t)n.n << 5) | (uint32_t)d.n);
   }
   /* FCVT between precisions: `fcvt s0, d0` then `fcvt d0, s0` rounds an f32
      value through single precision (the backend keeps floats in d-registers) */
