@@ -2571,8 +2571,10 @@ struct Arm {
     }
     var g = n.first                            // `func f<T>(…)`: recorded by the parser
     while g != -1 {
-      if p.nodes[g].kind == NK.unsup {
+      if p.nodes[g].kind == NK.unsup && p.nodes[g].text == "generic" {
         self.bad(p, g, format("the generic function `{}` (type parameters need monomorphization)", n.text))
+      } else if p.nodes[g].kind == NK.unsup {
+        self.bad(p, g, format("{} in `{}` (calls here pass every argument)", p.nodes[g].text, n.text))
       }
       if p.nodes[g].kind == NK.reqd { self.vExpr(p, p.kid(g, 0)) }   // `requires <cond>`
       g = p.nodes[g].next
@@ -2936,6 +2938,17 @@ struct Arm {
   }
   func vCall(self: *Arm, p: *Parser, i: i32) {
     let n = p.nodes[i]
+    // the parser keeps a call's first argument label in typ2. On a payload enum
+    // case, `Shape.rect(width: 3, height: 4)`, labels are the payload's own and
+    // positional; anywhere else a label names a parameter (§7), and this
+    // backend passes arguments in the order written — `f(1, c: 5, b: 2)` would
+    // bind b = 5
+    if n.typ2 != "" {
+      let cf = n.first
+      let isCase = n.text == "" && cf >= 0 && p.nodes[cf].kind == NK.member &&
+                   p.nodes[p.kid(cf, 0)].kind == NK.name && self.isEnumName(p.nodes[p.kid(cf, 0)].text)
+      if !isCase { self.bad(p, i, format("named arguments (`{}: …`)", n.typ2)) }
+    }
     if n.text == "format" {
       let f0 = p.kid(i, 0)
       if f0 < 0 || p.nodes[f0].kind != NK.str_ {

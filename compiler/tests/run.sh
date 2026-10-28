@@ -8208,6 +8208,57 @@ if grep -q "mix(1, c: 5, b: 2)" $SCRATCH/args_fmt.opo && grep -q "func mix(a: i6
 else
   printf "  FAIL  opo fmt rewrote named arguments or defaults\n"; status=1
 fi
+# The self-hosted backend reads every argument in the order written and never
+# fills a default: `f(1, c: 5, b: 2)` compiled to 152 and `f(1, 2, 3)` against a
+# defaulted `f` to 121 (the parser read `= 0` as two more parameters). Both are
+# now E9001 with no assembly; a payload enum case keeps its labels.
+if command -v clang >/dev/null 2>&1; then
+  sh_args_refuses() {  # $1 = label, $2 = expected message fragment, $3 = program
+    printf '%s\n' "$3" > $SCRATCH/sh_args.opo
+    set +e
+    ./build/opo run selfhost/codegen_arm.opo $SCRATCH/sh_args.opo > $SCRATCH/sh_args.s 2> $SCRATCH/sh_args.err
+    sarc=$?
+    set -e
+    if [ "$sarc" -ne 0 ] && [ ! -s $SCRATCH/sh_args.s ] && grep -q "error\[E9001\]: self-hosted backend does not support $2" $SCRATCH/sh_args.err; then
+      printf "  ok    self-hosted: %s is E9001 and emits nothing\n" "$1"
+    else
+      printf "  FAIL  self-hosted: %s gave rc %s: %s\n" "$1" "$sarc" "$(tr '\n' ' ' < $SCRATCH/sh_args.err)"; status=1
+    fi
+  }
+  sh_args_refuses "a named argument" "named arguments (\`c: …\`)" 'profile app
+func f(a: i64, b: i64, c: i64) -> i64 { return a * 100 + b * 10 + c }
+func run() -> i32 {
+  println(f(1, c: 5, b: 2))
+  return 0
+}'
+  sh_args_refuses "a default parameter value" "a default parameter value in \`f\`" 'profile app
+func f(a: i64, b: i64 = 0, c: i64 = 0) -> i64 { return a * 100 + b * 10 + c }
+func run() -> i32 {
+  println(f(1, 2, 3))
+  return 0
+}'
+  cat > $SCRATCH/sh_case.opo <<'PROG'
+profile app
+enum Shape { circle(r: i32), rect(w: i32, h: i32) }
+func area(s: Shape) -> i32 {
+  return switch s { circle(r) => r * 3  rect(w, h) => w * h }
+}
+func run() -> i32 {
+  let s = Shape.rect(w: 3, h: 4)
+  return area(s) + area(Shape.circle(r: 2))
+}
+PROG
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/sh_case.opo > $SCRATCH/sh_case.s 2>/dev/null || true
+  clang $SCRATCH/sh_case.s -o $SCRATCH/sh_case_bin 2>/dev/null || true
+  set +e; $SCRATCH/sh_case_bin; screc=$?; set -e
+  if [ "$screc" = "18" ]; then
+    printf "  ok    self-hosted: a payload enum case still takes its labels (3*4 + 2*3 = 18)\n"
+  else
+    printf "  FAIL  self-hosted: labelled payload case exited %s (expected 18)\n" "$screc"; status=1
+  fi
+else
+  printf "  skip  clang not installed — self-hosted named/default refusals not exercised\n"
+fi
 
 echo
 if [ "$status" -eq 0 ]; then

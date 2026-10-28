@@ -336,8 +336,12 @@ pub struct Parser {
           self.addKid(c, e)
         }
         while self.curText() != ")" && self.curText() != "" {
-          // a labelled argument — circle(radius: 2) — the label is not a value
+          // a labelled argument — circle(radius: 2) — the label is not a value.
+          // The call remembers the first label: on a payload enum case it is
+          // documentation, but a named argument to a function (§7) binds by
+          // name, which a backend that reads arguments in order must refuse
           if self.curKind() == TokKind.ident && self.peekText(1) == ":" {
+            if self.nodes[c].typ2 == "" { self.nodes[c].typ2 = self.curText() }
             self.advance()
             self.advance()
           }
@@ -683,6 +687,14 @@ pub struct Parser {
         self.nodes[pn].typ2 = self.lastTypeArg // …and its type argument (List<T> → T)
       }
       self.addKid(f, pn)
+      if self.curText() == "=" {
+        // `b: i64 = 0` (§7): a call may leave b out. The bootstrap splices the
+        // default into each such call; here every call is positional, so the
+        // default is consumed (to keep the stream in step) and reported
+        self.addKid(f, self.mk(NK.unsup, "a default parameter value"))
+        self.advance()                     // '='
+        let dflt = self.expr(1)
+      }
       if self.curText() == "," { self.advance() }
     }
     self.advance()                         // ')'
