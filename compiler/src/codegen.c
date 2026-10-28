@@ -938,6 +938,29 @@ static Ty break_value_ty(Gen *g, Node *v, Node *body, int depth) {
   return TY_UNK;
 }
 
+/* Bind one `let`/`var` ahead of its emission, by its declared type or else
+ * its initializer's, so a value read after it can be typed from outside. */
+static void bind_decl(Gen *g, Node *d) {
+  Node *type = NULL, *init = NULL;
+  for (int j = 0; j < d->nkids; j++) {
+    if (type_node(d->kids[j]->kind)) type = d->kids[j];
+    else init = d->kids[j];
+  }
+  if (type && type->kind == ND_TYPE_OPTIONAL && type->nkids &&
+      type->kids[0]->kind == ND_TYPE_NAME) {
+    var_set_opt(g, d->tok, ty_from_name(type->kids[0]->tok), type->kids[0]->tok);
+    return;
+  }
+  Ty t = type ? ty_from_typename(type) : init ? infer(g, init) : TY_UNK;
+  Token sn = (type && type->kind == ND_TYPE_NAME &&
+              (struct_find(g, type->tok) || tagged_find(g, type->tok) ||
+               enum_find(g, type->tok))) ? type->tok
+           : (!type && init) ? expr_struct_name(g, init) : (Token){0};
+  Token nt = (type && type->kind == ND_TYPE_NAME) ? type->tok
+           : (!type && init && t == TY_INT) ? num_ty(g, init) : (Token){0};
+  var_set_n(g, d->tok, t, sn, 0, nt);
+}
+
 /* Bind the names a value block declares itself (its own `let`/`var`s, in
  * order), so the value it ends in can be typed from outside, before the block
  * is emitted. Typed against the enclosing scope, a value naming a shadowing
@@ -945,28 +968,8 @@ static Ty break_value_ty(Gen *g, Node *v, Node *body, int depth) {
  * `x: i64`, became a long long 2. The caller restores g->nvars. */
 static void bind_block_decls(Gen *g, Node *b) {
   if (!b || b->kind != ND_BLOCK) return;
-  for (int i = 0; i < b->nkids; i++) {
-    Node *d = b->kids[i];
-    if (d->kind != ND_VARDECL) continue;
-    Node *type = NULL, *init = NULL;
-    for (int j = 0; j < d->nkids; j++) {
-      if (type_node(d->kids[j]->kind)) type = d->kids[j];
-      else init = d->kids[j];
-    }
-    if (type && type->kind == ND_TYPE_OPTIONAL && type->nkids &&
-        type->kids[0]->kind == ND_TYPE_NAME) {
-      var_set_opt(g, d->tok, ty_from_name(type->kids[0]->tok), type->kids[0]->tok);
-      continue;
-    }
-    Ty t = type ? ty_from_typename(type) : init ? infer(g, init) : TY_UNK;
-    Token sn = (type && type->kind == ND_TYPE_NAME &&
-                (struct_find(g, type->tok) || tagged_find(g, type->tok) ||
-                 enum_find(g, type->tok))) ? type->tok
-             : (!type && init) ? expr_struct_name(g, init) : (Token){0};
-    Token nt = (type && type->kind == ND_TYPE_NAME) ? type->tok
-             : (!type && init && t == TY_INT) ? num_ty(g, init) : (Token){0};
-    var_set_n(g, d->tok, t, sn, 0, nt);
-  }
+  for (int i = 0; i < b->nkids; i++)
+    if (b->kids[i]->kind == ND_VARDECL) bind_decl(g, b->kids[i]);
 }
 
 /* Both branches of an `if` expression have one type (sema checks it), but a
@@ -984,13 +987,20 @@ static Ty if_value_ty(Gen *g, Node *n) {
 }
 
 /* Every `break` out of one loop carries the same type (sema checks it), so the
- * first value whose type resolves decides. */
+ * first value whose type resolves decides. Each is typed with the names in
+ * scope at its `break` bound: typed against the names outside the loop,
+ * `let x = 2.5` then `break x` under an outer `x: i64` made the loop a long
+ * long 2. */
+static void bind_scope_path(Gen *g, Node *root, Node *target);
 static Ty loop_value_ty(Gen *g, Node *n) {
   Node *bvs[32];
   Node *body = ast_loop_body(n);
   int nb = ast_loop_break_values(n, bvs, 32);
   for (int i = 0; i < nb; i++) {
+    int save = g->nvars;
+    bind_scope_path(g, body, bvs[i]);
     Ty t = break_value_ty(g, bvs[i], body, 0);
+    g->nvars = save;
     if (t != TY_UNK) return t;
   }
   return TY_UNK;
@@ -5375,6 +5385,61 @@ static void bind_tagged_types(Gen *g, TaggedInfo *ti, Node *pat) {
     var_set_n(g, name->tok, pft ? ty_from_typename(pft) : TY_UNK, (Token){0}, 0,
               (pft && pft->kind == ND_TYPE_NAME) ? pft->tok : (Token){0});
     f++;
+  }
+}
+
+/* Bind a `for` loop's own names as gen_for does, ahead of its emission. */
+static void bind_for_var(Gen *g, Node *n) {
+  Node *pat = n->kids[0], *iter = n->kids[1];
+  if (pat->kind == ND_FORPAT) { /* `for (i, x) in coll.enumerate()` */
+    if (pat->nkids != 2 || iter->kind != ND_CALL || iter->kids[0]->kind != ND_MEMBER) return;
+    Token elem = slice_elem_of(g, iter->kids[0]->kids[0]);
+    if (!name_is(pat->kids[0]->tok, "_")) var_set(g, pat->kids[0]->tok, TY_INT, (Token){0}, 0);
+    Token esn = (struct_find(g, elem) || tagged_find(g, elem)) ? elem : (Token){0};
+    var_set_n(g, pat->kids[1]->tok, ty_from_name(elem), esn, 0, elem);
+    return;
+  }
+  if (pat->kind != ND_IDENT) return;
+  if (iter->kind == ND_RANGE) {
+    var_set(g, pat->tok, TY_INT, (Token){0}, 0);
+  } else if (is_chan(g, iter)) {
+    Token elem = chan_elem_of(g, iter);
+    Token esn = (struct_find(g, elem) || tagged_find(g, elem)) ? elem : (Token){0};
+    var_set_n(g, pat->tok, ty_from_name(elem), esn, 0, elem);
+  } else if (is_string(g, iter)) {
+    var_set(g, pat->tok, TY_INT, (Token){0}, 0); /* a byte */
+  } else if (name_is(coll_name(g, iter), "List")) {
+    bind_elem(g, pat->tok, coll_elem_of(g, iter), elem_type_node(g, iter));
+  } else {
+    bind_elem(g, pat->tok, slice_elem_of(g, iter), elem_type_node(g, iter));
+  }
+}
+
+/* Bind the names in scope at `target` that `root` declares on the way down
+ * to it (see ast_scope_path): the `let`s before it, and an if-let, catch,
+ * for or tagged-arm name whose body holds it. The caller restores g->nvars. */
+static void bind_scope_path(Gen *g, Node *root, Node *target) {
+  Node *path[256];
+  int np = ast_scope_path(root, target, path, 256);
+  TaggedInfo *ti = NULL;
+  for (int i = 0; i < np; i++) {
+    Node *d = path[i];
+    switch (d->kind) {
+      case ND_VARDECL: bind_decl(g, d); break;
+      case ND_IFLET: {
+        Token elem = opt_elem_of(g, d->kids[0]);
+        int es = elem.len && (struct_find(g, elem) || tagged_find(g, elem));
+        var_set_n(g, d->tok, ty_from_name(elem), es ? elem : (Token){0}, 0, elem);
+        break;
+      }
+      case ND_CATCH: var_set_err(g, d->kids[1]->tok); break;
+      case ND_FOR: bind_for_var(g, d); break;
+      case ND_SWITCH: ti = subject_tagged(g, d->kids[0]); break;
+      case ND_ARM:
+        if (ti && d->nkids - 1 == 1) bind_tagged_types(g, ti, d->kids[0]);
+        break;
+      default: break;
+    }
   }
 }
 

@@ -177,6 +177,44 @@ int ast_loop_break_values(Node *loop, Node **out, int max) {
   return count;
 }
 
+/* ---- the names in scope at a node -------------------------------------- */
+
+/* is `t` `n` or under it? A lambda body is another function's: not searched */
+static int node_holds(const Node *n, const Node *t) {
+  if (!n) return 0;
+  if (n == t) return 1;
+  if (n->kind == ND_LAMBDA) return 0;
+  for (int i = 0; i < n->nkids; i++)
+    if (node_holds(n->kids[i], t)) return 1;
+  return 0;
+}
+
+int ast_scope_path(Node *root, Node *target, Node **out, int max) {
+  if (!node_holds(root, target)) return -1;
+  int count = 0;
+  for (Node *n = root; n != target;) {
+    Node *next = NULL;
+    for (int i = 0; i < n->nkids && !next; i++) {
+      Node *k = n->kids[i];
+      if (!node_holds(k, target)) {
+        /* a `let` before the statement that holds `target` */
+        if (n->kind == ND_BLOCK && k->kind == ND_VARDECL && count < max) out[count++] = k;
+        continue;
+      }
+      /* a construct whose scoped part holds `target` binds its name there */
+      int binds = (n->kind == ND_IFLET && i == 1) ||
+                  (n->kind == ND_CATCH && n->nkids == 3 && i == 2) ||
+                  (n->kind == ND_FOR && i == 2) ||
+                  (n->kind == ND_ARM && i == n->nkids - 1) ||
+                  (n->kind == ND_SWITCH && k->kind == ND_ARM);
+      if (binds && count < max) out[count++] = n;
+      next = k;
+    }
+    n = next;
+  }
+  return count;
+}
+
 /* does `n` mention the name `name` (as an identifier) anywhere? */
 static int mentions(Node *n, Token name) {
   if (!n) return 0;

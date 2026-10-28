@@ -440,8 +440,7 @@ static void block_scope_push(Asm *a, Node *body) {
       if (body->kids[i]->kind == ND_VARDECL)
         vis_push(a, decl_find(a, body->kids[i], body->kids[i]->tok));
 }
-static int arm_scope_enter(Asm *a, Node *arm) {
-  int sv = a->nvis;
+static void arm_payload_push(Asm *a, Node *arm) {
   Node *pat = arm->kids[0];
   if (pat->kind == ND_CALL)
     for (int j = 1; j < pat->nkids; j++) {
@@ -449,6 +448,10 @@ static int arm_scope_enter(Asm *a, Node *arm) {
       Node *bind = pat->kids[j]->kids[pat->kids[j]->nkids - 1];
       vis_push(a, decl_find(a, bind, bind->tok));
     }
+}
+static int arm_scope_enter(Asm *a, Node *arm) {
+  int sv = a->nvis;
+  arm_payload_push(a, arm);
   block_scope_push(a, arm->kids[arm->nkids - 1]);
   return sv;
 }
@@ -457,6 +460,36 @@ static int branch_scope_enter(Asm *a, Node *branch) {
   int sv = a->nvis;
   block_scope_push(a, branch);
   return sv;
+}
+/* ...and a loop body's names in scope at one of its `break` values (see
+ * ast_scope_path): a loop's class is asked before its body runs, and typed
+ * against the names outside it, `let x = 2.5` then `break x` under an outer
+ * `x: i64` made the loop an integer 2. Only names collect_locals has made
+ * resolve. */
+static int path_scope_enter(Asm *a, Node *root, Node *target) {
+  int sv = a->nvis;
+  Node *path[256];
+  int np = ast_scope_path(root, target, path, 256);
+  for (int i = 0; i < np; i++) {
+    Node *d = path[i];
+    switch (d->kind) {
+      case ND_VARDECL: case ND_IFLET: vis_push(a, decl_find(a, d, d->tok)); break;
+      case ND_CATCH: vis_push(a, decl_find(a, d, d->kids[1]->tok)); break;
+      case ND_FOR:
+        if (d->kids[0]->kind == ND_IDENT) vis_push(a, decl_find(a, d, d->kids[0]->tok));
+        break;
+      case ND_ARM: arm_payload_push(a, d); break;
+      default: break;
+    }
+  }
+  return sv;
+}
+/* the hidden local a value `loop` leaves its result in (collect_locals makes
+ * it, classed by its `break` value), or -1 */
+static int loop_slot_idx(Asm *a, Node *loopn) {
+  for (int i = 0; i < a->nlocals; i++)
+    if (a->ldecl[i] == loopn && name_is_synthetic(a->names[i])) return i;
+  return -1;
 }
 
 /* a tagged union = an enum whose variants carry payload types */
@@ -845,8 +878,14 @@ static Ty expr_type(Asm *a, Node *n) {
       }
       return T_INT;
     case ND_LOOP: { /* a `loop` used as a value has its break value's class */
+      int li = loop_slot_idx(a, n);
+      if (li >= 0) return a->lfloat[li] ? T_FLOAT : T_INT;
       Node *bv = ast_loop_break_value(n);
-      return bv ? expr_type(a, bv) : T_INT;
+      if (!bv) return T_INT;
+      int sv = path_scope_enter(a, ast_loop_body(n), bv);
+      Ty t = expr_type(a, bv);
+      a->nvis = sv;
+      return t;
     }
     case ND_TRY:   /* `try f()` has the guarded call's class... */
     case ND_CATCH: /* ...and so does `f() catch v`, else the fallback's */
@@ -889,8 +928,14 @@ static int is_str_expr(Asm *a, Node *n) {
   if (n->kind == ND_SWITCH) return switch_arm_any(a, n, is_str_expr);
   if (n->kind == ND_IF) return if_branch_any(a, n, is_str_expr);
   if (n->kind == ND_LOOP) { /* a `loop` used as a value (§8) */
+    int li = loop_slot_idx(a, n);
+    if (li >= 0) return a->lstr[li];
     Node *bv = ast_loop_break_value(n);
-    return bv && is_str_expr(a, bv);
+    if (!bv) return 0;
+    int sv = path_scope_enter(a, ast_loop_body(n), bv);
+    int r = is_str_expr(a, bv);
+    a->nvis = sv;
+    return r;
   }
   if (n->kind == ND_IDENT) return local_str(a, n->tok);
   if (n->kind == ND_INDEX) {
@@ -1600,8 +1645,14 @@ static int is_bool_expr(Asm *a, Node *n) {
   if (n->kind == ND_SWITCH) return switch_arm_any(a, n, is_bool_expr);
   if (n->kind == ND_IF) return if_branch_any(a, n, is_bool_expr);
   if (n->kind == ND_LOOP) { /* a `loop` used as a value (§8) */
+    int li = loop_slot_idx(a, n);
+    if (li >= 0) return a->lbool[li];
     Node *bv = ast_loop_break_value(n);
-    return bv && is_bool_expr(a, bv);
+    if (!bv) return 0;
+    int sv = path_scope_enter(a, ast_loop_body(n), bv);
+    int r = is_bool_expr(a, bv);
+    a->nvis = sv;
+    return r;
   }
   if (n->kind == ND_UNARY && n->tok.kind == TOK_BANG) return 1;
   if (n->kind == ND_BINARY) return cmp_cond(n->tok.kind) != NULL;
@@ -2319,16 +2370,20 @@ static void gen_expr(Asm *a, Node *n) {
     }
     case ND_LOOP: { /* `loop { ... break v ... }` as a value (§8) */
       Node *bv = ast_loop_break_value(n);
-      int off = local_off(a, loop_slot_name(n));
-      if (!bv || off < 0) {
+      int li = loop_slot_idx(a, n);
+      if (!bv || li < 0) {
         unsupported(a, n->tok, "this `loop` as a value");
         return;
       }
-      if (!loop_value_scalar(a, bv)) {
+      int off = a->offs[li];
+      int sv = path_scope_enter(a, ast_loop_body(n), bv); /* the names at its `break` */
+      int scalar = loop_value_scalar(a, bv);
+      a->nvis = sv;
+      if (!scalar) {
         unsupported(a, n->tok, "a `loop` value that is not a scalar");
         return;
       }
-      int lf = expr_type(a, bv) == T_FLOAT;
+      int lf = a->lfloat[li];
       int fi = loop_open(a, n, off, lf);
       if (fi < 0) return;
       bfmt(&a->text, "Lcnt%d:\n", a->loops[fi].cont);
@@ -3283,12 +3338,18 @@ static void collect_locals(Asm *a, Node *n) {
       if (n->flags & F_LOOPVAL) {
         Token slot = loop_slot_name(n);
         int li = decl_add(a, n, slot, 1, (Token){0}, 0);
+        /* the body's own locals first: the `break` value is classed with
+         * the names in scope where it is written */
+        collect_kids(a, n);
         Node *bv = ast_loop_break_value(n);
-        if (li >= 0) {
-          a->lfloat[li] = bv ? expr_type(a, bv) == T_FLOAT : 0;
-          a->lstr[li] = bv ? is_str_expr(a, bv) : 0;
-          a->lbool[li] = bv ? is_bool_expr(a, bv) : 0;
+        if (li >= 0 && bv) {
+          int sv = path_scope_enter(a, ast_loop_body(n), bv);
+          a->lfloat[li] = expr_type(a, bv) == T_FLOAT;
+          a->lstr[li] = is_str_expr(a, bv);
+          a->lbool[li] = is_bool_expr(a, bv);
+          a->nvis = sv;
         }
+        return;
       }
       break;
     case ND_FOR:

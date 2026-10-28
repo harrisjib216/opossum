@@ -10824,6 +10824,99 @@ for b in run native; do
 done
 
 echo
+echo "== a \`break\` value names the innermost binding (C, native) =="
+# A value loop was typed by its `break` value against the names outside the
+# loop, before the body's own names were bindings: under an outer `x: i64`,
+# `loop { let x = 2.5 … break x }` made the loop an integer and printed 2 in
+# both backends, and a shadowing string did not compile in C and printed a
+# pointer natively. The names in scope at the `break` (its blocks' lets, an
+# if-let, a for variable, a tagged arm's payload) now type it.
+cat > $SCRATCH/opo_breakshadow.opo <<'PROG'
+profile app
+func main(ctx: Context) {
+  let x: i64 = 1
+  var k: i64 = 0
+  let f = loop {
+    let x = 2.5
+    k += 1
+    if k > 2 {
+      break x
+    }
+  }
+  ctx.io.println(format("{} {} {}", f, x, k))
+  let s = outer: loop {
+    let x = "deep"
+    loop {
+      break :outer x
+    }
+  }
+  ctx.io.println(s)
+  let b = loop {
+    if k > 0 {
+      let x = true
+      break x
+    }
+  }
+  ctx.io.println(b)
+  let name = "outer"
+  let maybe: i64? = 42
+  let got = loop {
+    if let name = maybe {
+      break name
+    }
+  }
+  ctx.io.println(format("{} {}", got, name))
+  let i = "str"
+  let idx = scan: loop {
+    for i in 0..<5 {
+      if k > 0 {
+        break :scan i
+      }
+    }
+  }
+  ctx.io.println(format("{} {}", idx, i))
+}
+PROG
+cat > $SCRATCH/opo_breakshadow2.opo <<'PROG'
+profile app
+enum Shape {
+  circle(f64)
+  square(i64)
+}
+func main(ctx: Context) {
+  let x: i64 = 1
+  let sh = Shape.circle(1.25)
+  let area = loop {
+    switch sh {
+      circle(rad) => {
+        let x = rad * 2.0
+        break x
+      }
+      square(side) => {
+        break 0.5
+      }
+    }
+  }
+  ctx.io.println(format("{} {}", area, x))
+}
+PROG
+for b in run native; do
+  bl=C; [ "$b" = native ] && bl=native
+  bso=$(./build/opo $b $SCRATCH/opo_breakshadow.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$bso" = "2.5 1 3|deep|true|42 outer|0 str|" ]; then
+    printf "  ok    %s: a break value is its innermost binding's type\n" "$bl"
+  else
+    printf "  FAIL  %s break value shadowing: %s (want 2.5 1 3|deep|true|42 outer|0 str|)\n" "$bl" "$bso"; status=1
+  fi
+done
+bso=$(./build/opo run $SCRATCH/opo_breakshadow2.opo 2>&1 | tr '\n' '|' || true)
+if [ "$bso" = "2.5 1|" ]; then
+  printf "  ok    C: a break value in a tagged switch arm reads the arm's own local\n"
+else
+  printf "  FAIL  C break value in a tagged arm: %s (want 2.5 1|)\n" "$bso"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

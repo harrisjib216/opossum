@@ -117,6 +117,19 @@ Node *ast_loop_break_value(Node *loop);
  * type, so a backend may take whichever one it can resolve. */
 int ast_loop_break_values(Node *loop, Node **out, int max);
 
+/* ---- the names in scope at a node ---------------------------------------- */
+
+/* The declarations under `root` that are in scope at `target`, a node under
+ * it, outermost first, into `out` (at most `max`); returns how many, or -1
+ * when `target` is not under `root` (a lambda body is not searched). Each is
+ * an ND_VARDECL that comes before `target` in an enclosing block, or a
+ * construct whose scoped part holds `target` and binds a name there: an
+ * ND_IFLET (its `then`), an ND_CATCH with a capture (its handler), an ND_FOR
+ * (its body) or an ND_ARM (its body; the ND_SWITCH comes just before it, for
+ * the subject's type). A `break v` is typed before its loop's body is emitted,
+ * so a backend binds these first: v names the innermost declaration. */
+int ast_scope_path(Node *root, Node *target, Node **out, int max);
+
 /* ---- whether a `catch` expression's value is read ----------------------- */
 
 /* Is the value of `c` (an ND_CATCH somewhere under `root`) read? Not when it
