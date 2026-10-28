@@ -666,7 +666,7 @@ static int compile_elf(const char *path, const char *out_bin) {
   diag_free(&d); node_free(r.root); free(src);
 
   size_t elflen = 0;
-  char *elf = opo_assemble_elf(asmtext, 0x40080000ULL, &elflen);
+  char *elf = opo_assemble_elf(asmtext, OPO_BARE_LOAD, &elflen);
   free(asmtext);
   if (!elf) { fprintf(stderr, "opo: ELF emission failed\n"); return -1; }
 
@@ -675,7 +675,7 @@ static int compile_elf(const char *path, const char *out_bin) {
   fwrite(elf, 1, elflen, f);
   fclose(f);
   free(elf);
-  printf("wrote bare-metal ELF %s (aarch64, load 0x40080000, entry _start)\n", out_bin);
+  printf("wrote bare-metal ELF %s (aarch64, load %#llx, entry _start)\n", out_bin, OPO_BARE_LOAD);
   return 0;
 }
 

@@ -2636,6 +2636,64 @@ else
 fi
 
 echo
+echo "== bare metal: a stack overflow traps instead of overwriting the image =="
+# Under opo elf the stack runs down from 0x40200000 to the top of the image at
+# 0x40080000, with no guard page, and nothing stopped it there: deep recursion
+# wrote its frames over the program's own data and code, and the image hung
+# after "shallow ok" with no word of why. Every prologue now checks the frame,
+# plus what its body pushes, against `_opo_stack_bottom` (the first byte past
+# the image) and an overflow reports itself over the UART and halts.
+cat > $SCRATCH/opo_bso.opo <<'BSOEOF'
+profile core
+func dive(n: i64) -> i64 {
+  var pad: [32]i64
+  pad[0] = n
+  if n == 0 { return 0 }
+  return dive(n - 1) + pad[0] - n + 1
+}
+func main() {
+  println("start")
+  if dive(100) == 100 { println("shallow ok") }
+  if dive(1000000) == 1000000 { println("deep returned") }
+  println("after the deep call")
+}
+BSOEOF
+if ./build/opo elf $SCRATCH/opo_bso.opo -o $SCRATCH/opo_bso.elf >/dev/null 2>&1; then
+  if command -v qemu-system-aarch64 >/dev/null 2>&1; then
+    qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel $SCRATCH/opo_bso.elf >$SCRATCH/opo_bso_q.txt 2>&1 &
+    bsopid=$!
+    sleep 3
+    kill "$bsopid" >/dev/null 2>&1; wait "$bsopid" 2>/dev/null
+    if grep -q "shallow ok" $SCRATCH/opo_bso_q.txt && \
+       grep -q "^opossum: stack overflow entering \`dive\` at .*opo_bso.opo:2:6" $SCRATCH/opo_bso_q.txt && \
+       ! grep -q "deep returned\|after the deep call" $SCRATCH/opo_bso_q.txt; then
+      printf "  ok    opo elf: deep recursion stops at the image with a stack-overflow message\n"
+    else
+      printf "  FAIL  bare-metal deep recursion under QEMU printed: %s\n" "$(tr '\n' ' ' < $SCRATCH/opo_bso_q.txt)"; status=1
+    fi
+  else
+    printf "  skip  QEMU not installed — bare-metal stack overflow not booted\n"
+  fi
+else
+  printf "  FAIL  opo elf rejected the deep-recursion program\n"; status=1
+fi
+# a frame bigger than the whole stack can never run: refuse it at build time
+printf 'profile core\nfunc big() -> i64 {\n  var a: [200000]i64\n  a[0] = 1\n  return a[0]\n}\nfunc main() {\n  if big() == 1 { println("one") }\n}\n' \
+  > $SCRATCH/opo_bso_big.opo
+rm -f $SCRATCH/opo_bso_big.elf
+set +e
+./build/opo elf $SCRATCH/opo_bso_big.opo -o $SCRATCH/opo_bso_big.elf > $SCRATCH/opo_bso_big.out 2> $SCRATCH/opo_bso_big.err
+bsorc=$?
+set -e
+if [ "$bsorc" != "0" ] && [ ! -e $SCRATCH/opo_bso_big.elf ] && \
+   grep -q "opo_bso_big.opo:2:6: error\[E9001\]: \`big\` needs 1600048 bytes of stack, more than the whole bare-metal stack (1572864 bytes" \
+     $SCRATCH/opo_bso_big.err; then
+  printf "  ok    opo elf refuses a frame bigger than the whole bare-metal stack (E9001, no file)\n"
+else
+  printf "  FAIL  1.6 MB bare-metal frame: rc %s, %s\n" "$bsorc" "$(tr '\n' ' ' < $SCRATCH/opo_bso_big.err)"; status=1
+fi
+
+echo
 echo "== F24: per-process scratch paths (concurrent compiles) =="
 # Two programs whose outputs cannot be confused. If one compile clobbers
 # another's intermediate, a run prints the *other* program's answer (or dies),

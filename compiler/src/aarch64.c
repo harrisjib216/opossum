@@ -3360,7 +3360,58 @@ static void emit_sp_adjust(Asm *a, const char *op, int n) {
  * stp already lands within PROBE_STEP of the caller's sp. */
 #define PROBE_STEP 4096
 
-static void emit_prologue(Asm *a, int frame) {
+/* Bare metal (`opo elf`) has no guard page at all: the stack runs down from
+ * OPO_BARE_STACK_TOP into the top of the image, and running past it overwrote
+ * the program's own data and code with no fault. So there every prologue
+ * checks first. x16 = sp - `need` (the frame, plus the deepest the body pushes
+ * below it) is the lowest sp the call can reach; if that is under
+ * `_opo_stack_bottom`, a label on the first byte past the image, the call
+ * branches to its own `Lso<n>` stub, which reports the overflow over the UART
+ * and halts before anything is written. A frame that could not fit even an
+ * empty image is refused at build time. */
+#define BARE_STACK_MAX ((long)(OPO_BARE_STACK_TOP - OPO_BARE_LOAD))
+
+/* the deepest a body pushes below its frame, read off its text: each
+ * `str`/`stp …, [sp, #-n]!` and `sub sp, sp, #n` against each
+ * `ldr`/`ldp …, [sp], #n` and `add sp, sp, #n`. The emitters push and pop in
+ * the nesting of the expressions they come from, so the running sum at a line
+ * is the depth there. */
+static long body_push_depth(const char *s) {
+  long depth = 0, max = 0;
+  while (*s) {
+    const char *nl = strchr(s, '\n');
+    size_t len = nl ? (size_t)(nl - s) : strlen(s);
+    char line[256];
+    if (len < sizeof(line)) {
+      memcpy(line, s, len);
+      line[len] = 0;
+      const char *p;
+      long n;
+      int sh = strstr(line, ", lsl #12") ? 12 : 0;
+      if ((p = strstr(line, ", [sp, #-")) && strstr(p, "]!") && sscanf(p + 9, "%ld", &n) == 1)
+        depth += n;
+      else if ((p = strstr(line, ", [sp], #")) && sscanf(p + 9, "%ld", &n) == 1)
+        depth -= n;
+      else if (!strncmp(line, "\tsub\tsp, sp, #", 14) && sscanf(line + 14, "%ld", &n) == 1)
+        depth += n << sh;
+      else if (!strncmp(line, "\tadd\tsp, sp, #", 14) && sscanf(line + 14, "%ld", &n) == 1)
+        depth -= n << sh;
+      if (depth > max) max = depth;
+    }
+    s += len + (nl ? 1 : 0);
+  }
+  return max;
+}
+
+static void emit_prologue(Asm *a, int frame, long need, int so) {
+  if (g_freestanding) { /* need <= BARE_STACK_MAX: hi fits an imm12 */
+    long hi = need >> 12, lo = need & 0xfff;
+    if (hi) bfmt(&a->text, "\tsub\tx16, sp, #%ld, lsl #12\n", hi);
+    if (lo) bfmt(&a->text, "\tsub\tx16, %s, #%ld\n", hi ? "x16" : "sp", lo);
+    bput(&a->text, "\tadrp\tx17, _opo_stack_bottom@PAGE\n"
+                   "\tadd\tx17, x17, _opo_stack_bottom@PAGEOFF\n");
+    bfmt(&a->text, "\tcmp\tx16, x17\n\tb.lo\tLso%d\n", so);
+  }
   if (frame <= 504) {
     bfmt(&a->text, "\tstp\tx29, x30, [sp, #-%d]!\n", frame);
   } else if (frame <= PROBE_STEP || g_freestanding) { /* bare metal: no guard page to probe for */
@@ -3521,9 +3572,8 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
   bput(&a->text, "\t.p2align 2\n");
   bfmt(&a->text, "\t.globl\t_%s\n", label);
   bfmt(&a->text, "_%s:\n", label);
-  /* prologue — see emit_sp_adjust for frames past stp's reach, and
-   * emit_prologue for the probe of a frame past a page */
-  emit_prologue(a, frame);
+  /* the prologue goes in front of the body once the body is written: the
+   * bare-metal stack check needs to know how deep the body pushes */
   size_t body_at = a->text.n;
   /* spill incoming register params — int-class from x0.., float-class from d0.. */
   {
@@ -3585,6 +3635,28 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
   }
   if (frame > 4096) legalize_frame_offsets(a, body_at);
 
+  /* prologue — see emit_sp_adjust for frames past stp's reach, and
+   * emit_prologue for the page probe and the bare-metal stack check */
+  long need = frame + body_push_depth(a->text.s + body_at);
+  int so = g_freestanding ? a->label++ : -1; /* the overflow stub (bare metal) */
+  if (g_freestanding && need > BARE_STACK_MAX) {
+    a->had_error = 1;
+    diag_add(a->d, DIAG_ERROR, 9001, fn->tok,
+             "`%.*s` needs %ld bytes of stack, more than the whole bare-metal stack "
+             "(%ld bytes, from the image at %#llx up to %#llx)",
+             fn->tok.len, fn->tok.start, need, BARE_STACK_MAX, OPO_BARE_LOAD, OPO_BARE_STACK_TOP);
+  }
+  {
+    size_t blen = a->text.n - body_at;
+    char *b = malloc(blen + 1);
+    memcpy(b, a->text.s + body_at, blen + 1);
+    a->text.n = body_at;
+    a->text.s[body_at] = 0;
+    emit_prologue(a, frame, need, so);
+    bput(&a->text, b);
+    free(b);
+  }
+
   /* epilogue */
   bfmt(&a->text, "%s:\n", retlbl);
   if (is_main) bput(&a->text, "\tmov\tw0, #0\n"); /* exit code */
@@ -3595,7 +3667,20 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
     bput(&a->text, "\tldp\tx29, x30, [sp]\n");
     emit_sp_adjust(a, "add", frame);
   }
-  bput(&a->text, "\tret\n\n");
+  bput(&a->text, "\tret\n");
+  if (g_freestanding) { /* where the stack check branches: nothing is written yet */
+    char loc[512], msg[700];
+    trap_loc(a, fn->tok, loc, sizeof(loc));
+    if (sname.len)
+      snprintf(msg, sizeof(msg), "opossum: stack overflow entering `%.*s.%.*s` at %s",
+               sname.len, sname.start, fn->tok.len, fn->tok.start, loc);
+    else
+      snprintf(msg, sizeof(msg), "opossum: stack overflow entering `%.*s` at %s",
+               fn->tok.len, fn->tok.start, loc);
+    bfmt(&a->text, "Lso%d:\n", so);
+    emit_trap_msg(a, msg);
+  }
+  bput(&a->text, "\n");
 }
 
 /* ------------------------------------------------------------------ */
@@ -3650,9 +3735,9 @@ char *codegen_asm(Node *root, Diagnostics *out) {
    * the UART puts helper (writes a NUL-terminated string to the PL011 at
    * 0x0900_0000, the QEMU `virt` serial port). */
   if (g_freestanding) {
+    bfmt(&a->text, "\t.globl\t_start\n_start:\n\tmovz\tx0, #%#llx, lsl #16\n", /* SP = 0x40200000 */
+         OPO_BARE_STACK_TOP >> 16);                                            /* (QEMU virt RAM) */
     bput(&a->text,
-      "\t.globl\t_start\n_start:\n"
-      "\tmovz\tx0, #0x4020, lsl #16\n"   /* SP = 0x40200000 (in QEMU virt RAM) */
       "\tmov\tsp, x0\n"
       "\tbl\t_main\n"
       "Lopo_halt:\n\tb\tLopo_halt\n"
@@ -3710,6 +3795,10 @@ char *codegen_asm(Node *root, Diagnostics *out) {
     bput(&out_buf, "\t.quad Lerrname0\n");
     for (int i = 0; i < a->nerr; i++) bfmt(&out_buf, "\t.quad Lerrname%d\n", i + 1);
   }
+  /* bare metal: the bottom of the stack is the first byte past the image —
+   * __data is laid out last, and this is its last line (see emit_prologue) */
+  if (g_freestanding)
+    bput(&out_buf, "\t.section __DATA,__data\n\t.p2align 3\n_opo_stack_bottom:\n");
 
   int had = a->had_error || out->error_count > 0;
   for (int i = 0; i < a->ndefer; i++) free(a->defer_vis[i]);
