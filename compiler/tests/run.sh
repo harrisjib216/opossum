@@ -11637,6 +11637,97 @@ else
 fi
 
 echo
+echo "== what a container holds and where a pointer points are one type =="
+# A value sema could type only as "a slice", "an optional", "a pointer" was
+# never compared with the declared type beyond that: a `[]i64` passed where a
+# `[]i32` is declared, an `i64?` where an `i32?` is, a `[1]i64` for a `[1]i32`,
+# a `List<i64>` for a `List<i32>`, a `W<i64>` for a `W<i32>` and `&n` for an
+# `i32` all compiled, and read the wrong bytes (C printed 705032704; native
+# 5000000000 through an `i32`-typed parameter).
+CMP_HDR='struct W<T> { v: T }
+struct S { o: i32? }
+func takes(x: i32) -> i64 { return i64(x) }
+func takeo(x: i32?) -> i64 { return i64(x orelse 0) }
+func takea(x: [1]i32) -> i64 { return i64(x[0]) }
+func takesl(x: []i32) -> i64 { return i64(x[0]) }
+func takep(x: *i32) -> i64 { return i64(*x) }
+func takel(x: List<i32>) -> i64 { return i64(x[0]) }
+func takew(x: W<i32>) -> i64 { return i64(x.v) }'
+cmp_rejects() {  # $1 = label, $2 = line:col, $3 = declarations, $4 = body of main
+  printf '%s\n%s\nfunc main() {\n  let n: i64 = 5000000000\n%s\n}\n' "$CMP_HDR" "$3" "$4" > $SCRATCH/opo_cmp.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_cmp.opo >$SCRATCH/cmp.txt 2>&1; cc=$?
+  ./build/opo run $SCRATCH/opo_cmp.opo >/dev/null 2>&1; cr=$?
+  ./build/opo native $SCRATCH/opo_cmp.opo >/dev/null 2>&1; cn=$?
+  set -e
+  if [ "$cc" -eq 0 ]; then
+    printf "  FAIL  %s was accepted\n" "$1"; status=1
+  elif ! grep -q "opo_cmp.opo:$2: error\[E0012\]" $SCRATCH/cmp.txt; then
+    printf "  FAIL  %s: expected error[E0012] at %s, got: %s\n" "$1" "$2" "$(tr '\n' ' ' < $SCRATCH/cmp.txt)"; status=1
+  elif [ "$cr" -eq 0 ] || [ "$cn" -eq 0 ]; then
+    printf "  FAIL  %s was accepted by opo run or opo native\n" "$1"; status=1
+  else
+    printf "  ok    %s is error[E0012] at %s\n" "$1" "$2"
+  fi
+}
+# line 10 is the declarations slot, main's body starts at line 13
+cmp_rejects "an i64? for an i32? parameter" 14:17 '' '  let o: i64? = n
+  println(takeo(o))'
+cmp_rejects "a [1]i64 for a [1]i32 parameter" 14:17 '' '  let a: [1]i64 = [n]
+  println(takea(a))'
+cmp_rejects "a []i64 for a []i32 parameter" 15:18 '' '  let a: [1]i64 = [n]
+  let s: []i64 = a[0..<1]
+  println(takesl(s))'
+cmp_rejects "a [1]i64 for a []i32 parameter" 14:18 '' '  let a: [1]i64 = [n]
+  println(takesl(a))'
+cmp_rejects "a *i64 for a *i32 parameter" 14:17 '' '  var m = n
+  println(takep(&m))'
+cmp_rejects "a pointer for an i32 parameter" 14:17 '' '  var m = n
+  println(takes(&m))'
+cmp_rejects "a List<i64> for a List<i32> parameter" 14:17 '' '  var l = List<i64>{}
+  println(takel(l))'
+cmp_rejects "a W<i64> for a W<i32> parameter" 14:17 '' '  let w = W<i64>{ v: n }
+  println(takew(w))'
+cmp_rejects "a [1]i64 for a [1]i32 binding" 14:7 '' '  let a: [1]i64 = [n]
+  let b: [1]i32 = a'
+cmp_rejects "an i64? assigned to an i32?" 15:3 '' '  let o: i64? = n
+  var p: i32? = null
+  p = o'
+cmp_rejects "an i64? returned as an i32?" 10:34 'func r(o: i64?) -> i32? { return o }' '  println(1)'
+cmp_rejects "an i64? for an i32? field" 14:17 '' '  let o: i64? = n
+  let s = S{ o: o }'
+# what stays legal: the same types, an array for a slice of its element and a
+# `T` for a `T?` (C and native), and `&x` of a `var` for a `*const T` (C)
+cat > $SCRATCH/opo_cmpok.opo <<'PROG'
+func sum(xs: []i64) -> i64 {
+  var t: i64 = 0
+  for x in xs { t = t + x }
+  return t
+}
+func main() {
+  let a: [3]i64 = [1, 2, 3]
+  var m: i64 = 10
+  let o: i64? = 5
+  let p: i64? = m
+  println(sum(a) + sum(a[1..<3]) + (o orelse 0) + (p orelse 0))
+}
+PROG
+cko=$(./build/opo run $SCRATCH/opo_cmpok.opo 2>&1 | tr '\n' ' ')
+ckn=$(./build/opo native $SCRATCH/opo_cmpok.opo 2>&1 | tr '\n' ' ')
+if [ "$cko" = "26 " ] && [ "$ckn" = "$cko" ]; then
+  printf "  ok    an array for a slice of its element and a T for a T? still pass (C and native: 26)\n"
+else
+  printf "  FAIL  compound accept probe: C '%s' native '%s' (want 26)\n" "$cko" "$ckn"; status=1
+fi
+printf 'func first(p: *const i64) -> i64 { return *p }\nfunc main() {\n  var m: i64 = 10\n  println(first(&m))\n}\n' > $SCRATCH/opo_cmpok2.opo
+cko2=$(./build/opo run $SCRATCH/opo_cmpok2.opo 2>&1 | tr '\n' ' ')
+if [ "$cko2" = "10 " ]; then
+  printf "  ok    C: &x of an i64 var passes for a *const i64\n"
+else
+  printf "  FAIL  C: pointer accept probe printed: %s\n" "$cko2"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

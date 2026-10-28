@@ -511,6 +511,25 @@ int main(void) {
          "error E { bad }\nfunc f() throws { throw E.bad }", SEMA_E_ERRSET_CASE);
   expect("error.bad ok", "error E { bad }\nfunc f() throws { throw error.bad }", 0);
 
+  /* what a container holds and where a pointer points are one type */
+  expect("an i64? for an i32?", "func t(x: i32?) {}\nfunc f(o: i64?) { t(o) }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("a []i64 for a []i32", "func t(x: []i32) {}\nfunc f(s: []i64) { t(s) }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("a [2]i64 for a []i32", "func t(x: []i32) {}\nfunc f(a: [2]i64) { t(a) }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("a [2]i64 for a []i64 ok", "func t(x: []i64) {}\nfunc f(a: [2]i64) { t(a) }", 0);
+  expect("a *i64 for a *i32", "func t(x: *i32) {}\nfunc f() { var n: i64 = 1\n t(&n) }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("a pointer for an i32", "func t(x: i32) {}\nfunc f() { var n: i32 = 1\n t(&n) }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("a List<i64> for a List<i32>",
+         "func t(x: List<i32>) {}\nfunc f(l: List<i64>) { t(l) }", SEMA_E_ASSIGN_TYPE);
+  expect("a [2]i64 binding for a [2]i32",
+         "func f(a: [2]i64) { let b: [2]i32 = a }", SEMA_E_ASSIGN_TYPE);
+  expect("an i64? assigned to an i32?",
+         "func f(o: i64?) { var p: i32? = null\n p = o }", SEMA_E_ASSIGN_TYPE);
+
   if (failures == 0) {
     printf("  all sema unit tests passed\n");
     return 0;

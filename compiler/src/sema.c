@@ -935,6 +935,8 @@ static Type branches_type(Ctx *c, Node *n, int report);
 static int check_branch_values(Ctx *c, Node *tn, Node *n, const char *what,
                                const char *verb);
 static Node *type_tnode(Ctx *c, Type t, Token at);
+static int tnode_fits(Ctx *c, Node *want, Node *got);
+static void tnode_spell(Node *tn, char *buf, size_t cap, int depth);
 static void define_arm_payloads(Ctx *c, Node *sw, Node *arm);
 static Type quiet_type(Ctx *c, Node *e);
 static void check_value_type_v(Ctx *c, Node *tn, Node *expr, const char *what,
@@ -1943,7 +1945,19 @@ static void check_value_type_v(Ctx *c, Node *tn, Node *expr, const char *what,
     return;
   if (check_branch_values(c, tn, expr, what, verb)) return;
   Type v = quiet_type(c, expr);
-  if (value_fits(c, tn, v, 0)) return;
+  if (value_fits(c, tn, v, 0)) {
+    /* what a slice, an array, a collection or an optional holds, and where a
+     * pointer points, is never converted: `[]i64` read as a `[]i32` reads the
+     * wrong bytes, and `&n` is no `i32` */
+    Node *got = value_tnode(c, expr, 0);
+    if (!got || tnode_fits(c, tn, got)) return;
+    char want[120], have[120];
+    tnode_spell(tn, want, sizeof want, 0);
+    tnode_spell(got, have, sizeof have, 0);
+    ERR(c, SEMA_E_ASSIGN_TYPE, first_tok(expr), "%s %s `%s`, but this value is `%s`",
+        what, verb, want, have);
+    return;
+  }
   char want[80], got[80];
   tnode_text(tn, want, sizeof want);
   type_text(v, got, sizeof got);
@@ -2738,6 +2752,13 @@ static Node *value_tnode(Ctx *c, Node *e, int depth) {
         case TOK_MINUS:
         case TOK_TILDE:
           return k;
+        case TOK_AMP: { /* `&x` points at an `x`; at a `let`, as a `*const` */
+          if (!k) k = type_tnode(c, quiet_type(c, e->kids[0]), e->tok);
+          if (!k) return NULL;
+          Node *p = made_wrap(c, ND_TYPE_PTR, e->tok, k);
+          if (lval_mut_ex(c, e->kids[0], NULL) == MUT_NO) p->flags |= F_PTRCONST;
+          return p;
+        }
         default:
           return NULL;
       }
@@ -2909,6 +2930,138 @@ static int check_branch_values(Ctx *c, Node *tn, Node *n, const char *what,
 static Node *type_tnode(Ctx *c, Type t, Token at) {
   Token name = type_name_tok(c, t, at);
   return name.len ? keep_made(c, node_new(ND_TYPE_NAME, name)) : NULL;
+}
+
+/* ---- compound types: what a container holds, where a pointer points ---- */
+
+/* a type name sema knows the whole meaning of: a built-in scalar, a declared
+ * struct, enum or union, or a built-in collection with its type arguments.
+ * Anything else (a protocol, a type variable, a capability) it does not judge. */
+static int known_type_name(Ctx *c, Node *tn) {
+  if (!tn || tn->kind != ND_TYPE_NAME || is_tvar_tnode(c, tn)) return 0;
+  Token t = tn->tok;
+  if (is_int_name(t) || is_float_name(t) || name_is(t, "bool") || name_is(t, "string"))
+    return !tn->nkids;
+  if (nominal_decl(c, t)) return 1;
+  return (name_is(t, "List") || name_is(t, "Map") || name_is(t, "Channel")) &&
+         find_kid_kind(tn, ND_TYPE_ARGS);
+}
+
+/* is `tn` a shape sema can compare: a pointer, a slice, an array, an optional
+ * or a known type name */
+static int known_shape(Ctx *c, Node *tn) {
+  if (!tn) return 0;
+  switch (tn->kind) {
+    case ND_TYPE_PTR:
+    case ND_TYPE_MANYPTR:
+    case ND_TYPE_SLICE:
+    case ND_TYPE_ARRAY:
+    case ND_TYPE_OPTIONAL:
+      return 1;
+    case ND_TYPE_NAME:
+      return known_type_name(c, tn);
+    default:
+      return 0;
+  }
+}
+
+/* Are `a` and `b` one type? What a slice, an array, a collection or an
+ * optional holds and what a pointer points at is never converted: a `[]i64`
+ * read as a `[]i32` reads the wrong bytes. 0 only when certainly not. */
+static int tnode_same(Ctx *c, Node *a, Node *b, int depth) {
+  if (!a || !b || depth > 16) return 1;
+  if (!known_shape(c, a) || !known_shape(c, b)) return 1;
+  int pa = a->kind == ND_TYPE_PTR || a->kind == ND_TYPE_MANYPTR;
+  int pb = b->kind == ND_TYPE_PTR || b->kind == ND_TYPE_MANYPTR;
+  if (pa && pb) /* `*T` and `[*]T` are both an address of a `T` */
+    return tnode_same(c, a->kids[0], b->kids[0], depth + 1);
+  if (a->kind != b->kind) return 0;
+  switch (a->kind) {
+    case ND_TYPE_SLICE:
+    case ND_TYPE_OPTIONAL:
+      return tnode_same(c, a->kids[0], b->kids[0], depth + 1);
+    case ND_TYPE_ARRAY: {
+      if (a->nkids < 2 || b->nkids < 2) return 1;
+      Node *la = a->kids[0], *lb = b->kids[0];
+      if (la->kind == ND_INT && lb->kind == ND_INT) {
+        CInt x = cint_literal(la->tok), y = cint_literal(lb->tok);
+        if (x.ok && y.ok && x.mag != y.mag) return 0;
+      }
+      return tnode_same(c, a->kids[1], b->kids[1], depth + 1);
+    }
+    case ND_TYPE_NAME: {
+      Type ta = type_of_typenode(a), tb = type_of_typenode(b);
+      if (ta.kind != tb.kind) return 0;
+      if ((ta.kind == T_INT || ta.kind == T_FLOAT || ta.kind == T_NAMED) && !same_name(ta, tb))
+        return 0;
+      Node *xa = find_kid_kind(a, ND_TYPE_ARGS), *xb = find_kid_kind(b, ND_TYPE_ARGS);
+      if (!xa || !xb) return 1;
+      if (xa->nkids != xb->nkids) return 0;
+      for (int i = 0; i < xa->nkids; i++)
+        if (!tnode_same(c, xa->kids[i], xb->kids[i], depth + 1)) return 0;
+      return 1;
+    }
+    default:
+      return 1;
+  }
+}
+
+/* May a value whose type node is `got` stand where `want` is declared, as far
+ * as its structure goes? A `T` may stand for a `T?`, a `[N]T` for a `[]T`;
+ * otherwise the two are one type. (Scalars are judged by value_fits.) */
+static int tnode_fits(Ctx *c, Node *want, Node *got) {
+  if (!want || !got) return 1;
+  if (want->kind == ND_TYPE_OPTIONAL && got->kind != ND_TYPE_OPTIONAL)
+    return tnode_fits(c, opt_payload(want), got);
+  if (want->kind == ND_TYPE_SLICE && got->kind == ND_TYPE_ARRAY && got->nkids > 1)
+    return tnode_same(c, want->kids[0], got->kids[1], 1);
+  /* a string is a byte view (§5): it and a `[]u8` stand for each other */
+  if ((want->kind == ND_TYPE_SLICE && got->kind == ND_TYPE_NAME && name_is(got->tok, "string")) ||
+      (got->kind == ND_TYPE_SLICE && want->kind == ND_TYPE_NAME && name_is(want->tok, "string")))
+    return 1;
+  return tnode_same(c, want, got, 0);
+}
+
+/* how a type node reads in a message: `[]i64`, `*i32`, `List<i64>`, `u8?` */
+static void tnode_spell(Node *tn, char *buf, size_t cap, int depth) {
+  if (!cap) return;
+  buf[0] = '\0';
+  if (!tn || depth > 8) { snprintf(buf, cap, "?"); return; }
+  char in[120];
+  switch (tn->kind) {
+    case ND_TYPE_NAME: {
+      Node *ta = find_kid_kind(tn, ND_TYPE_ARGS);
+      size_t u = (size_t)snprintf(buf, cap, "%.*s", tn->tok.len, tn->tok.start);
+      for (int i = 0; ta && i < ta->nkids && u + 2 < cap; i++) {
+        tnode_spell(ta->kids[i], in, sizeof in, depth + 1);
+        u += (size_t)snprintf(buf + u, cap - u, "%s%s", i ? ", " : "<", in);
+      }
+      if (ta && u + 1 < cap) snprintf(buf + u, cap - u, ">");
+      return;
+    }
+    case ND_TYPE_OPTIONAL:
+      tnode_spell(tn->nkids ? tn->kids[0] : NULL, in, sizeof in, depth + 1);
+      snprintf(buf, cap, "%s?", in);
+      return;
+    case ND_TYPE_PTR:
+    case ND_TYPE_MANYPTR:
+    case ND_TYPE_SLICE:
+      tnode_spell(tn->nkids ? tn->kids[0] : NULL, in, sizeof in, depth + 1);
+      snprintf(buf, cap, "%s%s%s",
+               tn->kind == ND_TYPE_PTR ? "*" : tn->kind == ND_TYPE_MANYPTR ? "[*]" : "[]",
+               (tn->flags & (F_PTRCONST | F_SLICECONST)) ? "const " : "", in);
+      return;
+    case ND_TYPE_ARRAY:
+      tnode_spell(tn->nkids > 1 ? tn->kids[1] : NULL, in, sizeof in, depth + 1);
+      if (tn->nkids && tn->kids[0]->kind == ND_INT)
+        snprintf(buf, cap, "[%.*s]%s", tn->kids[0]->tok.len, tn->kids[0]->tok.start, in);
+      else
+        snprintf(buf, cap, "[N]%s", in);
+      return;
+    default:
+      snprintf(buf, cap, "?");
+      return;
+  }
 }
 
 /* A call's arguments against the parameters they bind (F29). It runs after
@@ -3986,10 +4139,18 @@ static void check_binding_init(Ctx *c, Node *n, Node *typenode, Node *init, Type
   }
   /* `value_fits` adds what `assignable` waves through: the payload of a `T?`
    * (`let x: u8? = n` with `n: i64`) and a struct or enum of another name (F29) */
-  if (!assignable(type_of_typenode(typenode), ity) || !value_fits(c, typenode, ity, 0))
+  Node *got = typenode->kind == ND_TYPE_FUNC ? NULL : value_tnode(c, init, 0);
+  if (!assignable(type_of_typenode(typenode), ity) || !value_fits(c, typenode, ity, 0)) {
     ERR(c, SEMA_E_ASSIGN_TYPE, n->tok,
         "cannot initialize `%.*s` with a value of a different type", n->tok.len,
         n->tok.start);
+  } else if (got && !tnode_fits(c, typenode, got)) {
+    char want[120], have[120];
+    tnode_spell(typenode, want, sizeof want, 0);
+    tnode_spell(got, have, sizeof have, 0);
+    ERR(c, SEMA_E_ASSIGN_TYPE, n->tok, "cannot initialize `%.*s`, a `%s`, with a `%s`",
+        n->tok.len, n->tok.start, want, have);
+  }
   if (typenode->kind == ND_TYPE_FUNC) {
     char what[160];
     snprintf(what, sizeof what, "`%.*s`", n->tok.len, n->tok.start);
@@ -4105,10 +4266,23 @@ static void check(Ctx *c, Node *n) {
         } else
         /* plain `=` to a typed binding must be type-compatible */
         if (s && n->tok.kind == TOK_EQ &&
-            (!assignable(s->type, rhs) || !value_fits(c, s->tnode, rhs, 0)))
+            (!assignable(s->type, rhs) || !value_fits(c, s->tnode, rhs, 0))) {
           ERR(c, SEMA_E_ASSIGN_TYPE, n->kids[0]->tok,
               "cannot assign a value of a different type to `%.*s`",
               n->kids[0]->tok.len, n->kids[0]->tok.start);
+        } else if (s && n->tok.kind == TOK_EQ && n->nkids > 1 && s->tnode &&
+                   s->tnode->kind != ND_TYPE_FUNC) {
+          /* `p = o` with `p: i32?` and `o: i64?` */
+          Node *got = value_tnode(c, n->kids[1], 0);
+          if (got && !tnode_fits(c, s->tnode, got)) {
+            char want[120], have[120];
+            tnode_spell(s->tnode, want, sizeof want, 0);
+            tnode_spell(got, have, sizeof have, 0);
+            ERR(c, SEMA_E_ASSIGN_TYPE, n->kids[0]->tok,
+                "cannot assign a `%s` to `%.*s`, a `%s`", have, n->kids[0]->tok.len,
+                n->kids[0]->tok.start, want);
+          }
+        }
         /* `f = (x: i64) => x` where `f: func(i64) -> i32` */
         if (s && n->tok.kind == TOK_EQ && n->nkids > 1 && s->tnode &&
             s->tnode->kind == ND_TYPE_FUNC) {
