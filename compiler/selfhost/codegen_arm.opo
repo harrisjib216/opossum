@@ -64,8 +64,9 @@ struct Arm {
   func nextLbl(self: *Arm) -> i32 { self.lbl = self.lbl + 1  return self.lbl }
   // The label every exit of the current function branches to. A test block is
   // `opo_test<k>`, and its index travels in fnTest rather than in fnName,
-  // because fnName has to be a STABLE string: format() hands out slots of a
-  // small ring buffer, so a name built with it is overwritten a few calls later.
+  // because fnName is a STABLE AST string. (format() results once shared a
+  // small ring buffer and were overwritten a few calls later; each is now its
+  // own string, but fnName still names the AST text it came from.)
   func retLbl(self: *Arm) -> string {
     if self.curStruct != "" { return format("Lret_{}_{}", self.curStruct, self.fnName) }
     if self.fnTest > 0 { return format("Lret_{}{}", self.fnName, self.fnTest - 1) }
@@ -1778,7 +1779,10 @@ struct Arm {
     }
   }
 
-  // format("..{}..", a, b) → snprintf into a ring buffer, returning the buffer.
+  // format("..{}..", a, b) → a fresh malloc'd string of exactly the length
+  // needed: snprintf(NULL, 0, …) measures, then snprintf renders into the new
+  // buffer. (A shared ring buffer let later calls overwrite a held result.)
+  // Strings are not reference-counted yet, so the result is never freed.
   // The derived printf format string is emitted char-by-char (each {} becomes
   // %lld or %s per the arg's type) into __cstring, then referenced. Value args
   // are staged in callee-saved x19.. then laid on the stack (darwin varargs).
@@ -1808,13 +1812,11 @@ struct Arm {
     }
     io.println("\"")
     io.println("\t.text")
-    // save callee-saved scratch, get a ring buffer, evaluate args
+    // save callee-saved scratch, evaluate args
     io.println("\tstp\tx19, x20, [sp, #-64]!")
     io.println("\tstp\tx21, x22, [sp, #16]")
     io.println("\tstp\tx23, x24, [sp, #32]")
     io.println("\tstp\tx25, x26, [sp, #48]")
-    io.println("\tbl\t_opo_fmt_buf")
-    io.println("\tmov\tx25, x0")                  // buf (callee-saved)
     var a = 0
     while a < n {
       self.genExpr(p, p.kid(i, a + 1), io)
@@ -1832,8 +1834,21 @@ struct Arm {
       io.println(format("\tstr\tx{}, [sp, #{}]", 19 + a, a * 8))
       a = a + 1
     }
-    io.println("\tmov\tx0, x25")                  // buf
-    io.println("\tmov\tx1, #1024")                // size
+    io.println("\tmov\tx0, #0")                   // measure: snprintf(NULL, 0, …)
+    io.println("\tmov\tx1, #0")
+    io.println(format("\tadrp\tx2, Lfmtc{}@PAGE", k))
+    io.println(format("\tadd\tx2, x2, Lfmtc{}@PAGEOFF", k))
+    io.println("\tbl\t_snprintf")
+    io.println("\tlsl\tx0, x0, #32")             // sign-extend the int result
+    io.println("\tmov\tx9, #32")
+    io.println("\tasr\tx0, x0, x9")
+    io.println("\tcmp\tx0, #0")
+    io.println("\tcsel\tx0, x0, xzr, ge")
+    io.println("\tadd\tx26, x0, #1")              // size, NUL included (callee-saved)
+    io.println("\tmov\tx0, x26")
+    io.println("\tbl\t_malloc")
+    io.println("\tmov\tx25, x0")                  // buf (callee-saved)
+    io.println("\tmov\tx1, x26")                  // render: snprintf(buf, size, …)
     io.println(format("\tadrp\tx2, Lfmtc{}@PAGE", k))
     io.println(format("\tadd\tx2, x2, Lfmtc{}@PAGEOFF", k))
     io.println("\tbl\t_snprintf")
@@ -2420,8 +2435,7 @@ struct Arm {
   }
 
   // structName = owning struct for a method ("" for a free function); both it and
-  // n.text are STABLE AST strings — never store a format() result long-term (the
-  // runtime's format buffer is an 8-slot ring and would be overwritten).
+  // n.text are STABLE AST strings.
   // ==== verification ==========================================================
   // The C backend is the reference implementation. This one covers a subset, so
   // every place the generator dispatches on node kind / operator / type /
@@ -2962,6 +2976,9 @@ struct Arm {
       if !isCase { self.bad(p, i, format("named arguments (`{}: …`)", n.typ2)) }
     }
     if n.text == "format" {
+      if self.freestanding {
+        self.bad(p, i, "format() without libc (`--free` has no heap or snprintf)")
+      }
       let f0 = p.kid(i, 0)
       if f0 < 0 || p.nodes[f0].kind != NK.str_ {
         self.bad(p, i, "format() with a format string that is not a literal")
@@ -3636,32 +3653,7 @@ struct Arm {
       self.emitListRuntime(io)                  // List runtime helpers (malloc-based)
       self.emitCapRuntime(io)                   // argv/file capabilities
       self.emitArcRuntime(io)                   // Box/ARC (thin refcount, leak-based)
-      self.emitFmtRuntime(io)                   // format() ring buffer
     }
-  }
-
-  // format()'s output buffers: an 8-slot ring of 1024-byte buffers (like the C
-  // runtime's opo_format), so a result stays valid across a few more format calls.
-  func emitFmtRuntime(self: *Arm, io: Console) {
-    io.println("\t.section __DATA,__data")
-    io.println("\t.p2align 3")
-    io.println("_opo_fmtidx:\t.quad 0")
-    io.println("_opo_fmtpool:\t.space 8192")     // 8 × 1024
-    io.println("\t.text")
-    io.println("\t.p2align 2")
-    io.println("_opo_fmt_buf:")                  // -> next ring buffer (rotating)
-    io.println("\tadrp\tx1, _opo_fmtidx@PAGE")
-    io.println("\tadd\tx1, x1, _opo_fmtidx@PAGEOFF")
-    io.println("\tldr\tx2, [x1]")
-    io.println("\tadd\tx3, x2, #1")
-    io.println("\tstr\tx3, [x1]")                // idx++
-    io.println("\tand\tx2, x2, #7")             // idx % 8
-    io.println("\tmov\tx4, #1024")
-    io.println("\tmul\tx2, x2, x4")
-    io.println("\tadrp\tx0, _opo_fmtpool@PAGE")
-    io.println("\tadd\tx0, x0, _opo_fmtpool@PAGEOFF")
-    io.println("\tadd\tx0, x0, x2")
-    io.println("\tret")
   }
 
   // ARC surface, native-bounded: Box = {rc, val} on the heap; a live counter for
@@ -4590,5 +4582,6 @@ test "emits format() with %lld/%s substitution via snprintf" {
   emitAsm("func main(ctx: Context) { let n = 42\n ctx.io.println(format(\"x={} y={}\", n, \"hi\")) }", io)
   assert(io.out.contains(".asciz \"x=%lld y=%s\""))   // {} → %lld / %s by arg type
   assert(io.out.contains("bl\t_snprintf"))
-  assert(io.out.contains("_opo_fmt_buf:"))            // ring-buffer runtime
+  assert(io.out.contains("bl\t_malloc"))              // a fresh string per call
+  assert(!io.out.contains("_opo_fmt_buf"))            // no shared ring buffer
 }

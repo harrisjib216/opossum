@@ -6218,10 +6218,15 @@ static const char *RUNTIME =
     "#include <unistd.h>\n\n"
     "typedef struct { void *ptr; size_t len; } OpoSlice;\n"
     "#define OPO_AT(T, s, i) (((T*)(s).ptr)[opo_idx_chk((long long)(i), (long long)(s).len, __FILE__, __LINE__)])\n\n"
+    /* every format() result is its own heap string of exactly the length it
+       needs: a result held across later calls keeps its text, and nothing is
+       cut short. Strings are not reference-counted yet, so it is never freed. */
     "static const char *opo_format(const char *fmt, ...){\n"
-    "  static char pool[8][1024]; static int idx = 0;\n"
-    "  char *buf = pool[idx]; idx = (idx + 1) & 7;\n"
-    "  va_list ap; va_start(ap, fmt); vsnprintf(buf, 1024, fmt, ap); va_end(ap);\n"
+    "  va_list ap; va_start(ap, fmt); int n = vsnprintf(NULL, 0, fmt, ap); va_end(ap);\n"
+    "  if (n < 0) n = 0;\n"
+    "  char *buf = (char *)malloc((size_t)n + 1);\n"
+    "  if (!buf){ fputs(\"opossum: out of memory in format()\\n\", stderr); abort(); }\n"
+    "  va_start(ap, fmt); vsnprintf(buf, (size_t)n + 1, fmt, ap); va_end(ap);\n"
     "  return buf;\n}\n"
     "static void opo_println(const char *s){ printf(\"%s\\n\", s); }\n"
     "static void opo_print(const char *s){ fputs(s, stdout); }\n"

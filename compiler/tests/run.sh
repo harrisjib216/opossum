@@ -8132,6 +8132,105 @@ else
 fi
 
 echo
+echo "== F38: every format() result is its own string (all backends) =="
+# format() handed out slots of a shared static buffer: eight static 1024-byte
+# buffers in the C runtime and the self-hosted one, a single buffer natively.
+# A result held across later calls was overwritten (`first=1` printed `tmp7`,
+# and natively `a` and `b` both read `second`) and every result was cut to
+# 1,023 bytes. Each call now returns a fresh heap string of exactly its length.
+cat > $SCRATCH/opo_fmt_own.opo <<'PROG'
+profile app
+func main(ctx: Context) {
+  let a = format("{}", "first")
+  let b = format("{}", "second")
+  ctx.io.println(format("{} {}", a, b))
+  let first = format("first={}", 1)
+  var i = 0
+  while i < 8 {
+    let t = format("tmp{}", i)
+    i = i + 1
+  }
+  ctx.io.println(first)
+  let big = "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+  let s = format("{}{}{}{}{}{}", big, big, big, big, big, big)
+  let s2 = format("{}{}", s, s)
+  ctx.io.println(format("{}", s2.len))
+}
+PROG
+fmtexp="first second|first=1|1200|"
+fmtc=$(./build/opo run $SCRATCH/opo_fmt_own.opo 2>&1 | tr '\n' '|' || true)
+if [ "$fmtc" = "$fmtexp" ]; then
+  printf "  ok    C: a held format() result survives later calls, and is not cut at 1023 bytes\n"
+else
+  printf "  FAIL  C format() results: %s (want %s)\n" "$fmtc" "$fmtexp"; status=1
+fi
+fmtn=$(./build/opo native $SCRATCH/opo_fmt_own.opo 2>&1 | tr '\n' '|' || true)
+if [ "$fmtn" = "$fmtexp" ]; then
+  printf "  ok    native: each format() result is its own string\n"
+else
+  printf "  FAIL  native format() results: %s (want %s)\n" "$fmtn" "$fmtexp"; status=1
+fi
+fmto=$(./build/opo obj $SCRATCH/opo_fmt_own.opo 2>&1 | tr '\n' '|' || true)
+if [ "$fmto" = "$fmtexp" ]; then
+  printf "  ok    opo obj: the malloc'd format() encodes in our own Mach-O object\n"
+else
+  printf "  FAIL  opo obj format() results: %s (want %s)\n" "$fmto" "$fmtexp"; status=1
+fi
+# bare metal has no heap and no snprintf: refused by name, not a link error
+printf 'profile core\nfunc main() {\n  let a = format("{}", 7)\n  println(a)\n}\n' > $SCRATCH/opo_fmt_free.opo
+if ./build/opo elf $SCRATCH/opo_fmt_free.opo -o $SCRATCH/opo_fmt_free.elf >$SCRATCH/fmtfree.txt 2>&1; then
+  printf "  FAIL  opo elf accepted format() with no heap\n"; status=1
+elif grep -q "opo_fmt_free.opo:3:17: error\[E9001\]: native backend does not support format() in a freestanding program" $SCRATCH/fmtfree.txt; then
+  printf "  ok    opo elf: format() on bare metal is error[E9001] at 3:17\n"
+else
+  printf "  FAIL  opo elf format(): %s\n" "$(tr '\n' ' ' < $SCRATCH/fmtfree.txt)"; status=1
+fi
+if command -v clang >/dev/null 2>&1; then
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_fmt_own.opo > $SCRATCH/fmt_sh.s 2>/dev/null || true
+  clang $SCRATCH/fmt_sh.s -o $SCRATCH/fmt_sh_bin 2>/dev/null || true
+  fmts=$($SCRATCH/fmt_sh_bin 2>&1 | tr '\n' '|' || true)
+  if [ "$fmts" = "$fmtexp" ]; then
+    printf "  ok    self-hosted: each format() result is its own string\n"
+  else
+    printf "  FAIL  self-hosted format() results: %s (want %s)\n" "$fmts" "$fmtexp"; status=1
+  fi
+  set +e
+  ./build/opo run selfhost/codegen_arm.opo --free $SCRATCH/opo_fmt_free.opo > $SCRATCH/fmt_shf.s 2> $SCRATCH/fmt_shf.err
+  fsrc=$?
+  set -e
+  if [ "$fsrc" -ne 0 ] && [ ! -s $SCRATCH/fmt_shf.s ] && grep -q "opo_fmt_free.opo:3:11: error\[E9001\]: self-hosted backend does not support format() without libc" $SCRATCH/fmt_shf.err; then
+    printf "  ok    self-hosted --free: format() is E9001 and emits nothing\n"
+  else
+    printf "  FAIL  self-hosted --free format() gave rc %s: %s\n" "$fsrc" "$(tr '\n' ' ' < $SCRATCH/fmt_shf.err)"; status=1
+  fi
+fi
+# The self-hosted compiler builds each diagnostic with format() and keeps it in
+# a List, so under the shared buffers a report of more than eight E9001s came
+# out as bare fragments and repeats of the last few lines (uart.opo's ten did).
+# Every line must now carry its own location, and no line may repeat.
+fmt_sh_diags() {  # $1 = label, $2 = file, $3 = expected line count ("" = any)
+  set +e; ./build/opo run selfhost/codegen_arm.opo "$2" > /dev/null 2> $SCRATCH/fmt_diag.err; set -e
+  dall=$(grep -c . $SCRATCH/fmt_diag.err || true)
+  dloc=$(grep -c ':[0-9]*:[0-9]*: error\[E9001\]: self-hosted backend does not support ' $SCRATCH/fmt_diag.err || true)
+  duniq=$(sort -u $SCRATCH/fmt_diag.err | grep -c . || true)
+  if [ "$dall" -gt 0 ] && [ "$dall" = "$dloc" ] && [ "$dall" = "$duniq" ] && { [ -z "$3" ] || [ "$dall" = "$3" ]; }; then
+    printf "  ok    self-hosted: all %s E9001 lines on %s are located and distinct\n" "$dall" "$1"
+  else
+    printf "  FAIL  self-hosted %s diagnostics: %s lines, %s located, %s distinct (want %s)\n" "$1" "$dall" "$dloc" "$duniq" "${3:-all}"; status=1
+  fi
+}
+{ printf 'profile app\nfunc run() -> i32 {\n'
+  for k in 1 2 3 4 5 6 7 8 9 10 11 12; do printf '  nope%s()\n' "$k"; done
+  printf '  return 0\n}\n'; } > $SCRATCH/opo_fmt_diags.opo
+fmt_sh_diags "twelve undefined calls" $SCRATCH/opo_fmt_diags.opo 12
+if grep -q 'opo_fmt_diags.opo:3:3: .*`nope1`' $SCRATCH/fmt_diag.err && grep -q 'opo_fmt_diags.opo:14:3: .*`nope12`' $SCRATCH/fmt_diag.err; then
+  printf "  ok    self-hosted: the first diagnostic still names nope1 at 3:3 after eleven more\n"
+else
+  printf "  FAIL  self-hosted: the first of twelve diagnostics was overwritten: %s\n" "$(head -1 $SCRATCH/fmt_diag.err)"; status=1
+fi
+fmt_sh_diags "uart.opo" ../examples/kernel/uart.opo ""
+
+echo
 echo "== §7: named and default arguments bind by name and fill in (both backends) =="
 # A named argument was bound by position and its name never read, so
 # `f(1, c: 5, b: 2)` printed 152 in both backends and `g(1, zz: 5, qq: 2)` on a

@@ -1472,8 +1472,15 @@ static int reject_unprintable(Asm *a, Node *n) {
   return 0;
 }
 
-/* format("..{}..", a, b) → snprintf into a shared buffer; result ptr in x0 */
+/* format("..{}..", a, b) → a fresh heap string of exactly the length needed;
+ * result ptr in x0. snprintf runs twice: once with no buffer to measure, once
+ * into the malloc'd result. A shared buffer let the second format() overwrite
+ * the first one's text. Strings are not reference-counted yet: never freed. */
 static void gen_format(Asm *a, Node *call) {
+  if (g_freestanding) { /* bare metal has neither a heap nor snprintf */
+    unsupported(a, call->tok, "format() in a freestanding program");
+    return;
+  }
   a->used_format = 1;
   Node *args[32];
   int kinds[32], na = 0;
@@ -1487,8 +1494,8 @@ static void gen_format(Asm *a, Node *call) {
   }
   if (!fmtlit || fmtlit->kind != ND_STRING) { unsupported(a, call->tok, "format() with a non-literal format string"); return; }
   int id = emit_format_string(a, fmtlit->tok, kinds, na);
-  int space = ((na * 8) + 15) & ~15;
-  if (space < 16) space = 16;
+  int saved = na * 8;                    /* two slots past the varargs: size, result */
+  int space = (saved + 16 + 15) & ~15;
   bfmt(&a->text, "\tsub\tsp, sp, #%d\n", space);
   for (int i = 0; i < na; i++) {
     if (kinds[i] == FK_FLOAT) { gen_as(a, args[i], T_FLOAT); bfmt(&a->text, "\tstr\td0, [sp, #%d]\n", i * 8); }
@@ -1506,12 +1513,20 @@ static void gen_format(Asm *a, Node *call) {
       bfmt(&a->text, "\tstr\tx0, [sp, #%d]\n", i * 8);
     } else { gen_expr(a, args[i]); bfmt(&a->text, "\tstr\tx0, [sp, #%d]\n", i * 8); }
   }
-  bput(&a->text, "\tadrp\tx0, _opo_fmtbuf@PAGE\n\tadd\tx0, x0, _opo_fmtbuf@PAGEOFF\n");
-  bput(&a->text, "\tmov\tx1, #1024\n");
+  /* measure: n = snprintf(NULL, 0, fmt, ...); size = max(n, 0) + 1 */
+  bput(&a->text, "\tmov\tx0, #0\n\tmov\tx1, #0\n");
   bfmt(&a->text, "\tadrp\tx2, Lstr%d@PAGE\n\tadd\tx2, x2, Lstr%d@PAGEOFF\n", id, id);
   bput(&a->text, "\tbl\t_snprintf\n");
+  bput(&a->text, "\tsxtw\tx0, w0\n\tcmp\tx0, #0\n\tcsel\tx0, x0, xzr, ge\n\tadd\tx0, x0, #1\n");
+  bfmt(&a->text, "\tstr\tx0, [sp, #%d]\n", saved);
+  bput(&a->text, "\tbl\t_malloc\n");
+  bfmt(&a->text, "\tstr\tx0, [sp, #%d]\n", saved + 8);
+  /* render: snprintf(buf, size, fmt, ...) */
+  bfmt(&a->text, "\tldr\tx1, [sp, #%d]\n", saved);
+  bfmt(&a->text, "\tadrp\tx2, Lstr%d@PAGE\n\tadd\tx2, x2, Lstr%d@PAGEOFF\n", id, id);
+  bput(&a->text, "\tbl\t_snprintf\n");
+  bfmt(&a->text, "\tldr\tx0, [sp, #%d]\n", saved + 8);
   bfmt(&a->text, "\tadd\tsp, sp, #%d\n", space);
-  bput(&a->text, "\tadrp\tx0, _opo_fmtbuf@PAGE\n\tadd\tx0, x0, _opo_fmtbuf@PAGEOFF\n");
 }
 
 static int func_returns_opt(Asm *a, Token name) {
@@ -3167,9 +3182,6 @@ char *codegen_asm(Node *root, Diagnostics *out) {
       bfmt(&out_buf, "Lerrname%d:\n\t.asciz \"%.*s\"\n", i + 1, a->errs[i].len, a->errs[i].start);
   }
   if (a->cstr.s) bput(&out_buf, a->cstr.s);
-  if (a->used_format) {
-    bput(&out_buf, "\t.section __DATA,__data\n\t.p2align 3\n_opo_fmtbuf:\n\t.space 1024\n");
-  }
   if (a->used_errname) {
     bput(&out_buf, "\t.section __DATA,__data\n\t.p2align 3\n_opo_errnames:\n");
     bput(&out_buf, "\t.quad Lerrname0\n");
