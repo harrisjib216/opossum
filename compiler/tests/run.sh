@@ -11808,6 +11808,31 @@ else
 fi
 
 echo
+echo "== a payload binding that shadows a local has its own type =="
+# A switch arm's payload names were never declared, so `sq(r) => …` read an
+# outer `r: i64` instead: `let y = r * 1.5` in the arm was a false E0045.
+cat > $SCRATCH/opo_shadowpay.opo <<'PROG'
+enum Sh { circle(i64), sq(f64) }
+func main() {
+  let r: i64 = 1
+  let s = Sh.sq(3.0)
+  switch s {
+    circle(q) => println(q)
+    sq(r) => {
+      let y = r * 1.5
+      println(y)
+    }
+  }
+}
+PROG
+spo=$(./build/opo run $SCRATCH/opo_shadowpay.opo 2>&1 | tr '\n' ' ')
+if [ "$spo" = "4.5 " ]; then
+  printf "  ok    C: an arm's payload r is the payload's f64, not the outer i64 r (4.5)\n"
+else
+  printf "  FAIL  C: shadowing payload binding printed: %s\n" "$spo"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else
