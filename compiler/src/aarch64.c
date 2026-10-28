@@ -83,6 +83,7 @@ typedef struct {
   Token mret_nty[256]; /* method's sized numeric return type ({0} if none) */
   int mret_opt[256];   /* method returns an optional T? (has in x0, val in x1) */
   Token mret_optn[256]; /* ...and T's sized numeric type ({0} if none) */
+  Node *mret_optt[256]; /* ...and T's type node (NULL if none) */
   int mnp[256];              /* param count (incl. self) */
   unsigned char mpf[256][8]; /* per-param: 1 if float */
   int nm;
@@ -152,6 +153,7 @@ typedef struct {
   Token lnty[MAXLOCAL];    /* the local's sized numeric type ({0} if untyped) */
   Token lelemn[MAXLOCAL];  /* the slice element's sized numeric type */
   Token loptn[MAXLOCAL];   /* an optional local's payload numeric type */
+  Node *loptt[MAXLOCAL];   /* ...and its payload type node (NULL if unknown) */
   long long larr[MAXLOCAL]; /* N when the local holds a `[N]T` value (an array,
                              * not a slice view): a copy copies its elements */
   Node *ldecl[MAXLOCAL];   /* the node that declares the local (one slot each) */
@@ -255,6 +257,7 @@ static int decl_add(Asm *a, Node *decl, Token name, int slots, Token stype, int 
   a->lnty[a->nlocals] = (Token){0};
   a->lelemn[a->nlocals] = (Token){0};
   a->loptn[a->nlocals] = (Token){0};
+  a->loptt[a->nlocals] = NULL;
   a->ldecl[a->nlocals] = decl;
   a->larr[a->nlocals] = 0;
   return a->nlocals++;
@@ -599,6 +602,8 @@ static void record_struct(Asm *a, Node *st) {
       s->mret_nty[s->nm] = ret ? type_nty(ret->kids[0]) : (Token){0};
       s->mret_opt[s->nm] = ret && type_is_optional(ret->kids[0]);
       s->mret_optn[s->nm] = ret ? opt_payload_nty(ret->kids[0]) : (Token){0};
+      s->mret_optt[s->nm] = (ret && type_is_optional(ret->kids[0]) && ret->kids[0]->nkids)
+                                ? ret->kids[0]->kids[0] : NULL;
       Node *ps = find_kid(m, ND_PARAMS);
       int np = ps ? ps->nkids : 0;
       s->mnp[s->nm] = np;
@@ -940,8 +945,13 @@ static int if_branch_any(Asm *a, Node *n, int (*pred)(Asm *, Node *)) {
 
 /* is an expression string-typed? (literal, string local/param, string field,
  * format(), or a string-returning free function / method) */
+static Node *opt_payload_type(Asm *a, Node *n);
 static int is_str_expr(Asm *a, Node *n) {
   if (n->kind == ND_STRING) return 1;
+  if (n->kind == ND_ORELSE) { /* a string? payload, else the default's class */
+    Node *pt = opt_payload_type(a, n->kids[0]);
+    return pt ? type_is_string(pt) : is_str_expr(a, n->kids[1]);
+  }
   if (n->kind == ND_SWITCH) return switch_arm_any(a, n, is_str_expr);
   if (n->kind == ND_IF) return if_branch_any(a, n, is_str_expr);
   if (n->kind == ND_LOOP) { /* a `loop` used as a value (§8) */
@@ -1041,6 +1051,20 @@ static Token opt_nty(Asm *a, Node *n) {
   StructI *s = method_opt_ret(a, n, &mi);
   if (s) return s->mret_optn[mi];
   return (Token){0};
+}
+/* ...and its payload's type node, for the classes opt_nty does not name: a
+ * string or bool payload (NULL when unknown) */
+static Node *func_ret_type(Asm *a, Node *call);
+static Node *opt_payload_type(Asm *a, Node *n) {
+  if (n->kind == ND_IDENT) {
+    int i = local_idx(a, n->tok);
+    return (i >= 0 && a->lopt[i]) ? a->loptt[i] : NULL;
+  }
+  Node *rt = func_ret_type(a, n);
+  if (rt) return (type_is_optional(rt) && rt->nkids) ? rt->kids[0] : NULL;
+  int mi;
+  StructI *s = method_opt_ret(a, n, &mi);
+  return s ? s->mret_optt[mi] : NULL;
 }
 static Token num_ty(Asm *a, Node *n) {
   if (!n) return (Token){0};
@@ -1659,6 +1683,10 @@ static void gen_tagged_switch(Asm *a, Node *sw, TaggedI *t) {
 /* an expression whose natural rendering is "true"/"false" */
 static int is_bool_expr(Asm *a, Node *n) {
   if (n->kind == ND_BOOL) return 1;
+  if (n->kind == ND_ORELSE) { /* a bool? payload, else the default's class */
+    Node *pt = opt_payload_type(a, n->kids[0]);
+    return pt ? type_is_bool(pt) : is_bool_expr(a, n->kids[1]);
+  }
   if (n->kind == ND_SWITCH) return switch_arm_any(a, n, is_bool_expr);
   if (n->kind == ND_IF) return if_branch_any(a, n, is_bool_expr);
   if (n->kind == ND_LOOP) { /* a `loop` used as a value (§8) */
@@ -3286,6 +3314,8 @@ static void collect_vardecl(Asm *a, Node *n) {
     if (li < 0) return;
     a->lopt[li] = 1;
     a->loptn[li] = type ? opt_payload_nty(type) : opt_nty(a, init);
+    a->loptt[li] = (type && type_is_optional(type) && type->nkids) ? type->kids[0]
+                 : (!type && init) ? opt_payload_type(a, init) : NULL;
   } else if (s) {
     li = decl_add(a, n, n->tok, s->nf, s->name, 0);
   } else {
@@ -3348,10 +3378,13 @@ static void collect_locals(Asm *a, Node *n) {
       collect_locals(a, n->kids[0]);
       int sv = a->nvis;
       int li = decl_add(a, n, n->tok, 1, (Token){0}, 0);
-      Token e = opt_nty(a, n->kids[0]);
-      if (li >= 0 && nty_is_float(e)) { /* it holds an f32?/f64? payload's bits */
-        a->lfloat[li] = 1;
+      if (li >= 0) { /* the payload's class: a u64, a string, a bool, a float's bits */
+        Token e = opt_nty(a, n->kids[0]);
+        Node *pt = opt_payload_type(a, n->kids[0]);
+        a->lfloat[li] = nty_is_float(e);
         a->lnty[li] = e;
+        a->lstr[li] = type_is_string(pt);
+        a->lbool[li] = type_is_bool(pt);
       }
       vis_push(a, li);
       collect_locals(a, n->kids[1]);

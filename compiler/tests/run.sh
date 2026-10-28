@@ -11018,6 +11018,134 @@ else
 fi
 
 echo
+echo "== an optional's string, bool and sized payloads keep their class (C, native, self-hosted) =="
+# Natively an if-let binding was a plain i64 and `orelse` was classed by its
+# default alone: a string? printed its address, a bool? printed 0/1, and a
+# u64? bound by if-let printed -1 and compared as signed. The self-hosted
+# backend typed every if-let binding i32 (a string? printed its address), and
+# its null is the 0 sentinel, so a present `false` read as null.
+cat > $SCRATCH/opo_optclass.opo <<'PROG'
+profile app
+struct Shelf {
+  k: i64
+  func label(self: Shelf, n: i64) -> string? {
+    if n > self.k { return "tall" }
+    return null
+  }
+  func open(self: Shelf, n: i64) -> bool? {
+    if n > 0 { return n > self.k }
+    return null
+  }
+}
+func name(n: i64) -> string? {
+  if n > 0 { return "some" }
+  return null
+}
+func flag(n: i64) -> bool? {
+  if n > 0 { return true }
+  return null
+}
+func big(n: i64) -> u64? {
+  if n > 0 { return 18446744073709551615 }
+  return null
+}
+func main(ctx: Context) {
+  let s: string? = "hi"
+  let ns: string? = null
+  ctx.io.println(format("{} {} {} {}", s orelse "x", ns orelse "x", name(1) orelse "x", name(0) orelse "x"))
+  if let t = s {
+    ctx.io.println(t)
+  }
+  if let t2 = name(2) {
+    ctx.io.println(t2)
+  }
+  let b: bool? = false
+  ctx.io.println(format("{} {} {}", b orelse true, flag(1) orelse false, flag(0) orelse false))
+  if let c = b {
+    ctx.io.println(c)
+  }
+  let u: u64? = 18446744073709551615
+  if let x = u {
+    ctx.io.println(x)
+  }
+  if let y = big(1) {
+    ctx.io.println(y > 0)
+  }
+  let w = name(3)
+  ctx.io.println(w orelse "none")
+  let sh = Shelf{ k: 2 }
+  ctx.io.println(format("{} {} {}", sh.label(5) orelse "short", sh.label(1) orelse "short", sh.open(5) orelse false))
+  if let lb = sh.label(9) {
+    ctx.io.println(lb)
+  }
+}
+PROG
+cat > $SCRATCH/opo_optclasssh.opo <<'PROG'
+profile app
+struct Shelf {
+  k: i64
+  func label(self: Shelf, n: i64) -> string? {
+    if n > self.k { return "tall" }
+    return null
+  }
+}
+func name(n: i64) -> string? {
+  if n > 0 { return "some" }
+  return null
+}
+func main(ctx: Context) {
+  let s: string? = "hi"
+  let ns: string? = null
+  ctx.io.println(format("{} {} {} {}", s orelse "x", ns orelse "x", name(1) orelse "x", name(0) orelse "x"))
+  if let t = s {
+    ctx.io.println(t)
+  }
+  if let t2 = name(2) {
+    ctx.io.println(t2)
+  }
+  let sh = Shelf{ k: 2 }
+  if let lb = sh.label(9) {
+    ctx.io.println(lb)
+  }
+}
+PROG
+cat > $SCRATCH/opo_optboolsh.opo <<'PROG'
+profile app
+func main(ctx: Context) {
+  let b: bool? = false
+  ctx.io.println(b orelse true)
+  if let c = b {
+    ctx.io.println(c)
+  }
+}
+PROG
+for b in run native; do
+  bl=C; [ "$b" = native ] && bl=native
+  oco=$(./build/opo $b $SCRATCH/opo_optclass.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$oco" = "hi x some x|hi|some|false true false|false|18446744073709551615|true|some|tall short true|tall|" ]; then
+    printf "  ok    %s: string?, bool? and u64? payloads through orelse and if-let\n" "$bl"
+  else
+    printf "  FAIL  %s optional payload class: %s (want hi x some x|hi|some|false true false|false|18446744073709551615|true|some|tall short true|tall|)\n" "$bl" "$oco"; status=1
+  fi
+done
+rm -f $SCRATCH/optclasssh_bin
+./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_optclasssh.opo > $SCRATCH/optclasssh.s 2>/dev/null || true
+clang $SCRATCH/optclasssh.s -o $SCRATCH/optclasssh_bin 2>/dev/null || true
+oco=$( [ -x $SCRATCH/optclasssh_bin ] && $SCRATCH/optclasssh_bin | tr '\n' '|' || true)
+if [ "$oco" = "hi x some x|hi|some|tall|" ]; then
+  printf "  ok    self-hosted: an if-let binding of a string? is a string\n"
+else
+  printf "  FAIL  self-hosted if-let string binding: %s (want hi x some x|hi|some|tall|)\n" "$oco"; status=1
+fi
+./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_optboolsh.opo > $SCRATCH/optboolsh.s 2>$SCRATCH/optboolsh.err || true
+obn=$(grep -c "error\[E9001\].*an optional of bool type" $SCRATCH/optboolsh.err || true)
+if [ "$obn" = "2" ] && [ ! -s $SCRATCH/optboolsh.s ]; then
+  printf "  ok    self-hosted: orelse and if-let on a bool optional are E9001\n"
+else
+  printf "  FAIL  self-hosted bool optional: %s E9001s, %s bytes of assembly (want 2, 0)\n" "$obn" "$(wc -c < $SCRATCH/optboolsh.s)"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

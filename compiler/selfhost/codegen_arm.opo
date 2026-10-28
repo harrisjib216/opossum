@@ -762,9 +762,9 @@ struct Arm {
       }
     }
     if n.kind == NK.ifst && n.text != "" && self.off(n.text) < 0 {
-      self.scopeNames.append(n.text)            // if-let binding
-      self.scopeOffs.append(self.cursor)
-      self.scopeTypes.append("i32")
+      self.scopeNames.append(n.text)            // if-let binding: the payload's type
+      self.scopeOffs.append(self.cursor)        // (the parser drops the `?`); as an
+      self.scopeTypes.append(self.exprType(p, p.kid(i, 0)))   // i32 a string printed its address
       self.scopeKinds.append(0)
       self.scopeElem.append("")
       self.cursor = self.cursor + 8
@@ -2648,14 +2648,18 @@ struct Arm {
     if body >= 0 && p.nodes[body].kind == NK.block { self.vBlock(p, body) }
     self.vScopeFn(p, i)
   }
-  // ---- optionals of float type -----------------------------------------------
+  // ---- optionals of float and bool type --------------------------------------
   // An optional is its payload here, with null the 0 sentinel (the parser
-  // drops the `?`). For a float, a present 0.0 is that sentinel too, so
-  // `v orelse d`, `if let x = v` and `v == null` would take it for null, and
-  // an if-let binding read the payload's bits as an integer. Refuse them.
+  // drops the `?`). For a float a present 0.0 is that sentinel too, and for a
+  // bool a present `false`, so `v orelse d`, `if let x = v` and `v == null`
+  // would take it for null. Refuse them.
   func vFloatOpt(self: *Arm, p: *Parser, v: i32, at: i32) {
-    if v >= 0 && self.isFloat(self.exprType(p, v)) {
+    if v < 0 { return }
+    let t = self.exprType(p, v)
+    if self.isFloat(t) {
       self.bad(p, at, "an optional of float type (null is the 0 sentinel here, and so is a present 0.0)")
+    } else if t == "bool" {
+      self.bad(p, at, "an optional of bool type (null is the 0 sentinel here, and so is a present `false`)")
     }
   }
   // ---- F30: arrays are values -----------------------------------------------
@@ -2760,7 +2764,7 @@ struct Arm {
     if n.kind == NK.ifst && n.text != "" {               // if-let: bound in `then` only
       self.vScope(p, p.kid(i, 0))
       let k = self.visNames.len
-      self.vDeclare(p, i, n.text, "i32", "")
+      self.vDeclare(p, i, n.text, self.exprType(p, p.kid(i, 0)), "")   // as collect() types it
       self.vScope(p, p.kid(i, 1))
       self.visTrunc(k)
       self.vScope(p, p.kid(i, 2))
