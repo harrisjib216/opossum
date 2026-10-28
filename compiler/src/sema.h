@@ -54,7 +54,7 @@ enum {
   SEMA_E_FIELD_DEFAULT = 43, /* field default is not a constant expression */
   /* integer literal ranges (F26) */
   SEMA_E_INT_RANGE = 44,     /* an integer constant does not fit the type it is used at */
-  SEMA_E_FLOAT_AT_INT = 45,  /* a float literal where an integer type is required */
+  SEMA_E_FLOAT_AT_INT = 45,  /* a float literal (or, in wrapTruncate, any float) where an integer is required */
   /* loop labels and `loop` as a value (§8) */
   SEMA_E_NO_LABEL = 60,      /* break/continue names no enclosing loop */
   SEMA_E_DUP_LABEL = 61,     /* a loop label shadows an enclosing loop's label */

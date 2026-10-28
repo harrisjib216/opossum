@@ -6986,6 +6986,88 @@ if [ "$ntt" = "8" ]; then
 fi
 
 echo
+echo "== §6: float <-> integer conversions are checked and exact (both backends) =="
+# `i32(f)` on an f64 of 1e10 printed 8475408512 from the C backend -- a C cast of
+# an out-of-range double is undefined, so clang made up a number wider than an
+# i32 -- and 1410065408 natively (saturate to 64 bits, then keep the low 32).
+# `u64(-5.0)`, `u8(300.7)`, NaN: the same, two different wrong answers. A float
+# now truncates toward zero and must then fit, or the program traps; and
+# `f64(u)` of a u64 above the i64 maximum is no longer negative natively (scvtf
+# read it as signed; it is ucvtf now).
+cat > $SCRATCH/opo_fconv_ok.opo <<'FCEOF'
+profile app
+func main(ctx: Context) {
+  let a: f64 = 2147483647.9
+  let b: f64 = -9223372036854775808.0
+  let c: f64 = 18446744073709549568.0
+  let d: f64 = 255.9
+  let e: f64 = -128.9
+  let h: f64 = -0.5
+  let g: f32 = 100.75
+  ctx.io.println(format("{} {} {}", i32(a), i64(b), u64(c)))
+  ctx.io.println(format("{} {} {} {}", u8(d), i8(e), u8(h), u8(g)))
+  let u: u64 = 18446744073709551615
+  let m: u64 = 9223372036854775808
+  ctx.io.println(format("{} {} {}", f64(u), f32(m), f64(m) > 0.0))
+}
+FCEOF
+fcexp="2147483647 -9223372036854775808 18446744073709549568 255 -128 0 100 1.84467e+19 9.22337e+18 true "
+fcc=$(./build/opo run $SCRATCH/opo_fconv_ok.opo 2>&1 | tr '\n' ' ')
+fcn=$(./build/opo native $SCRATCH/opo_fconv_ok.opo 2>&1 | tr '\n' ' ')
+if [ "$fcc" = "$fcexp" ]; then
+  printf "  ok    a float that fits truncates toward zero; a u64 converts to float unsigned (C)\n"
+else
+  printf "  FAIL  float conversions (C backend) printed: %s\n" "$fcc"; status=1
+fi
+if [ "$fcn" = "$fcexp" ]; then
+  printf "  ok    a float that fits truncates toward zero; a u64 converts to float unsigned (native)\n"
+else
+  printf "  FAIL  float conversions (native) printed: %s\n" "$fcn"; status=1
+fi
+fct=0; fctotal=0
+while IFS='|' read -r fcdecl fcexpr; do
+  [ -n "$fcexpr" ] || continue
+  fctotal=$((fctotal + 1))
+  printf 'profile app\nfunc main(ctx: Context) {\n  let z: f64 = 0.0\n  %s\n  ctx.io.println(%s)\n}\n' \
+    "$fcdecl" "$fcexpr" > $SCRATCH/opo_fconv_t.opo
+  set +e
+  ./build/opo run $SCRATCH/opo_fconv_t.opo > $SCRATCH/fct.out 2> $SCRATCH/fct.err; fcrc=$?
+  ./build/opo native $SCRATCH/opo_fconv_t.opo > $SCRATCH/fct.nout 2> $SCRATCH/fct.nerr; fcnrc=$?
+  set -e
+  if [ "$fcrc" != "0" ] && [ "$fcnrc" != "0" ] && [ ! -s $SCRATCH/fct.out ] && [ ! -s $SCRATCH/fct.nout ] &&
+     grep -q "does not fit in" $SCRATCH/fct.err && cmp -s $SCRATCH/fct.err $SCRATCH/fct.nerr; then
+    fct=$((fct + 1))
+  else
+    printf "  FAIL  %s (%s) did not trap alike: C rc=%s out=%s / native rc=%s out=%s\n" "$fcexpr" "$fcdecl" \
+           "$fcrc" "$(tr '\n' ' ' < $SCRATCH/fct.out)" "$fcnrc" "$(tr '\n' ' ' < $SCRATCH/fct.nout)"; status=1
+  fi
+done <<'FCCASES'
+let f: f64 = 10000000000.0|i32(f)
+let f: f64 = 300.7|u8(f)
+let f: f64 = -1.0|u8(f)
+let f: f64 = -5.0|u64(f)
+let f: f64 = -129.0|i8(f)
+let f: f64 = 9223372036854775808.0|i64(f)
+let f: f64 = 18446744073709551616.0|u64(f)
+let f: f64 = 4294967296.0|u32(f)
+let f: f64 = z / z|i32(f)
+let f: f64 = 1e300 * 1e300|i64(f)
+let f: f32 = -129.0|i8(f)
+FCCASES
+if [ "$fct" = "$fctotal" ]; then
+  printf "  ok    all %s out-of-range floats (NaN and inf too) trap in both backends, same message\n" "$fctotal"
+fi
+# wrapTruncate keeps an integer's low bits; a float variable has none
+printf 'profile app\nfunc main(ctx: Context) {\n  let f: f64 = 300.5\n  ctx.io.println(wrapTruncate(u8, f))\n}\n' \
+  > $SCRATCH/opo_fconv_wt.opo
+if ./build/opo check $SCRATCH/opo_fconv_wt.opo 2>&1 | grep -q "opo_fconv_wt.opo:4:35: error\[E0045\]"; then
+  printf "  ok    wrapTruncate(u8, f) of a float variable is error[E0045], like a float literal\n"
+else
+  printf "  FAIL  wrapTruncate of a float variable: %s\n" \
+         "$(./build/opo check $SCRATCH/opo_fconv_wt.opo 2>&1 | tr '\n' ' ')"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

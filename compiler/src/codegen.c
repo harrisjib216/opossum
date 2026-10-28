@@ -1736,8 +1736,20 @@ static void gen_call(Gen *g, Node *n) {
       /* to an integer type the conversion is *checked* (§6): a value the type
        * cannot hold traps instead of becoming a different number. An untyped
        * source is the historical signed 64-bit value. */
-      if (arg && tk && !tk->is_float && !conv_literal(arg) &&
-          !(sk ? sk->is_float : infer(g, arg) == TY_FLOAT)) {
+      int fromf = arg && (sk ? sk->is_float : infer(g, arg) == TY_FLOAT);
+      if (arg && tk && !tk->is_float && fromf) {
+        /* from a float: truncate toward zero, and trap unless the result fits
+         * — a C cast of an out-of-range double is undefined behaviour */
+        bemit(&g->out, "(");
+        bemit(&g->out, cty);
+        bemit(&g->out, ")");
+        bemit(&g->out, tk->is_signed ? "opo_f2s((double)(" : "opo_f2u((double)(");
+        gen_expr(g, arg);
+        bemit(&g->out, ")");
+        emit_trap_args(g, tk, callee->tok, 1);
+        return;
+      }
+      if (arg && tk && !tk->is_float && !conv_literal(arg) && !fromf) {
         int sb = sk ? sk->bits : 64, ss = sk ? sk->is_signed : 1;
         if (!conv_lossless(sb, ss, tk->bits, tk->is_signed)) {
           bemit(&g->out, "(");
@@ -6254,6 +6266,18 @@ static const char *RUNTIME =
     "static uint64_t opo_u2u(uint64_t v, int bits, const char *ty, const char *at){\n"
     "  if (!opo_ufits(v, bits)) opo_trap_conv(ty, at);\n"
     "  return v; }\n"
+    /* from a float the value truncates toward zero and must then fit: below,
+       anything above -2^(b-1) - 1 (at 64 bits that is not a double, so -2^63
+       itself is the bound); above, under 2^(b-1). NaN fails every test. */
+    "static int64_t opo_f2s(double v, int bits, const char *ty, const char *at){\n"
+    "  double hi = bits >= 64 ? 9223372036854775808.0 : (double)(1ULL << (bits - 1));\n"
+    "  int lo_ok = bits >= 64 ? v >= -hi : v > -hi - 1.0;\n"
+    "  if (!(lo_ok && v < hi)) opo_trap_conv(ty, at);\n"
+    "  return (int64_t)v; }\n"
+    "static uint64_t opo_f2u(double v, int bits, const char *ty, const char *at){\n"
+    "  double hi = bits >= 64 ? 18446744073709551616.0 : (double)(1ULL << bits);\n"
+    "  if (!(v > -1.0 && v < hi)) opo_trap_conv(ty, at);\n"
+    "  return (uint64_t)v; }\n"
     "static void opo_println_f64(double v){ printf(\"%g\\n\", v); }\n"
     "static void opo_print_f64(double v){ printf(\"%g\", v); }\n"
     "static void opo_println_bool(bool v){ printf(\"%s\\n\", v?\"true\":\"false\"); }\n"

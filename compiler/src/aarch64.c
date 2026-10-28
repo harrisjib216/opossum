@@ -1166,6 +1166,41 @@ static void emit_conv_check(Asm *a, const NumK *tk, Token sty, Token at) {
     emit_trap_unless(a, "eq", msg);
   }
 }
+
+/* `T(f)` from a float (d0) to an integer type: truncate toward zero, and trap
+ * unless the result is representable in T — NaN included — exactly as the C
+ * backend's opo_f2s/opo_f2u decide it. The bounds are doubles: below, the
+ * largest value that truncates past the minimum (-2^(b-1) - 1, or -1 for an
+ * unsigned type) exclusive, except at 64 bits where -2^63 - 1 is not a double
+ * and -2^63 itself is the inclusive bound; above, 2^(b-1) or 2^b exclusive.
+ * fcmp leaves an unordered (NaN) compare failing both gt/ge and mi. */
+static void emit_float_conv(Asm *a, const NumK *tk, Token at) {
+  char loc[512], msg[640];
+  trap_loc(a, at, loc, sizeof(loc));
+  snprintf(msg, sizeof(msg), "opossum: value does not fit in %s at %s", tk->name, loc);
+  int b = tk->bits;
+  double lo, hi;
+  const char *locond = "gt";
+  if (tk->is_signed) {
+    hi = b >= 64 ? 9223372036854775808.0 : (double)(1ULL << (b - 1));
+    if (b >= 64) { lo = -9223372036854775808.0; locond = "ge"; }
+    else lo = -(double)(1ULL << (b - 1)) - 1.0;
+  } else {
+    hi = b >= 64 ? 18446744073709551616.0 : (double)(1ULL << b);
+    lo = -1.0;
+  }
+  unsigned long long bitsv;
+  memcpy(&bitsv, &lo, sizeof bitsv);
+  mov_imm(a, "x1", (long long)bitsv);
+  bput(&a->text, "\tfmov\td1, x1\n\tfcmp\td0, d1\n");
+  emit_trap_unless(a, locond, msg);
+  memcpy(&bitsv, &hi, sizeof bitsv);
+  mov_imm(a, "x1", (long long)bitsv);
+  bput(&a->text, "\tfmov\td1, x1\n\tfcmp\td0, d1\n");
+  emit_trap_unless(a, "mi", msg);
+  bput(&a->text, tk->is_signed ? "\tfcvtzs\tx0, d0\n" : "\tfcvtzu\tx0, d0\n");
+  emit_narrow_reg(a, tk, 0);
+}
 /* x0 = x0 <op> x1 in type `nty` (len 0 → the historical signed 64-bit path),
  * leaving the result narrowed to the width. The lowerings match the C
  * backend's helpers exactly: / and % bring both operands into the type first
@@ -1979,12 +2014,30 @@ static void gen_expr(Asm *a, Node *n) {
           int tof = fname_is_float(n->kids[0]->tok);
           int fromf = expr_type(a, arg) == T_FLOAT;
           Token sty = num_ty(a, arg);
-          gen_as(a, arg, tof ? T_FLOAT : T_INT);
-          /* f32(x) rounds to single precision; an integer target is checked,
-           * so a value the type cannot hold traps instead of truncating. */
-          if (tof) { emit_round_f32(a, nty_of_name(n->kids[0]->tok)); return; }
+          const NumK *sk = int_k(sty);
           const NumK *tk = int_k(nty_of_name(n->kids[0]->tok));
-          if (tk && !fromf && !conv_literal(arg)) emit_conv_check(a, tk, sty, n->kids[0]->tok);
+          if (tof) {
+            /* f32(x) rounds to single precision. An unsigned source converts
+             * as unsigned: scvtf would read a u64 above the i64 maximum as a
+             * negative number, where C's (double) of a uint64_t does not. */
+            if (!fromf && sk && !sk->is_signed) {
+              gen_expr(a, arg);
+              bput(&a->text, "\tucvtf\td0, x0\n");
+            } else {
+              gen_as(a, arg, T_FLOAT);
+            }
+            emit_round_f32(a, nty_of_name(n->kids[0]->tok));
+            return;
+          }
+          if (tk && fromf) { /* float -> integer: checked, never saturated */
+            gen_as(a, arg, T_FLOAT);
+            emit_float_conv(a, tk, n->kids[0]->tok);
+            return;
+          }
+          /* an integer target is checked, so a value the type cannot hold
+           * traps instead of truncating */
+          gen_as(a, arg, T_INT);
+          if (tk && !conv_literal(arg)) emit_conv_check(a, tk, sty, n->kids[0]->tok);
           emit_narrow(a, nty_of_name(n->kids[0]->tok));
           return;
         }

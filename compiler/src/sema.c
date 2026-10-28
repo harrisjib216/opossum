@@ -839,7 +839,7 @@ static Node *call_arg(Node *n, int i) {
  * one conversion that keeps the low bits instead of trapping. `T` names a
  * sized integer type and the result has that type; a float has no low bits to
  * keep, so `wrapTruncate(f32, x)` and `wrapTruncate(i32, 1.5)` are errors. */
-static Type check_wrap_truncate(Ctx *c, Node *n, int nargs) {
+static Type check_wrap_truncate(Ctx *c, Node *n, int nargs, Type vt) {
   Node *t = call_arg(n, 0), *v = call_arg(n, 1);
   if (nargs != 2 || !t || t->kind != ND_IDENT || !is_int_name(t->tok)) {
     ERR(c, SEMA_E_WRAPTRUNC, n->kids[0]->tok,
@@ -851,6 +851,11 @@ static Type check_wrap_truncate(Ctx *c, Node *n, int nargs) {
     err_float_at_int(c, first_tok(v), t->tok);
     return (Type){T_INT, 0, t->tok};
   }
+  if (v && vt.kind == T_FLOAT) /* a float variable has no low bits either */
+    ERR(c, SEMA_E_FLOAT_AT_INT, first_tok(v),
+        "`wrapTruncate` keeps the low bits of an integer, and a float has none "
+        "(§6: convert it first — `wrapTruncate(%.*s, i64(x))`)",
+        t->tok.len, t->tok.start);
   return (Type){T_INT, 0, t->tok};
 }
 
@@ -911,13 +916,16 @@ static Type infer(Ctx *c, Node *n) {
     case ND_CALL: {
       Node *callee = n->kids[0];
       int nargs = 0;
+      Type a1 = t_of(T_UNKNOWN); /* the second argument's type */
       for (int i = 1; i < n->nkids; i++)
-        if (n->kids[i]->kind == ND_ARG) { infer(c, arg_value(n->kids[i])); nargs++; }
-        else infer(c, n->kids[i]); /* check other children */
+        if (n->kids[i]->kind == ND_ARG) {
+          Type at = infer(c, arg_value(n->kids[i]));
+          if (nargs++ == 1) a1 = at;
+        } else infer(c, n->kids[i]); /* check other children */
       if (callee->kind == ND_IDENT) {
         if (name_is(callee->tok, "format")) return t_of(T_STRING);
         if (name_is(callee->tok, "wrapTruncate"))
-          return check_wrap_truncate(c, n, nargs);
+          return check_wrap_truncate(c, n, nargs, a1);
         if (is_int_name(callee->tok)) {
           /* `T(x)` is checked at run time (§6); a constant the type cannot hold
            * is known now, so it never gets that far */
