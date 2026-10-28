@@ -3303,7 +3303,9 @@ static void gen_expr(Gen *g, Node *n) {
           bemit(&g->out, " = ");
           gen_expr(g, opt);
           bemit(&g->out, "; ");
-          bemit(&g->out, eq ? "(" : "!(");
+          /* `!=` is `!has || !(val == v)`: it emitted `!(has || !(val == v))`,
+           * so `o != 8081` was false for a present 8080 */
+          bemit(&g->out, eq ? "(" : "(!");
           bemit(&g->out, o);
           bemit(&g->out, ".has ");
           bemit(&g->out, eq ? "&& " : "|| !(");

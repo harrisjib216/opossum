@@ -11556,6 +11556,38 @@ else
 fi
 
 echo
+echo "== an optional compared with a value compares its payload (all backends) =="
+# `opt == v` is present-and-equal and `opt != v` absent-or-different (§10).
+# C emitted `!(has || !(val == v))` for `!=`, so `o != 8081` was false for a
+# present 8080; natively an optional read as a word is its presence flag, so
+# `o == 8080` was false and `o == 1` true for every present `o`. Sema rejected
+# the comparison (E0011) wherever it could type `opt`, which hid both.
+cat > $SCRATCH/opo_optcmp.opo <<'PROG'
+func f() -> i64? { return 8080 }
+func g() -> i64? { return null }
+func neg() -> i32? { return -1 }
+func main() {
+  let o: i64? = 8080
+  let z: i64? = null
+  let b: i32? = -1
+  let k: i32 = -1
+  let u: u8? = 200
+  println(format("{} {} {} {} {}", o == 8080, o == 1, o != 8081, o != 8080, z != 8080))
+  println(format("{} {} {} {} {}", z == 8080, f() != 1, g() != 1, f() == 8080, g() == 8080))
+  println(format("{} {} {}", neg() == k, b != k, u == 200))
+}
+PROG
+ocwant="true false true false true|false true true true false|true false true|"
+for drv in run native obj; do
+  oco=$(./build/opo $drv $SCRATCH/opo_optcmp.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$oco" = "$ocwant" ]; then
+    printf "  ok    opo %s: opt == v is present-and-equal, opt != v absent-or-different\n" "$drv"
+  else
+    printf "  FAIL  opo %s: optional compares printed %s (want %s)\n" "$drv" "$oco" "$ocwant"; status=1
+  fi
+done
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

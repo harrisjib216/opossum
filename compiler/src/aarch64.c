@@ -2316,6 +2316,28 @@ static void gen_expr(Asm *a, Node *n) {
       }
       return;
     case ND_BINARY: {
+      /* `opt == v` is present-and-equal, `opt != v` absent-or-different (§10).
+       * An optional read as a word is its presence flag, so `o == 1` held for
+       * any present `o` and `o == 8080` for none. (`opt == null` tests the
+       * flag, and is left to the word compare below.) */
+      if ((n->tok.kind == TOK_EQEQ || n->tok.kind == TOK_BANGEQ) &&
+          n->kids[0]->kind != ND_NULLLIT && n->kids[1]->kind != ND_NULLLIT &&
+          is_opt_expr(a, n->kids[0]) != is_opt_expr(a, n->kids[1])) {
+        int left = is_opt_expr(a, n->kids[0]);
+        Node *o = n->kids[left ? 0 : 1], *v = n->kids[left ? 1 : 0];
+        if (expr_type(a, v) == T_FLOAT || is_str_expr(a, v) || struct_value_type(a, v).len) {
+          unsupported(a, n->tok, "comparing this optional with a value");
+          return;
+        }
+        gen_expr(a, v); push_x0(a);
+        gen_optional(a, o); /* x0 = has, x1 = val */
+        bput(&a->text, "\tldr\tx2, [sp], #16\n\tcmp\tx1, x2\n");
+        if (n->tok.kind == TOK_EQEQ)
+          bput(&a->text, "\tcset\tx1, eq\n\tand\tx0, x0, x1\n");
+        else
+          bput(&a->text, "\tcset\tx1, ne\n\tcmp\tx0, #0\n\tcset\tx0, eq\n\torr\tx0, x0, x1\n");
+        return;
+      }
       /* struct equality is structural (never a pointer/word comparison) */
       if (n->tok.kind == TOK_EQEQ || n->tok.kind == TOK_BANGEQ) {
         Token sa = struct_value_type(a, n->kids[0]);
