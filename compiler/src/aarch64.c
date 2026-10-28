@@ -2850,6 +2850,89 @@ static void collect_locals(Asm *a, Node *n) {
   for (int i = 0; i < n->nkids; i++) collect_locals(a, n->kids[i]);
 }
 
+/* Frame layout. x29 = sp after the prologue; the saved x29/x30 pair sits at
+ * [x29] and the locals at [x29, #16] up to the frame size. The usual
+ * `stp x29, x30, [sp, #-frame]!` only reaches 504 bytes, so a bigger frame
+ * moves sp first, in at most two imm12 steps, and saves the pair at [sp]. */
+#define FRAME_MAX 0xFFFFF0 /* two imm12 steps: #4095, lsl #12 plus #4095 */
+
+static void emit_sp_adjust(Asm *a, const char *op, int n) {
+  if (n >> 12) bfmt(&a->text, "\t%s\tsp, sp, #%d, lsl #12\n", op, n >> 12);
+  if (n & 0xfff) bfmt(&a->text, "\t%s\tsp, sp, #%d\n", op, n & 0xfff);
+}
+
+/* is `m` (the mnemonic at the start of `s`, `len` bytes) a single-register
+ * load or store, whose unsigned offset can take the low 12 bits of a local's
+ * offset? Anything else (ldp/stp, ldur …) gets the whole offset folded into x16. */
+static int ldst_takes_lo12(const char *s, size_t len) {
+  static const char *ok[] = {"ldr", "str", "ldrb", "strb", "ldrh", "strh", "ldrsb", "ldrsh", "ldrsw"};
+  for (size_t i = 0; i < sizeof(ok) / sizeof(ok[0]); i++)
+    if (strlen(ok[i]) == len && !strncmp(s, ok[i], len)) return 1;
+  return 0;
+}
+
+/* In a frame over 4 KB a local's offset can outgrow the forms the body
+ * addresses it with: `add Xd, x29, #off` takes 12 bits, a byte access 12
+ * unscaled bits, an 8-byte one 15. Rather than teach every emitter, rewrite the
+ * finished body (from `from` on): each x29-relative operand at 4 KB or more is
+ * rebuilt through x16, a scratch register nothing else in a body uses.
+ *   ldr x0, [x29, #40000]  ->  add x16, x29, #9, lsl #12 / ldr x0, [x16, #3136]
+ *   add x0, x29, #5000     ->  add x0, x29, #1, lsl #12  / add x0, x0, #904
+ * A line that is neither shape is left alone; if it is out of range, the
+ * assembler (clang or ours) refuses it rather than mis-encoding it. */
+static void legalize_frame_offsets(Asm *a, size_t from) {
+  Buf out = {0};
+  bput(&out, ""); /* allocate, so an empty body still yields a string */
+  const char *s = a->text.s + from;
+  while (*s) {
+    const char *nl = strchr(s, '\n');
+    size_t len = nl ? (size_t)(nl - s) + 1 : strlen(s);
+    char line[1024];
+    if (len >= sizeof(line)) { /* not an instruction line of ours: keep it whole */
+      char *raw = malloc(len + 1);
+      memcpy(raw, s, len); raw[len] = 0;
+      bput(&out, raw);
+      free(raw);
+      s += len;
+      continue;
+    }
+    memcpy(line, s, len); line[len] = 0;
+    s += len;
+
+    char *mem = strstr(line, "[x29, #");
+    char *ar = (!mem && line[0] == '\t') ? strstr(line, ", x29, #") : NULL;
+    char *num = mem ? mem + 7 : ar ? ar + 8 : NULL;
+    char *end;
+    long off = num ? strtol(num, &end, 10) : 0;
+    if (!num || end == num || off < 4096) { bput(&out, line); continue; }
+    long hi = off >> 12, lo = off & 0xfff;
+    const char *mn = line + 1;
+    size_t mnl = strcspn(mn, "\t ");
+    if (mem && *end == ']' && end[1] != '!') {
+      bfmt(&out, "\tadd\tx16, x29, #%ld, lsl #12\n", hi);
+      if (ldst_takes_lo12(mn, mnl)) {
+        bfmt(&out, "%.*s[x16, #%ld]%s", (int)(mem - line), line, lo, end + 1);
+      } else {
+        if (lo) bfmt(&out, "\tadd\tx16, x16, #%ld\n", lo);
+        bfmt(&out, "%.*s[x16]%s", (int)(mem - line), line, end + 1);
+      }
+    } else if (ar && (*end == '\n' || *end == 0) && mnl == 3 &&
+               (!strncmp(mn, "add", 3) || !strncmp(mn, "sub", 3))) {
+      /* add/sub Rd, x29, #off: Rd is the text between the mnemonic and ", x29" */
+      const char *rd = mn + mnl + 1;
+      int rdl = (int)(ar - rd);
+      bfmt(&out, "\t%.3s\t%.*s, x29, #%ld, lsl #12\n", mn, rdl, rd, hi);
+      if (lo) bfmt(&out, "\t%.3s\t%.*s, %.*s, #%ld\n", mn, rdl, rd, rdl, rd, lo);
+    } else {
+      bput(&out, line);
+    }
+  }
+  a->text.n = from;
+  a->text.s[from] = 0;
+  bput(&a->text, out.s);
+  free(out.s);
+}
+
 /* emit a function (free function if `sname` is empty, else a method
  * `_Struct_method` with `self` bound as a pointer to the struct) */
 static void gen_function(Asm *a, Node *fn, Token sname) {
@@ -2896,6 +2979,7 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
   int frame = (a->cursor + 15) & ~15; /* 16-align */
   if (frame < 16) frame = 16;
   a->frame = frame;
+  if (frame > FRAME_MAX) unsupported(a, fn->tok, "a stack frame over 16 MB");
 
   char label[160];
   if (sname.len)
@@ -2909,9 +2993,15 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
   bput(&a->text, "\t.p2align 2\n");
   bfmt(&a->text, "\t.globl\t_%s\n", label);
   bfmt(&a->text, "_%s:\n", label);
-  /* prologue */
-  bfmt(&a->text, "\tstp\tx29, x30, [sp, #-%d]!\n", frame);
+  /* prologue — see emit_sp_adjust for frames past stp's reach */
+  if (frame <= 504) {
+    bfmt(&a->text, "\tstp\tx29, x30, [sp, #-%d]!\n", frame);
+  } else {
+    emit_sp_adjust(a, "sub", frame);
+    bput(&a->text, "\tstp\tx29, x30, [sp]\n");
+  }
   bput(&a->text, "\tmov\tx29, sp\n");
+  size_t body_at = a->text.n;
   /* spill incoming register params — int-class from x0.., float-class from d0.. */
   {
     int ii = 0, fi = 0;
@@ -2948,11 +3038,26 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
    * handler after a call that never threw */
   if (a->cur_throws) bput(&a->text, "\tmov\tx0, #0\n");
 
+  /* every slot the body used must lie inside the frame the prologue reserved:
+   * one allocated after the pre-scan would sit in the caller's frame */
+  if (a->cursor > frame) {
+    a->had_error = 1;
+    diag_add(a->d, DIAG_ERROR, 9001, fn->tok,
+             "native backend placed a local outside the frame of `%.*s` (internal error)",
+             fn->tok.len, fn->tok.start);
+  }
+  if (frame > 4096) legalize_frame_offsets(a, body_at);
+
   /* epilogue */
   bfmt(&a->text, "%s:\n", retlbl);
   if (is_main) bput(&a->text, "\tmov\tw0, #0\n"); /* exit code */
   bput(&a->text, "\tmov\tsp, x29\n");
-  bfmt(&a->text, "\tldp\tx29, x30, [sp], #%d\n", frame);
+  if (frame <= 504) {
+    bfmt(&a->text, "\tldp\tx29, x30, [sp], #%d\n", frame);
+  } else {
+    bput(&a->text, "\tldp\tx29, x30, [sp]\n");
+    emit_sp_adjust(a, "add", frame);
+  }
   bput(&a->text, "\tret\n\n");
 }
 

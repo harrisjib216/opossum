@@ -2338,7 +2338,7 @@ else
 fi
 
 echo
-echo "== F36: our encoder refuses an operand it cannot encode =="
+echo "== F36: stack frames of any size, and an encoder that refuses what it cannot encode =="
 # src/macho.c masked every immediate into its field: `stp x29, x30, [sp, #-672]!`
 # came out as `[sp, #352]!`, so `opo obj` binaries segfaulted and `opo elf`
 # reported success with an image that corrupted its caller's stack. The unit
@@ -2346,10 +2346,14 @@ echo "== F36: our encoder refuses an operand it cannot encode =="
 # (ldp/stp, ldr/str scaling, imm12, imm16, shifts, branch range …) to a refusal.
 $CC $CFLAGS -o build/test_macho src/macho.c tests/test_macho.c
 ./build/test_macho 2>/dev/null || status=1
-# end to end: a refusal is a non-zero exit with the encoder's message, and no file
+# The prologue itself: a frame past stp's 504 bytes moves sp with sub (one or
+# two imm12 steps) and saves x29/x30 at [sp], and a local past 4 KB is reached
+# through x16. Three frames — 736 bytes, ~8 KB (a second array based past
+# `add Xd, x29, #imm12`) and ~40 KB (scalars past an 8-byte load's 32 KB) — are
+# called from a function whose own array a misplaced frame would overwrite.
 cat > $SCRATCH/opo_f36.opo <<'F36EOF'
 profile core
-func fill(n: i64) -> i64 {
+func mid(n: i64) -> i64 {
   var a: [80]i64
   var i = 0
   while i < 80 { a[i] = i * n; i += 1 }
@@ -2357,21 +2361,101 @@ func fill(n: i64) -> i64 {
   for x in a { s += x }
   return s
 }
+func wide(n: i64) -> i64 {
+  var a: [600]i64
+  var b: [400]i64
+  var i = 0
+  while i < 600 { a[i] = i; i += 1 }
+  i = 0
+  while i < 400 { b[i] = a[i + 200] * n; i += 1 }
+  var s = 0
+  for x in b { s += x }
+  return s + a[599]
+}
+func huge(n: i64) -> i64 {
+  var a: [5000]i64
+  var i = 0
+  while i < 5000 { a[i] = n; i += 1 }
+  var s = 0
+  for x in a { s += x }
+  let tail = 7
+  return s + tail
+}
+func outer() -> bool {
+  var keep: [40]i64
+  var i = 0
+  while i < 40 { keep[i] = 3; i += 1 }
+  var ok = true
+  if mid(2) == 6320 { println("mid ok") } else { println("mid wrong") ok = false }
+  if wide(1) == 160399 { println("wide ok") } else { println("wide wrong") ok = false }
+  if huge(1) == 5007 { println("huge ok") } else { println("huge wrong") ok = false }
+  var k = 0
+  for x in keep { k += x }
+  if k == 120 { println("caller ok") } else { println("caller corrupted") ok = false }
+  return ok
+}
 func main() {
-  if fill(2) == 6320 { println("sum ok") } else { println("sum wrong") }
+  if outer() { println("all frames ok") }
 }
 F36EOF
+f36exp="mid ok wide ok huge ok caller ok all frames ok "
+for drv in run native obj; do
+  f36got=$(./build/opo $drv $SCRATCH/opo_f36.opo 2>&1 | tr '\n' ' ')
+  if [ "$f36got" = "$f36exp" ]; then
+    printf "  ok    opo %s runs 736-byte, 8 KB and 40 KB frames and leaves the caller's intact\n" "$drv"
+  else
+    printf "  FAIL  opo %s big frames printed: %s\n" "$drv" "$f36got"; status=1
+  fi
+done
+if ./build/opo elf $SCRATCH/opo_f36.opo -o $SCRATCH/opo_f36.elf >/dev/null 2>&1; then
+  if command -v qemu-system-aarch64 >/dev/null 2>&1; then
+    qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel $SCRATCH/opo_f36.elf >$SCRATCH/opo_f36_q.txt 2>&1 &
+    f36pid=$!
+    sleep 3
+    kill "$f36pid" >/dev/null 2>&1; wait "$f36pid" 2>/dev/null
+    if grep -q "all frames ok" $SCRATCH/opo_f36_q.txt && grep -q "caller ok" $SCRATCH/opo_f36_q.txt; then
+      printf "  ok    opo elf: the big-frame image boots under QEMU and every frame checks out\n"
+    else
+      printf "  FAIL  big-frame ELF under QEMU printed: %s\n" "$(tr '\n' ' ' < $SCRATCH/opo_f36_q.txt)"; status=1
+    fi
+  else
+    printf "  skip  QEMU not installed — big-frame ELF not booted\n"
+  fi
+else
+  printf "  FAIL  opo elf rejected the big-frame program\n"; status=1
+fi
+# past two imm12 steps (16 MB) the frame is refused, not wrapped
+printf 'profile core\nfunc main() {\n  var a: [2100000]i64\n  a[0] = 1\n  if a[0] == 1 { println("one") }\n}\n' \
+  > $SCRATCH/opo_f36_16m.opo
+set +e
+./build/opo native $SCRATCH/opo_f36_16m.opo > $SCRATCH/opo_f36_16m.out 2> $SCRATCH/opo_f36_16m.err
+f36rc=$?
+set -e
+if [ "$f36rc" != "0" ] && [ ! -s $SCRATCH/opo_f36_16m.out ] && \
+   grep -q "error\[E9001\]: native backend does not support a stack frame over 16 MB" $SCRATCH/opo_f36_16m.err; then
+  printf "  ok    a frame over 16 MB is E9001, not a wrapped sp adjustment\n"
+else
+  printf "  FAIL  16 MB frame: rc %s, %s\n" "$f36rc" "$(tr '\n' ' ' < $SCRATCH/opo_f36_16m.err)"; status=1
+fi
+# end to end, a refusal is a non-zero exit with the encoder's reason and no file.
+# (ucvtf is simply outside the encoder's set today; if it is added, use another.)
+printf 'profile core\nfunc conv(u: u64) -> f64 { return f64(u) }\nfunc main() {\n  if conv(5) == 5.0 { println("five") }\n}\n' \
+  > $SCRATCH/opo_f36_uc.opo
 for drv in obj elf; do
-  rm -f $SCRATCH/opo_f36.elf
+  rm -f $SCRATCH/opo_f36_uc.elf
   set +e
-  ./build/opo $drv $SCRATCH/opo_f36.opo -o $SCRATCH/opo_f36.elf > $SCRATCH/opo_f36.out 2> $SCRATCH/opo_f36.err
+  if [ "$drv" = "elf" ]; then
+    ./build/opo elf $SCRATCH/opo_f36_uc.opo -o $SCRATCH/opo_f36_uc.elf > $SCRATCH/opo_f36_uc.out 2> $SCRATCH/opo_f36_uc.err
+  else
+    ./build/opo obj $SCRATCH/opo_f36_uc.opo > $SCRATCH/opo_f36_uc.out 2> $SCRATCH/opo_f36_uc.err
+  fi
   f36rc=$?
   set -e
-  if [ "$f36rc" != "0" ] && [ ! -e $SCRATCH/opo_f36.elf ] && ! grep -q "sum" $SCRATCH/opo_f36.out && \
-     grep -q "can't encode: stp.*\[sp, #-[0-9]*\]! (offset must be a multiple of 8 in \[-512, 504\])" $SCRATCH/opo_f36.err; then
-    printf "  ok    opo %s refuses the stp of a 736-byte frame instead of encoding it out of range\n" "$drv"
+  if [ "$f36rc" != "0" ] && [ ! -e $SCRATCH/opo_f36_uc.elf ] && ! grep -q "five" $SCRATCH/opo_f36_uc.out && \
+     grep -q "can't encode: ucvtf.*(unknown mnemonic)" $SCRATCH/opo_f36_uc.err; then
+    printf "  ok    opo %s exits 1 with the encoder's reason when it cannot encode a line\n" "$drv"
   else
-    printf "  FAIL  opo %s on a 736-byte frame: rc %s, %s\n" "$drv" "$f36rc" "$(tr '\n' ' ' < $SCRATCH/opo_f36.err)"; status=1
+    printf "  FAIL  opo %s on an unencodable line: rc %s, %s\n" "$drv" "$f36rc" "$(tr '\n' ' ' < $SCRATCH/opo_f36_uc.err)"; status=1
   fi
 done
 
