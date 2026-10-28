@@ -65,6 +65,7 @@ enum {
   SEMA_E_NO_BODY = 54,       /* a function with no body that is not `@extern` */
   SEMA_E_NEVER_RETURNS = 55, /* a `-> never` function that returns or reaches its end */
   SEMA_E_BUILTIN_NAME = 56,  /* a top-level declaration named like a built-in type */
+  SEMA_E_ERRSET_CASE = 57,   /* `E.bad` for a case of `error E { … }`: it is `error.bad` (§10) */
   /* loop labels and `loop` as a value (§8) */
   SEMA_E_NO_LABEL = 60,      /* break/continue names no enclosing loop */
   SEMA_E_DUP_LABEL = 61,     /* a loop label shadows an enclosing loop's label */

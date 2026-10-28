@@ -506,6 +506,11 @@ int main(void) {
   expect("an optional compared with its payload ok",
          "func f(o: i64?, n: i64) -> bool { return o == n }", 0);
 
+  /* an error value is `error.bad`, not `E.bad` (§10) */
+  expect("a case named through its error set",
+         "error E { bad }\nfunc f() throws { throw E.bad }", SEMA_E_ERRSET_CASE);
+  expect("error.bad ok", "error E { bad }\nfunc f() throws { throw error.bad }", 0);
+
   if (failures == 0) {
     printf("  all sema unit tests passed\n");
     return 0;

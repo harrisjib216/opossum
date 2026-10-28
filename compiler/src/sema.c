@@ -4009,6 +4009,17 @@ static void check(Ctx *c, Node *n) {
     case ND_OPTMEMBER:
       check_kids(c, n);
       check_member_visible(c, n);
+      /* `E.bad` for a case of `error E { bad }`: an error value is spelled
+       * `error.bad` (§10), and the backends had no `E` to emit */
+      if (n->nkids && n->kids[0]->kind == ND_IDENT &&
+          !is_local_name(c, n->kids[0]->tok) &&
+          top_decl(c, ND_ERRORSET, n->kids[0]->tok) &&
+          !nominal_decl(c, n->kids[0]->tok))
+        ERR(c, SEMA_E_ERRSET_CASE, n->kids[0]->tok,
+            "`%.*s.%.*s` names a case through its error set; an error value is "
+            "written `error.%.*s` (§10)",
+            n->kids[0]->tok.len, n->kids[0]->tok.start, n->tok.len, n->tok.start,
+            n->tok.len, n->tok.start);
       return;
     case ND_STRUCTLIT:
       /* field names/duplicates/order first, then `&x` borrows in the values */

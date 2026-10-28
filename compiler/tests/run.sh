@@ -11588,6 +11588,55 @@ for drv in run native obj; do
 done
 
 echo
+echo "== an error value is error.X, not ErrorSet.X (§10) =="
+# `error E { bad }` and `throw E.bad` passed sema, and the C backend emitted
+# `E` as an identifier it never declared (a clang error, after `opo check` said
+# ok). An error value is spelled `error.bad` (§10); the set's name is E0057.
+errset_rejects() {  # $1 = label, $2 = line:col, $3 = program
+  printf '%s\n' "$3" > $SCRATCH/opo_errset.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_errset.opo >$SCRATCH/errset.txt 2>&1; ec=$?
+  set -e
+  if [ "$ec" -eq 0 ]; then
+    printf "  FAIL  %s was accepted\n" "$1"; status=1
+  elif grep -q "opo_errset.opo:$2: error\[E0057\].*error\.bad" $SCRATCH/errset.txt; then
+    printf "  ok    %s is error[E0057] at %s\n" "$1" "$2"
+  else
+    printf "  FAIL  %s: expected error[E0057] at %s, got: %s\n" "$1" "$2" "$(tr '\n' ' ' < $SCRATCH/errset.txt)"; status=1
+  fi
+}
+errset_rejects "throw E.bad" 3:20 'error E { bad }
+func f(n: i64) throws -> i64 {
+  if n < 0 { throw E.bad }
+  return n
+}
+func main() { println(f(1) catch 0) }'
+errset_rejects "e == E.bad in a catch" 7:34 'error E { bad }
+func f(n: i64) throws -> i64 {
+  if n < 0 { throw error.bad }
+  return n
+}
+func main() {
+  f(-1) catch (e) { println(e == E.bad) }
+}'
+cat > $SCRATCH/opo_errsetok.opo <<'PROG'
+error E { bad }
+func f(n: i64) throws -> i64 {
+  if n < 0 { throw error.bad }
+  return n
+}
+func main() {
+  f(-1) catch (e) { println(e == error.bad) }
+}
+PROG
+eso=$(./build/opo run $SCRATCH/opo_errsetok.opo 2>&1 | tr '\n' ' ')
+if [ "$eso" = "true " ]; then
+  printf "  ok    C: error.bad is still the error value (prints true)\n"
+else
+  printf "  FAIL  C: error.bad probe printed: %s\n" "$eso"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else
