@@ -144,6 +144,9 @@ typedef struct {
   Node *tnode;      /* the declared type node, when there is one. A single
                      * element token cannot describe `List<List<i64>>`, so
                      * nested collections read their element off this. */
+  int clos;         /* a capturing-lambda local: 1 + its index into closlam/
+                     * closenv (0 otherwise). Kept on the binding, not in a
+                     * table keyed by name, so a same-named sibling is not it. */
 } Binding;
 
 typedef struct {
@@ -234,6 +237,7 @@ typedef struct {
   Node *cur_ret_type; /* return type node of the current function (NULL if void) */
   Node *defers[64];   /* deferred statements registered in the current function */
   int defer_err[64];  /* 1 if the corresponding entry is an errdefer */
+  int defer_nvars[64]; /* how many bindings were in scope where it was written */
   int ndefer;
   int in_main;        /* emitting main()'s body */
   int tmp;            /* counter for generated temporaries */
@@ -384,7 +388,7 @@ static Ty var_ty(Gen *g, Token name) {
 static void var_set(Gen *g, Token name, Ty ty, Token sname, int is_ptr) {
   if (g->nvars >= 256) return;
   g->vars[g->nvars++] =
-      (Binding){name, ty, sname, is_ptr, (Token){0}, (Token){0}, 0, (Token){0}, NULL};
+      (Binding){name, ty, sname, is_ptr, (Token){0}, (Token){0}, 0, (Token){0}, NULL, 0};
 }
 static Token num_canon(Token t); /* fwd */
 /* a scalar binding whose declared type is the type name `tname` (a sized
@@ -397,13 +401,13 @@ static void var_set_n(Gen *g, Token name, Ty ty, Token sname, int is_ptr, Token 
 static void var_set_opt(Gen *g, Token name, Ty elem_ty, Token elem) {
   if (g->nvars >= 256) return;
   g->vars[g->nvars++] =
-      (Binding){name, elem_ty, (Token){0}, 0, elem, (Token){0}, 0, (Token){0}, NULL};
+      (Binding){name, elem_ty, (Token){0}, 0, elem, (Token){0}, 0, (Token){0}, NULL, 0};
 }
 /* a slice/array binding: `elem` is the element type name (len 0 = unknown). */
 static void var_set_slice(Gen *g, Token name, Token elem) {
   if (g->nvars >= 256) return;
   g->vars[g->nvars++] =
-      (Binding){name, TY_UNK, (Token){0}, 0, (Token){0}, elem, 0, (Token){0}, NULL};
+      (Binding){name, TY_UNK, (Token){0}, 0, (Token){0}, elem, 0, (Token){0}, NULL, 0};
 }
 /* ...and the declared type node with it, so `[]List<i64>` keeps the inner args */
 static void var_set_slice_t(Gen *g, Token name, Token elem, Node *type) {
@@ -414,13 +418,13 @@ static void var_set_slice_t(Gen *g, Token name, Token elem, Node *type) {
 static void var_set_err(Gen *g, Token name) {
   if (g->nvars >= 256) return;
   g->vars[g->nvars++] =
-      (Binding){name, TY_INT, (Token){0}, 0, (Token){0}, (Token){0}, 1, (Token){0}, NULL};
+      (Binding){name, TY_INT, (Token){0}, 0, (Token){0}, (Token){0}, 1, (Token){0}, NULL, 0};
 }
 /* a Channel<T> binding: sname marks it a channel, slice_elem is T. */
 static void var_set_chan(Gen *g, Token name, Token elem) {
   if (g->nvars >= 256) return;
   g->vars[g->nvars++] =
-      (Binding){name, TY_UNK, mk_tok("Channel"), 0, (Token){0}, elem, 0, (Token){0}, NULL};
+      (Binding){name, TY_UNK, mk_tok("Channel"), 0, (Token){0}, elem, 0, (Token){0}, NULL, 0};
 }
 static FuncInfo *func_info(Gen *g, Token name) {
   for (int i = 0; i < g->nfuncs; i++)
@@ -1232,7 +1236,7 @@ static void bind_elem(Gen *g, Token name, Token elem, Node *etype) {
         (args && args->nkids > 0) ? args->kids[args->nkids - 1]->tok : (Token){0};
     if (g->nvars < 256)
       g->vars[g->nvars++] = (Binding){name,       TY_UNK, elem, 0, (Token){0},
-                                      inner, 0,   (Token){0}, etype};
+                                      inner, 0,   (Token){0}, etype, 0};
     return;
   }
   if (etype && (etype->kind == ND_TYPE_SLICE || etype->kind == ND_TYPE_ARRAY)) {
@@ -2360,10 +2364,13 @@ static void gen_call(Gen *g, Node *n) {
     return;
   }
 
-  /* call through a capturing-closure local: __lamN(env, args) */
+  /* call through a capturing-closure local: __lamN(env, args). The local in
+   * scope decides: a same-named lambda in a sibling block is another local,
+   * and calling it through the first one's closure read a stale env. */
   if (callee->kind == ND_IDENT) {
-    for (int c = 0; c < g->nclos; c++) {
-      if (!tok_eq(g->closloc[c], callee->tok)) continue;
+    Binding *cb = var_find(g, callee->tok);
+    if (cb && cb->clos > 0) {
+      int c = cb->clos - 1;
       bemit(&g->out, g->lamname[g->closlam[c]]);
       bemit(&g->out, "(");
       bemit(&g->out, g->closenv[c]); /* the env pointer */
@@ -3804,6 +3811,7 @@ static void gen_catch(Gen *g, Node *catchNode, Node *bind) {
   bemit(&g->out, "if (");
   emit_err_test(g, tmp, fi->res_void);
   bemit(&g->out, ") {\n");
+  int save = g->nvars; /* the capture and the handler's locals end with it */
   if (cap) {
     bemit(&g->out, "int ");
     bemit_tok(&g->out, cap->tok);
@@ -3823,6 +3831,7 @@ static void gen_catch(Gen *g, Node *catchNode, Node *bind) {
     gen_expr(g, handler);
     bemit(&g->out, ";\n");
   }
+  g->nvars = save;
   bemit(&g->out, "}");
   if (bind) {
     bemit(&g->out, " else { ");
@@ -3950,9 +3959,31 @@ static void emit_box_releases(Gen *g, Node *retval) {
   }
 }
 
+/* A deferred statement is emitted as text at each exit, so its names resolve
+ * where it runs, not where it was written: at a `return` inside a block that
+ * declares its own `x`, `defer println(x)` would print the inner one. Refuse
+ * that rather than read the wrong variable. */
+static int defer_names_hidden(Gen *g, Node *n, int depth) {
+  if (!n || n->kind == ND_LAMBDA) return 0;
+  if (n->kind == ND_IDENT) {
+    int then = -1;
+    for (int k = depth - 1; k >= 0; k--)
+      if (tok_eq(g->vars[k].name, n->tok)) { then = k; break; }
+    Binding *b = var_find(g, n->tok);
+    int now = b ? (int)(b - g->vars) : -1;
+    if (now != then) {
+      unsupported(g, n->tok, "a defer that runs where an inner declaration hides a name it reads");
+      return 1;
+    }
+  }
+  for (int i = 0; i < n->nkids; i++)
+    if (defer_names_hidden(g, n->kids[i], depth)) return 1;
+  return 0;
+}
 static void emit_defers(Gen *g, int on_error) {
   for (int i = g->ndefer - 1; i >= 0; i--) {
     if (g->defer_err[i] && !on_error) continue;
+    if (defer_names_hidden(g, g->defers[i]->kids[0], g->defer_nvars[i])) continue;
     gen_stmt(g, g->defers[i]->kids[0]);
   }
 }
@@ -3998,10 +4029,12 @@ static int gen_loop_push(Gen *g, Node *n) {
  * falling off it re-runs the C loop's increment, exactly like `continue` */
 static void gen_loop_body(Gen *g, Node *body, int fi) {
   char buf[48];
+  int save = g->nvars; /* the body is a scope */
   bemit(&g->out, "{\n");
   if (body->kind == ND_BLOCK)
     for (int i = 0; i < body->nkids; i++) gen_stmt(g, body->kids[i]);
   else gen_stmt(g, body);
+  g->nvars = save;
   if (fi >= 0 && g->loops[fi].cont_id >= 0) {
     snprintf(buf, sizeof(buf), "__opo_c%d: ;\n", g->loops[fi].cont_id);
     bemit(&g->out, buf);
@@ -4070,13 +4103,60 @@ static void gen_continue(Gen *g, Node *n) {
 
 static void gen_for(Gen *g, Node *n, int fi);
 
+/* is `name` a top-level const? */
+static int gconst_find(Gen *g, Token name) {
+  for (int i = 0; i < g->ngconst; i++)
+    if (tok_eq(g->gconst[i], name)) return 1;
+  return 0;
+}
+
+/* Evaluate a shadowing local's initializer into a fresh temporary and return
+ * an identifier naming it, typed like the initializer. See ND_VARDECL. */
+static Node *shadow_temp(Gen *g, Node *init) {
+  Ty t = infer(g, init);
+  Token sn = expr_struct_name(g, init);
+  if (!sn.len) sn = expr_enum_name(g, init);
+  Token oe = opt_elem_of(g, init);
+  Token se = slice_elem_of(g, init);
+  if (t == TY_UNK && !sn.len && !oe.len && !se.len) {
+    unsupported(g, init->tok, "an initializer of this kind that reads the outer name it shadows");
+    return NULL;
+  }
+  char *nm = malloc(24); /* the token points at it for the rest of the compile */
+  snprintf(nm, 24, "__sh%d", g->tmp++);
+  Token tk = init->tok;
+  tk.kind = TOK_IDENT;
+  tk.start = nm;
+  tk.len = (int)strlen(nm);
+  Node *id = node_new(ND_IDENT, tk);
+  bemit(&g->out, "__auto_type ");
+  bemit(&g->out, nm);
+  bemit(&g->out, " = ");
+  gen_expr(g, init);
+  bemit(&g->out, ";\n");
+  if (g->nvars < 256) {
+    Binding b = {0};
+    b.name = tk;
+    b.ty = t;
+    b.sname = sn;
+    b.opt_elem = oe;
+    b.slice_elem = se;
+    b.nty = num_ty(g, init);
+    g->vars[g->nvars++] = b;
+  }
+  return id;
+}
+
 static void gen_stmt(Gen *g, Node *n) {
   switch (n->kind) {
-    case ND_BLOCK:
+    case ND_BLOCK: { /* a block is a scope: its bindings end with it */
+      int save = g->nvars;
       bemit(&g->out, "{\n");
       for (int i = 0; i < n->nkids; i++) gen_stmt(g, n->kids[i]);
       bemit(&g->out, "}\n");
+      g->nvars = save;
       return;
+    }
     case ND_VARDECL: {
       Node *type = NULL, *init = NULL;
       for (int i = 0; i < n->nkids; i++) {
@@ -4085,6 +4165,21 @@ static void gen_stmt(Gen *g, Node *n) {
             k == ND_TYPE_SLICE || k == ND_TYPE_ARRAY)
           type = n->kids[i];
         else init = n->kids[i];
+      }
+      /* `let y = y + 1` in an inner scope reads the OUTER y. In C the new y is
+       * already in scope inside its own initializer, where it is still
+       * uninitialized, so evaluate the initializer into a temporary first. */
+      if (init && init->kind != ND_TRY && init->kind != ND_CATCH &&
+          init->kind != ND_LAMBDA && (var_find(g, n->tok) || gconst_find(g, n->tok)) &&
+          node_refs_ident(init, n->tok)) {
+        int ki = -1;
+        for (int j = 0; j < n->nkids; j++) if (n->kids[j] == init) ki = j;
+        Node *tmpid = ki >= 0 ? shadow_temp(g, init) : NULL;
+        if (!tmpid) return;
+        n->kids[ki] = tmpid;
+        gen_stmt(g, n);
+        n->kids[ki] = init;
+        return;
       }
       /* error-handling initializers: `let x = try f()` / `let x = f() catch ...` */
       if (init && init->kind == ND_TRY) { gen_try(g, init, n); return; }
@@ -4161,7 +4256,9 @@ static void gen_stmt(Gen *g, Node *n) {
             bemit(&g->out, " = "); bemit_tok(&g->out, g->lamcap[li][c]); bemit(&g->out, "; ");
           }
           bemit(&g->out, "__t; });\n");
+          int ci = -1;
           if (g->nclos < 64) {
+            ci = g->nclos;
             g->closloc[g->nclos] = n->tok;
             g->closlam[g->nclos] = li;
             /* the env pointer is the local itself */
@@ -4169,8 +4266,12 @@ static void gen_stmt(Gen *g, Node *n) {
             memcpy(g->closenv[g->nclos], n->tok.start, (size_t)len);
             g->closenv[g->nclos][len] = '\0';
             g->nclos++;
+          } else {
+            unsupported(g, n->tok, "more than 64 capturing lambdas in one function");
           }
           var_set(g, n->tok, rt, (Token){0}, 0);
+          if (g->nvars > 0 && tok_eq(g->vars[g->nvars - 1].name, n->tok))
+            g->vars[g->nvars - 1].clos = ci + 1;
           return;
         }
 
@@ -4310,7 +4411,7 @@ static void gen_stmt(Gen *g, Node *n) {
           if (g->nvars < 256)
             g->vars[g->nvars++] = (Binding){n->tok, TY_UNK, coll,       0,
                                             (Token){0}, elem, 0, (Token){0},
-                                            ctype};
+                                            ctype, 0};
           return;
         }
       }
@@ -4537,7 +4638,10 @@ static void gen_stmt(Gen *g, Node *n) {
     case ND_ERRDEFER:
       if (g->ndefer < 64) {
         g->defer_err[g->ndefer] = (n->kind == ND_ERRDEFER);
+        g->defer_nvars[g->ndefer] = g->nvars;
         g->defers[g->ndefer++] = n;
+      } else {
+        unsupported(g, n->tok, "more than 64 defers in one function");
       }
       return;
     case ND_THROW:
@@ -4651,8 +4755,10 @@ emit_coll_frees(g);
       bemit(&g->out, " = ");
       bemit(&g->out, tmp);
       bemit(&g->out, ".val;\n");
+      int save = g->nvars; /* the bound name is in scope in `then` only */
       var_set_n(g, n->tok, ty_from_name(elem), elem_struct ? elem : (Token){0}, 0, elem);
       for (int i = 0; i < body->nkids; i++) gen_stmt(g, body->kids[i]);
+      g->nvars = save;
       bemit(&g->out, "}\n");
       if (n->nkids > 2) { bemit(&g->out, "else "); gen_stmt(g, n->kids[2]); }
       bemit(&g->out, "}\n");
@@ -4677,7 +4783,11 @@ emit_coll_frees(g);
     }
     case ND_FOR: {
       int fi = gen_loop_push(g, n);
-      gen_for(g, n, fi);
+      {
+        int save = g->nvars; /* the loop variable ends with the loop */
+        gen_for(g, n, fi);
+        g->nvars = save;
+      }
       gen_loop_pop(g, fi);
       return;
     }
@@ -5214,12 +5324,14 @@ static void gen_switch_stmt(Gen *g, Node *sw) {
     if (ti) emit_tagged_cond(g, subj, ti, arms[k]);
     else emit_arm_cond(g, subj, arms[k]);
     bemit(&g->out, " {\n");
+    int save = g->nvars; /* an arm's payload names and locals end with it */
     if (ti && arms[k]->nkids - 1 == 1) emit_tagged_bindings(g, subj, ti, arms[k]->kids[0]);
     Node *body = arms[k]->kids[arms[k]->nkids - 1];
     if (body->kind == ND_BLOCK)
       for (int i = 0; i < body->nkids; i++) gen_stmt(g, body->kids[i]);
     else if (arm_body_is_stmt(body)) gen_stmt(g, body);
     else { gen_expr(g, body); bemit(&g->out, ";\n"); }
+    g->nvars = save;
     bemit(&g->out, "}\n");
   }
   if (else_arm) {
@@ -5254,6 +5366,7 @@ static void gen_select(Gen *g, Node *sel) {
     bemit(&g->out, ", &");
     bemit(&g->out, sr);
     bemit(&g->out, ")) {\n");
+    int save = g->nvars; /* the received name ends with its arm */
     if (arm->flags & F_NAMED) {
       emit_elem_ctype(g, elem);
       bemit(&g->out, " ");
@@ -5267,6 +5380,7 @@ static void gen_select(Gen *g, Node *sel) {
     if (body->kind == ND_BLOCK)
       for (int j = 0; j < body->nkids; j++) gen_stmt(g, body->kids[j]);
     else gen_stmt(g, body);
+    g->nvars = save;
     bemit(&g->out, "break;\n} }\n");
   }
   bemit(&g->out, "usleep(200);\n}\n");
@@ -5447,7 +5561,7 @@ static void seed_body(Gen *g, Node *fn, Token sname, int self_is_ptr) {
                        ? args->kids[args->nkids - 1]->tok : (Token){0};
       if (g->nvars < 256)
         g->vars[g->nvars++] = (Binding){p->tok, TY_UNK,     pt->tok, 0,
-                                        (Token){0}, elem, 0, (Token){0}, pt};
+                                        (Token){0}, elem, 0, (Token){0}, pt, 0};
       continue;
     }
     if (pt && pt->kind == ND_TYPE_NAME && name_is(pt->tok, "Channel")) {
@@ -5726,11 +5840,15 @@ static void gen_body(Gen *g, Node *fn) {
   collect_free_colls(g, body, body); /* non-escaping collections to auto-free */
   bemit(&g->out, " {\n");
   emit_requires(g, fn);
+  /* the body is a scope inside the parameters' (C puts both in one, so a
+   * `let x` shadowing parameter `x` was a redefinition) */
+  bemit(&g->out, "{\n");
   if (body)
     for (int i = 0; i < body->nkids; i++) gen_stmt(g, body->kids[i]);
   emit_defers(g, 0); /* defers run on fall-through (success) exit */
   emit_box_releases(g, NULL); /* ARC: release box locals at scope end */
   emit_coll_frees(g);         /* ARC: free non-escaping collection locals */
+  bemit(&g->out, "}\n");
   if (g->cur_throw_kind == 1) bemit(&g->out, "return 0;\n"); /* throws-void: ok */
   bemit(&g->out, "}\n\n");
 }
@@ -5806,12 +5924,13 @@ static void gen_free_func(Gen *g, Node *fn) {
       }
     Node *body = find_kid(fn, ND_BLOCK);
     collect_free_colls(g, body, body);
+    bemit(&g->out, "{\n"); /* the body's own scope, inside the parameters' */
     if (body)
       for (int i = 0; i < body->nkids; i++) gen_stmt(g, body->kids[i]);
     emit_defers(g, 0);
     emit_box_releases(g, NULL);
     emit_coll_frees(g);
-    bemit(&g->out, "return 0;\n}\n\n");
+    bemit(&g->out, "}\nreturn 0;\n}\n\n");
     return;
   }
   seed_body(g, fn, (Token){0}, 0);
@@ -6888,7 +7007,7 @@ char *codegen_c(Node *root, Diagnostics *out) {
         bemit(&g->out, " = {0};\n");
       }
       g->gbind[g->ngbind++] = (Binding){it->tok, TY_UNK, (Token){0}, 0,
-                                        (Token){0}, elem, 0, (Token){0}, type};
+                                        (Token){0}, elem, 0, (Token){0}, type, 0};
       continue;
     }
     /* a struct-typed global: `const R = Rect{ width: 3.0 }` (a file-scope
@@ -6909,7 +7028,7 @@ char *codegen_c(Node *root, Diagnostics *out) {
       gen_expr(g, init);
       bemit(&g->out, ";\n");
       g->gbind[g->ngbind++] =
-          (Binding){it->tok, TY_UNK, sname, 0, (Token){0}, (Token){0}, 0, (Token){0}, NULL};
+          (Binding){it->tok, TY_UNK, sname, 0, (Token){0}, (Token){0}, 0, (Token){0}, NULL, 0};
       continue;
     }
     /* the storage type: an annotation wins, else infer it from the value, so

@@ -904,8 +904,8 @@ pub func assemble(src: string) -> Asm {
   while i < lines.len {
     let s = trim(lines[i])
     if startsWith(s, ".globl") {
-      let k = a.labIndex(trim(s[6..<s.len]))
-      if k >= 0 { a.labGlobal[k] = 1 }
+      let gk = a.labIndex(trim(s[6..<s.len]))
+      if gk >= 0 { a.labGlobal[gk] = 1 }
     }
     i = i + 1
   }
@@ -978,10 +978,10 @@ pub func assemble(src: string) -> Asm {
   // ---- pass 3: patch local branches now that every label offset is known ----
   i = 0
   while i < a.brAddr.len {
-    let k = a.labIndex(a.brTgt[i])
-    if k >= 0 {
+    let tk = a.labIndex(a.brTgt[i])
+    if tk >= 0 {
       let here = a.brAddr[i]
-      let rel = (a.labOff[k] - here) / 4
+      let rel = (a.labOff[tk] - here) / 4
       let mn = a.brMn[i]
       // b/bl reach +/-128 MB (26 bits of words), cbz/b.cond +/-1 MB (19 bits)
       var reach = 33554432

@@ -1358,9 +1358,10 @@ if [ "$stn" = "$stexp" ] && [ "$sto" = "$stexp" ]; then
 else
   printf "  FAIL  tagged payload widths: native '%s' obj '%s' want '%s'\n" "$stn" "$sto" "$stexp"; status=1
 fi
-# the native backend gives one frame slot per name, so the same payload name
-# bound to two different types across arms is reported, never silently read at
-# one arm's width (it used to answer with the last arm's type)
+# the same payload name bound to two different types across arms: each binding
+# is its own local (F32), so each arm reads its payload at its own width. The
+# native backend used to give a name one frame slot and answer with the last
+# arm's type, and then refused the program instead.
 cat > $SCRATCH/opo_sized_tagged_clash.opo <<'SCEOF'
 profile app
 enum Val {
@@ -1368,15 +1369,18 @@ enum Val {
   wide(v: u64)
 }
 func main(ctx: Context) {
-  let s = Val.small(255)
+  let s = Val.small(200)
   ctx.io.println(switch s { small(v) => v + 1, wide(v) => v })
+  let w = Val.wide(18446744073709551615)
+  ctx.io.println(switch w { small(v) => v + 1, wide(v) => v })
 }
 SCEOF
-scout=$(./build/opo native $SCRATCH/opo_sized_tagged_clash.opo 2>&1 || true)
-if printf '%s' "$scout" | grep -q "error\[E9001\]" && ! printf '%s' "$scout" | grep -q "^256$"; then
-  printf "  ok    native rejects one payload name bound to two widths (no wrong answer)\n"
+scc=$(./build/opo run $SCRATCH/opo_sized_tagged_clash.opo 2>&1 | tr '\n' '|' || true)
+scout=$(./build/opo native $SCRATCH/opo_sized_tagged_clash.opo 2>&1 | tr '\n' '|' || true)
+if [ "$scc" = "201|18446744073709551615|" ] && [ "$scout" = "$scc" ]; then
+  printf "  ok    one payload name bound at two widths reads each arm's own (C and native)\n"
 else
-  printf "  FAIL  native payload-name clash was not reported: %s\n" "$(printf '%s' "$scout" | head -1)"; status=1
+  printf "  FAIL  payload name at two widths: C '%s' native '%s'\n" "$scc" "$scout"; status=1
 fi
 
 # `x /= n` and `x %= n` on a local were not in the native backend's compound
@@ -8443,6 +8447,250 @@ if command -v clang >/dev/null 2>&1; then
       printf "  FAIL  self-hosted %s: %s (want %s) %s\n" "$f" "$swo" "$want" "$(head -2 $SCRATCH/$f.err | tr '\n' ' ')"; status=1
     fi
   done
+fi
+
+echo
+echo "== F32: a name resolves to the innermost declaration in scope (all backends) =="
+# Codegen looked names up without their block scope. Natively a name had one
+# frame slot per function, so an inner `let x` overwrote the outer x (in `for`
+# bodies too) and a `for i` clobbered an outer `i`. C took a value's type from
+# the last declaration of its name anywhere, so an outer string shadowed by an
+# inner i64 printed a pointer and the reverse would not compile; `let y = y + 1`
+# read its own uninitialized C variable; a body `let` could not shadow a
+# parameter; and a call through a lambda local went to whichever same-named
+# lambda captured last.
+cat > $SCRATCH/opo_scope.opo <<'PROG'
+profile app
+enum Shape { circle(r: f64), rect(w: f64, h: f64) }
+error Bad { Neg }
+func twice(x: i64) -> i64 {
+  let x = x * 2
+  return x
+}
+func checkv(n: i64) throws {
+  if n < 0 { throw error.Neg }
+}
+func sib() -> string {
+  var out = ""
+  if true {
+    let v = 5
+    out = format("{}", v)
+  }
+  if true {
+    let v = "five"
+    out = format("{}-{}", out, v)
+  }
+  if true {
+    let v = 2.5
+    out = format("{}-{}", out, v)
+  }
+  return out
+}
+func main(ctx: Context) {
+  let x = 10
+  if true {
+    let x = 20
+    ctx.io.println(format("inner {}", x))
+  }
+  ctx.io.println(format("outer {}", x))
+  var total = 0
+  for i in 0..<3 {
+    let x = i * 100
+    total = total + x
+  }
+  ctx.io.println(format("after for {} {}", x, total))
+  let s = "str"
+  if true {
+    let s = 42
+    ctx.io.println(format("inner s {}", s))
+  }
+  ctx.io.println(format("outer s {}", s))
+  let k = 7
+  if true {
+    let k = "seven"
+    ctx.io.println(k)
+  }
+  ctx.io.println(k)
+  let y = 1
+  if true {
+    let y = y + 1
+    ctx.io.println(format("shadow-from-outer {}", y))
+  }
+  ctx.io.println(format("y {}", y))
+  var i = 5
+  for i in 0..<2 {
+    total = total + i
+  }
+  ctx.io.println(format("i {} total {}", i, total))
+  ctx.io.println(format("{} {}", twice(21), sib()))
+  var acc = 0
+  for j in 0..<3 {
+    for j in 10..<12 {
+      acc = acc + j
+    }
+    acc = acc + j
+  }
+  ctx.io.println(acc)
+  let n: i64 = 2
+  let r = switch n {
+    2 => {
+      let n = 40
+      n + 2
+    }
+    else => 0
+  }
+  ctx.io.println(format("{} {}", r, n))
+  let v = "outer-v"
+  let mv: i64? = 7
+  if let v = mv {
+    ctx.io.println(format("iflet {}", v + 1))
+  }
+  ctx.io.println(v)
+  let e = 3.5
+  checkv(-1) catch (e) {
+    ctx.io.println(format("caught {}", e))
+  }
+  ctx.io.println(e)
+  let sh = Shape.circle(r: 1.5)
+  let w = 9
+  let area = switch sh {
+    circle(r) => r * 2.0
+    rect(w, h) => w * h
+  }
+  ctx.io.println(format("{} {}", area, w))
+  var q = 0
+  while q < 2 {
+    let w = q * 10
+    acc = acc + w
+    q = q + 1
+  }
+  ctx.io.println(format("{} {}", acc, w))
+}
+PROG
+scexp="inner 20|outer 10|after for 10 300|inner s 42|outer s str|seven|7|shadow-from-outer 2|y 1|i 5 total 301|42 5-five-2.5|66|42 2|iflet 8|outer-v|caught Neg|3.5|3 9|76 9|"
+for b in run native; do
+  bl=C; [ "$b" = native ] && bl=native
+  sco=$(./build/opo $b $SCRATCH/opo_scope.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$sco" = "$scexp" ]; then
+    printf "  ok    %s: blocks, loops, if-let, catch, switch arms and parameters each scope their names\n" "$bl"
+  else
+    printf "  FAIL  %s scoping: %s (want %s)\n" "$bl" "$sco" "$scexp"; status=1
+  fi
+done
+# a deferred statement runs at a later exit, where an inner declaration may
+# hide a name it reads: native resolves it where it was written; C emits it as
+# text at the exit, so it refuses rather than print the inner one
+cat > $SCRATCH/opo_scope_defer.opo <<'PROG'
+profile app
+func deferred(ctx: Context) -> i64 {
+  let x = 1
+  defer ctx.io.println(format("defer sees {}", x))
+  if true {
+    let x = 2
+    return x
+  }
+  return 0
+}
+func main(ctx: Context) {
+  ctx.io.println(deferred(ctx))
+}
+PROG
+sco=$(./build/opo native $SCRATCH/opo_scope_defer.opo 2>&1 | tr '\n' '|' || true)
+if [ "$sco" = "defer sees 1|2|" ]; then
+  printf "  ok    native: a defer reads the x it was written beside, not the inner one\n"
+else
+  printf "  FAIL  native defer scoping: %s (want defer sees 1|2|)\n" "$sco"; status=1
+fi
+if ./build/opo run $SCRATCH/opo_scope_defer.opo >$SCRATCH/scd.txt 2>&1; then
+  printf "  FAIL  C ran a defer under a shadowing name: %s\n" "$(tr '\n' ' ' < $SCRATCH/scd.txt)"; status=1
+elif grep -q "opo_scope_defer.opo:4:48: error\[E9001\].*defer that runs where an inner declaration hides" $SCRATCH/scd.txt; then
+  printf "  ok    C: a defer whose name is shadowed at the exit is E9001, not the inner value\n"
+else
+  printf "  FAIL  C shadowed defer: %s\n" "$(tr '\n' ' ' < $SCRATCH/scd.txt)"; status=1
+fi
+# sibling lambdas of one name: the second call went through the first one's
+# closure; and `let K = K + 10` over a top-level const read the new local
+cat > $SCRATCH/opo_scope_lam.opo <<'PROG'
+profile app
+const K = 3
+func useK() -> i64 {
+  let K = K + 10
+  return K
+}
+func main(ctx: Context) {
+  let base = 100
+  if true {
+    let f = (n: i64) => n + base
+    ctx.io.println(f(1))
+  }
+  if true {
+    let f = (n: i64) => n * 2
+    ctx.io.println(f(21))
+  }
+  if true {
+    let g = (n: i64) => n * 3
+    ctx.io.println(g(2))
+  }
+  if true {
+    let g = (n: i64) => n + base + 1
+    ctx.io.println(g(2))
+  }
+  ctx.io.println(useK())
+}
+PROG
+sco=$(./build/opo run $SCRATCH/opo_scope_lam.opo 2>&1 | tr '\n' '|' || true)
+if [ "$sco" = "101|42|6|103|13|" ]; then
+  printf "  ok    C: same-named lambdas in sibling blocks each call their own body\n"
+else
+  printf "  FAIL  C sibling lambdas: %s (want 101|42|6|103|13|)\n" "$sco"; status=1
+fi
+fdef_native_loud "same-named sibling lambdas" "101|42|6|103|13|" $SCRATCH/opo_scope_lam.opo
+if command -v clang >/dev/null 2>&1; then
+  # the self-hosted backend still gives a name one frame slot per function: a
+  # shadowing declaration, or a sibling of another type, is refused; a
+  # same-typed sibling reuses the slot and runs
+  set +e
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_scope.opo > $SCRATCH/sc_sh.s 2> $SCRATCH/sc_sh.err
+  scrc=$?
+  set -e
+  if [ "$scrc" -ne 0 ] && [ ! -s $SCRATCH/sc_sh.s ] \
+     && grep -q "opo_scope.opo:30:11: error\[E9001\]: self-hosted backend does not support redeclaring \`x\` while an outer \`x\` is in scope" $SCRATCH/sc_sh.err \
+     && grep -q "opo_scope.opo:18:11: error\[E9001\]: self-hosted backend does not support \`v\` declared again as a \`string\`" $SCRATCH/sc_sh.err; then
+    printf "  ok    self-hosted: shadowing and a retyped sibling are E9001 and emit nothing\n"
+  else
+    printf "  FAIL  self-hosted scoping gave rc %s: %s\n" "$scrc" "$(head -3 $SCRATCH/sc_sh.err | tr '\n' ' ')"; status=1
+  fi
+  cat > $SCRATCH/opo_scope_sib.opo <<'PROG'
+profile app
+func run() -> i32 {
+  var total = 0
+  for i in 0..<3 {
+    let t = i * 2
+    total = total + t
+  }
+  for i in 0..<2 {
+    let t = i * 10
+    total = total + t
+  }
+  if total > 0 {
+    let msg = "positive"
+    println(msg)
+  } else {
+    let msg = "not"
+    println(msg)
+  }
+  println(total)
+  return 0
+}
+PROG
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_scope_sib.opo > $SCRATCH/sc_sib.s 2>/dev/null || true
+  clang $SCRATCH/sc_sib.s -o $SCRATCH/sc_sib_bin 2>/dev/null || true
+  sco=$($SCRATCH/sc_sib_bin 2>&1 | tr '\n' '|' || true)
+  if [ "$sco" = "positive|16|" ]; then
+    printf "  ok    self-hosted: same-typed siblings share a slot and run correctly\n"
+  else
+    printf "  FAIL  self-hosted sibling reuse: %s (want positive|16|)\n" "$sco"; status=1
+  fi
 fi
 
 echo

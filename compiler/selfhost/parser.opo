@@ -268,13 +268,13 @@ pub struct Parser {
       self.advance()
       // a generic instantiation `Name<T…>` before `{` or `(` (e.g. List<Node>{})
       if self.curText() == "<" {
-        let save = self.pos
+        let savePos = self.pos
         if self.skipTypeArgs() && (self.curText() == "{" || self.curText() == "(") {
           let g = self.mk(NK.name, t)      // consumed <…>; postfix handles { / (
           self.nodes[g].typ = self.lastTypeArg   // remember T of List<T> for codegen
           return g
         }
-        self.pos = save                    // it was a comparison — backtrack
+        self.pos = savePos                 // it was a comparison — backtrack
       }
       return self.mk(NK.name, t)
     }

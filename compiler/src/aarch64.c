@@ -112,6 +112,8 @@ typedef struct {
   int cur_throws;    /* ...is a throwing fn (returns err in x0, value in x1) */
   Node *defers[64];  /* deferred statements registered in the current function */
   int defer_err[64]; /* 1 if the corresponding entry is an errdefer */
+  int *defer_vis[64];    /* the names in scope where each defer was written */
+  int defer_nvis[64];
   int ndefer;
   /* enclosing loops of the function being emitted — labels and `loop` as a
    * value (§8). `break`/`continue` branch to the frame's own labels, so
@@ -146,7 +148,16 @@ typedef struct {
   Token lnty[MAXLOCAL];    /* the local's sized numeric type ({0} if untyped) */
   Token lelemn[MAXLOCAL];  /* the slice element's sized numeric type */
   Token loptn[MAXLOCAL];   /* an optional local's payload numeric type */
+  Node *ldecl[MAXLOCAL];   /* the node that declares the local (one slot each) */
   int nlocals;
+  /* Lexical scope (F32): every declaration owns a frame slot, and a name
+   * resolves to the innermost declaration in scope. `vis` is the stack of
+   * locals in scope, innermost last; a block, loop, arm or binding construct
+   * saves its depth and restores it on the way out. collect_locals and the
+   * generator walk the same scopes in the same order. Before this a name had
+   * one slot per function, so an inner `let x` overwrote the outer `x`. */
+  int vis[MAXLOCAL];
+  int nvis;
   int cursor;     /* next free frame offset (bytes); starts at 16 */
   int frame;      /* frame size in bytes (16-aligned) */
   int label;      /* label counter */
@@ -178,23 +189,50 @@ static void unsupported(Asm *a, Token at, const char *what) {
            "native backend does not support %s yet", what);
 }
 
-/* the index of a local, or -1 */
+/* a compiler-made name (`loop#3:5`, `for#7:3`): unique per node, so it is
+ * found anywhere in the function, scope or not */
+static int name_is_synthetic(Token name) {
+  return memchr(name.start, '#', (size_t)name.len) != NULL;
+}
+/* the index of the local `name` resolves to here (innermost in scope), or -1 */
 static int local_idx(Asm *a, Token name) {
+  if (name.len > 0 && name_is_synthetic(name)) {
+    for (int i = 0; i < a->nlocals; i++)
+      if (tok_eq(a->names[i], name)) return i;
+    return -1;
+  }
+  for (int k = a->nvis - 1; k >= 0; k--)
+    if (tok_eq(a->names[a->vis[k]], name)) return a->vis[k];
+  return -1;
+}
+/* bring local `li` into scope */
+static void vis_push(Asm *a, int li) {
+  if (li >= 0 && a->nvis < MAXLOCAL) a->vis[a->nvis++] = li;
+}
+/* the local `decl` declares as `name` (made by collect_locals), or -1 */
+static int decl_find(Asm *a, Node *decl, Token name) {
   for (int i = 0; i < a->nlocals; i++)
-    if (tok_eq(a->names[i], name)) return i;
+    if (a->ldecl[i] == decl && tok_eq(a->names[i], name)) return i;
   return -1;
 }
 static int local_off(Asm *a, Token name) {
   int i = local_idx(a, name);
   return i < 0 ? -1 : a->offs[i];
 }
-/* allocate `slots` 8-byte words; `stype` is the struct type ({0} if scalar),
- * `isptr` marks a slot that holds a pointer to a struct. */
-static int local_add_full(Asm *a, Token name, int slots, Token stype, int isptr) {
-  int off = local_off(a, name);
-  if (off >= 0) return off;
-  if (a->nlocals >= MAXLOCAL) return 16;
-  off = a->cursor;
+static void unsupported(Asm *a, Token at, const char *what);
+/* allocate `slots` 8-byte words for the local `decl` declares as `name`;
+ * `stype` is the struct type ({0} if scalar), `isptr` marks a slot that holds
+ * a pointer to a struct. Each declaration gets its own slots, but asking again
+ * for the same (decl, name) returns the first. Returns the local's index; it
+ * is not in scope until vis_push. */
+static int decl_add(Asm *a, Node *decl, Token name, int slots, Token stype, int isptr) {
+  int have = decl_find(a, decl, name);
+  if (have >= 0) return have;
+  if (a->nlocals >= MAXLOCAL) { /* sharing a slot would alias two locals */
+    unsupported(a, name, "this many locals in one function");
+    return -1;
+  }
+  int off = a->cursor;
   a->cursor += slots * 8;
   a->names[a->nlocals] = name;
   a->offs[a->nlocals] = off;
@@ -211,9 +249,12 @@ static int local_add_full(Asm *a, Token name, int slots, Token stype, int isptr)
   a->lnty[a->nlocals] = (Token){0};
   a->lelemn[a->nlocals] = (Token){0};
   a->loptn[a->nlocals] = (Token){0};
-  a->nlocals++;
-  return off;
+  a->ldecl[a->nlocals] = decl;
+  return a->nlocals++;
 }
+/* the frame offset of local `li` (a slot no code reads when li < 0, after the
+ * diagnostic that made it) */
+static int loff(Asm *a, int li) { return li >= 0 ? a->offs[li] : 16; }
 /* the hidden cursor slot of a `for c in string` loop: a name no identifier can
  * spell, unique per loop (by source position) */
 static Token str_cursor_name(Node *forn) {
@@ -241,9 +282,6 @@ static Token loop_slot_name(Node *loopn) {
   return t;
 }
 
-static int local_add(Asm *a, Token name) {
-  return local_add_full(a, name, 1, (Token){0}, 0);
-}
 
 static StructI *struct_find(Asm *a, Token name) {
   for (int i = 0; i < a->nstruct; i++)
@@ -364,11 +402,6 @@ static Token type_nty(Node *t) {
 static Token opt_payload_nty(Node *t) {
   return (t && t->kind == ND_TYPE_OPTIONAL && t->nkids) ? type_nty(t->kids[0]) : (Token){0};
 }
-/* do two numeric-type tokens name the same type? (len 0 == untyped == equal) */
-static int nty_eq(Token a, Token b) {
-  if (a.len == 0 && b.len == 0) return 1;
-  return a.len == b.len && a.len > 0 && memcmp(a.start, b.start, (size_t)a.len) == 0;
-}
 
 /* the value expression of a `=>` arm body (block → its last expr) */
 static Node *block_value(Node *n) {
@@ -376,6 +409,26 @@ static Node *block_value(Node *n) {
   Node *last = n->kids[n->nkids - 1];
   if (last->kind == ND_EXPRSTMT) return last->kids[0];
   return last;
+}
+/* Bring an arm's own names into scope — its payload bindings and, for a block
+ * arm, the block's declarations — so the value it yields can be classified
+ * from outside the arm (a switch's type is asked before any arm runs).
+ * Returns the depth to restore. */
+static int arm_scope_enter(Asm *a, Node *arm) {
+  int sv = a->nvis;
+  Node *pat = arm->kids[0];
+  if (pat->kind == ND_CALL)
+    for (int j = 1; j < pat->nkids; j++) {
+      if (pat->kids[j]->kind != ND_ARG) continue;
+      Node *bind = pat->kids[j]->kids[pat->kids[j]->nkids - 1];
+      vis_push(a, decl_find(a, bind, bind->tok));
+    }
+  Node *body = arm->kids[arm->nkids - 1];
+  if (body->kind == ND_BLOCK)
+    for (int i = 0; i < body->nkids; i++)
+      if (body->kids[i]->kind == ND_VARDECL)
+        vis_push(a, decl_find(a, body->kids[i], body->kids[i]->tok));
+  return sv;
 }
 
 /* a tagged union = an enum whose variants carry payload types */
@@ -714,10 +767,13 @@ static Ty expr_type(Asm *a, Node *n) {
     case ND_SWITCH:
       /* all arms share a type (sema checks it), but one may not be classifiable
        * on its own — a payload binding, a block arm — so any float arm decides */
-      for (int i = 1; i < n->nkids; i++)
-        if (n->kids[i]->kind == ND_ARM &&
-            expr_type(a, block_value(n->kids[i]->kids[n->kids[i]->nkids - 1])) == T_FLOAT)
-          return T_FLOAT;
+      for (int i = 1; i < n->nkids; i++) {
+        if (n->kids[i]->kind != ND_ARM) continue;
+        int sv = arm_scope_enter(a, n->kids[i]);
+        Ty t = expr_type(a, block_value(n->kids[i]->kids[n->kids[i]->nkids - 1]));
+        a->nvis = sv;
+        if (t == T_FLOAT) return T_FLOAT;
+      }
       return T_INT;
     case ND_LOOP: { /* a `loop` used as a value has its break value's class */
       Node *bv = ast_loop_break_value(n);
@@ -736,10 +792,13 @@ static Ty expr_type(Asm *a, Node *n) {
 /* does any arm of a switch expression produce a value `pred` accepts? Every
  * arm has the same type, so one recognisable arm types the whole switch. */
 static int switch_arm_any(Asm *a, Node *sw, int (*pred)(Asm *, Node *)) {
-  for (int i = 1; i < sw->nkids; i++)
-    if (sw->kids[i]->kind == ND_ARM &&
-        pred(a, block_value(sw->kids[i]->kids[sw->kids[i]->nkids - 1])))
-      return 1;
+  for (int i = 1; i < sw->nkids; i++) {
+    if (sw->kids[i]->kind != ND_ARM) continue;
+    int sv = arm_scope_enter(a, sw->kids[i]);
+    int hit = pred(a, block_value(sw->kids[i]->kids[sw->kids[i]->nkids - 1]));
+    a->nvis = sv;
+    if (hit) return 1;
+  }
   return 0;
 }
 
@@ -891,7 +950,9 @@ static Token num_ty(Asm *a, Node *n) {
                        first arm with a sized type decides */
       for (int i = 1; i < n->nkids; i++)
         if (n->kids[i]->kind == ND_ARM) {
+          int sv = arm_scope_enter(a, n->kids[i]);
           Token t = num_ty(a, block_value(n->kids[i]->kids[n->kids[i]->nkids - 1]));
+          a->nvis = sv;
           if (t.len) return t;
         }
       return (Token){0};
@@ -1022,9 +1083,11 @@ static void emit_switch_trap(Asm *a, Node *sw) {
  * statements before it, so a local they declare was read uninitialized. */
 static void gen_stmt(Asm *a, Node *n);
 static void gen_arm_value(Asm *a, Node *body) {
+  int sv = a->nvis; /* a block arm is a scope */
   if (body->kind == ND_BLOCK)
     for (int i = 0; i + 1 < body->nkids; i++) gen_stmt(a, body->kids[i]);
   gen_expr(a, block_value(body));
+  a->nvis = sv;
 }
 
 /* a `switch` used as an expression: result (int or string address) in x0 */
@@ -1362,23 +1425,27 @@ static void emit_int_binop(Asm *a, TokenKind op, Token nty, Token at) {
  * then evaluate its body */
 static void emit_tagged_arm(Asm *a, TaggedI *t, Node *subj, Node *arm) {
   Node *pat = arm->kids[0];
+  int sv = a->nvis; /* the payload names are in scope in this arm only */
   if (pat->kind == ND_CALL) {
     int vidx = tagged_variant_idx(t, pat->kids[0]->tok);
     int p = 0;
     for (int j = 1; j < pat->nkids; j++) {
       if (pat->kids[j]->kind != ND_ARG) continue;
       Node *bind = pat->kids[j]->kids[pat->kids[j]->nkids - 1];
-      int boff = local_off(a, bind->tok);
+      int bli = decl_find(a, bind, bind->tok);
+      int boff = loff(a, bli);
       load_struct_addr(a, subj); /* base -> x0 */
       if (vidx >= 0 && p < 4 && t->vff[vidx][p]) {
         bfmt(&a->text, "\tldr\td0, [x0, #%d]\n\tstr\td0, [x29, #%d]\n", 8 + p * 8, boff);
       } else {
         bfmt(&a->text, "\tldr\tx2, [x0, #%d]\n\tstr\tx2, [x29, #%d]\n", 8 + p * 8, boff);
       }
+      vis_push(a, bli);
       p++;
     }
   }
   gen_arm_value(a, arm->kids[arm->nkids - 1]);
+  a->nvis = sv;
 }
 
 /* a `switch` on a tagged union in expression position (result in x0/d0) */
@@ -2097,9 +2164,15 @@ static void gen_expr(Asm *a, Node *n) {
       int isf = expr_type(a, n) == T_FLOAT;
       gen_call_func(a, n->kids[0]); /* x0=err, x1=val (d0 if f64) */
       bfmt(&a->text, "\tcbz\tx0, Lcat%d\n", ok);
-      if (cap) { int off = local_off(a, cap->tok); if (off >= 0) bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off); }
+      int sv = a->nvis; /* the error code is in scope in the handler only */
+      if (cap) {
+        int li = decl_find(a, n, cap->tok);
+        bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", loff(a, li));
+        vis_push(a, li);
+      }
       if (handler->kind == ND_BLOCK) gen_block(a, handler); /* may `return` */
       else gen_as(a, handler, isf ? T_FLOAT : T_INT);        /* default value */
+      a->nvis = sv;
       bfmt(&a->text, "\tb\tLcat%d\n", end);
       bfmt(&a->text, "Lcat%d:\n", ok);
       if (!isf) bput(&a->text, "\tmov\tx0, x1\n");
@@ -2208,15 +2281,23 @@ static void gen_stmt(Asm *a, Node *n);
 static void emit_defers(Asm *a, int on_error) {
   for (int i = a->ndefer - 1; i >= 0; i--) {
     if (a->defer_err[i] && !on_error) continue;
+    int saved[MAXLOCAL], nsaved = a->nvis;
+    memcpy(saved, a->vis, sizeof(int) * (size_t)nsaved);
+    memcpy(a->vis, a->defer_vis[i], sizeof(int) * (size_t)a->defer_nvis[i]);
+    a->nvis = a->defer_nvis[i];
     gen_stmt(a, a->defers[i]->kids[0]);
+    memcpy(a->vis, saved, sizeof(int) * (size_t)nsaved);
+    a->nvis = nsaved;
   }
 }
 
 static void gen_block(Asm *a, Node *b) {
+  int sv = a->nvis; /* a block is a scope */
   if (b->kind == ND_BLOCK)
     for (int i = 0; i < b->nkids; i++) gen_stmt(a, b->kids[i]);
   else
     gen_stmt(a, b);
+  a->nvis = sv;
 }
 
 /* store struct literal `lit` (of struct `s`) into the inline slots at x29+off.
@@ -2296,130 +2377,138 @@ static int loop_find(Asm *a, Node *n) {
   return -1;
 }
 
+/* `let`/`var`: its initializer is evaluated in the enclosing scope (where the
+ * name still means any outer declaration), then stored into local `li` */
+static void gen_vardecl(Asm *a, Node *n, int li) {
+  Node *init = vardecl_init(n);
+  Node *dt = decl_type(n);
+  /* slice local: from an array literal (fill inline backing) or copy of a
+   * slice-valued expression */
+  if (type_is_slice(dt) || (init && is_slice_expr(a, init, NULL, NULL))) {
+    if (li < 0) return;
+    int off = a->offs[li];
+    long long alen = array_decl_len(a, dt);
+    if (alen && init && init->kind == ND_ARRAYLIT && init->nkids > alen) {
+      unsupported(a, n->tok, "more values than this array holds");
+      return;
+    }
+    if (init && init->kind == ND_ARRAYLIT) {
+      int backing = off + 16; /* backing region follows the {ptr,len} header */
+      for (int i = 0; i < init->nkids; i++) {
+        if (a->lelemf[li]) {
+          gen_as(a, init->kids[i], T_FLOAT);
+          emit_round_f32(a, a->lelemn[li]); /* a []f32 literal holds singles */
+          bfmt(&a->text, "\tstr\td0, [x29, #%d]\n", backing + i * 8);
+        }
+        else {
+          gen_expr(a, init->kids[i]);
+          emit_narrow(a, a->lelemn[li]); /* a []u8 literal holds bytes */
+          bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", backing + i * 8);
+        }
+      }
+      /* a `[N]T` literal that sets fewer than N elements leaves the rest
+       * zero, and the view still spans all N */
+      for (long long i = init->nkids; i < alen; i++)
+        bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", backing + (int)i * 8);
+      bfmt(&a->text, "\tadd\tx0, x29, #%d\n\tstr\tx0, [x29, #%d]\n", backing, off);
+      mov_imm(a, "x1", alen > init->nkids ? alen : init->nkids);
+      bfmt(&a->text, "\tstr\tx1, [x29, #%d]\n", off + 8);
+    } else if (init) {
+      gen_slice(a, init);                 /* {ptr,len} → x0,x1 */
+      bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off);
+      bfmt(&a->text, "\tstr\tx1, [x29, #%d]\n", off + 8);
+    } else if (alen) {
+      /* `var buf: [N]T` — N zeroed elements of storage, and a view over
+       * them (§3). Storing {NULL, 0} instead made `.len` 0 and every index
+       * a read through a null pointer. */
+      int backing = off + 16;
+      for (long long i = 0; i < alen; i++)
+        bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", backing + (int)i * 8);
+      bfmt(&a->text, "\tadd\tx0, x29, #%d\n\tstr\tx0, [x29, #%d]\n", backing, off);
+      mov_imm(a, "x1", alen);
+      bfmt(&a->text, "\tstr\tx1, [x29, #%d]\n", off + 8);
+    } else if (dt && dt->kind == ND_TYPE_ARRAY) {
+      unsupported(a, n->tok, "a fixed-size array whose length is not a constant");
+      return;
+    } else {
+      bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n\tstr\txzr, [x29, #%d]\n", off, off + 8);
+    }
+    return;
+  }
+  /* tagged-union constructor: let g = Enum.variant(args) → {tag, payload...} */
+  int vidx;
+  TaggedI *tc = init ? tagged_ctor(a, init, &vidx) : NULL;
+  if (tc) {
+    int off = loff(a, li);
+    mov_imm(a, "x0", vidx);
+    bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off); /* tag */
+    int p = 0;
+    for (int i = 1; i < init->nkids; i++) {
+      if (init->kids[i]->kind != ND_ARG) continue;
+      Node *v = init->kids[i]->kids[init->kids[i]->nkids - 1];
+      if (p < 4 && tc->vff[vidx][p]) {
+        gen_as(a, v, T_FLOAT);
+        if (vidx >= 0) emit_round_f32(a, tc->vfn[vidx][p]);
+        bfmt(&a->text, "\tstr\td0, [x29, #%d]\n", off + 8 + p * 8);
+      }
+      else {
+        gen_expr(a, v);
+        /* a sized payload is stored in its width, so an arm that binds it
+         * reads back a u8 255, not the 64-bit word it was computed in */
+        if (p < 4 && vidx >= 0) emit_narrow(a, tc->vfn[vidx][p]);
+        bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off + 8 + p * 8);
+      }
+      p++;
+    }
+    return;
+  }
+  /* optional variable: {has, val} */
+  Node *dtype = decl_type(n);
+  if (type_is_optional(dtype) || (init && init->kind == ND_NULLLIT)) {
+    int off = loff(a, li);
+    if (!init || init->kind == ND_NULLLIT) {
+      bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", off);
+    } else {
+      gen_expr(a, init);
+      bput(&a->text, "\tmov\tx1, #1\n");
+      bfmt(&a->text, "\tstr\tx1, [x29, #%d]\n", off);
+      bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off + 8);
+    }
+    return;
+  }
+  /* struct literal: store each field into the local's inline region */
+  StructI *s = (init && init->kind == ND_STRUCTLIT) ? struct_find(a, init->kids[0]->tok) : NULL;
+  if (s) {
+    int off = loff(a, li);
+    gen_struct_store(a, s, init, off);
+    return;
+  }
+  int off = loff(a, li);
+  int vli = li;
+  int isf = vli >= 0 && a->lfloat[vli];
+  if (init) gen_as(a, init, isf ? T_FLOAT : T_INT);
+  else if (isf) bput(&a->text, "\tfmov\td0, xzr\n");
+  else mov_imm(a, "x0", 0);
+  if (isf) { /* an f32 local holds only what a single can represent */
+    if (vli >= 0) emit_round_f32(a, a->lnty[vli]);
+    bfmt(&a->text, "\tstr\td0, [x29, #%d]\n", off);
+  } else {
+    if (vli >= 0) emit_narrow(a, a->lnty[vli]); /* a sized local, its width only */
+    bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off);
+  }
+  return;
+}
+
 static void gen_stmt(Asm *a, Node *n) {
   switch (n->kind) {
     case ND_BLOCK:
-      for (int i = 0; i < n->nkids; i++) gen_stmt(a, n->kids[i]);
+      gen_block(a, n);
       return;
     case ND_VARDECL: {
-      Node *init = vardecl_init(n);
-      Node *dt = decl_type(n);
-      /* slice local: from an array literal (fill inline backing) or copy of a
-       * slice-valued expression */
-      if (type_is_slice(dt) || (init && is_slice_expr(a, init, NULL, NULL))) {
-        int li = local_idx(a, n->tok);
-        int off = a->offs[li];
-        long long alen = array_decl_len(a, dt);
-        if (alen && init && init->kind == ND_ARRAYLIT && init->nkids > alen) {
-          unsupported(a, n->tok, "more values than this array holds");
-          return;
-        }
-        if (init && init->kind == ND_ARRAYLIT) {
-          int backing = off + 16; /* backing region follows the {ptr,len} header */
-          for (int i = 0; i < init->nkids; i++) {
-            if (a->lelemf[li]) {
-              gen_as(a, init->kids[i], T_FLOAT);
-              emit_round_f32(a, a->lelemn[li]); /* a []f32 literal holds singles */
-              bfmt(&a->text, "\tstr\td0, [x29, #%d]\n", backing + i * 8);
-            }
-            else {
-              gen_expr(a, init->kids[i]);
-              emit_narrow(a, a->lelemn[li]); /* a []u8 literal holds bytes */
-              bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", backing + i * 8);
-            }
-          }
-          /* a `[N]T` literal that sets fewer than N elements leaves the rest
-           * zero, and the view still spans all N */
-          for (long long i = init->nkids; i < alen; i++)
-            bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", backing + (int)i * 8);
-          bfmt(&a->text, "\tadd\tx0, x29, #%d\n\tstr\tx0, [x29, #%d]\n", backing, off);
-          mov_imm(a, "x1", alen > init->nkids ? alen : init->nkids);
-          bfmt(&a->text, "\tstr\tx1, [x29, #%d]\n", off + 8);
-        } else if (init) {
-          gen_slice(a, init);                 /* {ptr,len} → x0,x1 */
-          bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off);
-          bfmt(&a->text, "\tstr\tx1, [x29, #%d]\n", off + 8);
-        } else if (alen) {
-          /* `var buf: [N]T` — N zeroed elements of storage, and a view over
-           * them (§3). Storing {NULL, 0} instead made `.len` 0 and every index
-           * a read through a null pointer. */
-          int backing = off + 16;
-          for (long long i = 0; i < alen; i++)
-            bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", backing + (int)i * 8);
-          bfmt(&a->text, "\tadd\tx0, x29, #%d\n\tstr\tx0, [x29, #%d]\n", backing, off);
-          mov_imm(a, "x1", alen);
-          bfmt(&a->text, "\tstr\tx1, [x29, #%d]\n", off + 8);
-        } else if (dt && dt->kind == ND_TYPE_ARRAY) {
-          unsupported(a, n->tok, "a fixed-size array whose length is not a constant");
-          return;
-        } else {
-          bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n\tstr\txzr, [x29, #%d]\n", off, off + 8);
-        }
-        return;
-      }
-      /* tagged-union constructor: let g = Enum.variant(args) → {tag, payload...} */
-      int vidx;
-      TaggedI *tc = init ? tagged_ctor(a, init, &vidx) : NULL;
-      if (tc) {
-        int off = local_add_full(a, n->tok, 1 + tc->payload_slots, tc->name, 0);
-        mov_imm(a, "x0", vidx);
-        bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off); /* tag */
-        int p = 0;
-        for (int i = 1; i < init->nkids; i++) {
-          if (init->kids[i]->kind != ND_ARG) continue;
-          Node *v = init->kids[i]->kids[init->kids[i]->nkids - 1];
-          if (p < 4 && tc->vff[vidx][p]) {
-            gen_as(a, v, T_FLOAT);
-            if (vidx >= 0) emit_round_f32(a, tc->vfn[vidx][p]);
-            bfmt(&a->text, "\tstr\td0, [x29, #%d]\n", off + 8 + p * 8);
-          }
-          else {
-            gen_expr(a, v);
-            /* a sized payload is stored in its width, so an arm that binds it
-             * reads back a u8 255, not the 64-bit word it was computed in */
-            if (p < 4 && vidx >= 0) emit_narrow(a, tc->vfn[vidx][p]);
-            bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off + 8 + p * 8);
-          }
-          p++;
-        }
-        return;
-      }
-      /* optional variable: {has, val} */
-      Node *dtype = decl_type(n);
-      if (type_is_optional(dtype) || (init && init->kind == ND_NULLLIT)) {
-        int off = local_add_full(a, n->tok, 2, (Token){0}, 0);
-        a->lopt[local_idx(a, n->tok)] = 1;
-        a->loptn[local_idx(a, n->tok)] = opt_payload_nty(dtype);
-        if (!init || init->kind == ND_NULLLIT) {
-          bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", off);
-        } else {
-          gen_expr(a, init);
-          bput(&a->text, "\tmov\tx1, #1\n");
-          bfmt(&a->text, "\tstr\tx1, [x29, #%d]\n", off);
-          bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off + 8);
-        }
-        return;
-      }
-      /* struct literal: store each field into the local's inline region */
-      StructI *s = (init && init->kind == ND_STRUCTLIT) ? struct_find(a, init->kids[0]->tok) : NULL;
-      if (s) {
-        int off = local_add_full(a, n->tok, s->nf, s->name, 0);
-        gen_struct_store(a, s, init, off);
-        return;
-      }
-      int off = local_add(a, n->tok);
-      int isf = local_float(a, n->tok);
-      int vli = local_idx(a, n->tok);
-      if (init) gen_as(a, init, isf ? T_FLOAT : T_INT);
-      else if (isf) bput(&a->text, "\tfmov\td0, xzr\n");
-      else mov_imm(a, "x0", 0);
-      if (isf) { /* an f32 local holds only what a single can represent */
-        if (vli >= 0) emit_round_f32(a, a->lnty[vli]);
-        bfmt(&a->text, "\tstr\td0, [x29, #%d]\n", off);
-      } else {
-        if (vli >= 0) emit_narrow(a, a->lnty[vli]); /* a sized local, its width only */
-        bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off);
-      }
+      int li = decl_find(a, n, n->tok);
+      if (li < 0) { unsupported(a, n->tok, "this declaration (no frame slot)"); return; }
+      gen_vardecl(a, n, li);
+      vis_push(a, li); /* in scope from here to the end of its block */
       return;
     }
     case ND_ASSIGN: {
@@ -2540,8 +2629,16 @@ static void gen_stmt(Asm *a, Node *n) {
     case ND_DEFER:
     case ND_ERRDEFER:
       if (a->ndefer < 64) {
+        /* it runs at a later exit, where other names may be in scope: keep
+         * the names it was written among */
+        int *vs = malloc(sizeof(int) * (size_t)(a->nvis ? a->nvis : 1));
+        memcpy(vs, a->vis, sizeof(int) * (size_t)a->nvis);
+        a->defer_vis[a->ndefer] = vs;
+        a->defer_nvis[a->ndefer] = a->nvis;
         a->defer_err[a->ndefer] = (n->kind == ND_ERRDEFER);
         a->defers[a->ndefer++] = n;
+      } else {
+        unsupported(a, n->tok, "more than 64 defers in one function");
       }
       return;
     case ND_RETURN:
@@ -2621,11 +2718,15 @@ static void gen_stmt(Asm *a, Node *n) {
       Node *pat = n->kids[0], *iter = n->kids[1], *body = n->kids[2];
       int fi = loop_open(a, n, -1, 0);
       if (fi < 0) return;
+      /* the loop variable is its own local, in scope in the body only: the
+       * iterable and a range's bounds still read any outer one of that name */
+      int lv = pat->kind == ND_IDENT ? decl_find(a, n, pat->tok) : -1;
+      int sv = a->nvis;
       /* for x in <slice>: [elem, index, ptr, len] at the loop var's base */
       if (pat->kind == ND_IDENT && iter->kind != ND_RANGE &&
           is_slice_expr(a, iter, NULL, NULL)) {
-        int base = local_off(a, pat->tok);
-        int elemf = a->lfloat[local_idx(a, pat->tok)];
+        int base = loff(a, lv);
+        int elemf = lv >= 0 && a->lfloat[lv];
         int s = a->label++, e = a->loops[fi].brk;
         gen_slice(a, iter); /* ptr→x0, len→x1 */
         bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", base + 16); /* ptr */
@@ -2638,7 +2739,9 @@ static void gen_stmt(Asm *a, Node *n) {
         bfmt(&a->text, "\tldr\tx2, [x29, #%d]\n\tldr\tx3, [x29, #%d]\n", base + 16, base + 8);
         if (elemf) bfmt(&a->text, "\tldr\td0, [x2, x3, lsl #3]\n\tstr\td0, [x29, #%d]\n", base);
         else bfmt(&a->text, "\tldr\tx0, [x2, x3, lsl #3]\n\tstr\tx0, [x29, #%d]\n", base);
+        vis_push(a, lv);
         gen_block(a, body);
+        a->nvis = sv;
         bfmt(&a->text, "Lcnt%d:\n", a->loops[fi].cont);
         bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tadd\tx0, x0, #1\n\tstr\tx0, [x29, #%d]\n", base + 8, base + 8);
         bfmt(&a->text, "\tb\tLfs%d\n", s);
@@ -2650,7 +2753,7 @@ static void gen_stmt(Asm *a, Node *n) {
        * in the loop var's slot; a hidden slot holds the byte cursor. */
       if (pat->kind == ND_IDENT && iter->kind != ND_RANGE && is_str_expr(a, iter) &&
           !is_slice_expr(a, iter, NULL, NULL)) {
-        int base = local_off(a, pat->tok);
+        int base = loff(a, lv);
         int cur = local_off(a, str_cursor_name(n));
         int s = a->label++, e = a->loops[fi].brk;
         gen_expr(a, iter); /* ptr → x0 */
@@ -2659,7 +2762,9 @@ static void gen_stmt(Asm *a, Node *n) {
         bfmt(&a->text, "\tldr\tx2, [x29, #%d]\n\tldrb\tw0, [x2]\n", cur);
         bfmt(&a->text, "\tcbz\tx0, Lbrk%d\n", e);
         bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", base);
+        vis_push(a, lv);
         gen_block(a, body);
+        a->nvis = sv;
         bfmt(&a->text, "Lcnt%d:\n", a->loops[fi].cont);
         bfmt(&a->text, "\tldr\tx2, [x29, #%d]\n\tadd\tx2, x2, #1\n\tstr\tx2, [x29, #%d]\n", cur, cur);
         bfmt(&a->text, "\tb\tLfs%d\n", s);
@@ -2672,7 +2777,7 @@ static void gen_stmt(Asm *a, Node *n) {
         loop_close(a, fi);
         return;
       }
-      int off = local_add(a, pat->tok);
+      int off = loff(a, lv);
       int s = a->label++, e = a->loops[fi].brk;
       /* i = lo */
       gen_expr(a, iter->kids[0]);
@@ -2684,7 +2789,9 @@ static void gen_stmt(Asm *a, Node *n) {
       gen_expr(a, iter->kids[1]);
       bput(&a->text, "\tmov\tx1, x0\n\tldr\tx0, [sp], #16\n\tcmp\tx0, x1\n");
       bfmt(&a->text, "\tb%s\tLbrk%d\n", iter->tok.kind == TOK_RANGE_CLOSED ? "gt" : "ge", e);
+      vis_push(a, lv);
       gen_block(a, body);
+      a->nvis = sv;
       /* i++ — also where `continue` lands, so it runs the step */
       bfmt(&a->text, "Lcnt%d:\n", a->loops[fi].cont);
       bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tadd\tx0, x0, #1\n\tstr\tx0, [x29, #%d]\n", off, off);
@@ -2695,12 +2802,16 @@ static void gen_stmt(Asm *a, Node *n) {
     }
     case ND_IFLET: { /* if let v = opt { body } [else ...] */
       Node *subj = n->kids[0], *body = n->kids[1];
-      int off = local_add(a, n->tok); /* the bound name */
+      int li = decl_find(a, n, n->tok); /* the bound name: in scope in `then` only */
+      int off = loff(a, li);
       int skip = a->label++, end = a->label++;
       gen_optional(a, subj);           /* x0=has, x1=val */
       bfmt(&a->text, "\tcbz\tx0, Lil%d\n", skip);
       bfmt(&a->text, "\tstr\tx1, [x29, #%d]\n", off);
+      int sv = a->nvis;
+      vis_push(a, li);
       gen_block(a, body);
+      a->nvis = sv;
       bfmt(&a->text, "\tb\tLil%d\n", end);
       bfmt(&a->text, "Lil%d:\n", skip);
       if (n->nkids > 2) gen_block(a, n->kids[2]);
@@ -2755,155 +2866,200 @@ static Node *vardecl_init(Node *n) {
   return init;
 }
 
-/* pre-scan the body to size the frame (params + all locals) */
+/* pre-scan the body to size the frame (params + all locals). It walks the
+ * scopes exactly as the generator will, so a name classified here (float,
+ * string, slice …) is the declaration the generator later resolves it to. */
+static void collect_locals(Asm *a, Node *n);
+static void collect_kids(Asm *a, Node *n) {
+  for (int i = 0; i < n->nkids; i++) collect_locals(a, n->kids[i]);
+}
+/* a `let`/`var`: its initializer is read in the enclosing scope, so the new
+ * name comes into scope only after it is classified */
+static void collect_vardecl(Asm *a, Node *n) {
+  Node *init = vardecl_init(n);
+  Node *type = decl_type(n);
+  int vidx;
+  /* the initializer's own locals first — a switch arm's payload bindings, a
+   * block arm's `let` — so classifying this one can see their types */
+  if (init) collect_locals(a, init);
+  TaggedI *tc = init ? tagged_ctor(a, init, &vidx) : NULL;
+  StructI *s = (init && init->kind == ND_STRUCTLIT) ? struct_find(a, init->kids[0]->tok) : NULL;
+  int is_sl = type_is_slice(type) || (init && is_slice_expr(a, init, NULL, NULL));
+  int li;
+  if (tc) {
+    li = decl_add(a, n, n->tok, 1 + tc->payload_slots, tc->name, 0); /* {tag, payload...} */
+  } else if (is_sl) {
+    /* slice local: 2 slots {ptr,len}; inline storage follows the header.
+     * A `[N]T` owns N elements whatever the initializer says (§3): a shorter
+     * literal leaves the rest zero and no literal at all zeroes them all, so
+     * the length is always N. `[]T` has no inline storage of its own. */
+    int backing = (init && init->kind == ND_ARRAYLIT) ? init->nkids : 0;
+    long long alen = array_decl_len(a, type);
+    if (alen > backing) backing = (int)alen;
+    li = decl_add(a, n, n->tok, 2 + backing, (Token){0}, 0);
+    if (li < 0) return;
+    a->lslice[li] = 1;
+    Node *et = slice_elem_type(type);
+    a->lelemf[li] = type_is_float(et);
+    a->lelemn[li] = type_nty(et);
+    a->lelems[li] = type_is_string(et) ||
+                    (init && init->kind == ND_ARRAYLIT && init->nkids > 0 &&
+                     is_str_expr(a, init->kids[0]));
+    if (init && init->kind == ND_ARRAYLIT && init->nkids > 0)
+      a->lelemf[li] = a->lelemf[li] || expr_type(a, init->kids[0]) == T_FLOAT;
+    /* untyped `let sl = xs[1..<3]` inherits the source slice's element class */
+    if (!et && init && init->kind != ND_ARRAYLIT) {
+      int ef = 0, es = 0;
+      if (is_slice_expr(a, init, &ef, &es)) {
+        a->lelemf[li] = a->lelemf[li] || ef;
+        a->lelems[li] = a->lelems[li] || es;
+        a->lelemn[li] = slice_elem_nty(a, init);
+      }
+    }
+  } else if (type_is_optional(type) || (init && init->kind == ND_NULLLIT)) {
+    li = decl_add(a, n, n->tok, 2, (Token){0}, 0); /* {has, val} */
+    if (li < 0) return;
+    a->lopt[li] = 1;
+    a->loptn[li] = opt_payload_nty(type);
+  } else if (s) {
+    li = decl_add(a, n, n->tok, s->nf, s->name, 0);
+  } else {
+    li = decl_add(a, n, n->tok, 1, (Token){0}, 0);
+    if (li < 0) return;
+    a->lfloat[li] = type_is_float(type) || (!type && init && expr_type(a, init) == T_FLOAT);
+    /* the declared sized type, or the initializer's — `let d = a - 1` on a
+     * u64 is a u64, not an i64. An untyped float `let` stays f64 though: the
+     * C backend declares it `double`, so `let q = f32a / f32b` keeps the
+     * single-precision quotient in a double and the two backends agree. */
+    Token nt = type_nty(type);
+    if (!nt.len && !type && init) {
+      nt = num_ty(a, init);
+      if (is_f32(nt)) nt = (Token){0};
+    }
+    a->lnty[li] = nt;
+    a->lstr[li] = type_is_string(type) || (!type && init && is_str_expr(a, init));
+    a->lbool[li] = type_is_bool(type) || (!type && init && is_bool_expr(a, init));
+  }
+  vis_push(a, li);
+}
+/* a tagged switch's arm: its payload names, each its own local, in scope for
+ * the arm only (circle(r) → r) */
+static void collect_tagged_arm(Asm *a, TaggedI *t, Node *arm) {
+  int sv = a->nvis;
+  if (arm->kids[0]->kind == ND_CALL) {
+    Node *pat = arm->kids[0];
+    int vi = tagged_variant_idx(t, pat->kids[0]->tok);
+    int p = 0;
+    for (int j = 1; j < pat->nkids; j++) {
+      if (pat->kids[j]->kind != ND_ARG) continue;
+      Node *bind = pat->kids[j]->kids[pat->kids[j]->nkids - 1];
+      int bi = decl_add(a, bind, bind->tok, 1, (Token){0}, 0);
+      if (bi >= 0 && vi >= 0 && p < 4) {
+        a->lfloat[bi] = t->vff[vi][p];
+        a->lstr[bi] = t->vfs[vi][p];
+        a->lbool[bi] = t->vfb[vi][p];
+        a->lnty[bi] = t->vfn[vi][p];
+      }
+      vis_push(a, bi);
+      p++;
+    }
+  }
+  collect_kids(a, arm);
+  a->nvis = sv;
+}
 static void collect_locals(Asm *a, Node *n) {
   if (!n) return;
-  if (n->kind == ND_VARDECL) {
-    Node *init = vardecl_init(n);
-    Node *type = decl_type(n);
-    int vidx;
-    /* the initializer's own locals first — a switch arm's payload bindings, a
-     * block arm's `let` — so classifying this one can see their types */
-    if (init) collect_locals(a, init);
-    TaggedI *tc = init ? tagged_ctor(a, init, &vidx) : NULL;
-    StructI *s = (init && init->kind == ND_STRUCTLIT) ? struct_find(a, init->kids[0]->tok) : NULL;
-    int is_sl = type_is_slice(type) || (init && is_slice_expr(a, init, NULL, NULL));
-    if (tc) {
-      local_add_full(a, n->tok, 1 + tc->payload_slots, tc->name, 0); /* {tag, payload...} */
-    } else if (is_sl) {
-      /* slice local: 2 slots {ptr,len}; inline storage follows the header.
-       * A `[N]T` owns N elements whatever the initializer says (§3): a shorter
-       * literal leaves the rest zero and no literal at all zeroes them all, so
-       * the length is always N. `[]T` has no inline storage of its own. */
-      int backing = (init && init->kind == ND_ARRAYLIT) ? init->nkids : 0;
-      long long alen = array_decl_len(a, type);
-      if (alen > backing) backing = (int)alen;
-      local_add_full(a, n->tok, 2 + backing, (Token){0}, 0);
-      int li = local_idx(a, n->tok);
-      a->lslice[li] = 1;
-      Node *et = slice_elem_type(type);
-      a->lelemf[li] = type_is_float(et);
-      a->lelemn[li] = type_nty(et);
-      a->lelems[li] = type_is_string(et) ||
-                      (init && init->kind == ND_ARRAYLIT && init->nkids > 0 &&
-                       is_str_expr(a, init->kids[0]));
-      if (init && init->kind == ND_ARRAYLIT && init->nkids > 0)
-        a->lelemf[li] = a->lelemf[li] || expr_type(a, init->kids[0]) == T_FLOAT;
-      /* untyped `let sl = xs[1..<3]` inherits the source slice's element class */
-      if (!et && init && init->kind != ND_ARRAYLIT) {
-        int ef = 0, es = 0;
-        if (is_slice_expr(a, init, &ef, &es)) {
-          a->lelemf[li] = a->lelemf[li] || ef;
-          a->lelems[li] = a->lelems[li] || es;
-          a->lelemn[li] = slice_elem_nty(a, init);
+  switch (n->kind) {
+    case ND_VARDECL:
+      collect_vardecl(a, n);
+      return;
+    case ND_BLOCK: { /* a block is a scope */
+      int sv = a->nvis;
+      collect_kids(a, n);
+      a->nvis = sv;
+      return;
+    }
+    case ND_IFLET: { /* [value, then, else?]: the name is in scope in `then` */
+      collect_locals(a, n->kids[0]);
+      int sv = a->nvis;
+      vis_push(a, decl_add(a, n, n->tok, 1, (Token){0}, 0));
+      collect_locals(a, n->kids[1]);
+      a->nvis = sv;
+      for (int i = 2; i < n->nkids; i++) collect_locals(a, n->kids[i]);
+      return;
+    }
+    case ND_CATCH: /* call catch (e) handler — `e` is the error code, in the handler */
+      if (n->nkids == 3) {
+        collect_locals(a, n->kids[0]);
+        int sv = a->nvis;
+        int li = decl_add(a, n, n->kids[1]->tok, 1, (Token){0}, 0);
+        if (li >= 0) a->lerr[li] = 1;
+        vis_push(a, li);
+        collect_locals(a, n->kids[2]);
+        a->nvis = sv;
+        return;
+      }
+      break;
+    case ND_LOOP:
+      /* a `loop` in value position needs a slot for the value its `break`
+       * carries; its name is compiler-made, so it needs no scope */
+      if (n->flags & F_LOOPVAL) {
+        Token slot = loop_slot_name(n);
+        int li = decl_add(a, n, slot, 1, (Token){0}, 0);
+        Node *bv = ast_loop_break_value(n);
+        if (li >= 0) {
+          a->lfloat[li] = bv ? expr_type(a, bv) == T_FLOAT : 0;
+          a->lstr[li] = bv ? is_str_expr(a, bv) : 0;
+          a->lbool[li] = bv ? is_bool_expr(a, bv) : 0;
         }
       }
-    } else if (type_is_optional(type) || (init && init->kind == ND_NULLLIT)) {
-      local_add_full(a, n->tok, 2, (Token){0}, 0); /* {has, val} */
-      a->lopt[local_idx(a, n->tok)] = 1;
-      a->loptn[local_idx(a, n->tok)] = opt_payload_nty(type);
-    } else if (s) {
-      local_add_full(a, n->tok, s->nf, s->name, 0);
-    } else {
-      local_add(a, n->tok);
-      int isf = type_is_float(type) || (!type && init && expr_type(a, init) == T_FLOAT);
-      a->lfloat[local_idx(a, n->tok)] = isf;
-      /* the declared sized type, or the initializer's — `let d = a - 1` on a
-       * u64 is a u64, not an i64. An untyped float `let` stays f64 though: the
-       * C backend declares it `double`, so `let q = f32a / f32b` keeps the
-       * single-precision quotient in a double and the two backends agree. */
-      Token nt = type_nty(type);
-      if (!nt.len && !type && init) {
-        nt = num_ty(a, init);
-        if (is_f32(nt)) nt = (Token){0};
+      break;
+    case ND_FOR:
+      if (n->kids[0]->kind == ND_IDENT) {
+        Node *iter = n->kids[1];
+        Token v = n->kids[0]->tok;
+        collect_locals(a, iter); /* the iterable is read outside the loop's scope */
+        int sv = a->nvis, li;
+        if (iter->kind != ND_RANGE && is_str_expr(a, iter) && !is_slice_expr(a, iter, NULL, NULL)) {
+          /* for c in string: the byte (a plain integer) + a hidden cursor slot */
+          li = decl_add(a, n, v, 1, (Token){0}, 0);
+          decl_add(a, n, str_cursor_name(n), 1, (Token){0}, 0);
+        } else if (iter->kind != ND_RANGE && is_slice_expr(a, iter, NULL, NULL)) {
+          /* for x in slice: reserve [elem, index, ptr, len] off one base */
+          li = decl_add(a, n, v, 4, (Token){0}, 0);
+          if (li >= 0) {
+            int ef = 0, es = 0;
+            is_slice_expr(a, iter, &ef, &es);
+            a->lfloat[li] = ef;
+            a->lstr[li] = es;
+            a->lnty[li] = slice_elem_nty(a, iter); /* `for x in []u8` binds a u8 */
+          }
+        } else {
+          li = decl_add(a, n, v, 1, (Token){0}, 0);
+        }
+        vis_push(a, li);
+        for (int i = 2; i < n->nkids; i++) collect_locals(a, n->kids[i]);
+        a->nvis = sv;
+        return;
       }
-      a->lnty[local_idx(a, n->tok)] = nt;
-      int iss = type_is_string(type) || (!type && init && is_str_expr(a, init));
-      a->lstr[local_idx(a, n->tok)] = iss;
-      a->lbool[local_idx(a, n->tok)] = type_is_bool(type) ||
-                                       (!type && init && is_bool_expr(a, init));
-    }
-  }
-  if (n->kind == ND_IFLET) local_add(a, n->tok);
-  /* a `loop` in value position needs a slot for the value its `break` carries */
-  if (n->kind == ND_LOOP && (n->flags & F_LOOPVAL)) {
-    Token slot = loop_slot_name(n);
-    local_add(a, slot);
-    int li = local_idx(a, slot);
-    Node *bv = ast_loop_break_value(n);
-    a->lfloat[li] = bv ? expr_type(a, bv) == T_FLOAT : 0;
-    a->lstr[li] = bv ? is_str_expr(a, bv) : 0;
-    a->lbool[li] = bv ? is_bool_expr(a, bv) : 0;
-  }
-  if (n->kind == ND_CATCH && n->nkids == 3) { /* catch (e) — bind the error code */
-    local_add(a, n->kids[1]->tok);
-    a->lerr[local_idx(a, n->kids[1]->tok)] = 1;
-  }
-  if (n->kind == ND_FOR && n->kids[0]->kind == ND_IDENT) {
-    Node *iter = n->kids[1];
-    if (iter->kind != ND_RANGE && is_str_expr(a, iter) && !is_slice_expr(a, iter, NULL, NULL)) {
-      /* for c in string: the byte (a plain integer) + a hidden cursor slot */
-      local_add(a, n->kids[0]->tok);
-      int li = local_idx(a, n->kids[0]->tok);
-      a->lfloat[li] = a->lstr[li] = a->lbool[li] = 0;
-      local_add(a, str_cursor_name(n));
-    } else if (iter->kind != ND_RANGE && is_slice_expr(a, iter, NULL, NULL)) {
-      /* for x in slice: reserve [elem, index, ptr, len] off one base */
-      local_add_full(a, n->kids[0]->tok, 4, (Token){0}, 0);
-      int li = local_idx(a, n->kids[0]->tok);
-      int ef = 0, es = 0;
-      is_slice_expr(a, iter, &ef, &es);
-      a->lfloat[li] = ef;
-      a->lstr[li] = es;
-      a->lnty[li] = slice_elem_nty(a, iter); /* `for x in []u8` binds a u8 */
-    } else {
-      local_add(a, n->kids[0]->tok);
-    }
-  }
-  /* tagged switch: pre-allocate payload-binding locals (circle(r) → r) */
-  if (n->kind == ND_SWITCH && n->kids[0]->kind == ND_IDENT) {
-    int si = local_idx(a, n->kids[0]->tok);
-    TaggedI *t = si >= 0 && a->lstruct[si].len ? tagged_find(a, a->lstruct[si]) : NULL;
-    if (t)
+      break;
+    case ND_SWITCH: { /* each arm is a scope; a tagged one binds its payload */
+      Token st = expr_struct(a, n->kids[0]);
+      TaggedI *t = st.len ? tagged_find(a, st) : NULL;
+      collect_locals(a, n->kids[0]);
       for (int i = 1; i < n->nkids; i++) {
         Node *arm = n->kids[i];
-        if (arm->kind != ND_ARM || arm->kids[0]->kind != ND_CALL) continue;
-        int vi = tagged_variant_idx(t, arm->kids[0]->kids[0]->tok);
-        int p = 0;
-        for (int j = 1; j < arm->kids[0]->nkids; j++) {
-          if (arm->kids[0]->kids[j]->kind != ND_ARG) continue;
-          Node *bind = arm->kids[0]->kids[j]->kids[arm->kids[0]->kids[j]->nkids - 1];
-          int existed = local_idx(a, bind->tok) >= 0;
-          local_add(a, bind->tok);
-          int bi = local_idx(a, bind->tok);
-          Token want = (vi >= 0 && p < 4) ? t->vfn[vi][p] : (Token){0};
-          int wantf = (vi >= 0 && p < 4) ? t->vff[vi][p] : 0;
-          int wants = (vi >= 0 && p < 4) ? t->vfs[vi][p] : 0;
-          int wantb = (vi >= 0 && p < 4) ? t->vfb[vi][p] : 0;
-          /* one frame slot per name: binding the same name to a different type
-           * in another arm would read the payload back at the wrong width, so
-           * say so instead of answering wrongly */
-          if (existed && (nty_eq(a->lnty[bi], want) == 0 || a->lfloat[bi] != wantf ||
-                          a->lstr[bi] != wants || a->lbool[bi] != wantb)) {
-            a->had_error = 1;
-            diag_add(a->d, DIAG_ERROR, 9001, bind->tok,
-                     "native backend gives one frame slot per name, so binding "
-                     "`%.*s` to a different type in another arm would read back "
-                     "the wrong width — give each arm its own name",
-                     bind->tok.len, bind->tok.start);
-          } else {
-            a->lfloat[bi] = wantf;
-            a->lstr[bi] = wants;
-            a->lbool[bi] = wantb;
-            a->lnty[bi] = want;
-          }
-          p++;
-        }
+        if (t && arm->kind == ND_ARM) { collect_tagged_arm(a, t, arm); continue; }
+        int sv = a->nvis;
+        collect_locals(a, arm);
+        a->nvis = sv;
       }
+      return;
+    }
+    default:
+      break;
   }
-  Node *done = n->kind == ND_VARDECL ? vardecl_init(n) : NULL; /* collected above */
-  for (int i = 0; i < n->nkids; i++)
-    if (n->kids[i] != done) collect_locals(a, n->kids[i]);
+  collect_kids(a, n);
 }
 
 /* Frame layout. x29 = sp after the prologue; the saved x29/x30 pair sits at
@@ -2994,7 +3150,9 @@ static void legalize_frame_offsets(Asm *a, size_t from) {
 static void gen_function(Asm *a, Node *fn, Token sname) {
   int is_main = !sname.len && name_is(fn->tok, "main");
   a->nlocals = 0;
+  a->nvis = 0;
   a->cursor = 16;
+  for (int i = 0; i < a->ndefer; i++) free(a->defer_vis[i]);
   a->ndefer = 0;
   a->nloops = 0;
 
@@ -3009,28 +3167,33 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
   for (int i = 0; i < nparams; i++) {
     Node *p = params->kids[i];
     Node *pt = decl_type(p);
+    int li;
     if (sname.len && i == 0 && name_is(p->tok, "self")) {
-      local_add_full(a, p->tok, 1, sname, 1); /* self: pointer to the struct */
+      li = decl_add(a, p, p->tok, 1, sname, 1); /* self: pointer to the struct */
     } else if (pt && pt->kind == ND_TYPE_NAME && is_agg_type(a, pt->tok)) {
-      local_add_full(a, p->tok, 1, pt->tok, 1); /* struct/tagged param: by pointer */
+      li = decl_add(a, p, p->tok, 1, pt->tok, 1); /* struct/tagged param: by pointer */
     } else if (type_is_slice(pt)) {
-      local_add_full(a, p->tok, 2, (Token){0}, 0); /* slice param: {ptr,len} in 2 regs */
-      int li = local_idx(a, p->tok);
-      a->lslice[li] = 1;
-      Node *et = slice_elem_type(pt);
-      a->lelemf[li] = type_is_float(et);
-      a->lelemn[li] = type_nty(et);
-      a->lelems[li] = type_is_string(et);
+      li = decl_add(a, p, p->tok, 2, (Token){0}, 0); /* slice param: {ptr,len} in 2 regs */
+      if (li >= 0) {
+        a->lslice[li] = 1;
+        Node *et = slice_elem_type(pt);
+        a->lelemf[li] = type_is_float(et);
+        a->lelemn[li] = type_nty(et);
+        a->lelems[li] = type_is_string(et);
+      }
     } else {
-      local_add(a, p->tok);
-      a->lfloat[local_idx(a, p->tok)] = type_is_float(pt);
-      a->lstr[local_idx(a, p->tok)] = type_is_string(pt);
-      a->lbool[local_idx(a, p->tok)] = type_is_bool(pt);
-      a->lnty[local_idx(a, p->tok)] = type_nty(pt);
+      li = decl_add(a, p, p->tok, 1, (Token){0}, 0);
+      if (li >= 0) {
+        a->lfloat[li] = type_is_float(pt);
+        a->lstr[li] = type_is_string(pt);
+        a->lbool[li] = type_is_bool(pt);
+        a->lnty[li] = type_nty(pt);
+      }
     }
+    vis_push(a, li); /* parameters are in scope for the whole body */
   }
   Node *body = find_kid(fn, ND_BLOCK);
-  collect_locals(a, body);
+  collect_locals(a, body); /* leaves only the parameters in scope */
 
   int frame = (a->cursor + 15) & ~15; /* 16-align */
   if (frame < 16) frame = 16;
@@ -3062,7 +3225,8 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
   {
     int ii = 0, fi = 0;
     for (int i = 0; i < nparams; i++) {
-      int li = local_idx(a, params->kids[i]->tok);
+      int li = decl_find(a, params->kids[i], params->kids[i]->tok);
+      if (li < 0) continue; /* already reported */
       int off = a->offs[li];
       if (a->lslice[li]) { /* slice: {ptr,len} in two consecutive int regs */
         if (ii < 8) bfmt(&a->text, "\tstr\tx%d, [x29, #%d]\n", ii, off);
@@ -3230,6 +3394,7 @@ char *codegen_asm(Node *root, Diagnostics *out) {
   }
 
   int had = a->had_error || out->error_count > 0;
+  for (int i = 0; i < a->ndefer; i++) free(a->defer_vis[i]);
   free(a->text.s);
   free(a->cstr.s);
   free(a);

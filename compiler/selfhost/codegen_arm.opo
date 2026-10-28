@@ -60,6 +60,9 @@ struct Arm {
   fnTest: i32                // inside test block k: k+1 (0 = an ordinary function)
   lbl: i32                   // label counter
   errs: List<string>         // E9001 diagnostics from verify() — empty = safe to emit
+  visNames: List<string>     // verify: the names in scope, innermost last (vScope)
+  visLam: i32                // verify: > 0 inside a lambda body (its own frame)
+  visBase: i32               // verify: visNames below this belong to an enclosing frame
 
   func nextLbl(self: *Arm) -> i32 { self.lbl = self.lbl + 1  return self.lbl }
   // The label every exit of the current function branches to. A test block is
@@ -718,21 +721,13 @@ struct Arm {
           if ty == "[]" { ty = "List" }            // a []T param is a List too
           if self.isStructName(ty) { kind = 2 }   // struct params arrive by pointer
         } else if n.kind == NK.letd {
-          let init = p.kid(i, 0)
-          ty = if n.typ != "" { n.typ } else { self.exprType(p, init) }
-          elem = self.elemType(p, init)           // List<T>{} / another container / a call
-          if ty == "[]" {                         // []T / [N]T reuse the List runtime
-            ty = "List"
-            if n.typ2 != "" { elem = n.typ2 }
-          }
+          ty = self.letDeclType(p, i)
+          elem = self.letDeclElem(p, i)
           if self.isStructName(ty) { kind = 2 }   // struct values are held by pointer
         } else {
           // for v in <iterable>: a struct element binds by address
-          let et = self.elemType(p, p.kid(i, 0))
-          if et != "" {
-            ty = et
-            if self.isStructName(et) { kind = 2 }
-          }
+          ty = self.forDeclType(p, i)
+          if self.isStructName(ty) { kind = 2 }
         }
         self.scopeNames.append(n.text)
         self.scopeOffs.append(self.cursor)
@@ -786,6 +781,25 @@ struct Arm {
       if c != initDone { self.collect(p, c) }
       c = p.nodes[c].next
     }
+  }
+  // the frame-slot type and element type collect() gives a `let`/`var`, and the
+  // type it gives a `for` variable
+  func letDeclType(self: *Arm, p: *Parser, i: i32) -> string {
+    let n = p.nodes[i]
+    var ty = if n.typ != "" { n.typ } else { self.exprType(p, p.kid(i, 0)) }
+    if ty == "[]" { ty = "List" }               // []T / [N]T reuse the List runtime
+    return ty
+  }
+  func letDeclElem(self: *Arm, p: *Parser, i: i32) -> string {
+    let n = p.nodes[i]
+    var elem = self.elemType(p, p.kid(i, 0))   // List<T>{} / another container / a call
+    if n.typ == "[]" && n.typ2 != "" { elem = n.typ2 }
+    return elem
+  }
+  func forDeclType(self: *Arm, p: *Parser, i: i32) -> string {
+    let et = self.elemType(p, p.kid(i, 0))
+    if et != "" { return et }
+    return "i32"
   }
   // frame slot holding whether a defer statement was reached, -1 if unknown
   func defOff(self: *Arm, node: i32) -> i32 {
@@ -2625,6 +2639,137 @@ struct Arm {
     }
     let body = p.kid(i, p.kidCount(i) - 1)
     if body >= 0 && p.nodes[body].kind == NK.block { self.vBlock(p, body) }
+    self.vScopeFn(p, i)
+  }
+  // ---- F32: one frame slot per name ------------------------------------------
+  // collect() gives each name ONE frame slot, with one type, per function. A
+  // declaration that shadows a name still in scope would overwrite the outer
+  // value, and a sibling block's `let v` of another type would be read at the
+  // first one's type. Both are refused; a same-typed sibling reuses the slot
+  // safely, since the two lifetimes never overlap.
+  func vScopeFn(self: *Arm, p: *Parser, i: i32) {
+    self.visNames = List<string>{}
+    self.visLam = 0
+    self.visBase = 0
+    var c = p.nodes[i].first
+    while c != -1 {
+      if p.nodes[c].kind == NK.param { self.visNames.append(p.nodes[c].text) }
+      c = p.nodes[c].next
+    }
+    let body = p.kid(i, p.kidCount(i) - 1)
+    if body >= 0 && p.nodes[body].kind == NK.block { self.vScope(p, body) }
+  }
+  func visHas(self: *Arm, name: string) -> bool {
+    var k = self.visBase
+    while k < self.visNames.len {
+      if self.visNames[k] == name { return true }
+      k = k + 1
+    }
+    return false
+  }
+  func visTrunc(self: *Arm, n: i32) {
+    var out = List<string>{}
+    var k = 0
+    while k < n {
+      out.append(self.visNames[k])
+      k = k + 1
+    }
+    self.visNames = out
+  }
+  func vDeclare(self: *Arm, p: *Parser, at: i32, name: string, ty: string, elem: string) {
+    if name == "" || name == "_" { return }
+    if self.visHas(name) {
+      self.bad(p, at, format("redeclaring `{}` while an outer `{}` is in scope (one frame slot per name)", name, name))
+    } else if self.visLam == 0 && (self.localType(name) != ty || self.localElem(name) != elem) {
+      self.bad(p, at, format("`{}` declared again as a `{}`, where an earlier `{}` in this function is a `{}` (one frame slot per name)", name, ty, name, self.localType(name)))
+    }
+    self.visNames.append(name)
+  }
+  func vScopeKids(self: *Arm, p: *Parser, i: i32) {
+    var c = p.nodes[i].first
+    while c != -1 {
+      self.vScope(p, c)
+      c = p.nodes[c].next
+    }
+  }
+  func vScope(self: *Arm, p: *Parser, i: i32) {
+    if i < 0 { return }
+    let n = p.nodes[i]
+    if n.kind == NK.block {
+      let k = self.visNames.len
+      self.vScopeKids(p, i)
+      self.visTrunc(k)
+      return
+    }
+    if n.kind == NK.letd {
+      if n.first != -1 { self.vScope(p, p.kid(i, 0)) }   // read in the outer scope
+      self.vDeclare(p, i, n.text, self.letDeclType(p, i), self.letDeclElem(p, i))
+      return
+    }
+    if n.kind == NK.forst {
+      self.vScope(p, p.kid(i, 0))
+      let k = self.visNames.len
+      self.vDeclare(p, i, n.text, self.forDeclType(p, i), "")
+      self.vScope(p, p.kid(i, 1))
+      self.visTrunc(k)
+      return
+    }
+    if n.kind == NK.ifst && n.text != "" {               // if-let: bound in `then` only
+      self.vScope(p, p.kid(i, 0))
+      let k = self.visNames.len
+      self.vDeclare(p, i, n.text, "i32", "")
+      self.vScope(p, p.kid(i, 1))
+      self.visTrunc(k)
+      self.vScope(p, p.kid(i, 2))
+      return
+    }
+    if n.kind == NK.arm {                                 // payload names: this arm only
+      let k = self.visNames.len
+      var c = n.first
+      while c != -1 {
+        if p.nodes[c].kind == NK.variant {
+          var bi = 0
+          var bf = p.nodes[c].first
+          while bf != -1 {
+            if p.nodes[bf].kind == NK.param {
+              var bt = self.variantFieldType(p.nodes[c].text, bi)
+              if bt == "" { bt = "i32" }
+              self.vDeclare(p, bf, p.nodes[bf].text, bt, "")
+              bi = bi + 1
+            }
+            bf = p.nodes[bf].next
+          }
+        }
+        c = p.nodes[c].next
+      }
+      self.vScopeKids(p, i)
+      self.visTrunc(k)
+      return
+    }
+    if n.kind == NK.binop && n.text == "catch" && n.typ != "" {   // `catch (e)`
+      self.vScope(p, p.kid(i, 0))
+      let k = self.visNames.len
+      self.vDeclare(p, i, n.typ, "error", "")
+      self.vScope(p, p.kid(i, 1))
+      self.visTrunc(k)
+      return
+    }
+    if n.kind == NK.lambda {                              // its own frame and names
+      let base = self.visBase
+      let k = self.visNames.len
+      self.visBase = k
+      self.visLam = self.visLam + 1
+      var c = n.first
+      while c != -1 {
+        if p.nodes[c].kind == NK.param { self.visNames.append(p.nodes[c].text) } else { self.vScope(p, c) }
+        c = p.nodes[c].next
+      }
+      self.visLam = self.visLam - 1
+      self.visTrunc(k)
+      self.visBase = base
+      return
+    }
+    self.vScopeKids(p, i)
   }
   // a test block is a throws-void function of its own: same frame, same
   // pending-error flag, so `throw`/`try`/`catch` inside one verify like any body
@@ -2637,6 +2782,7 @@ struct Arm {
     self.vFrame(p, i)
     let body = p.kid(i, 0)
     if body >= 0 && p.nodes[body].kind == NK.block { self.vBlock(p, body) }
+    self.vScopeFn(p, i)
   }
   func vBlock(self: *Arm, p: *Parser, i: i32) {
     var c = p.nodes[i].first
@@ -3794,7 +3940,7 @@ func newArm() -> Arm {
     fltNodes: List<i32>{}, strNodes: List<i32>{}, lamNodes: List<i32>{},
     freestanding: false, testMode: false,
     loopId: 0, loopKind: 0, curStruct: "", fnName: "", fnTest: 0, lbl: 0,
-    errs: List<string>{}
+    errs: List<string>{}, visNames: List<string>{}, visLam: 0, visBase: 0
   }
 }
 
