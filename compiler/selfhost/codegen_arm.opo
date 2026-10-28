@@ -330,7 +330,7 @@ struct Arm {
     return false
   }
   func fieldCount(self: *Arm, sn: string) -> i32 {
-    var n = 0
+    var n: i32 = 0
     var i = 0
     while i < self.sfStruct.len {
       if self.sfStruct[i] == sn { n = n + 1 }
@@ -454,7 +454,7 @@ struct Arm {
   }
   // widest payload across an enum's variants, for a uniform block size
   func enumWidth(self: *Arm, en: string) -> i32 {
-    var w = 0
+    var w: i32 = 0
     var i = 0
     while i < self.evEnum.len {
       if self.evEnum[i] == en && self.evArity[i] > w { w = self.evArity[i] }
@@ -481,7 +481,7 @@ struct Arm {
     return 0 - 1
   }
   func strLabel(self: *Arm, node: i32) -> i32 {
-    var i = 0
+    var i: i32 = 0
     while i < self.strNodes.len {
       if self.strNodes[i] == node { return i }
       i = i + 1
@@ -494,7 +494,7 @@ struct Arm {
     if n.kind == NK.arm { return self.branchType(p, p.kid(i, p.kidCount(i) - 1)) }
     if n.kind != NK.block { return self.exprType(p, i) }
     var c = n.first
-    var last = 0 - 1
+    var last: i32 = 0 - 1
     while c != -1 {
       last = c
       c = p.nodes[c].next
@@ -535,7 +535,7 @@ struct Arm {
     // cannot be typed here reads as, so the first arm that says more decides:
     // `else => "outer"` types a switch whose first arm is a block
     if n.kind == NK.switchst {
-      var a = 1
+      var a: i32 = 1
       while a < p.kidCount(i) {
         let bt = self.branchType(p, p.kid(i, a))
         if bt != "i32" { return bt }
@@ -628,7 +628,7 @@ struct Arm {
     return false
   }
   func fltLabel(self: *Arm, node: i32) -> i32 {
-    var i = 0
+    var i: i32 = 0
     while i < self.fltNodes.len {
       if self.fltNodes[i] == node { return i }
       i = i + 1
@@ -672,7 +672,7 @@ struct Arm {
     }
   }
   func lamLabel(self: *Arm, node: i32) -> i32 {
-    var i = 0
+    var i: i32 = 0
     while i < self.lamNodes.len {
       if self.lamNodes[i] == node { return i }
       i = i + 1
@@ -702,7 +702,7 @@ struct Arm {
     let n = p.nodes[i]
     // a `let`'s initializer first: its switch payload bindings and block-arm
     // locals must be known before the `let`'s own type is read off it
-    var initDone = 0 - 1
+    var initDone: i32 = 0 - 1
     if n.kind == NK.letd && n.first != -1 {
       initDone = p.kid(i, 0)
       self.collect(p, initDone)
@@ -743,7 +743,7 @@ struct Arm {
       }
     }
     if n.kind == NK.variant && n.first != -1 {
-      var bi = 0                                  // switch payload bindings
+      var bi: i32 = 0                             // switch payload bindings
       var bf = n.first
       while bf != -1 {
         if p.nodes[bf].kind == NK.param && self.off(p.nodes[bf].text) < 0 {
@@ -1115,7 +1115,7 @@ struct Arm {
         io.println("\tstr\tx0, [sp, #-16]!")
         self.genExpr(p, p.kid(i, 1), io)
         io.println("\tstr\tx0, [sp, #-16]!")
-        var f = 0
+        var f: i32 = 0
         while f < nf {
           let ft = self.fieldTypeAt(sn, f)
           io.println("\tldr\tx9, [sp, #16]")
@@ -1308,7 +1308,7 @@ struct Arm {
       }
       if n.text.len > 0 {
         var c = n.first
-        var argc = 0
+        var argc: i32 = 0
         while c != -1 {                          // evaluate + push each argument
           self.genExpr(p, c, io)
           self.coerce(p, c, self.paramType(n.text, argc), io)
@@ -1343,7 +1343,7 @@ struct Arm {
           io.println("\tldr\tx2, [sp]")
           io.println("\tstr\tx1, [x2]")           // the tag
           var fa = p.nodes[callee].next
-          var fi = 1
+          var fi: i32 = 1
           while fa != -1 {                          // payload fields follow it
             self.genExpr(p, fa, io)
             self.coerce(p, fa, self.variantFieldType(mname, fi - 1), io)
@@ -1381,7 +1381,7 @@ struct Arm {
         if p.nodes[recv].kind == NK.name && self.isStructName(p.nodes[recv].text) &&
            self.isStaticMethod(p.nodes[recv].text, mname) {
           var sa = p.nodes[callee].next
-          var sargc = 0
+          var sargc: i32 = 0
           while sa != -1 {
             self.genExpr(p, sa, io)
             self.coerce(p, sa, self.paramType(mname, sargc), io)
@@ -1484,7 +1484,7 @@ struct Arm {
         self.genExpr(p, recv, io)                // struct address (self) in x0
         io.println("\tstr\tx0, [sp, #-16]!")
         var a = p.nodes[callee].next
-        var argc = 1
+        var argc: i32 = 1
         while a != -1 {                          // remaining arguments
           self.genExpr(p, a, io)
           self.coerce(p, a, self.paramType(mname, argc), io)
@@ -1665,8 +1665,8 @@ struct Arm {
     let nk = p.kidCount(i)                       // kid 0 = subject, kids 1.. = arms
     self.genExpr(p, p.kid(i, 0), io)            // subject → x0
     io.println("\tstr\tx0, [sp, #-16]!")        // save subject
-    var elseArm = 0 - 1
-    var a = 1
+    var elseArm: i32 = 0 - 1
+    var a: i32 = 1
     while a < nk {
       let arm = p.kid(i, a)
       if p.nodes[arm].text == "else" {
@@ -1674,7 +1674,7 @@ struct Arm {
       } else {
         // every alternative before the body is a candidate for this arm
         let pc = p.kidCount(arm) - 1
-        var q = 0
+        var q: i32 = 0
         while q < pc {
           let pat = p.kid(arm, q)
           io.println("\tldr\tx0, [sp]")         // peek subject
@@ -1716,7 +1716,7 @@ struct Arm {
       io.println(format("Larm{}_{}:", id, a))
       // bind this arm's payload names to the block's fields
       let pn = p.kidCount(arm) - 1
-      var qq = 0
+      var qq: i32 = 0
       while qq < pn {
         let pat = p.kid(arm, qq)
         if p.nodes[pat].kind == NK.variant {
@@ -1833,7 +1833,7 @@ struct Arm {
     io.println("\t.section __TEXT,__cstring,cstring_literals")
     io.print(format("Lfmtc{}:\t.asciz \"", k))
     var j = 1
-    var ai = 0
+    var ai: i32 = 0
     while j < lit.len - 1 {
       if lit[j] == '{' && j + 1 < lit.len && lit[j + 1] == '}' {
         var at = ""
@@ -1855,7 +1855,7 @@ struct Arm {
     io.println("\tstp\tx21, x22, [sp, #16]")
     io.println("\tstp\tx23, x24, [sp, #32]")
     io.println("\tstp\tx25, x26, [sp, #48]")
-    var a = 0
+    var a: i32 = 0
     while a < n {
       self.genExpr(p, p.kid(i, a + 1), io)
       let aty = self.exprType(p, p.kid(i, a + 1))
@@ -2515,7 +2515,7 @@ struct Arm {
            name == "eprint" || name == "eprintln" || name == "arcLive" || name == "rcOf"
   }
   func enumVariantCount(self: *Arm, en: string) -> i32 {
-    var c = 0
+    var c: i32 = 0
     var i = 0
     while i < self.evEnum.len {
       if self.evEnum[i] == en { c = c + 1 }
@@ -2564,7 +2564,7 @@ struct Arm {
   }
 
   func verify(self: *Arm, p: *Parser, root: i32) {
-    var nt = 0
+    var nt: i32 = 0
     var c = p.nodes[root].first
     while c != -1 {
       let n = p.nodes[c]
@@ -2701,7 +2701,7 @@ struct Arm {
   }
   func visTrunc(self: *Arm, n: i32) {
     var out = List<string>{}
-    var k = 0
+    var k: i32 = 0
     while k < n {
       out.append(self.visNames[k])
       k = k + 1
@@ -2760,7 +2760,7 @@ struct Arm {
       var c = n.first
       while c != -1 {
         if p.nodes[c].kind == NK.variant {
-          var bi = 0
+          var bi: i32 = 0
           var bf = p.nodes[c].first
           while bf != -1 {
             if p.nodes[bf].kind == NK.param {
@@ -2932,14 +2932,14 @@ struct Arm {
     let isEnum = self.isEnumName(st)
     var covered = 0
     var hasElse = false
-    var a = 1
+    var a: i32 = 1
     while a < nk {
       let arm = p.kid(i, a)
       if p.nodes[arm].text == "else" {
         hasElse = true
       } else {
         let pc = p.kidCount(arm) - 1
-        var q = 0
+        var q: i32 = 0
         while q < pc {
           let pat = p.kid(arm, q)
           if p.nodes[pat].kind == NK.range {
@@ -3187,7 +3187,7 @@ struct Arm {
       if p.kidCount(i) - 1 > 6 {
         self.bad(p, i, format("format() with {} value arguments (6 is the limit)", p.kidCount(i) - 1))
       }
-      var fa = 1
+      var fa: i32 = 1
       while fa < p.kidCount(i) {
         self.vExpr(p, p.kid(i, fa))
         fa = fa + 1
@@ -3347,7 +3347,7 @@ struct Arm {
   }
   // verify an argument list, returning how many arguments it holds
   func vArgs(self: *Arm, p: *Parser, first: i32) -> i32 {
-    var k = 0
+    var k: i32 = 0
     var a = first
     while a != -1 {
       self.vExpr(p, a)
@@ -3735,7 +3735,7 @@ struct Arm {
     // testMode says it is live.
     let runner = wantRunner(p, root, self.testMode)
     self.testMode = runner
-    var c = 0 - 1
+    var c: i32 = 0 - 1
     // read-only data: printf formats + every string literal
     self.collectStrs(p, root)
     self.collectLambdas(p, root)
@@ -3785,7 +3785,7 @@ struct Arm {
       c = p.nodes[c].next
     }
     if runner {                                  // one function per test block
-      var tk = 0
+      var tk: i32 = 0
       c = p.nodes[root].first
       while c != -1 {
         if p.nodes[c].kind == NK.testd {
@@ -3845,7 +3845,7 @@ struct Arm {
       io.println("\tldp\tx29, x30, [sp], #16")
       io.println("\tret")
     }
-    var lk = 0                                  // hoisted lambda bodies
+    var lk: i32 = 0                             // hoisted lambda bodies
     while lk < self.lamNodes.len {
       self.genLambda(p, self.lamNodes[lk], lk, io)
       lk = lk + 1
@@ -3999,7 +3999,7 @@ func hasRunOf(p: *Parser, root: i32) -> bool {
   return false
 }
 func countTests(p: *Parser, root: i32) -> i32 {
-  var n = 0
+  var n: i32 = 0
   var c = p.nodes[root].first
   while c != -1 {
     if p.nodes[c].kind == NK.testd { n = n + 1 }
@@ -4095,7 +4095,7 @@ func dirOf(path: string) -> string {
 // `base` prefixed with `n` parent steps ("x", 2 → "x/../..")
 func upDir(base: string, n: i32) -> string {
   var out = base
-  var k = 0
+  var k: i32 = 0
   while k < n {
     out = format("{}/..", out)
     k = k + 1
@@ -4180,7 +4180,7 @@ struct Merger {
     self.seen.append(rel)
     var src = ""
     var path = ""
-    var up = 0
+    var up: i32 = 0
     while up < 4 && src.len == 0 {
       path = format("{}/{}.opo", upDir(self.dir, up), rel)
       src = ctx.fs.readAll(path) catch ""

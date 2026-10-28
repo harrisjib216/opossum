@@ -12,7 +12,7 @@ pub func scratchSum(n: i32) -> i32 {
   var xs: []i32 = arena.alloc(i32, n)
   for i in 0..<n { xs[i] = i * i }
 
-  var total = 0
+  var total: i32 = 0
   for v in xs { total += v }
   return total
 }

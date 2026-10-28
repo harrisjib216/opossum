@@ -30,7 +30,7 @@ pub func signI(x: i32) -> i32 {
 
 // integer exponentiation by squaring
 pub func powI(base: i32, exp: i32) -> i32 {
-  var result = 1
+  var result: i32 = 1
   var b = base
   var e = exp
   while e > 0 {

@@ -60,6 +60,10 @@ typedef struct {
   /* the lambda an unannotated `let f = (x: i32) => …` was bound to, so a call
    * `f(n)` can be checked against its parameters (F29); NULL otherwise */
   Node *lambda;
+  /* the value a `const` binding names, so a use of it folds to that value and
+   * is range-checked where it lands (a local `const` as much as a top-level
+   * one); NULL otherwise */
+  Node *cinit;
 } Sym;
 
 typedef struct Scope {
@@ -102,6 +106,7 @@ static void scope_add(Scope *s, Token t, int flags, Type type, Node *tnode) {
   s->syms[s->n].tnode = tnode;
   s->syms[s->n].file = NULL;
   s->syms[s->n].lambda = NULL;
+  s->syms[s->n].cinit = NULL;
   s->n++;
 }
 
@@ -647,6 +652,18 @@ static CInt cint_bits(TokenKind op, CInt a, CInt b) {
 static Node *call_arg(Node *n, int i); /* fwd */
 static int int_type_range(Token name, int *is_signed, unsigned long long *max,
                           unsigned long long *min_mag); /* fwd */
+
+/* The value a `const` named `name` stands for, as seen from here: a local
+ * `const` (its binding remembers it) or a top-level one. NULL when the name is
+ * no `const`, or a binding of the same name shadows it. */
+static Node *const_value(Ctx *c, Token name) {
+  Sym *s = scope_lookup(c->scope, name);
+  if (!s || !(s->flags & F_CONST)) return NULL;
+  if (s->cinit) return s->cinit;
+  Node *d = top_decl(c, ND_VARDECL, name);
+  return d ? value_kid(d) : NULL;
+}
+
 static CInt cint_eval(Ctx *c, Node *n, int depth) {
   if (!n || depth > 32) return cint_none();
   switch (n->kind) {
@@ -668,10 +685,9 @@ static CInt cint_eval(Ctx *c, Node *n, int depth) {
       }
     }
     case ND_IDENT: {
-      /* a top-level `const`, unless a binding of the same name shadows it */
-      Sym *s = scope_lookup(c->scope, n->tok);
-      Node *d = (s && (s->flags & F_CONST)) ? top_decl(c, ND_VARDECL, n->tok) : NULL;
-      return d ? cint_eval(c, value_kid(d), depth + 1) : cint_none();
+      /* a `const`, unless a binding of the same name shadows it */
+      Node *v = const_value(c, n->tok);
+      return v ? cint_eval(c, v, depth + 1) : cint_none();
     }
     case ND_CALL: {
       /* `T(c)` on an integer constant: the conversion is checked (§6), so when
@@ -708,9 +724,8 @@ static int is_float_const(Ctx *c, Node *n, int depth) {
              (is_float_const(c, n->kids[0], depth + 1) ||
               is_float_const(c, n->kids[1], depth + 1));
     case ND_IDENT: {
-      Sym *s = scope_lookup(c->scope, n->tok);
-      Node *d = (s && (s->flags & F_CONST)) ? top_decl(c, ND_VARDECL, n->tok) : NULL;
-      return d && is_float_const(c, value_kid(d), depth + 1);
+      Node *v = const_value(c, n->tok);
+      return v && is_float_const(c, v, depth + 1);
     }
     default: return 0;
   }
@@ -854,6 +869,42 @@ static Type check_wrap_truncate(Ctx *c, Node *n, int nargs, Type vt) {
         "(§6: convert it first — `wrapTruncate(%.*s, i64(x))`)",
         t->tok.len, t->tok.start);
   return (Type){T_INT, 0, t->tok};
+}
+
+/* Is `n` an untyped constant — literals, `-`/`~` and arithmetic over them, or
+ * a `const` bound to one? Only such an initializer gives a `let`/`var` the
+ * default type: an untyped result of anything else (`opt orelse 0`, a range's
+ * loop variable) is a type sema does not know, not a literal's. */
+static int is_untyped_const(Ctx *c, Node *n, int depth) {
+  if (!n || depth > 32) return 0;
+  switch (n->kind) {
+    case ND_INT:
+    case ND_FLOAT:
+      return 1;
+    case ND_UNARY:
+      return n->nkids == 1 && (n->tok.kind == TOK_MINUS || n->tok.kind == TOK_TILDE) &&
+             is_untyped_const(c, n->kids[0], depth + 1);
+    case ND_BINARY:
+      return n->nkids == 2 && is_arith(n->tok.kind) &&
+             is_untyped_const(c, n->kids[0], depth + 1) &&
+             is_untyped_const(c, n->kids[1], depth + 1);
+    case ND_IDENT: {
+      Sym *s = scope_lookup(c->scope, n->tok);
+      return s && (s->flags & F_CONST) && s->type.untyped;
+    }
+    default:
+      return 0;
+  }
+}
+
+/* the type an untyped constant takes when a runtime binding holds it: `i64`
+ * for an integer, `f64` for a float (as `n := 5` is an `int` in Go) */
+static Type default_type(Type t, Token at) {
+  static const char i64s[] = "i64", f64s[] = "f64";
+  Token name = at;
+  name.start = t.kind == T_FLOAT ? f64s : i64s;
+  name.len = 3;
+  return (Type){t.kind == T_FLOAT ? T_FLOAT : T_INT, 0, name};
 }
 
 /* infer a type for an expression, checking it (and its children) as we go */
@@ -3108,10 +3159,21 @@ static void check(Ctx *c, Node *n) {
       }
       /* `let c: i16 = 300`, `let a: [3]u8 = [1, 2, 300]` */
       if (typenode && init) check_const_range(c, typenode, init);
-      /* the binding's type: the annotation, else inferred from the init.
-       * literal-inferred bindings stay `untyped` so they adapt (conservative). */
-      define_full(c, n->tok, n->flags, SEMA_E_DUP, typenode ? declared : ity,
-                  typenode);
+      /* the binding's type: the annotation, else inferred from the init. A
+       * `let`/`var` is a runtime binding (§3), so an untyped constant gives it
+       * the default type, as both backends do: `let n = 5000000000` is an
+       * `i64`, and `takes(n)` for `takes(x: i32)` is an error rather than a
+       * truncation. A `const` stays an untyped constant; each use of it is
+       * range-checked where it lands. */
+      Type bound = typenode ? declared : ity;
+      if (!typenode && init && !(n->flags & F_CONST) && ity.untyped &&
+          is_untyped_const(c, init, 0))
+        bound = default_type(ity, n->tok);
+      define_full(c, n->tok, n->flags, SEMA_E_DUP, bound, typenode);
+      if ((n->flags & F_CONST) && init) {
+        Sym *cs = scope_find_local(c->scope, n->tok);
+        if (cs && !cs->cinit) cs->cinit = init;
+      }
       /* `let f = (x: i32) => …`: a call `f(n)` is checked against it (F29) */
       if (!typenode && init && init->kind == ND_LAMBDA) {
         Sym *ls = scope_find_local(c->scope, n->tok);

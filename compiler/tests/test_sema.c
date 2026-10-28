@@ -376,6 +376,21 @@ int main(void) {
   expect("a label on an unlabelled payload",
          F31_SHAPE "func f() { let s = Shape.tri(a: 1.0, b: 2.0) }", SEMA_E_NO_PARAM);
 
+  /* a `let`/`var` holding an untyped constant takes the default type (§3) */
+  expect("a literal-inferred let is an i64",
+         "func t(x: i32) {}\nfunc f() { let n = 5000000000\n t(n) }", SEMA_E_ASSIGN_TYPE);
+  expect("a literal-inferred let into an i32 binding",
+         "func f() { let n = 5\n let y: i32 = n }", SEMA_E_ASSIGN_TYPE);
+  expect("a literal-inferred var is an f64",
+         "func f() { var x = 1.5\n let y: f32 = x }", SEMA_E_ASSIGN_TYPE);
+  expect("an i32 assigned to a literal-inferred var",
+         "func f(k: i32) { var x = 0\n x = k }", SEMA_E_ASSIGN_TYPE);
+  expect("a literal-inferred var with an i64 ok",
+         "func f(k: i64) { var x = 0\n x = k\n let y: i64 = x + 1 }", 0);
+  expect("a local const adapts ok", "func t(x: i32) {}\nfunc f() { const K = 7\n t(K) }", 0);
+  expect("a local const that does not fit",
+         "func t(x: i32) {}\nfunc f() { const K = 5000000000\n t(K) }", SEMA_E_INT_RANGE);
+
   if (failures == 0) {
     printf("  all sema unit tests passed\n");
     return 0;

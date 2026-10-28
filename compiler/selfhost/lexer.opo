@@ -78,10 +78,10 @@ func opLen(src: string, i: i32) -> i32 {
 // file-attributing entry point, not just the `lex` wrapper below.
 pub func lexIn(src: string, file: string) -> List<Token> {
   var toks = List<Token>{}
-  var i = 0
-  var line = 1
-  var lineStart = 0
-  var scanned = 0
+  var i: i32 = 0
+  var line: i32 = 1
+  var lineStart: i32 = 0
+  var scanned: i32 = 0
   while i < src.len {
     // walk the line counter forward to this token's first byte (tokens are
     // produced left to right, so `scanned` only ever moves forward: O(n))

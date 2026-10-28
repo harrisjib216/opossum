@@ -177,7 +177,7 @@ pub struct Parser {
   }
   pub func kidCount(self: *Parser, i: i32) -> i32 {
     if i < 0 { return 0 }
-    var n = 0
+    var n: i32 = 0
     var c = self.nodes[i].first
     while c != -1 { n = n + 1  c = self.nodes[c].next }
     return n
@@ -188,7 +188,7 @@ pub struct Parser {
     // (kid(kid(i,0),1)), so -1 flows straight back in — guard like addKid does
     if i < 0 { return 0 - 1 }
     var c = self.nodes[i].first
-    var j = 0
+    var j: i32 = 0
     while c != -1 {
       if j == k { return c }
       j = j + 1
@@ -321,7 +321,7 @@ pub struct Parser {
       } else if t == "(" {
         let nameTok = self.pos - 1           // a bare call's callee is the token before `(`
         self.advance()
-        var c = -1
+        var c: i32 = -1
         if self.nodes[e].kind == NK.name {
           c = self.mk(NK.call, self.nodes[e].text)   // bare call: text = name, kids = args
           if nameTok >= 0 {
@@ -874,7 +874,7 @@ pub struct Parser {
 
   // ---- pretty-print the AST as an indented tree ----
   func dump(self: *Parser, i: i32, depth: i32, io: Console) {
-    var d = 0
+    var d: i32 = 0
     while d < depth { io.print("  ")  d = d + 1 }   // indent (no string concat)
     let n = self.nodes[i]
     if n.text.len > 0 {

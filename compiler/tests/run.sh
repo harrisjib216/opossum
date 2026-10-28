@@ -264,7 +264,7 @@ else
 fi
 # slices: array literals, .len, indexing, for-over-slice, slice fn args
 cat > $SCRATCH/opo_slice_test.opo <<'SLEOF'
-func sumSlice(xs: []i32) -> i32 { var s = 0; for v in xs { s += v } return s }
+func sumSlice(xs: []i32) -> i32 { var s: i32 = 0; for v in xs { s += v } return s }
 func main(ctx: Context) {
   let xs = [10, 20, 30, 40]
   ctx.io.println(xs.len)
@@ -1124,17 +1124,17 @@ num_trap "i8 min / -1" 'integer overflow in `/` on i8' \
 num_trap "i64 min / -1" 'integer overflow in `/` on i64' \
   'let m: i64 = -9223372036854775808  let n: i64 = -1  ctx.io.println(m / n)'
 num_trap "u8 << 8 (count at the width)" 'out of range for u8 (width 8)' \
-  'let a: u8 = 200  let n = 8  ctx.io.println(a << n)'
+  'let a: u8 = 200  let n: u8 = 8  ctx.io.println(a << n)'
 num_trap "u8 >> 8 (count at the width)" 'out of range for u8 (width 8)' \
-  'let a: u8 = 200  let n = 8  ctx.io.println(a >> n)'
+  'let a: u8 = 200  let n: u8 = 8  ctx.io.println(a >> n)'
 num_trap "i16 << 70 (count past the width)" 'out of range for i16 (width 16)' \
-  'let a: i16 = 3  let n = 70  ctx.io.println(a << n)'
+  'let a: i16 = 3  let n: i16 = 70  ctx.io.println(a << n)'
 num_trap "i64 >> 64 (count at the width)" 'out of range for i64 (width 64)' \
   'let a: i64 = -8  let n = 64  ctx.io.println(a >> n)'
-num_trap "u32 << -1 (negative count)" 'out of range for u32 (width 32)' \
-  'let a: u32 = 1  let n = 0 - 1  ctx.io.println(a << n)'
+num_trap "i32 << -1 (negative count)" 'out of range for i32 (width 32)' \
+  'let a: i32 = 1  let n: i32 = 0 - 1  ctx.io.println(a << n)'
 num_trap "x <<= 32 on a local" 'out of range for u32 (width 32)' \
-  'var a: u32 = 1  let n = 32  a <<= n  ctx.io.println(a)'
+  'var a: u32 = 1  let n: u32 = 32  a <<= n  ctx.io.println(a)'
 # i8 -128 % -1 is 0, not an overflow, and a divisor of 1 or 3 still divides
 cat > $SCRATCH/opo_ntrap_ok.opo <<'NTOEOF'
 profile app
@@ -2066,8 +2066,8 @@ PROG
 profile app
 func mix(a: i32, b: i32) -> i32 { return (a & b) | (a ^ b) }
 func main(ctx: Context) {
-  let a = 6
-  let b = 3
+  let a: i32 = 6
+  let b: i32 = 3
   ctx.io.println(format("{} {} {} {} {}", a & b, a | b, a ^ b, a << 2, a >> 1))
   ctx.io.println(format("{} {} {}", ~a, -8 >> 2, mix(a, b)))
   var m = 1
@@ -9685,6 +9685,80 @@ if grep -q "rect(width: f32, height: f32)" $SCRATCH/f31_fmt.opo && grep -q "circ
 else
   printf "  FAIL  opo fmt dropped payload labels: %s\n" "$(grep -E 'circle|rect' $SCRATCH/f31_fmt.opo | head -2 | tr '\n' ' ')"; status=1
 fi
+
+echo
+echo "== a let/var holding an untyped constant is an i64 or an f64 (§3) =="
+# A binding inferred from an untyped literal stayed untyped in sema and adapted
+# to any integer type, so `let n = 5000000000` passed to an `i32` parameter
+# printed 705032704 in both backends, and `let y: i32 = n` was accepted. A
+# `let`/`var` is a runtime binding (§3): it takes the default type, as both
+# backends already gave it. A `const` stays an untyped constant, range-checked
+# where it is used — a local one too, which was not followed at all.
+lit_rejects() {  # $1 = label, $2 = error code, $3 = line:col, $4 = body of main
+  printf 'func takes(x: i32) -> i64 { return i64(x) }\nfunc first<T>(a: T, b: T) -> T { return a }\nfunc main() {\n%s\n}\n' "$4" > $SCRATCH/opo_lit.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_lit.opo >$SCRATCH/lit.txt 2>&1; fc=$?
+  ./build/opo run $SCRATCH/opo_lit.opo >/dev/null 2>&1; fr=$?
+  ./build/opo native $SCRATCH/opo_lit.opo >/dev/null 2>&1; fn=$?
+  set -e
+  if [ "$fc" -eq 0 ]; then
+    printf "  FAIL  %s was accepted\n" "$1"; status=1
+  elif ! grep -q "opo_lit.opo:$3: error\[$2\]" $SCRATCH/lit.txt; then
+    printf "  FAIL  %s: expected error[%s] at %s, got: %s\n" "$1" "$2" "$3" "$(tr '\n' ' ' < $SCRATCH/lit.txt)"; status=1
+  elif [ "$fr" -eq 0 ] || [ "$fn" -eq 0 ]; then
+    printf "  FAIL  %s was accepted by opo run or opo native\n" "$1"; status=1
+  else
+    printf "  ok    %s is error[%s] at %s\n" "$1" "$2" "$3"
+  fi
+}
+lit_rejects "let n = 5000000000 passed to an i32 parameter" E0012 5:17 '  let n = 5000000000
+  println(takes(n))'
+lit_rejects "let n = 5000000000 bound to an i32" E0012 5:7 '  let n = 5000000000
+  let y: i32 = n'
+lit_rejects "var f = 1.5 bound to an f32" E0012 5:7 '  var f = 1.5
+  let g: f32 = f'
+lit_rejects "an i32 assigned to var x = 0" E0012 6:3 '  var x = 0
+  let k: i32 = 3
+  x = k'
+lit_rejects "let n = -1 and an i32 for one type variable" E0012 6:20 '  let n = -1
+  let k: i32 = 3
+  println(first(n, k))'
+lit_rejects "a local const that does not fit an i32 parameter" E0044 5:17 '  const K = 5000000000
+  println(takes(K))'
+# what stays legal: a const adapts where it fits, a literal-inferred binding is
+# an i64 (or f64) everywhere it goes, and an annotation picks another type
+cat > $SCRATCH/opo_litok.opo <<'PROG'
+func takes(x: i32) -> i64 { return i64(x) }
+func takel(x: i64) -> i64 { return x }
+func first<T>(a: T, b: T) -> T { return a }
+func main() {
+  const K = 7
+  println(takes(K))
+  let n = 5000000000
+  println(takel(n))
+  var acc = 0
+  acc = acc + n
+  println(acc)
+  let s: i32 = 40
+  var t: i32 = 2
+  t = t + s
+  println(takes(t))
+  let f = 1.5
+  let d: f64 = f * 2
+  println(d)
+  println(first(n, 1))
+  let m = K * 3
+  println(takel(m))
+}
+PROG
+for drv in run native; do
+  fo=$(./build/opo $drv $SCRATCH/opo_litok.opo 2>&1 | tr '\n' ' ')
+  if [ "$fo" = "7 5000000000 5000000000 42 3 5000000000 21 " ]; then
+    printf "  ok    opo %s: a const adapts, a literal-inferred let/var is an i64 or f64\n" "$drv"
+  else
+    printf "  FAIL  opo %s: literal-binding accept probe printed: %s\n" "$drv" "$fo"; status=1
+  fi
+done
 
 echo
 if [ "$status" -eq 0 ]; then
