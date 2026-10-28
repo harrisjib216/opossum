@@ -63,6 +63,7 @@ struct Arm {
   visNames: List<string>     // verify: the names in scope, innermost last (vScope)
   visLam: i32                // verify: > 0 inside a lambda body (its own frame)
   visBase: i32               // verify: visNames below this belong to an enclosing frame
+  arrNames: List<string>     // locals/params holding a fixed array or slice (`[N]T`/`[]T`)
 
   func nextLbl(self: *Arm) -> i32 { self.lbl = self.lbl + 1  return self.lbl }
   // The label every exit of the current function branches to. A test block is
@@ -735,6 +736,10 @@ struct Arm {
         self.scopeKinds.append(kind)
         self.scopeElem.append(elem)
         self.cursor = self.cursor + size
+        if n.typ == "[]" || (n.kind == NK.letd && n.typ == "" && n.first != -1 &&
+                             p.nodes[p.kid(i, 0)].kind == NK.arraylit) {
+          self.arrNames.append(n.text)
+        }
       }
     }
     if n.kind == NK.variant && n.first != -1 {
@@ -2545,6 +2550,7 @@ struct Arm {
            op == "&=" || op == "|=" || op == "^=" || op == "<<=" || op == ">>="
   }
   func resetFrame(self: *Arm) {
+    self.arrNames = List<string>{}
     self.scopeNames = List<string>{}
     self.scopeOffs = List<i32>{}
     self.scopeTypes = List<string>{}
@@ -2640,6 +2646,32 @@ struct Arm {
     let body = p.kid(i, p.kidCount(i) - 1)
     if body >= 0 && p.nodes[body].kind == NK.block { self.vBlock(p, body) }
     self.vScopeFn(p, i)
+  }
+  // ---- F30: arrays are values -----------------------------------------------
+  // `[N]T` is a value type (§5): a copy has elements of its own. Here arrays are
+  // heap lists shared by reference, so `var ys = xs` (or `ys = xs`, or a copy of
+  // an array field) would alias the two. Refuse the copy rather than share.
+  // A `[]T` cannot be told from a `[N]T` here (the parser drops N), so a slice
+  // copied the same way is refused too.
+  func isArrName(self: *Arm, name: string) -> bool {
+    var k = 0
+    while k < self.arrNames.len {
+      if self.arrNames[k] == name { return true }
+      k = k + 1
+    }
+    return false
+  }
+  func vArrayCopy(self: *Arm, p: *Parser, v: i32) {
+    if v < 0 { return }
+    let n = p.nodes[v]
+    if n.kind == NK.name && self.isArrName(n.text) {
+      self.bad(p, v, format("copying the array `{}` (arrays are shared lists here, so the copy would alias it)", n.text))
+    } else if n.kind == NK.member {
+      let bt = self.exprType(p, p.kid(v, 0))
+      if self.isStructName(bt) && self.fieldType(bt, n.text) == "[]" {
+        self.bad(p, v, format("copying the array field `{}` (arrays are shared lists here, so the copy would alias it)", n.text))
+      }
+    }
   }
   // ---- F32: one frame slot per name ------------------------------------------
   // collect() gives each name ONE frame slot, with one type, per function. A
@@ -2806,10 +2838,14 @@ struct Arm {
     if n.kind == NK.letd {
       if self.off(n.text) < 0 { self.bad(p, i, format("the binding `{}`", n.text)) }
       self.vExpr(p, p.kid(i, 0))
+      self.vArrayCopy(p, p.kid(i, 0))
     } else if n.kind == NK.assign {
       let lv = p.kid(i, 0)
       if n.text != "=" && !self.isAugOp(n.text) {
         self.bad(p, i, format("the `{}` assignment operator", n.text))
+      }
+      if n.text == "=" && p.nodes[lv].kind == NK.name && self.isArrName(p.nodes[lv].text) {
+        self.vArrayCopy(p, p.kid(i, 1))
       }
       if p.nodes[lv].kind == NK.name {
         if self.off(p.nodes[lv].text) < 0 {
@@ -3940,7 +3976,8 @@ func newArm() -> Arm {
     fltNodes: List<i32>{}, strNodes: List<i32>{}, lamNodes: List<i32>{},
     freestanding: false, testMode: false,
     loopId: 0, loopKind: 0, curStruct: "", fnName: "", fnTest: 0, lbl: 0,
-    errs: List<string>{}, visNames: List<string>{}, visLam: 0, visBase: 0
+    errs: List<string>{}, visNames: List<string>{}, visLam: 0, visBase: 0,
+    arrNames: List<string>{}
   }
 }
 

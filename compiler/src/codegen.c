@@ -147,6 +147,8 @@ typedef struct {
   int clos;         /* a capturing-lambda local: 1 + its index into closlam/
                      * closenv (0 otherwise). Kept on the binding, not in a
                      * table keyed by name, so a same-named sibling is not it. */
+  long long arrlen; /* N when the binding holds a `[N]T` value: an array, not
+                     * a slice view, so a copy of it copies the elements (§5) */
 } Binding;
 
 typedef struct {
@@ -388,7 +390,7 @@ static Ty var_ty(Gen *g, Token name) {
 static void var_set(Gen *g, Token name, Ty ty, Token sname, int is_ptr) {
   if (g->nvars >= 256) return;
   g->vars[g->nvars++] =
-      (Binding){name, ty, sname, is_ptr, (Token){0}, (Token){0}, 0, (Token){0}, NULL, 0};
+      (Binding){name, ty, sname, is_ptr, (Token){0}, (Token){0}, 0, (Token){0}, NULL, 0, 0};
 }
 static Token num_canon(Token t); /* fwd */
 /* a scalar binding whose declared type is the type name `tname` (a sized
@@ -401,13 +403,13 @@ static void var_set_n(Gen *g, Token name, Ty ty, Token sname, int is_ptr, Token 
 static void var_set_opt(Gen *g, Token name, Ty elem_ty, Token elem) {
   if (g->nvars >= 256) return;
   g->vars[g->nvars++] =
-      (Binding){name, elem_ty, (Token){0}, 0, elem, (Token){0}, 0, (Token){0}, NULL, 0};
+      (Binding){name, elem_ty, (Token){0}, 0, elem, (Token){0}, 0, (Token){0}, NULL, 0, 0};
 }
 /* a slice/array binding: `elem` is the element type name (len 0 = unknown). */
 static void var_set_slice(Gen *g, Token name, Token elem) {
   if (g->nvars >= 256) return;
   g->vars[g->nvars++] =
-      (Binding){name, TY_UNK, (Token){0}, 0, (Token){0}, elem, 0, (Token){0}, NULL, 0};
+      (Binding){name, TY_UNK, (Token){0}, 0, (Token){0}, elem, 0, (Token){0}, NULL, 0, 0};
 }
 /* ...and the declared type node with it, so `[]List<i64>` keeps the inner args */
 static void var_set_slice_t(Gen *g, Token name, Token elem, Node *type) {
@@ -418,13 +420,13 @@ static void var_set_slice_t(Gen *g, Token name, Token elem, Node *type) {
 static void var_set_err(Gen *g, Token name) {
   if (g->nvars >= 256) return;
   g->vars[g->nvars++] =
-      (Binding){name, TY_INT, (Token){0}, 0, (Token){0}, (Token){0}, 1, (Token){0}, NULL, 0};
+      (Binding){name, TY_INT, (Token){0}, 0, (Token){0}, (Token){0}, 1, (Token){0}, NULL, 0, 0};
 }
 /* a Channel<T> binding: sname marks it a channel, slice_elem is T. */
 static void var_set_chan(Gen *g, Token name, Token elem) {
   if (g->nvars >= 256) return;
   g->vars[g->nvars++] =
-      (Binding){name, TY_UNK, mk_tok("Channel"), 0, (Token){0}, elem, 0, (Token){0}, NULL, 0};
+      (Binding){name, TY_UNK, mk_tok("Channel"), 0, (Token){0}, elem, 0, (Token){0}, NULL, 0, 0};
 }
 static FuncInfo *func_info(Gen *g, Token name) {
   for (int i = 0; i < g->nfuncs; i++)
@@ -1029,6 +1031,13 @@ static Token slice_elem_of(Gen *g, Node *n) {
     Node *et = seq_elem_type(field_type_node(g, n));
     if (et && et->kind == ND_TYPE_NAME) return et->tok;
   }
+  /* a call to a function returning `[]T` / `[N]T` */
+  if (n->kind == ND_CALL && n->kids[0]->kind == ND_IDENT) {
+    FuncInfo *fi = func_info(g, n->kids[0]->tok);
+    Node *ret = fi && fi->decl ? find_kid(fi->decl, ND_RET) : NULL;
+    Node *et = ret && ret->nkids ? seq_elem_type(ret->kids[0]) : NULL;
+    if (et && et->kind == ND_TYPE_NAME) return et->tok;
+  }
   return (Token){0};
 }
 
@@ -1236,7 +1245,7 @@ static void bind_elem(Gen *g, Token name, Token elem, Node *etype) {
         (args && args->nkids > 0) ? args->kids[args->nkids - 1]->tok : (Token){0};
     if (g->nvars < 256)
       g->vars[g->nvars++] = (Binding){name,       TY_UNK, elem, 0, (Token){0},
-                                      inner, 0,   (Token){0}, etype, 0};
+                                      inner, 0,   (Token){0}, etype, 0, 0};
     return;
   }
   if (etype && (etype->kind == ND_TYPE_SLICE || etype->kind == ND_TYPE_ARRAY)) {
@@ -2825,6 +2834,32 @@ static long long array_type_len(Gen *g, Node *t) {
   return (v.ok && v.v > 0) ? v.v : 0;
 }
 
+/* The N of an expression that denotes a `[N]T` value — an array local or
+ * parameter, an array field, an array literal, a call returning `[N]T` — or 0
+ * for a slice (a view) and anything else. An array is a value type (§5): a
+ * copy of one copies its elements, where a copy of a slice shares them. */
+static long long array_value_len(Gen *g, Node *e) {
+  if (!e) return 0;
+  if (e->kind == ND_IDENT) {
+    Binding *b = var_find(g, e->tok);
+    if (!b) return 0;
+    return b->arrlen ? b->arrlen : array_type_len(g, b->tnode);
+  }
+  if (e->kind == ND_ARRAYLIT) return e->nkids;
+  if (e->kind == ND_MEMBER) return array_type_len(g, field_type_node(g, e));
+  if (e->kind == ND_CALL && e->kids[0]->kind == ND_IDENT) {
+    FuncInfo *fi = func_info(g, e->kids[0]->tok);
+    Node *ret = fi && fi->decl ? find_kid(fi->decl, ND_RET) : NULL;
+    return ret && ret->nkids ? array_type_len(g, ret->kids[0]) : 0;
+  }
+  return 0;
+}
+/* mark the binding just made for `name` as holding an `[N]T` value */
+static void var_mark_array(Gen *g, Token name, long long n) {
+  if (g->nvars > 0 && tok_eq(g->vars[g->nvars - 1].name, name))
+    g->vars[g->nvars - 1].arrlen = n;
+}
+
 /* May this expression stand as the initializer of a top-level declaration? It
  * becomes a C static initializer, which cannot run code and cannot read another
  * object's value — not even a `const` one. A `const` is compile-time by
@@ -4103,6 +4138,30 @@ static void gen_continue(Gen *g, Node *n) {
 
 static void gen_for(Gen *g, Node *n, int fi);
 
+/* A `[N]T` parameter is the caller's array by value (§5): copy it in at
+ * entry, so the callee never sees, nor makes, a change through the caller's
+ * storage. Its view pointed at the caller's array. */
+static void emit_array_param_copies(Gen *g, Node *fn) {
+  Node *ps = find_kid(fn, ND_PARAMS);
+  for (int i = 0; ps && i < ps->nkids; i++) {
+    Node *pt = param_type(ps->kids[i]);
+    long long alen = array_type_len(g, pt);
+    Node *et = seq_elem_type(pt);
+    if (!alen || !et || et->kind != ND_TYPE_NAME) continue;
+    char st[32], nb[160];
+    snprintf(st, sizeof(st), "__pa%d", g->tmp++);
+    emit_elem_ctype(g, et->tok);
+    snprintf(nb, sizeof(nb), " %s[%lld] = {0};\n", st, alen);
+    bemit(&g->out, nb);
+    Token pn = ps->kids[i]->tok;
+    snprintf(nb, sizeof(nb), "memcpy(%s, %.*s.ptr, sizeof %s[0] * (%.*s.len < %lld ? %.*s.len : %lld));\n",
+             st, pn.len, pn.start, st, pn.len, pn.start, alen, pn.len, pn.start, alen);
+    bemit(&g->out, nb);
+    snprintf(nb, sizeof(nb), "%.*s = (OpoSlice){ (void*)%s, %lld };\n", pn.len, pn.start, st, alen);
+    bemit(&g->out, nb);
+  }
+}
+
 /* is `name` a top-level const? */
 static int gconst_find(Gen *g, Token name) {
   for (int i = 0; i < g->ngconst; i++)
@@ -4145,6 +4204,22 @@ static Node *shadow_temp(Gen *g, Node *init) {
     g->vars[g->nvars++] = b;
   }
   return id;
+}
+
+/* a `return`'s value. A `[N]T` result is copied to the heap: the view of a
+ * local array pointed into the frame being popped. */
+static void gen_ret_value(Gen *g, Node *e) {
+  Node *rt = g->cur_ret_type;
+  Node *et = rt && rt->kind == ND_TYPE_ARRAY ? seq_elem_type(rt) : NULL;
+  if (et && et->kind == ND_TYPE_NAME) {
+    bemit(&g->out, "opo_arr_dup(");
+    gen_expr(g, e);
+    bemit(&g->out, ", sizeof(");
+    emit_elem_ctype(g, et->tok);
+    bemit(&g->out, "))");
+    return;
+  }
+  gen_expr(g, e);
 }
 
 static void gen_stmt(Gen *g, Node *n) {
@@ -4411,7 +4486,7 @@ static void gen_stmt(Gen *g, Node *n) {
           if (g->nvars < 256)
             g->vars[g->nvars++] = (Binding){n->tok, TY_UNK, coll,       0,
                                             (Token){0}, elem, 0, (Token){0},
-                                            ctype, 0};
+                                            ctype, 0, 0};
           return;
         }
       }
@@ -4500,6 +4575,36 @@ static void gen_stmt(Gen *g, Node *n) {
           snprintf(nb, sizeof(nb), ", %lld };\n", alen);
           bemit(&g->out, nb);
           var_set_slice_t(g, n->tok, elem, type);
+          var_mark_array(g, n->tok, alen);
+          return;
+        }
+        /* an array initialized from another array value — or a `[N]T` from
+         * any sequence — gets storage of its own and a copy of the elements
+         * (§5). Taking the source's view made `var ys = xs; ys[0] = 9` change
+         * xs too. */
+        long long clen = alen ? alen
+                       : (init && init->kind != ND_ARRAYLIT) ? array_value_len(g, init) : 0;
+        if (init && init->kind != ND_ARRAYLIT && clen && elem.len) {
+          char st[32], sv[32], nb[96];
+          snprintf(st, sizeof(st), "__ab%d", g->tmp++);
+          snprintf(sv, sizeof(sv), "__as%d", g->tmp++);
+          bemit(&g->out, "OpoSlice ");
+          bemit(&g->out, sv);
+          bemit(&g->out, " = ");
+          gen_expr(g, init);
+          bemit(&g->out, ";\n");
+          emit_elem_ctype(g, elem);
+          snprintf(nb, sizeof(nb), " %s[%lld] = {0};\n", st, clen);
+          bemit(&g->out, nb);
+          snprintf(nb, sizeof(nb), "memcpy(%s, %s.ptr, sizeof %s[0] * (%s.len < %lld ? %s.len : %lld));\n",
+                   st, sv, st, sv, clen, sv, clen);
+          bemit(&g->out, nb);
+          bemit(&g->out, "OpoSlice ");
+          bemit_tok(&g->out, n->tok);
+          snprintf(nb, sizeof(nb), " = { (void*)%s, %lld };\n", st, clen);
+          bemit(&g->out, nb);
+          var_set_slice_t(g, n->tok, elem, type);
+          var_mark_array(g, n->tok, clen);
           return;
         }
         bemit(&g->out, "OpoSlice ");
@@ -4510,6 +4615,8 @@ static void gen_stmt(Gen *g, Node *n) {
         g->lit_elem = (Token){0};
         bemit(&g->out, ";\n");
         var_set_slice_t(g, n->tok, elem, type);
+        /* `let xs = [1, 2, 3]` holds an array value, `[3]T` */
+        if (!type && init && init->kind == ND_ARRAYLIT) var_mark_array(g, n->tok, init->nkids);
         return;
       }
       /* a comp-folded initializer (`let x = comp {…}` / `comp expr`) → int local */
@@ -4600,6 +4707,27 @@ static void gen_stmt(Gen *g, Node *n) {
           return;
         }
       }
+      /* assigning to an array copies the elements into its own storage (§5);
+       * assigning the view would alias the two, and to an array field it
+       * assigned a temporary and changed nothing */
+      if (n->tok.kind == TOK_EQ && array_value_len(g, n->kids[0])) {
+        Token elem = slice_elem_of(g, n->kids[0]);
+        if (!elem.len) { unsupported(g, n->tok, "assigning to an array of this element type"); return; }
+        char d[32], sv[32];
+        snprintf(d, sizeof(d), "__ad%d", g->tmp++);
+        snprintf(sv, sizeof(sv), "__as%d", g->tmp++);
+        bemit(&g->out, "{ OpoSlice "); bemit(&g->out, d); bemit(&g->out, " = ");
+        gen_expr(g, n->kids[0]);
+        bemit(&g->out, "; OpoSlice "); bemit(&g->out, sv); bemit(&g->out, " = ");
+        gen_expr(g, n->kids[1]);
+        bemit(&g->out, ";\nmemmove("); bemit(&g->out, d); bemit(&g->out, ".ptr, ");
+        bemit(&g->out, sv); bemit(&g->out, ".ptr, sizeof(");
+        emit_elem_ctype(g, elem);
+        bemit(&g->out, ") * ("); bemit(&g->out, sv); bemit(&g->out, ".len < ");
+        bemit(&g->out, d); bemit(&g->out, ".len ? "); bemit(&g->out, sv);
+        bemit(&g->out, ".len : "); bemit(&g->out, d); bemit(&g->out, ".len)); }\n");
+        return;
+      }
       /* compound assignment to a sized integer: `x op= y` stores the
        * width-correct `x op y` (the target is evaluated once, by address) */
       {
@@ -4675,13 +4803,13 @@ static void gen_stmt(Gen *g, Node *n) {
         if (g->cur_throw_kind == 2) {
           bemit(&g->out, "(Res_"); bemit_tok(&g->out, g->cur_res_name);
           bemit(&g->out, "){ .err = 0, .value = ");
-          if (n->nkids > 0) gen_expr(g, n->kids[0]); else bemit(&g->out, "0");
+          if (n->nkids > 0) gen_ret_value(g, n->kids[0]); else bemit(&g->out, "0");
           bemit(&g->out, " }");
         } else if (g->ret_opt.len) {
           gen_opt_rhs(g, g->ret_opt, n->nkids > 0 ? n->kids[0] : NULL);
         } else {
           bemit(&g->out, "(");
-          if (n->nkids > 0) gen_expr(g, n->kids[0]); else bemit(&g->out, "0");
+          if (n->nkids > 0) gen_ret_value(g, n->kids[0]); else bemit(&g->out, "0");
           bemit(&g->out, ")");
         }
         bemit(&g->out, ";\n");
@@ -4701,7 +4829,7 @@ emit_coll_frees(g);
         bemit(&g->out, "return (Res_");
         bemit_tok(&g->out, g->cur_res_name);
         bemit(&g->out, "){ .err = 0, .value = ");
-        if (n->nkids > 0) gen_expr(g, n->kids[0]); else bemit(&g->out, "0");
+        if (n->nkids > 0) gen_ret_value(g, n->kids[0]); else bemit(&g->out, "0");
         bemit(&g->out, " };\n");
         return;
       }
@@ -4709,7 +4837,7 @@ emit_coll_frees(g);
       if (n->nkids > 0) {
         bemit(&g->out, " ");
         if (g->ret_opt.len) gen_opt_rhs(g, g->ret_opt, n->kids[0]);
-        else gen_expr(g, n->kids[0]);
+        else gen_ret_value(g, n->kids[0]);
       } else if (g->in_main) {
         bemit(&g->out, " 0");
       }
@@ -5561,7 +5689,7 @@ static void seed_body(Gen *g, Node *fn, Token sname, int self_is_ptr) {
                        ? args->kids[args->nkids - 1]->tok : (Token){0};
       if (g->nvars < 256)
         g->vars[g->nvars++] = (Binding){p->tok, TY_UNK,     pt->tok, 0,
-                                        (Token){0}, elem, 0, (Token){0}, pt, 0};
+                                        (Token){0}, elem, 0, (Token){0}, pt, 0, 0};
       continue;
     }
     if (pt && pt->kind == ND_TYPE_NAME && name_is(pt->tok, "Channel")) {
@@ -5843,6 +5971,7 @@ static void gen_body(Gen *g, Node *fn) {
   /* the body is a scope inside the parameters' (C puts both in one, so a
    * `let x` shadowing parameter `x` was a redefinition) */
   bemit(&g->out, "{\n");
+  emit_array_param_copies(g, fn);
   if (body)
     for (int i = 0; i < body->nkids; i++) gen_stmt(g, body->kids[i]);
   emit_defers(g, 0); /* defers run on fall-through (success) exit */
@@ -6417,6 +6546,12 @@ static const char *RUNTIME =
     "#include <pthread.h>\n"
     "#include <unistd.h>\n\n"
     "typedef struct { void *ptr; size_t len; } OpoSlice;\n"
+    /* a `[N]T` returned from a function outlives the callee's frame: hand back
+       a heap copy (never freed yet, like strings) instead of a view of it */
+    "static OpoSlice opo_arr_dup(OpoSlice s, size_t esz){\n"
+    "  void *p = malloc(s.len * esz ? s.len * esz : 1);\n"
+    "  if (!p){ fputs(\"opossum: out of memory copying an array\\n\", stderr); abort(); }\n"
+    "  memcpy(p, s.ptr, s.len * esz); return (OpoSlice){ p, s.len }; }\n"
     "#define OPO_AT(T, s, i) (((T*)(s).ptr)[opo_idx_chk((long long)(i), (long long)(s).len, __FILE__, __LINE__)])\n\n"
     /* every format() result is its own heap string of exactly the length it
        needs: a result held across later calls keeps its text, and nothing is
@@ -7007,7 +7142,7 @@ char *codegen_c(Node *root, Diagnostics *out) {
         bemit(&g->out, " = {0};\n");
       }
       g->gbind[g->ngbind++] = (Binding){it->tok, TY_UNK, (Token){0}, 0,
-                                        (Token){0}, elem, 0, (Token){0}, type, 0};
+                                        (Token){0}, elem, 0, (Token){0}, type, 0, 0};
       continue;
     }
     /* a struct-typed global: `const R = Rect{ width: 3.0 }` (a file-scope
@@ -7028,7 +7163,7 @@ char *codegen_c(Node *root, Diagnostics *out) {
       gen_expr(g, init);
       bemit(&g->out, ";\n");
       g->gbind[g->ngbind++] =
-          (Binding){it->tok, TY_UNK, sname, 0, (Token){0}, (Token){0}, 0, (Token){0}, NULL, 0};
+          (Binding){it->tok, TY_UNK, sname, 0, (Token){0}, (Token){0}, 0, (Token){0}, NULL, 0, 0};
       continue;
     }
     /* the storage type: an annotation wins, else infer it from the value, so

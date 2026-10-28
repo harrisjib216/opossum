@@ -8694,6 +8694,137 @@ PROG
 fi
 
 echo
+echo "== F30: a fixed array is a value; copying it copies the elements (all backends) =="
+# `[N]T` is a value type (§5, §11d) but both backends copied only its
+# {ptr,len} view: `var ys = xs; ys[0] = 9` changed xs, `ws = xs` made ws a
+# second name for xs, and a by-value `[3]i64` parameter copied into a `var`
+# wrote through to the caller. A returned local array was a view of a dead
+# frame (C printed garbage for `viewSum(make(1))`). Slices stay views.
+cat > $SCRATCH/opo_arrval.opo <<'PROG'
+profile app
+func bump(xs: [3]i64) -> i64 {
+  var ys = xs
+  ys[0] = 99
+  return ys[0] + xs[0]
+}
+func main(ctx: Context) {
+  var xs: [3]i64 = [1, 2, 3]
+  var ys = xs
+  ys[0] = 9
+  ctx.io.println(format("{} {}", xs[0], ys[0]))
+  let zs = xs
+  xs[1] = 50
+  ctx.io.println(format("{} {}", zs[1], xs[1]))
+  var ws: [3]i64 = [0, 0, 0]
+  ws = xs
+  ws[2] = 77
+  ctx.io.println(format("{} {}", xs[2], ws[2]))
+  ctx.io.println(format("{} {}", bump(xs), xs[0]))
+  var lit = [7, 8, 9]
+  var lit2 = lit
+  lit2[0] = 70
+  ctx.io.println(format("{} {}", lit[0], lit2[0]))
+  let view = xs[0..<2]
+  xs[0] = 1000
+  ctx.io.println(format("{} {}", view[0], view.len))
+}
+PROG
+avexp="1 9|2 50|3 77|100 1|7 70|1000 2|"
+cat > $SCRATCH/opo_arrret.opo <<'PROG'
+profile app
+func make(seed: i64) -> [3]i64 {
+  var a: [3]i64 = [seed, seed + 1, seed + 2]
+  return a
+}
+func tail(xs: []i64) -> []i64 {
+  return xs[1..<xs.len]
+}
+func viewSum(xs: []i64) -> i64 {
+  var s = 0
+  for x in xs { s = s + x }
+  return s
+}
+func main(ctx: Context) {
+  var xs: [3]i64 = [1, 50, 3]
+  let m = make(10)
+  let m2 = make(20)
+  ctx.io.println(format("{} {} {} {}", m[0], m[2], m2[0], m.len))
+  ctx.io.println(format("{} {}", viewSum(make(1)), viewSum(tail(xs))))
+}
+PROG
+arexp="10 12 20 3|6 53|"
+for b in run native obj; do
+  bl=C; [ "$b" = native ] && bl=native; [ "$b" = obj ] && bl="opo obj"
+  avo=$(./build/opo $b $SCRATCH/opo_arrval.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$avo" = "$avexp" ]; then
+    printf "  ok    %s: let/var copies, assignment and a by-value parameter copy an array; a slice stays a view\n" "$bl"
+  else
+    printf "  FAIL  %s array copies: %s (want %s)\n" "$bl" "$avo" "$avexp"; status=1
+  fi
+  avo=$(./build/opo $b $SCRATCH/opo_arrret.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$avo" = "$arexp" ]; then
+    printf "  ok    %s: a returned array outlives its frame, and a returned slice keeps its length\n" "$bl"
+  else
+    printf "  FAIL  %s returned arrays: %s (want %s)\n" "$bl" "$avo" "$arexp"; status=1
+  fi
+done
+# a slice stays a view when reassigned: natively that was E9001, and an array
+# assignment must not turn into one
+printf 'profile app\nfunc main(ctx: Context) {\n  var a: [4]i64 = [1, 2, 3, 4]\n  var s: []i64 = a[0..<2]\n  s = a[1..<4]\n  a[1] = 20\n  ctx.io.println(format("{} {}", s[0], s.len))\n}\n' > $SCRATCH/opo_slre.opo
+for b in run native; do
+  bl=C; [ "$b" = native ] && bl=native
+  avo=$(./build/opo $b $SCRATCH/opo_slre.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$avo" = "20 3|" ]; then
+    printf "  ok    %s: a reassigned slice views its new range\n" "$bl"
+  else
+    printf "  FAIL  %s slice reassignment: %s (want 20 3|)\n" "$bl" "$avo"; status=1
+  fi
+done
+# C: a by-value parameter does not see a later write to the caller's (global)
+# array, and an array field copies both ways — `var ys = b.v` shared the
+# field's storage, and `b.v = xs` assigned a temporary and changed nothing
+cat > $SCRATCH/opo_arrval_c.opo <<'PROG'
+profile app
+var g: [3]i64 = [5, 6, 7]
+struct Box3 { v: [3]i64 }
+func peek(xs: [3]i64) -> i64 {
+  g[0] = 500
+  return xs[0]
+}
+func main(ctx: Context) {
+  ctx.io.println(format("{} {}", peek(g), g[0]))
+  var b = Box3{ v: [4, 5, 6] }
+  var ys = b.v
+  ys[0] = 40
+  ctx.io.println(format("{} {}", b.v[0], ys[0]))
+  var xs: [3]i64 = [1, 2, 3]
+  b.v = xs
+  xs[0] = 100
+  ctx.io.println(format("{} {}", b.v[0], xs[0]))
+}
+PROG
+avo=$(./build/opo run $SCRATCH/opo_arrval_c.opo 2>&1 | tr '\n' '|' || true)
+if [ "$avo" = "5 500|4 40|1 100|" ]; then
+  printf "  ok    C: a by-value array parameter and array fields copy their elements\n"
+else
+  printf "  FAIL  C array parameter/field copies: %s (want 5 500|4 40|1 100|)\n" "$avo"; status=1
+fi
+fdef_native_loud "array fields and a global array argument" "5 500|4 40|1 100|" $SCRATCH/opo_arrval_c.opo
+if command -v clang >/dev/null 2>&1; then
+  # self-hosted arrays are heap lists shared by reference: a copy would alias
+  set +e
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arrval.opo > $SCRATCH/av_sh.s 2> $SCRATCH/av_sh.err
+  avrc=$?
+  set -e
+  avn=$(grep -c "error\[E9001\]: self-hosted backend does not support copying the array" $SCRATCH/av_sh.err || true)
+  if [ "$avrc" -ne 0 ] && [ ! -s $SCRATCH/av_sh.s ] && [ "$avn" = "5" ]; then
+    printf "  ok    self-hosted: each of the 5 array copies is E9001 and nothing is emitted\n"
+  else
+    printf "  FAIL  self-hosted array copies gave rc %s, %s refusals: %s\n" "$avrc" "$avn" "$(head -2 $SCRATCH/av_sh.err | tr '\n' ' ')"; status=1
+  fi
+fi
+
+echo
 echo "== §7: named and default arguments bind by name and fill in (both backends) =="
 # A named argument was bound by position and its name never read, so
 # `f(1, c: 5, b: 2)` printed 152 in both backends and `g(1, zz: 5, qq: 2)` on a

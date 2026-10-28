@@ -101,6 +101,7 @@ typedef struct {
   int fret_float[128];
   int fret_bool[128];
   int fret_opt[128]; /* returns an optional T? */
+  Node *fret_type[128]; /* the declared return type node (NULL if none) */
   Token fret_nty[128]; /* sized numeric return type ({0} if none) */
   Token fret_optn[128]; /* ...or, for a `T?`, T's ({0} if none) */
   int fnp[128];              /* param count */
@@ -109,6 +110,7 @@ typedef struct {
   int cur_ret_float; /* the function currently being emitted returns a float */
   Token cur_ret_nty; /* ...its sized numeric return type ({0} if none) */
   int cur_ret_opt;   /* ...returns an optional (has in x0, val in x1) */
+  Node *cur_ret_type; /* ...its declared return type node (NULL if none) */
   int cur_throws;    /* ...is a throwing fn (returns err in x0, value in x1) */
   Node *defers[64];  /* deferred statements registered in the current function */
   int defer_err[64]; /* 1 if the corresponding entry is an errdefer */
@@ -148,6 +150,8 @@ typedef struct {
   Token lnty[MAXLOCAL];    /* the local's sized numeric type ({0} if untyped) */
   Token lelemn[MAXLOCAL];  /* the slice element's sized numeric type */
   Token loptn[MAXLOCAL];   /* an optional local's payload numeric type */
+  long long larr[MAXLOCAL]; /* N when the local holds a `[N]T` value (an array,
+                             * not a slice view): a copy copies its elements */
   Node *ldecl[MAXLOCAL];   /* the node that declares the local (one slot each) */
   int nlocals;
   /* Lexical scope (F32): every declaration owns a frame slot, and a name
@@ -250,6 +254,7 @@ static int decl_add(Asm *a, Node *decl, Token name, int slots, Token stype, int 
   a->lelemn[a->nlocals] = (Token){0};
   a->loptn[a->nlocals] = (Token){0};
   a->ldecl[a->nlocals] = decl;
+  a->larr[a->nlocals] = 0;
   return a->nlocals++;
 }
 /* the frame offset of local `li` (a slot no code reads when li < 0, after the
@@ -697,6 +702,29 @@ static int local_str(Asm *a, Token name) {
   return i >= 0 ? a->lstr[i] : 0;
 }
 static int func_returns_string(Asm *a, Token name);
+static long long array_decl_len(Asm *a, Node *t);
+/* the declared return type of a direct call to a known function, or NULL */
+static Node *func_ret_type(Asm *a, Node *call) {
+  if (call->kind != ND_CALL || call->kids[0]->kind != ND_IDENT) return NULL;
+  if (local_idx(a, call->kids[0]->tok) >= 0) return NULL; /* a local hides it */
+  for (int i = 0; i < a->nfn; i++)
+    if (tok_eq(a->fnames[i], call->kids[0]->tok)) return a->fret_type[i];
+  return NULL;
+}
+/* The N of an expression that denotes a `[N]T` value — an array local or
+ * parameter, an array literal, a call returning `[N]T` — or 0 for a slice (a
+ * view) and anything else. An array is a value type (§5): a copy of one
+ * copies its elements, where a copy of a slice shares them. */
+static long long array_value_len(Asm *a, Node *e) {
+  if (!e) return 0;
+  if (e->kind == ND_IDENT) {
+    int i = local_idx(a, e->tok);
+    return i >= 0 && a->lslice[i] ? a->larr[i] : 0;
+  }
+  if (e->kind == ND_ARRAYLIT) return e->nkids;
+  if (e->kind == ND_CALL) return array_decl_len(a, func_ret_type(a, e));
+  return 0;
+}
 /* is `n` a slice-valued expression? a slice local/param, an array literal, or
  * string.split(...) — and its element class via elemf, elems out-params */
 static int is_slice_expr(Asm *a, Node *n, int *elemf, int *elems) {
@@ -713,6 +741,14 @@ static int is_slice_expr(Asm *a, Node *n, int *elemf, int *elems) {
     return is_slice_expr(a, n->kids[0], elemf, elems);
   if (n->kind == ND_CALL && n->kids[0]->kind == ND_MEMBER &&
       name_is(n->kids[0]->tok, "split")) { if (elems) *elems = 1; return 1; }
+  /* a call to a function returning `[]T` / `[N]T`: {ptr,len} in x0/x1 */
+  Node *rt = n->kind == ND_CALL ? func_ret_type(a, n) : NULL;
+  if (type_is_slice(rt)) {
+    Node *et = slice_elem_type(rt);
+    if (elemf) *elemf = type_is_float(et);
+    if (elems) *elems = type_is_string(et);
+    return 1;
+  }
   return 0;
 }
 static Token expr_struct(Asm *a, Node *n); /* fwd */
@@ -1633,6 +1669,19 @@ static int func_returns_opt(Asm *a, Token name) {
   return 0;
 }
 
+/* Copy a `[N]T` value's elements: x0 = source ptr, x1 = source len, x3 =
+ * destination; min(len, N) 8-byte slots move. A copy of an array is its own
+ * storage (§5); copying only the {ptr,len} view shared it. */
+static void emit_array_copy(Asm *a, long long n) {
+  int top = a->label++, done = a->label++;
+  mov_imm(a, "x2", n);
+  bput(&a->text, "\tcmp\tx1, x2\n\tcsel\tx1, x1, x2, lt\n\tmov\tx4, #0\n");
+  bfmt(&a->text, "Lac%d:\n\tcmp\tx4, x1\n\tb.ge\tLac%d\n", top, done);
+  bput(&a->text, "\tadd\tx5, x0, x4, lsl #3\n\tldr\tx6, [x5]\n");
+  bput(&a->text, "\tadd\tx5, x3, x4, lsl #3\n\tstr\tx6, [x5]\n");
+  bfmt(&a->text, "\tadd\tx4, x4, #1\n\tb\tLac%d\nLac%d:\n", top, done);
+}
+
 /* evaluate a slice-valued expression: ptr → x0, len → x1 */
 static void gen_slice(Asm *a, Node *n) {
   if (n->kind == ND_IDENT) {
@@ -1657,6 +1706,10 @@ static void gen_slice(Asm *a, Node *n) {
     bput(&a->text, "\tsub\tx1, x0, x2\n");      /* len = hi - lo */
     bput(&a->text, "\tldr\tx0, [sp], #16\n");   /* x0 = ptr */
     bput(&a->text, "\tadd\tx0, x0, x2, lsl #3\n"); /* ptr += lo * 8 */
+    return;
+  }
+  if (n->kind == ND_CALL && type_is_slice(func_ret_type(a, n))) {
+    gen_call_func(a, n); /* the callee returns ptr in x0, len in x1 */
     return;
   }
   unsupported(a, n->tok, "this slice expression");
@@ -2413,6 +2466,16 @@ static void gen_vardecl(Asm *a, Node *n, int li) {
       bfmt(&a->text, "\tadd\tx0, x29, #%d\n\tstr\tx0, [x29, #%d]\n", backing, off);
       mov_imm(a, "x1", alen > init->nkids ? alen : init->nkids);
       bfmt(&a->text, "\tstr\tx1, [x29, #%d]\n", off + 8);
+    } else if (init && a->larr[li] > 0) {
+      /* an array from another array value: copy the elements into this
+       * local's own backing, which follows the {ptr,len} header */
+      int backing = off + 16;
+      gen_slice(a, init);                 /* {ptr,len} → x0,x1 */
+      bfmt(&a->text, "\tadd\tx3, x29, #%d\n", backing);
+      emit_array_copy(a, a->larr[li]);
+      bfmt(&a->text, "\tadd\tx0, x29, #%d\n\tstr\tx0, [x29, #%d]\n", backing, off);
+      mov_imm(a, "x1", a->larr[li]);
+      bfmt(&a->text, "\tstr\tx1, [x29, #%d]\n", off + 8);
     } else if (init) {
       gen_slice(a, init);                 /* {ptr,len} → x0,x1 */
       bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off);
@@ -2576,6 +2639,18 @@ static void gen_stmt(Asm *a, Node *n) {
       if (off < 0) { unsupported(a, n->kids[0]->tok, "assignment to unknown variable"); return; }
       /* assignment to an optional variable */
       int li = local_idx(a, n->kids[0]->tok);
+      /* assigning to an array copies the elements into its own storage (§5) */
+      if (li >= 0 && a->lslice[li] && n->tok.kind == TOK_EQ) {
+        if (!is_slice_expr(a, n->kids[1], NULL, NULL)) { unsupported(a, n->tok, "this slice assignment"); return; }
+        gen_slice(a, n->kids[1]);                       /* {ptr,len} → x0,x1 */
+        if (!a->larr[li]) { /* a slice is a view: it takes the new {ptr,len} */
+          bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n\tstr\tx1, [x29, #%d]\n", off, off + 8);
+          return;
+        }
+        bfmt(&a->text, "\tldr\tx3, [x29, #%d]\n", off); /* this array's storage */
+        emit_array_copy(a, a->larr[li]);
+        return;
+      }
       if (li >= 0 && a->lopt[li] && n->tok.kind == TOK_EQ) {
         if (n->kids[1]->kind == ND_NULLLIT) {
           bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", off);
@@ -2642,6 +2717,37 @@ static void gen_stmt(Asm *a, Node *n) {
       }
       return;
     case ND_RETURN:
+      if (type_is_slice(a->cur_ret_type)) {
+        /* a slice comes back as {ptr,len} in x0/x1; a `[N]T` as a heap copy,
+         * since a view of a local array points into the frame being popped */
+        if (a->cur_throws || a->cur_ret_opt || n->nkids == 0) {
+          unsupported(a, n->tok, "returning a slice or array from this function");
+          return;
+        }
+        if (!is_slice_expr(a, n->kids[0], NULL, NULL)) {
+          unsupported(a, n->tok, "this returned slice");
+          return;
+        }
+        emit_defers(a, 0);
+        gen_slice(a, n->kids[0]);
+        long long rn = array_decl_len(a, a->cur_ret_type);
+        if (rn > 0 && g_freestanding) {
+          unsupported(a, n->tok, "returning an array without a heap (freestanding)");
+          return;
+        }
+        if (rn > 0) {
+          bput(&a->text, "\tstr\tx0, [sp, #-16]!\n\tstr\tx1, [sp, #-16]!\n");
+          mov_imm(a, "x0", rn * 8);
+          bput(&a->text, "\tbl\t_malloc\n\tmov\tx3, x0\n");
+          bput(&a->text, "\tldr\tx1, [sp], #16\n\tldr\tx0, [sp], #16\n");
+          bput(&a->text, "\tstr\tx3, [sp, #-16]!\n");
+          emit_array_copy(a, rn);
+          bput(&a->text, "\tldr\tx0, [sp], #16\n");
+          mov_imm(a, "x1", rn);
+        }
+        bfmt(&a->text, "\tb\t%s\n", a->ret_label);
+        return;
+      }
       if (a->cur_throws) { /* throwing return: err=0 in x0, value in x1 (d0 if f64) */
         if (n->nkids > 0 && a->cur_ret_float) {
           gen_as(a, n->kids[0], T_FLOAT);
@@ -2896,9 +3002,14 @@ static void collect_vardecl(Asm *a, Node *n) {
     int backing = (init && init->kind == ND_ARRAYLIT) ? init->nkids : 0;
     long long alen = array_decl_len(a, type);
     if (alen > backing) backing = (int)alen;
+    /* a copy of another array value owns storage of its own (§5) */
+    long long src = (!alen && init && init->kind != ND_ARRAYLIT) ? array_value_len(a, init) : 0;
+    if (src > backing) backing = (int)src;
     li = decl_add(a, n, n->tok, 2 + backing, (Token){0}, 0);
     if (li < 0) return;
     a->lslice[li] = 1;
+    a->larr[li] = alen ? alen
+                : (init && init->kind == ND_ARRAYLIT && !type) ? init->nkids : src;
     Node *et = slice_elem_type(type);
     a->lelemf[li] = type_is_float(et);
     a->lelemn[li] = type_nty(et);
@@ -3160,6 +3271,7 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
   a->cur_ret_float = ret && type_is_float(ret->kids[0]);
   a->cur_ret_nty = ret ? type_nty(ret->kids[0]) : (Token){0};
   a->cur_ret_opt = ret && type_is_optional(ret->kids[0]);
+  a->cur_ret_type = ret ? ret->kids[0] : NULL;
   a->cur_throws = (fn->flags & F_THROWS) != 0;
 
   Node *params = find_kid(fn, ND_PARAMS);
@@ -3173,9 +3285,13 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
     } else if (pt && pt->kind == ND_TYPE_NAME && is_agg_type(a, pt->tok)) {
       li = decl_add(a, p, p->tok, 1, pt->tok, 1); /* struct/tagged param: by pointer */
     } else if (type_is_slice(pt)) {
-      li = decl_add(a, p, p->tok, 2, (Token){0}, 0); /* slice param: {ptr,len} in 2 regs */
+      /* slice param: {ptr,len} in 2 regs; a `[N]T` one also owns N slots that
+       * the caller's array is copied into at entry (§5: passed by value) */
+      long long alen = array_decl_len(a, pt);
+      li = decl_add(a, p, p->tok, 2 + (int)alen, (Token){0}, 0);
       if (li >= 0) {
         a->lslice[li] = 1;
+        a->larr[li] = alen;
         Node *et = slice_elem_type(pt);
         a->lelemf[li] = type_is_float(et);
         a->lelemn[li] = type_nty(et);
@@ -3251,6 +3367,19 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
     }
   }
 
+  /* a `[N]T` parameter is the caller's array by value: copy it in, so no
+   * write through a copy of it reaches the caller (its view pointed there) */
+  for (int i = 0; i < nparams; i++) {
+    int li = decl_find(a, params->kids[i], params->kids[i]->tok);
+    if (li < 0 || !a->lslice[li] || !a->larr[li]) continue;
+    int off = a->offs[li];
+    bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tldr\tx1, [x29, #%d]\n", off, off + 8);
+    bfmt(&a->text, "\tadd\tx3, x29, #%d\n", off + 16);
+    emit_array_copy(a, a->larr[li]);
+    bfmt(&a->text, "\tadd\tx0, x29, #%d\n\tstr\tx0, [x29, #%d]\n", off + 16, off);
+    mov_imm(a, "x1", a->larr[li]);
+    bfmt(&a->text, "\tstr\tx1, [x29, #%d]\n", off + 8);
+  }
   if (body) gen_block(a, body);
   emit_defers(a, 0); /* defers run on fall-through (success) exit */
   /* a throwing function that falls off the end succeeded: say so in x0, or the
@@ -3317,6 +3446,7 @@ char *codegen_asm(Node *root, Diagnostics *out) {
     a->fret_float[a->nfn] = ret && type_is_float(ret->kids[0]);
     a->fret_bool[a->nfn] = ret && type_is_bool(ret->kids[0]);
     a->fret_opt[a->nfn] = ret && type_is_optional(ret->kids[0]);
+    a->fret_type[a->nfn] = ret ? ret->kids[0] : NULL;
     a->fret_nty[a->nfn] = ret ? type_nty(ret->kids[0]) : (Token){0};
     a->fret_optn[a->nfn] = ret ? opt_payload_nty(ret->kids[0]) : (Token){0};
     Node *ps = find_kid(it, ND_PARAMS);
