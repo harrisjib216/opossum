@@ -468,6 +468,10 @@ struct Arm {
     if n.kind == NK.binop {
       let op = n.text
       if op == "orelse" || op == "catch" { return self.exprType(p, p.kid(i, 0)) }
+      if self.isWrapOp(op) {
+        let wt = self.wrapType(p, i)
+        if wt != "" { return wt }
+      }
       if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" ||
          op == ">=" || op == "&&" || op == "||" { return "bool" }
       if self.isFloat(self.exprType(p, p.kid(i, 0))) ||
@@ -700,6 +704,37 @@ struct Arm {
     }
   }
   // x0 = x0 <op> x1
+  // `+%` `-%` `*%` wrap at the width of the type they operate on (SYNTAX.md 6).
+  // This backend computes every integer in 64 bits, so the width has to come
+  // from a DECLARED type: a local, a parameter, a call's return type, or a
+  // nested wrapping operation. A literal adapts to the other side.
+  func isWrapOp(self: *Arm, op: string) -> bool { return op == "+%" || op == "-%" || op == "*%" }
+  func wrapType(self: *Arm, p: *Parser, i: i32) -> string {
+    let n = p.nodes[i]
+    if n.kind == NK.num { return "" }
+    if n.kind == NK.binop && self.isWrapOp(n.text) {
+      let l = self.wrapType(p, p.kid(i, 0))
+      if l != "" { return l }
+      return self.wrapType(p, p.kid(i, 1))
+    }
+    return self.exprType(p, i)
+  }
+  // The widths it can wrap at faithfully. "i32" is not one of them: it is also
+  // what an untyped integer (an i64 in the C backend) reads as here, so the two
+  // cannot be told apart. u64/usize wrap correctly but a result of 2^63 or more
+  // would then print and compare as negative. Both stay E9001.
+  func wrapWidthOK(self: *Arm, t: string) -> bool {
+    return t == "u8" || t == "byte" || t == "u16" || t == "u32" || t == "char" ||
+           t == "i8" || t == "i16" || t == "i64" || t == "isize"
+  }
+  // keep the low bits of x0 that type `t` holds, sign- or zero-extended
+  func wrapTo(self: *Arm, t: string, io: Console) {
+    if t == "u8" || t == "byte" { io.println("\tand\tx0, x0, #0xff") }
+    else if t == "u16" { io.println("\tand\tx0, x0, #0xffff") }
+    else if t == "u32" || t == "char" { io.println("\tmov\tw0, w0") }
+    else if t == "i8" { io.println("\tsxtb\tx0, w0") }
+    else if t == "i16" { io.println("\tsxth\tx0, w0") }
+  }
   func binOp(self: *Arm, op: string, io: Console) {
     if op == "+" { io.println("\tadd\tx0, x0, x1") }
     else if op == "-" { io.println("\tsub\tx0, x0, x1") }
@@ -1021,6 +1056,7 @@ struct Arm {
       io.println("\tmov\tx1, x0")
       io.println("\tldr\tx0, [sp], #16")        // pop left
       if flt { self.binOpF(n.text, io) } else { self.binOp(n.text, io) }
+      if !flt && self.isWrapOp(n.text) { self.wrapTo(self.wrapType(p, i), io) }
     } else if n.kind == NK.str_ {
       let lb = self.strLabel(i)
       io.println(format("\tadrp\tx0, Lstr{}@PAGE", lb))
@@ -2711,6 +2747,15 @@ struct Arm {
       self.bad(p, i, format("the `{}` operator on a string literal (only `==` and `!=`)", op))
       return
     }
+    if self.isWrapOp(op) {
+      let wt = self.wrapType(p, i)
+      if self.isFloat(lt) || self.isFloat(rt) || !self.wrapWidthOK(wt) {
+        var what = format("a `{}` value", wt)
+        if wt == "" { what = "untyped literals" }
+        self.bad(p, i, format("the wrapping `{}` on {} (it wraps only at a declared u8/u16/u32/i8/i16/i64 width here)", op, what))
+      }
+      return
+    }
     if self.isFloat(lt) || self.isFloat(rt) {
       if !self.isFloatBinOp(op) {
         self.bad(p, i, format("the `{}` operator on floating-point values", op))
@@ -3755,6 +3800,19 @@ test "a literal wider than 16 bits loads with movz/movk, not a lossy mov" {
   let errs = checkProgram(&p, root, false, false)
   assert(errs.len == 1)
   assert(errs[0].contains("2^63 or more"))
+}
+
+test "+% -% *% wrap at the declared width; an undeclared one is E9001" {
+  var io = FakeConsole{}
+  emitAsm("func ck(a: u8, b: u8) -> u8 { return a +% b }\nfunc mx(s: u32, x: u32) -> u32 { return s *% 31 +% x -% 1 }\nfunc run() -> i32 { return 0 }", io)
+  assert(io.out.contains("and\tx0, x0, #0xff"))    // u8: keep 8 bits
+  assert(io.out.contains("mov\tw0, w0"))           // u32: keep 32, zero-extended
+  // an untyped integer (an i64 in C) and an i32 read the same here: refused
+  var p = newParser("func run() -> i32 { var n = 5\n return n +% 1 }")
+  let root = p.program()
+  let errs = checkProgram(&p, root, false, false)
+  assert(errs.len == 1)
+  assert(errs[0].contains("the wrapping `+%`"))
 }
 
 test "emits a stack-machine push/pop for binary operands" {

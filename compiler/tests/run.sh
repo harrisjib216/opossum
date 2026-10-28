@@ -1632,10 +1632,10 @@ else
 fi
 # NATIVE aarch64 self-hosted backend (no C emitted): opossum → aarch64 asm → binary
 shcgarm=$(./build/opo test selfhost/codegen_arm.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shcgarm" = "47" ]; then
-  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (47)\n"
+if [ "$shcgarm" = "48" ]; then
+  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (48)\n"
 else
-  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/47 passed\n" "$shcgarm"; status=1
+  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/48 passed\n" "$shcgarm"; status=1
 fi
 if command -v clang >/dev/null 2>&1; then
   cat > $SCRATCH/opo_arm_prog.opo <<'PROG'
@@ -7619,6 +7619,80 @@ PROG
   fi
 else
   printf "  skip  clang not installed — wide literals not exercised\n"
+fi
+
+echo
+echo "== F28: +% -% *% wrap at the declared width in the self-hosted backend =="
+# The self-hosted codegen lowered the wrapping operators to a plain 64-bit
+# add/sub/mul, which is right only for an i64: a u8 checksum at 200 +% 100 would
+# have been 300, not 44. The verifier refused them, so nothing compiled wrong,
+# but neither did examples/lib/safe_math.opo. They now truncate to the operand's
+# declared width; where this backend cannot know the width (an i32 and an
+# untyped integer read the same here) or cannot represent the result (u64), the
+# operator stays E9001.
+if command -v clang >/dev/null 2>&1; then
+  cat > $SCRATCH/wr.opo <<'PROG'
+profile app
+func checksum(data: []byte) -> u8 {
+  var sum: u8 = 0
+  for b in data {
+    sum = sum +% b
+  }
+  return sum
+}
+func mix(seed: u32, x: u32) -> u32 {
+  return seed *% 31 +% x -% 1
+}
+func down(a: i8) -> i8 { return a -% 1 }
+func up16(a: i16) -> i16 { return a *% 3 }
+func mid(a: u16, b: u16) -> u16 { return a -% b }
+func big(a: i64) -> i64 { return a +% 1 }
+func main(ctx: Context) {
+  let data: []byte = [200, 100, 7]
+  ctx.io.println(format("{} {}", checksum(data), mix(4294967295, 2)))
+  ctx.io.println(format("{} {} {}", down(0 - 128), up16(20000), mid(1, 2)))
+  ctx.io.println(format("{}", big(9223372036854775807)))
+  let w = mix(1, 2) +% 4294967295
+  ctx.io.println(format("{}", w))
+}
+PROG
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/wr.opo > $SCRATCH/wr.s 2>$SCRATCH/wr.err || true
+  if clang $SCRATCH/wr.s -o $SCRATCH/wr_bin 2>/dev/null; then
+    wrgot=$($SCRATCH/wr_bin 2>&1 | tr '\n' ' ')
+    wrwant=$(./build/opo run $SCRATCH/wr.opo 2>&1 | tr '\n' ' ')
+    if [ "$wrgot" = "51 4294967266 127 -5536 65535 -9223372036854775808 31 " ] && \
+       [ "$wrgot" = "$wrwant" ]; then
+      printf "  ok    u8/u16/u32/i8/i16/i64 wrapping matches the C backend: %s\n" "$wrgot"
+    else
+      printf "  FAIL  wrapping operators gave '%s' (C backend '%s')\n" "$wrgot" "$wrwant"; status=1
+    fi
+  else
+    printf "  FAIL  the wrapping program did not assemble (%s)\n" "$(head -1 $SCRATCH/wr.err)"; status=1
+  fi
+  # a width this backend cannot know or represent is refused, never guessed
+  wrbad=0
+  for body in 'var n = 5
+  ctx.io.println(format("{}", n +% 1))' 'let n: i32 = 2147483647
+  ctx.io.println(format("{}", n +% 1))' 'var z: u64 = 0
+  ctx.io.println(format("{}", z -% 1))' 'let x: u8 = 200 +% 100
+  ctx.io.println(format("{}", x))'; do
+    printf 'profile app\nfunc main(ctx: Context) {\n  %s\n}\n' "$body" > $SCRATCH/wr_no.opo
+    set +e
+    ./build/opo run selfhost/codegen_arm.opo $SCRATCH/wr_no.opo > $SCRATCH/wr_no.s 2> $SCRATCH/wr_no.err
+    wnrc=$?
+    set -e
+    if [ "$wnrc" != "0" ] && [ ! -s $SCRATCH/wr_no.s ] && \
+       grep -q "error\[E9001\]: self-hosted backend does not support the wrapping" $SCRATCH/wr_no.err; then
+      wrbad=$((wrbad + 1))
+    fi
+  done
+  if [ "$wrbad" = "4" ]; then
+    printf "  ok    +%% on an untyped, i32 or u64 operand (or two literals) is E9001 and emits nothing\n"
+  else
+    printf "  FAIL  only %s/4 unknowable wrapping widths were refused\n" "$wrbad"; status=1
+  fi
+else
+  printf "  skip  clang not installed — wrapping operators not exercised\n"
 fi
 
 echo
