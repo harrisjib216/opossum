@@ -305,7 +305,7 @@ static int fname_is_float(Token t) {
   return name_is(t, "f32") || name_is(t, "f64");
 }
 static int fname_is_num(Token t) {
-  const char *n[] = {"i8","i16","i32","i64","u8","u16","u32","u64","usize","isize","byte","f32","f64"};
+  const char *n[] = {"i8","i16","i32","i64","u8","u16","u32","u64","usize","isize","byte","char","f32","f64"};
   for (size_t i = 0; i < sizeof(n)/sizeof(n[0]); i++) if (name_is(t, n[i])) return 1;
   return 0;
 }
@@ -1099,6 +1099,47 @@ static void emit_trap_unless(Asm *a, const char *cond, const char *msg) {
   bfmt(&a->text, "\tb.%s\tL%d\n", cond, ok);
   emit_trap_msg(a, msg);
   bfmt(&a->text, "L%d:\n", ok);
+}
+
+/* Can no value of the source integer type fail to convert? Mirrors
+ * codegen.c's conv_lossless, so both backends make the same conversions free. */
+static int conv_lossless(int sbits, int ssigned, int tbits, int tsigned) {
+  if (ssigned == tsigned) return tbits >= sbits;
+  return !ssigned && tsigned && tbits > sbits;
+}
+/* an integer literal, possibly negated: sema has range-checked it against T
+ * (error[E0044]), so it is not checked again — see codegen.c's conv_literal */
+static int conv_literal(Node *n) {
+  if (n && n->kind == ND_UNARY && n->tok.kind == TOK_MINUS && n->nkids == 1) n = n->kids[0];
+  return n && n->kind == ND_INT;
+}
+
+/* `T(x)` between integer types is checked (SYNTAX.md §6): x0 holds the source
+ * in canonical form (sign-extended when signed, zero-extended when unsigned),
+ * and the value must be representable in `tk` or the program traps.
+ *
+ * Two tests cover every pair. A round trip through the target's width catches
+ * a value that loses bits — narrow a copy and compare — but it is blind where
+ * the width does not change, so a conversion that only changes signedness at
+ * 64 bits (and a u64 source, whose canonical form is not its signed value)
+ * also asks that the sign bit is clear. `wrapTruncate(T, x)` skips both. */
+static void emit_conv_check(Asm *a, const NumK *tk, Token sty, Token at) {
+  const NumK *sk = int_k(sty);
+  int sb = sk ? sk->bits : 64, ss = sk ? sk->is_signed : 1;
+  if (conv_lossless(sb, ss, tk->bits, tk->is_signed)) return;
+  char loc[512], msg[640];
+  trap_loc(a, at, loc, sizeof(loc));
+  snprintf(msg, sizeof(msg), "opossum: value does not fit in %s at %s", tk->name, loc);
+  if ((ss && !tk->is_signed) || (!ss && sb >= 64 && tk->is_signed)) {
+    bput(&a->text, "\tcmp\tx0, #0\n");
+    emit_trap_unless(a, "ge", msg);
+  }
+  if (tk->bits < 64) {
+    bput(&a->text, "\tmov\tx2, x0\n");
+    emit_narrow_reg(a, tk, 2);
+    bput(&a->text, "\tcmp\tx0, x2\n");
+    emit_trap_unless(a, "eq", msg);
+  }
 }
 /* x0 = x0 <op> x1 in type `nty` (len 0 → the historical signed 64-bit path),
  * leaving the result narrowed to the width. The lowerings match the C
@@ -1911,11 +1952,15 @@ static void gen_expr(Asm *a, Node *n) {
           if (n->kids[i]->kind == ND_ARG) { arg = n->kids[i]->kids[n->kids[i]->nkids - 1]; break; }
         if (arg) {
           int tof = fname_is_float(n->kids[0]->tok);
+          int fromf = expr_type(a, arg) == T_FLOAT;
+          Token sty = num_ty(a, arg);
           gen_as(a, arg, tof ? T_FLOAT : T_INT);
-          /* u8(200) is 200, i8(u8(200)) is -56: a conversion truncates.
-           * f32(x) rounds to single precision the same way. */
-          if (tof) emit_round_f32(a, nty_of_name(n->kids[0]->tok));
-          else emit_narrow(a, nty_of_name(n->kids[0]->tok));
+          /* f32(x) rounds to single precision; an integer target is checked,
+           * so a value the type cannot hold traps instead of truncating. */
+          if (tof) { emit_round_f32(a, nty_of_name(n->kids[0]->tok)); return; }
+          const NumK *tk = int_k(nty_of_name(n->kids[0]->tok));
+          if (tk && !fromf && !conv_literal(arg)) emit_conv_check(a, tk, sty, n->kids[0]->tok);
+          emit_narrow(a, nty_of_name(n->kids[0]->tok));
           return;
         }
       }

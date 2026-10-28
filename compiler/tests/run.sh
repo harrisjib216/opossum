@@ -952,12 +952,12 @@ func main(ctx: Context) {
   ys[1] = ys[1] -% 1
   ctx.io.println(ys[1])
   let w: i64 = -1
-  ctx.io.println(u64(w))
-  ctx.io.println(u32(w))
-  ctx.io.println(i8(u8(200)))
+  ctx.io.println(wrapTruncate(u64, w))
+  ctx.io.println(wrapTruncate(u32, w))
+  ctx.io.println(wrapTruncate(i8, u8(200)))
   let q: u16 = 65535
   ctx.io.println(i32(q) + 1)
-  ctx.io.println(u16(i32(q) + 1))
+  ctx.io.println(wrapTruncate(u16, i32(q) + 1))
   for x in xs {
     ctx.io.println(x >> 1)
   }
@@ -1011,7 +1011,9 @@ fi
 # as -1. Expected values computed by hand. (The out-of-range spellings of these
 # corners -- `neg - 300` on a u8, `c > -1` on a u32 -- are error[E0044] now, so
 # the widths are exercised with values the types can hold; F26 covers the
-# refusals. A count at or past the width, and MIN / -1, now trap -- see the trap
+# refusals. A conversion that means to truncate says so with wrapTruncate now:
+# `u8(300)` is a compile error and `u8(n)` on an out-of-range n traps.
+# A count at or past the width, and MIN / -1, now trap -- see the trap
 # section -- so the counts here stay inside the width, and the subtraction that
 # leaves a u8 asks for wrapping with -% instead of trapping -.)
 cat > $SCRATCH/opo_sized_edge.opo <<'SEEOF'
@@ -1036,12 +1038,12 @@ func main(ctx: Context) {
   let m8: i8 = -128
   let n1: i8 = -1
   ctx.io.println(format("{} {} {} {}", s % m1, m8 % n1, s / 2, m8 / 2))
-  let big = u8(300)
+  let big = wrapTruncate(u8, 300)
   let neg: u8 = 0
   ctx.io.println(format("{} {}", big, neg -% 44))
   let z = mkusz()
   ctx.io.println(format("{} {} {}", z, z / 2, z > 1))
-  ctx.io.println(idu(u8(511)))
+  ctx.io.println(idu(wrapTruncate(u8, 511)))
   var bx = Box{ n: 4294967295 }
   bx.n = bx.n +% 5
   ctx.io.println(bx.n)
@@ -6676,6 +6678,181 @@ if [ "$mo" = "1 v 1 w|" ]; then
   printf "  ok    C: a Map<string, string> local and field still put and get\n"
 else
   printf "  FAIL  Map<string, string> printed: %s (want 1 v 1 w|)\n" "$mo"; status=1
+fi
+
+echo
+echo "== §6: an integer conversion T(x) is checked, not truncating (both backends) =="
+# `i32(5_000_000_000)` printed 705032704 and `u8(-1)` printed 255: a narrowing
+# or signedness-changing conversion silently produced a different number, the
+# exact bug SYNTAX.md §6 names ("narrowing -- checked: traps in debug if out of
+# range"). Now every integer T(x) that can lose the value is checked: it traps,
+# an out-of-range constant is a compile error, and a conversion that cannot lose
+# anything still emits no check at all. A literal argument is a constant sema has
+# already range-checked, so it is not checked again -- in particular it is not
+# checked as an i64, which would refuse `u64(18446744073709551615)`.
+cat > $SCRATCH/opo_conv_ok.opo <<'CVEOF'
+profile app
+func main(ctx: Context) {
+  let n: i64 = 1234
+  ctx.io.println(i32(n))                  // narrowing, in range
+  let b: u8 = 200
+  ctx.io.println(format("{} {} {}", u64(b), i64(b), i16(b)))
+  let s: i8 = -5
+  ctx.io.println(format("{} {}", i64(s), i16(s)))
+  let big: u64 = 9223372036854775807
+  ctx.io.println(i64(big))                // exactly the i64 maximum
+  let m: i64 = -9223372036854775808
+  ctx.io.println(i64(m))
+  let z: u32 = 4294967295
+  ctx.io.println(format("{} {}", u64(z), i64(z)))
+  ctx.io.println(format("{} {}", u8(255), i32(2147483647)))
+  ctx.io.println(format("{} {}", u64(18446744073709551615), u64(0xFFFFFFFFFFFFFFFF)))
+  ctx.io.println(format("{} {}", i64(-9223372036854775808), i8(-128)))
+  let c: char = 'a'
+  ctx.io.println(format("{} {} {}", u8(c), i32(c), char(b)))
+}
+CVEOF
+cvexp="1234 200 200 200 -5 -5 9223372036854775807 -9223372036854775808 4294967295 4294967295 255 2147483647 18446744073709551615 18446744073709551615 -9223372036854775808 -128 97 97 200 "
+cvc=$(./build/opo run $SCRATCH/opo_conv_ok.opo 2>/dev/null | tr '\n' ' ')
+if [ "$cvc" = "$cvexp" ]; then
+  printf "  ok    a conversion that fits keeps its value, widening or narrowing (C)\n"
+else
+  printf "  FAIL  in-range conversions (C backend) printed: %s\n" "$cvc"; status=1
+fi
+cvn=$(./build/opo native $SCRATCH/opo_conv_ok.opo 2>/dev/null | tr '\n' ' ')
+if [ "$cvn" = "$cvexp" ]; then
+  printf "  ok    a conversion that fits keeps its value, widening or narrowing (native)\n"
+else
+  printf "  FAIL  in-range conversions (native) printed: %s\n" "$cvn"; status=1
+fi
+# a conversion that cannot lose the value must stay free: no helper in the C.
+# Of the conversions above only i32(n), i64(big), u8(c) and i32(c) can fail at
+# run time -- widening and literals are bare casts.
+OPO_TMP_PREFIX=$GEN ./build/opo run $SCRATCH/opo_conv_ok.opo >/dev/null 2>&1 || true
+cvcalls=$(grep -oE "opo_(i2s|i2u|u2s|u2u)\(\(" $GEN.c | wc -l | tr -d ' ')
+cvwide=$(grep -cE "\(int64_t\)\(b\)|\(uint64_t\)\(b\)" $GEN.c || true)
+if [ "$cvcalls" = "4" ] && [ "$cvwide" -ge 1 ]; then
+  printf "  ok    only the 4 conversions that can lose a value are checked; widening and literals are bare casts\n"
+else
+  printf "  FAIL  checked-conversion helper calls in the C: %s (expected 4), widening casts %s\n" "$cvcalls" "$cvwide"; status=1
+fi
+# every conversion that cannot hold its value traps, in both backends, with the
+# same message and the opossum source location -- never a wrong number
+cvtc=0; cvtn=0; cvtotal=0
+while IFS='|' read -r cvdecl cvexpr; do
+  [ -n "$cvexpr" ] || continue
+  cvtotal=$((cvtotal + 1))
+  cat > $SCRATCH/opo_conv_t.opo <<EOF
+profile app
+func main(ctx: Context) {
+  $cvdecl
+  ctx.io.println($cvexpr)
+}
+EOF
+  set +e
+  ./build/opo run $SCRATCH/opo_conv_t.opo > $SCRATCH/cvt.out 2> $SCRATCH/cvt.err; cvrc=$?
+  set -e
+  if [ "$cvrc" != "0" ] && [ ! -s $SCRATCH/cvt.out ] && grep -q "does not fit in" $SCRATCH/cvt.err; then
+    cvtc=$((cvtc + 1))
+  else
+    printf "  FAIL  %s did not trap in the C backend (rc=%s out=%s)\n" "$cvexpr" "$cvrc" \
+           "$(tr '\n' ' ' < $SCRATCH/cvt.out)"; status=1
+  fi
+  set +e
+  ./build/opo native $SCRATCH/opo_conv_t.opo > $SCRATCH/cvt.nout 2> $SCRATCH/cvt.nerr; cvrc=$?
+  set -e
+  if [ "$cvrc" != "0" ] && [ ! -s $SCRATCH/cvt.nout ] && grep -q "does not fit in" $SCRATCH/cvt.nerr; then
+    if cmp -s $SCRATCH/cvt.err $SCRATCH/cvt.nerr; then
+      cvtn=$((cvtn + 1))
+    else
+      printf "  FAIL  %s: the backends trap with different messages (C: %s, native: %s)\n" "$cvexpr" \
+             "$(tr '\n' ' ' < $SCRATCH/cvt.err)" "$(tr '\n' ' ' < $SCRATCH/cvt.nerr)"; status=1
+    fi
+  else
+    printf "  FAIL  %s did not trap natively (rc=%s out=%s)\n" "$cvexpr" "$cvrc" \
+           "$(tr '\n' ' ' < $SCRATCH/cvt.nout)"; status=1
+  fi
+done <<'CVCASES'
+let n: i64 = 5000000000|i32(n)
+let n: i64 = 2147483648|i32(n)
+let n: i64 = 256|u8(n)
+let n: i64 = -1|u8(n)
+let n: i64 = -1|u32(n)
+let n: i64 = -1|u64(n)
+let n: i64 = -1|usize(n)
+let n: i32 = 70000|u16(n)
+let n: u8 = 200|i8(n)
+let n: u32 = 40000|i16(n)
+let n: u32 = 3000000000|i32(n)
+let n: u64 = 18446744073709551615|i64(n)
+let n: u64 = 9223372036854775808|isize(n)
+let n: u64 = 4294967295|i32(n)
+let n: u16 = 300|byte(n)
+let n: i64 = -1|char(n)
+let n: i64 = 4294967296|char(n)
+let n: char = 'a'|i8(n + 100)
+CVCASES
+if [ "$cvtc" = "$cvtotal" ]; then
+  printf "  ok    all %s out-of-range conversions trap in the C backend (u8(-1), i64 of the u64 max, …)\n" "$cvtotal"
+fi
+if [ "$cvtn" = "$cvtotal" ]; then
+  printf "  ok    all %s trap natively too, same message, same file:line:col\n" "$cvtotal"
+fi
+# the precise old wrong answers are gone
+cat > $SCRATCH/opo_conv_old.opo <<'CVEOF'
+profile app
+func main(ctx: Context) {
+  let n: i64 = 5000000000
+  ctx.io.println(i32(n))
+}
+CVEOF
+set +e
+cvold=$(./build/opo run $SCRATCH/opo_conv_old.opo 2>/dev/null)
+cvoldn=$(./build/opo native $SCRATCH/opo_conv_old.opo 2>/dev/null)
+set -e
+if [ "$cvold" != "705032704" ] && [ "$cvoldn" != "705032704" ]; then
+  printf "  ok    i32(5_000_000_000) no longer answers 705032704 in either backend\n"
+else
+  printf "  FAIL  a narrowing conversion still truncates silently (C=%s native=%s)\n" "$cvold" "$cvoldn"; status=1
+fi
+# an out-of-range *constant* never reaches run time: it is a compile error, and
+# a conversion of a constant folds, so i8(u8(200)) is caught too. A conversion
+# that fails is not a value, so `let f: u8 = u8(300)` is one error, not two.
+cat > $SCRATCH/opo_conv_const.opo <<'CVEOF'
+profile app
+func main(ctx: Context) {
+  let a = i32(5_000_000_000)
+  let b = u8(-1)
+  let c = i8(u8(200))
+  let d = u16(70000)
+  let e = i64(u64(18446744073709551615))
+  let f: u8 = u8(300)
+  ctx.io.println(format("{} {} {} {} {} {}", a, b, c, d, e, f))
+}
+CVEOF
+cvn44=$(./build/opo check $SCRATCH/opo_conv_const.opo 2>&1 | grep -c "error\[E0044\]" || true)
+cvf44=$(./build/opo check $SCRATCH/opo_conv_const.opo 2>&1 | grep -c ":8:.*error\[E0044\]" || true)
+if [ "$cvn44" = "6" ] && [ "$cvf44" = "1" ]; then
+  printf "  ok    an out-of-range constant conversion is error[E0044] (once), not a runtime trap\n"
+else
+  printf "  FAIL  constant conversions: expected 6 E0044 (1 on line 8), got %s (%s): %s\n" "$cvn44" "$cvf44" \
+         "$(./build/opo check $SCRATCH/opo_conv_const.opo 2>&1 | tr '\n' ' ')"; status=1
+fi
+# the self-hosted aarch64 backend has no checked conversion, so it must refuse
+# T(x) under F28's contract -- error[E9001], no assembly -- and never emit the
+# old truncating program
+printf 'profile app\nfunc run() -> i32 {\n  let n: i64 = 5000000000\n  return i32(n)\n}\n' \
+  > $SCRATCH/opo_conv_sh.opo
+set +e
+./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_conv_sh.opo > $SCRATCH/opo_conv_sh.s 2> $SCRATCH/cvsh.txt
+cvshrc=$?
+set -e
+if [ "$cvshrc" != "0" ] && [ ! -s $SCRATCH/opo_conv_sh.s ] &&
+   grep -qE "opo_conv_sh\.opo:4:[0-9]+: error\[E9001\]: self-hosted backend does not support .*i32" $SCRATCH/cvsh.txt; then
+  printf "  ok    the self-hosted aarch64 backend refuses i32(n) with E9001 instead of truncating\n"
+else
+  printf "  FAIL  self-hosted i32(n): rc=%s, %s bytes of assembly, %s\n" "$cvshrc" \
+         "$(wc -c < $SCRATCH/opo_conv_sh.s | tr -d ' ')" "$(head -2 $SCRATCH/cvsh.txt | tr '\n' ' ')"; status=1
 fi
 
 echo

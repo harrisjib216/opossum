@@ -644,8 +644,12 @@ static CInt cint_bits(TokenKind op, CInt a, CInt b) {
 }
 
 /* the value of a compile-time integer expression: literals, `-x`, the
- * arithmetic and bitwise operators over them, and a top-level `const` (which
- * is why `comp 1 << 10` folds too — `comp` is a flag on the expression). */
+ * arithmetic and bitwise operators over them, a conversion `T(c)` that keeps
+ * the value, and a top-level `const` (which is why `comp 1 << 10` folds too —
+ * `comp` is a flag on the expression). */
+static Node *call_arg(Node *n, int i); /* fwd */
+static int int_type_range(Token name, int *is_signed, unsigned long long *max,
+                          unsigned long long *min_mag); /* fwd */
 static CInt cint_eval(Ctx *c, Node *n, int depth) {
   if (!n || depth > 32) return cint_none();
   switch (n->kind) {
@@ -671,6 +675,23 @@ static CInt cint_eval(Ctx *c, Node *n, int depth) {
       Sym *s = scope_lookup(c->scope, n->tok);
       Node *d = (s && (s->flags & F_CONST)) ? top_decl(c, ND_VARDECL, n->tok) : NULL;
       return d ? cint_eval(c, value_kid(d), depth + 1) : cint_none();
+    }
+    case ND_CALL: {
+      /* `T(c)` on an integer constant: the conversion is checked (§6), so when
+       * it is legal the value is unchanged. When it is not, the conversion's
+       * own range check reports it, and like an overflowing fold it is not a
+       * value — so `let x: u8 = u8(300)` is one error, not two. `wrapTruncate`
+       * does not fold: its whole point is to change the value. */
+      Node *callee = n->kids[0], *v = call_arg(n, 0);
+      int sg;
+      unsigned long long max, min_mag;
+      if (callee->kind != ND_IDENT || !v || call_arg(n, 1) ||
+          !int_type_range(callee->tok, &sg, &max, &min_mag))
+        return cint_none();
+      CInt r = cint_eval(c, v, depth + 1);
+      if (!r.ok || r.over || (r.neg ? !(sg && r.mag <= min_mag) : r.mag > max))
+        return cint_none();
+      return r;
     }
     default: return cint_none();
   }
@@ -897,7 +918,12 @@ static Type infer(Ctx *c, Node *n) {
         if (name_is(callee->tok, "format")) return t_of(T_STRING);
         if (name_is(callee->tok, "wrapTruncate"))
           return check_wrap_truncate(c, n, nargs);
-        if (is_int_name(callee->tok)) return (Type){T_INT, 0, callee->tok};
+        if (is_int_name(callee->tok)) {
+          /* `T(x)` is checked at run time (§6); a constant the type cannot hold
+           * is known now, so it never gets that far */
+          if (nargs == 1) check_int_const_fits(c, call_arg(n, 0), callee->tok);
+          return (Type){T_INT, 0, callee->tok};
+        }
         if (is_float_name(callee->tok)) return (Type){T_FLOAT, 0, callee->tok};
         if (name_is(callee->tok, "bool")) return t_of(T_BOOL);
         /* a call to a known top-level function: arity-check + return type */

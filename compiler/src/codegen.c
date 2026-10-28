@@ -1397,6 +1397,24 @@ static const NumInfo *num_of(Gen *g, Node *n) {
   return t.len ? num_info(t) : NULL;
 }
 
+/* Can no value of the source integer type fail to convert? A widening inside
+ * one signedness keeps every value, and an unsigned value fits any strictly
+ * wider signed type. Everything else — a narrowing, or a change of signedness
+ * at the same width — needs the runtime check (SYNTAX.md §6). Both backends
+ * ask this question, so they agree on which conversions are free. */
+static int conv_lossless(int sbits, int ssigned, int tbits, int tsigned) {
+  if (ssigned == tsigned) return tbits >= sbits;
+  return !ssigned && tsigned && tbits > sbits;
+}
+/* Is the argument of `T(x)` an integer literal, possibly negated? Sema has
+ * already range-checked it against T (error[E0044]), so it needs no run-time
+ * check — and must not get one: an untyped value is checked as an i64, which
+ * would refuse `u64(18446744073709551615)`, a constant that fits. */
+static int conv_literal(Node *n) {
+  if (n && n->kind == ND_UNARY && n->tok.kind == TOK_MINUS && n->nkids == 1) n = n->kids[0];
+  return n && n->kind == ND_INT;
+}
+
 /* ------------------------------------------------------------------ */
 /* Expressions                                                         */
 /* ------------------------------------------------------------------ */
@@ -1407,6 +1425,7 @@ static void gen_stmt(Gen *g, Node *n);
 static int gen_loop_push(Gen *g, Node *n);
 static void gen_loop_body(Gen *g, Node *body, int fi);
 static void gen_loop_pop(Gen *g, int fi);
+static void emit_trap_args(Gen *g, const NumInfo *k, Token at, int with_bits);
 static void emit_elem_ctype(Gen *g, Token elem);
 /* the constant length of a `[N]T` type (0 if it is not one) */
 static long long array_type_len(Gen *g, Node *t);
@@ -1702,9 +1721,27 @@ static void gen_call(Gen *g, Node *n) {
     Ty ct = ty_from_name(callee->tok);
     const char *cty = c_prim(callee->tok);
     if (cty && (ct == TY_INT || ct == TY_FLOAT)) {
-      Node *arg = NULL;
-      for (int i = 1; i < n->nkids; i++)
-        if (n->kids[i]->kind == ND_ARG) { arg = arg_value(n->kids[i]); break; }
+      Node *arg = call_arg_n(n, 0);
+      const NumInfo *tk = num_info(callee->tok);
+      const NumInfo *sk = arg ? num_of(g, arg) : NULL;
+      /* to an integer type the conversion is *checked* (§6): a value the type
+       * cannot hold traps instead of becoming a different number. An untyped
+       * source is the historical signed 64-bit value. */
+      if (arg && tk && !tk->is_float && !conv_literal(arg) &&
+          !(sk ? sk->is_float : infer(g, arg) == TY_FLOAT)) {
+        int sb = sk ? sk->bits : 64, ss = sk ? sk->is_signed : 1;
+        if (!conv_lossless(sb, ss, tk->bits, tk->is_signed)) {
+          bemit(&g->out, "(");
+          bemit(&g->out, cty);
+          bemit(&g->out, ")");
+          bemit(&g->out, ss ? (tk->is_signed ? "opo_i2s((int64_t)(" : "opo_i2u((int64_t)(")
+                            : (tk->is_signed ? "opo_u2s((uint64_t)(" : "opo_u2u((uint64_t)("));
+          gen_expr(g, arg);
+          bemit(&g->out, ")");
+          emit_trap_args(g, tk, callee->tok, 1);
+          return;
+        }
+      }
       bemit(&g->out, "(");
       bemit(&g->out, cty);
       bemit(&g->out, ")(");
@@ -6188,6 +6225,26 @@ static const char *RUNTIME =
     "static int64_t opo_sar(int64_t a, uint64_t n, int bits, const char *ty, const char *at){\n"
     "  if (n >= (uint64_t)bits) opo_trap_shift((unsigned long long)n, bits, ty, at);\n"
     "  return a >> n; }\n"
+    /* --- checked conversions (SYNTAX.md 6): `T(x)` between integer types
+       traps unless the value is representable in T, across signedness too, so
+       `u8(-1)` and `i64` of the u64 maximum are refusals rather than a new
+       number. A conversion that cannot lose the value emits no call at all;
+       `wrapTruncate(T, x)` is how truncation is asked for. --- */
+    "static void opo_trap_conv(const char *ty, const char *at){\n"
+    "  fprintf(stderr, \"opossum: value does not fit in %s at %s\\n\", ty, at);\n"
+    "  abort(); }\n"
+    "static int64_t opo_i2s(int64_t v, int bits, const char *ty, const char *at){\n"
+    "  if (!opo_sfits(v, bits)) opo_trap_conv(ty, at);\n"
+    "  return v; }\n"
+    "static int64_t opo_i2u(int64_t v, int bits, const char *ty, const char *at){\n"
+    "  if (v < 0 || !opo_ufits((uint64_t)v, bits)) opo_trap_conv(ty, at);\n"
+    "  return v; }\n"
+    "static uint64_t opo_u2s(uint64_t v, int bits, const char *ty, const char *at){\n"
+    "  if (v > (uint64_t)INT64_MAX || !opo_sfits((int64_t)v, bits)) opo_trap_conv(ty, at);\n"
+    "  return v; }\n"
+    "static uint64_t opo_u2u(uint64_t v, int bits, const char *ty, const char *at){\n"
+    "  if (!opo_ufits(v, bits)) opo_trap_conv(ty, at);\n"
+    "  return v; }\n"
     "static void opo_println_f64(double v){ printf(\"%g\\n\", v); }\n"
     "static void opo_print_f64(double v){ printf(\"%g\", v); }\n"
     "static void opo_println_bool(bool v){ printf(\"%s\\n\", v?\"true\":\"false\"); }\n"
