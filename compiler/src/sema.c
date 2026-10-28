@@ -3384,6 +3384,36 @@ static void note_module(Ctx *c, Node *item, int before) {
   if (c->scope->n > before) c->scope->syms[c->scope->n - 1].file = item->file;
 }
 
+/* the §5 built-in types: a name every program already has */
+static int is_builtin_type_name(Token t) {
+  static const char *n[] = {"i8",  "i16",  "i32",   "i64",   "i128", "u8",
+                            "u16", "u32",  "u64",   "u128",  "usize", "isize",
+                            "f16", "f32",  "f64",   "bool",  "byte", "char",
+                            "void", "never", "string", "type"};
+  for (size_t i = 0; i < sizeof n / sizeof n[0]; i++)
+    if (name_is(t, n[i])) return 1;
+  return 0;
+}
+
+/* `func byte(b: i64) -> i64` passed `opo check`, and `byte(21)` printed 21 in
+ * both backends: a call spelled like a type is the conversion to it, so the
+ * function could never be called (F37). Any top-level name a built-in type
+ * already has is refused, not just functions: a `struct i32` or a `const u8`
+ * would be just as unreachable, or would quietly change what `u8` means. */
+static void check_builtin_name(Ctx *c, Token name, const char *what) {
+  if (!is_builtin_type_name(name)) return;
+  if (!strcmp(what, "function"))
+    ERR(c, SEMA_E_BUILTIN_NAME, name,
+        "`%.*s` is a built-in type (§5), so a function of that name could never "
+        "be called: `%.*s(…)` is the conversion to the type. Give it another name",
+        name.len, name.start, name.len, name.start);
+  else
+    ERR(c, SEMA_E_BUILTIN_NAME, name,
+        "`%.*s` is a built-in type (§5), so a %s of that name would make `%.*s` "
+        "mean two things. Give it another name",
+        name.len, name.start, what, name.len, name.start);
+}
+
 static void register_toplevel(Ctx *c, Node *item) {
   int before = c->scope->n;
   switch (item->kind) {
@@ -3393,10 +3423,12 @@ static void register_toplevel(Ctx *c, Node *item) {
     case ND_UNION:
     case ND_PROTOCOL:
     case ND_ERRORSET:
+      check_builtin_name(c, item->tok, decl_word(c, item->tok));
       define(c, item->tok, item->flags, SEMA_E_DUP);
       note_module(c, item, before);
       return;
     case ND_VARDECL:
+      check_builtin_name(c, item->tok, (item->flags & F_CONST) ? "const" : "binding");
       /* keep the annotation (`[4]i32`, `*T`, …) so the mutation rules can see
        * through a module-level binding; its Type stays unknown on purpose */
       define_full(c, item->tok, item->flags, SEMA_E_DUP, t_of(T_UNKNOWN),
@@ -3408,7 +3440,11 @@ static void register_toplevel(Ctx *c, Node *item) {
       for (int i = 0; i < item->nkids; i++) {
         Node *k = item->kids[i];
         if (k->kind == ND_IMPORT_NAME) { define(c, k->tok, 0, SEMA_E_DUP); named = 1; }
-        else if (k->kind == ND_ALIAS) { define(c, k->tok, 0, SEMA_E_DUP); aliased = 1; }
+        else if (k->kind == ND_ALIAS) {
+          check_builtin_name(c, k->tok, "module alias");
+          define(c, k->tok, 0, SEMA_E_DUP);
+          aliased = 1;
+        }
       }
       if (!named && !aliased) {
         for (int i = 0; i < item->nkids; i++) {

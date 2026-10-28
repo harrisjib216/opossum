@@ -8637,6 +8637,66 @@ else
 fi
 
 echo
+echo "== F37: a top-level name a built-in type already has is an error =="
+# `func byte(b: i64) -> i64 { return b * 2 }` passed `opo check`, and `byte(21)`
+# printed 21 in both backends: the call was taken as the `u8` conversion, so
+# the function could never be called. The same held for every built-in type.
+f37_rejects() {  # $1 = label, $2 = line:col, $3 = program
+  printf '%s\n' "$3" > $SCRATCH/opo_f37.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_f37.opo >$SCRATCH/f37.txt 2>&1; fc=$?
+  ./build/opo run $SCRATCH/opo_f37.opo >/dev/null 2>&1; fr=$?
+  ./build/opo native $SCRATCH/opo_f37.opo >/dev/null 2>&1; fn=$?
+  set -e
+  if [ "$fc" -eq 0 ]; then
+    printf "  FAIL  %s was accepted\n" "$1"; status=1
+  elif ! grep -q "opo_f37.opo:$2: error\[E0056\]" $SCRATCH/f37.txt; then
+    printf "  FAIL  %s: expected error[E0056] at %s, got: %s\n" "$1" "$2" "$(tr '\n' ' ' < $SCRATCH/f37.txt)"; status=1
+  elif [ "$fr" -eq 0 ] || [ "$fn" -eq 0 ]; then
+    printf "  FAIL  %s was accepted by opo run or opo native\n" "$1"; status=1
+  else
+    printf "  ok    %s is error[E0056] at %s\n" "$1" "$2"
+  fi
+}
+f37_rejects "func byte" 1:6 'func byte(b: i64) -> i64 { return b * 2 }
+func main() { println(byte(21)) }'
+f37_rejects "func i32" 1:6 'func i32(b: i64) -> i64 { return b + 1 }
+func main() { println(i32(41)) }'
+f37_rejects "func string" 2:6 'profile app
+func string(n: i64) -> string { return "s" }
+func main() { println(string(1)) }'
+f37_rejects "func bool" 1:6 'func bool(n: i64) -> bool { return n > 0 }
+func main() { println(bool(1)) }'
+f37_rejects "struct i32" 1:8 'struct i32 { x: i64 }
+func main() { println(1) }'
+f37_rejects "enum u8" 1:6 'enum u8 { a, b }
+func main() { println(1) }'
+f37_rejects "const u8" 1:7 'const u8 = 5
+func main() { println(u8) }'
+f37_rejects "func f64 among other declarations" 3:6 'struct P { x: i64 }
+func ok(n: i64) -> i64 { return n }
+func f64(x: i64) -> i64 { return x }
+func main() { println(ok(1)) }'
+# a name that merely starts like one stays legal, and is the function called
+cat > $SCRATCH/opo_f37ok.opo <<'PROG'
+func bytes(b: i64) -> i64 { return b * 2 }
+func i32x(b: i64) -> i64 { return b + 1 }
+func main() {
+  println(bytes(21))
+  println(i32x(41))
+  println(i64(i32(7)))
+}
+PROG
+for drv in run native; do
+  fo=$(./build/opo $drv $SCRATCH/opo_f37ok.opo 2>&1 | tr '\n' ' ')
+  if [ "$fo" = "42 42 7 " ]; then
+    printf "  ok    opo %s: bytes() and i32x() are ordinary functions\n" "$drv"
+  else
+    printf "  FAIL  opo %s: F37 accept probe printed: %s\n" "$drv" "$fo"; status=1
+  fi
+done
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

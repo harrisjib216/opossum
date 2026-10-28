@@ -356,6 +356,13 @@ int main(void) {
          SEMA_E_NEVER_RETURNS);
   expect("a never function that ends", "func d() -> never { }", SEMA_E_NEVER_RETURNS);
 
+  /* F37: a top-level name a built-in type already has */
+  expect("a function named byte", "func byte(b: i64) -> i64 { return b * 2 }",
+         SEMA_E_BUILTIN_NAME);
+  expect("a struct named i32", "struct i32 { x: i64 }", SEMA_E_BUILTIN_NAME);
+  expect("a const named u8", "const u8 = 5", SEMA_E_BUILTIN_NAME);
+  expect("a function named bytes ok", "func bytes(b: i64) -> i64 { return b }", 0);
+
   if (failures == 0) {
     printf("  all sema unit tests passed\n");
     return 0;
