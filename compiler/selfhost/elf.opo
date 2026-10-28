@@ -66,11 +66,17 @@ func linkElf(a: *Asm, loadVa: i64) -> Elf {
       let ty = a.relType[r]
       if ty == 2 {                                  // BRANCH26
         let rel = (tgt - here) / 4
+        if a.labSect[k] != 1 || rel < 0 - 33554432 || rel >= 33554432 {
+          if e.err == "" { e.err = format("call to '{}' is not code within +/-128 MB", a.relSym[r]) }
+        }
         // keep the opcode bits, replace the 26-bit displacement
         a.patch(at, (w / 67108864) * 67108864 + maskN(rel, 67108864))
       } else if ty == 3 {                           // ADRP: the page difference
         let pd = (tgt - maskN(tgt, 4096)) - (here - maskN(here, 4096))
         let imm = pd / 4096
+        if imm < 0 - 1048576 || imm >= 1048576 {
+          if e.err == "" { e.err = format("'{}' is out of adrp range (+/-4 GB)", a.relSym[r]) }
+        }
         let immlo = maskN(imm, 4)                   // bits 30..29
         let immhi = maskN(imm / 4, 524288)          // bits 23..5
         // the assembler emits adrp as 0x90000000 + Rd, so the bits to keep are
@@ -88,6 +94,10 @@ func linkElf(a: *Asm, loadVa: i64) -> Elf {
   var d = 0
   while d < a.drelAddr.len {
     let k = a.labIndex(a.drelSym[d])
+    if k < 0 && e.err == "" {
+      // a pointer to nothing used to stay 0 without a word
+      e.err = format("undefined symbol '{}' in a .quad", a.drelSym[d])
+    }
     if k >= 0 {
       let tgt = labelVaddr(a, k, textVa, cstrVa, dataVa)
       let at = a.drelAddr[d]
@@ -150,29 +160,47 @@ func linkElf(a: *Asm, loadVa: i64) -> Elf {
   return e
 }
 
-func main(ctx: Context) {
+// every failure is a message on stderr and a non-zero exit (the thrown error):
+// it used to print to stdout and exit 0, so a script checking `$?` saw success
+error ElfFail { failed }
+
+func main(ctx: Context) throws {
   let path = ctx.args.get(1) orelse ""
   let out = ctx.args.get(2) orelse ""
   if path.len == 0 || out.len == 0 {
-    ctx.io.println("usage: opo run selfhost/elf.opo <file.s> <out.elf> [loadaddr]")
-    return
+    eprintln("usage: opo run selfhost/elf.opo <file.s> <out.elf> [loadaddr]")
+    throw error.failed
   }
   var loadVa = 0x40080000
   let la = ctx.args.get(3) orelse ""
-  if la.len > 0 { loadVa = toInt(la) }
+  if la.len > 0 {
+    loadVa = toInt(la)
+    // the image sits one page into the file, so its address must be page aligned
+    if loadVa <= 0 || maskN(loadVa, 4096) != 0 {
+      eprintln(format("elf: load address {} is not a page-aligned number", la))
+      throw error.failed
+    }
+  }
 
-  let src = ctx.fs.readAll(path) catch ""
+  let src = ctx.fs.readAll(path) catch {
+    eprintln(format("elf: cannot read {}", path))
+    throw error.failed
+  }
   var a = assemble(src)
   if a.failed {
-    ctx.io.println(format("elf: cannot encode: {}", a.failLine))
-    return
+    eprintln(format("elf: cannot encode: {} ({})", a.failLine, a.failWhy))
+    throw error.failed
   }
   var e = linkElf(&a, loadVa)
   if e.err != "" {
-    ctx.io.println(format("elf: {}", e.err))
-    return
+    eprintln(format("elf: {}", e.err))
+    throw error.failed
   }
   let n = ctx.fs.writeBytes(out, e.out)
+  if n != e.out.len {
+    eprintln(format("elf: cannot write {}", out))
+    throw error.failed
+  }
   ctx.io.println(format("wrote {} ({} bytes, aarch64 ET_EXEC, load 0x{}, entry _start)",
                         out, n, hex(loadVa)))
 }
@@ -189,11 +217,16 @@ func toInt(s: string) -> i64 {
       if c >= '0' && c <= '9' { d = c - '0' }
       else if c >= 'a' && c <= 'f' { d = c - 'a' + 10 }
       else if c >= 'A' && c <= 'F' { d = c - 'A' + 10 }
-      if d < 0 { i = s.len } else { v = v * 16 + d  i = i + 1 }
+      if d < 0 { return 0 - 1 }
+      v = v * 16 + d
+      i = i + 1
     }
+    if s.len == 2 { return 0 - 1 }
     return v
   }
-  while i < s.len && s[i] >= '0' && s[i] <= '9' {
+  if s.len == 0 { return 0 - 1 }
+  while i < s.len {
+    if s[i] < '0' || s[i] > '9' { return 0 - 1 }
     v = v * 10 + (s[i] - '0')
     i = i + 1
   }
@@ -261,4 +294,19 @@ test "lays sections out at aligned virtual addresses" {
   // page + `ret` + "hi\0" + the pad that 8-aligns the (empty) data section
   assert(e.out.len == 4096 + 4 + 3 + 1)
   assert(e.out[4096 + 4] == 'h')          // the string lands right after the code
+}
+
+test "refuses what it cannot link instead of writing zeros" {
+  // a .quad naming no label used to stay 0
+  var a = assemble("\t.globl\t_start\n_start:\n\tret\n\t.section __DATA,__data\nLq:\t.quad Lmissing\n")
+  assert(!a.failed)
+  var e = linkElf(&a, 0x40080000)
+  assert(e.err.contains("Lmissing"))
+  // an unencodable operand never reaches the linker
+  var b = assemble("\t.globl\t_start\n_start:\n\tstp\tx29, x30, [sp, #-592]!\n\tret\n")
+  assert(b.failed)
+  // and the load address is a whole number or nothing
+  assert(toInt("0x40080000") == 0x40080000)
+  assert(toInt("0x4008zz") < 0)
+  assert(toInt("12ab") < 0)
 }

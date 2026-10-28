@@ -2094,10 +2094,10 @@ fi
 echo
 echo "== self-hosted aarch64 assembler (opossum, no external assembler) =="
 asmt=$(./build/opo test selfhost/assembler.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$asmt" = "8" ]; then
-  printf "  ok    selfhost/assembler.opo — encoder, operands, sections, IEEE-754 doubles, bitwise, w-forms (8)\n"
+if [ "$asmt" = "9" ]; then
+  printf "  ok    selfhost/assembler.opo — encoder, operands, sections, IEEE-754 doubles, bitwise, w-forms, refusals (9)\n"
 else
-  printf "  FAIL  selfhost/assembler.opo tests: %s/8 passed\n" "$asmt"; status=1
+  printf "  FAIL  selfhost/assembler.opo tests: %s/9 passed\n" "$asmt"; status=1
 fi
 # 32-bit loads and stores: the size field and the offset scale both come from the
 # `w` operand. They used to be taken from the x form, so `ldr w0, [x9]` assembled
@@ -2159,10 +2159,10 @@ fi
 echo
 echo "== C-free toolchain (opossum codegen + assembler + linker) =="
 elft=$(./build/opo test selfhost/elf.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$elft" = "4" ]; then
-  printf "  ok    selfhost/elf.opo — ELF header, relocation, layout, diagnostics (4)\n"
+if [ "$elft" = "5" ]; then
+  printf "  ok    selfhost/elf.opo — ELF header, relocation, layout, diagnostics, refusals (5)\n"
 else
-  printf "  FAIL  selfhost/elf.opo tests: %s/4 passed\n" "$elft"; status=1
+  printf "  FAIL  selfhost/elf.opo tests: %s/5 passed\n" "$elft"; status=1
 fi
 # --free asks for the bare-metal target (no libc, _start, UART); `profile core`
 # alone does not imply it — arena.opo and ring_buffer.opo are hosted programs.
@@ -2186,6 +2186,37 @@ if command -v qemu-system-aarch64 >/dev/null 2>&1 && [ -s $SCRATCH/opo_free.elf 
 else
   printf "  --    skipped the C-free boot (no QEMU)\n"
 fi
+# F23/F28 refusal contract: assembler.opo and elf.opo printed their errors to
+# stdout and exited 0, so a script checking `$?` saw success with no output file.
+# Every failure is now a message on stderr and exit 1, and nothing is written.
+printf '\t.globl\t_start\n_start:\n\tstp\tx29, x30, [sp, #-592]!\n\tret\n' > $SCRATCH/opo_rf_bad.s
+printf '\t.globl\t_start\n_start:\n\tbl\t_printf\n\tret\n' > $SCRATCH/opo_rf_ext.s
+rfcheck() { # rfcheck <label> <stderr pattern> <file that must not exist> <command…>
+  rflabel=$1; rfpat=$2; rfout=$3; shift 3
+  rm -f "$rfout"
+  set +e
+  "$@" > $SCRATCH/opo_rf.out 2> $SCRATCH/opo_rf.err
+  rfrc=$?
+  set -e
+  if [ "$rfrc" != "0" ] && [ ! -e "$rfout" ] && grep -q "$rfpat" $SCRATCH/opo_rf.err; then
+    printf "  ok    %s: exit %s with the reason on stderr, no file\n" "$rflabel" "$rfrc"
+  else
+    printf "  FAIL  %s: rc %s, stderr '%s', stdout '%s'\n" "$rflabel" "$rfrc" \
+           "$(tr '\n' ' ' < $SCRATCH/opo_rf.err)" "$(tr '\n' ' ' < $SCRATCH/opo_rf.out)"; status=1
+  fi
+}
+rfcheck "assembler.opo refuses an out-of-range stp" \
+  "asm: cannot encode: stp.*\[sp, #-592\]! (offset must be a multiple of 8 in \[-512, 504\])" \
+  $SCRATCH/opo_rf_bad.bin ./build/opo run selfhost/assembler.opo $SCRATCH/opo_rf_bad.s $SCRATCH/opo_rf_bad.bin
+rfcheck "elf.opo refuses an out-of-range stp" \
+  "elf: cannot encode: stp.*\[sp, #-592\]! (offset must be a multiple of 8 in \[-512, 504\])" \
+  $SCRATCH/opo_rf_bad.elf ./build/opo run selfhost/elf.opo $SCRATCH/opo_rf_bad.s $SCRATCH/opo_rf_bad.elf
+rfcheck "elf.opo refuses an undefined symbol" "elf: undefined symbol '_printf'" \
+  $SCRATCH/opo_rf_ext.elf ./build/opo run selfhost/elf.opo $SCRATCH/opo_rf_ext.s $SCRATCH/opo_rf_ext.elf
+rfcheck "assembler.opo refuses a missing input" "asm: cannot read $SCRATCH/opo_rf_none.s" \
+  $SCRATCH/opo_rf_none.bin ./build/opo run selfhost/assembler.opo $SCRATCH/opo_rf_none.s $SCRATCH/opo_rf_none.bin
+rfcheck "elf.opo refuses a load address that is not page aligned" "elf: load address 0x40080010 is not a page-aligned number" \
+  $SCRATCH/opo_rf_ext2.elf ./build/opo run selfhost/elf.opo $SCRATCH/opo_rf_ext.s $SCRATCH/opo_rf_ext2.elf 0x40080010
 # F36 in the self-hosted backend: a frame past 504 bytes was
 # `stp x29, x30, [sp, #-592]!` too. clang refused it; assembler.opo wrapped it to
 # +432, so the --free ELF put the callee's locals over its caller's — here

@@ -6,8 +6,11 @@
 // * and + instead of << and |. The fields of an aarch64 encoding are disjoint,
 // so addition is exactly an OR here. Masking uses a positive modulo, which is
 // two's complement for the negative offsets that appear in pre/post-indexed
-// loads and in branch displacements.
-//   opo run selfhost/assembler.opo <file.s>
+// loads and in branch displacements. That masking is only ever applied to a
+// value already checked to fit: an operand that does not fit its field is
+// refused (failed, failLine, failWhy), never wrapped into a different
+// instruction, and `main` then exits non-zero.
+//   opo run selfhost/assembler.opo <file.s> [out.bin]
 profile app
 
 // section ids
@@ -33,6 +36,7 @@ pub struct Asm {
   brW: List<i64>           // 1 when cbz/cbnz names a 32-bit W register
   pub failed: bool
   pub failLine: string
+  pub failWhy: string
 
   pub func labIndex(self: *Asm, n: string) -> i64 {
     var i = 0
@@ -43,14 +47,17 @@ pub struct Asm {
     return 0 - 1
   }
   func addLabel(self: *Asm, n: string, sect: i64, off: i64) {
-    if self.labIndex(n) >= 0 { return }
+    if self.labIndex(n) >= 0 { self.fail(n, "label defined twice")  return }
     self.labName.append(n)
     self.labSect.append(sect)
     self.labOff.append(off)
     self.labGlobal.append(0)
   }
-  func fail(self: *Asm, line: string) {
-    if !self.failed { self.failLine = line }
+  func fail(self: *Asm, line: string, why: string) {
+    if !self.failed {
+      self.failLine = line
+      self.failWhy = why
+    }
     self.failed = true
   }
 
@@ -197,6 +204,41 @@ func numAt(s: string, start: i64) -> i64 {
   return v
 }
 
+// is `t` exactly "#<int>" (decimal or 0x hex, optionally negative)?
+func isImm(t: string) -> bool {
+  if t.len < 2 || t[0] != '#' { return false }
+  var i = 1
+  if t[i] == '-' { i = i + 1 }
+  if i >= t.len { return false }
+  if i + 1 < t.len && t[i] == '0' && (t[i + 1] == 'x' || t[i + 1] == 'X') {
+    i = i + 2
+    if i >= t.len { return false }
+    while i < t.len {
+      let c = t[i]
+      if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false }
+      i = i + 1
+    }
+    return true
+  }
+  while i < t.len {
+    if t[i] < '0' || t[i] > '9' { return false }
+    i = i + 1
+  }
+  return true
+}
+// a memory operand's immediate (its text after the comma inside [ ], or the
+// post-index operand) is "" or exactly "#<int>"
+func memImmOk(ops: string) -> bool {
+  let rb = chIndex(ops, ']')
+  if memMode(ops) == 2 { return isImm(trim(ops[rb + 2..<ops.len])) }
+  let inside = memInside(ops)
+  let c = chIndex(inside, ',')
+  if c < 0 { return true }
+  return isImm(trim(inside[c + 1..<inside.len]))
+}
+// v fits the n-bit field [lo, hi]?
+func inRange(v: i64, lo: i64, hi: i64) -> bool { return v >= lo && v <= hi }
+
 // the immediate written after '#', or 0
 func immOf(s: string) -> i64 {
   let h = chIndex(s, '#')
@@ -270,6 +312,13 @@ func memOff(ops: string) -> i64 {
   return immOf(inside[c..<inside.len])
 }
 func memBase(ops: string) -> i64 { return regOf(opAt(memInside(ops), 0)) }
+// the base register's text, "" unless it is an X register or sp
+func memBaseTok(ops: string) -> string {
+  if chIndex(ops, '[') < 0 { return "" }
+  let t = opAt(memInside(ops), 0)
+  if t == "sp" || (t.len > 1 && t[0] == 'x') { return t }
+  return ""
+}
 
 // a leading `name:` label, else "" — the rest of the line may still hold a
 // directive, as in `Lstr0:\t.asciz "hi"`
@@ -318,9 +367,12 @@ func encodeOne(a: *Asm, s: string) {
     let src = opAt(ops, 1)
     let rd = regOf(d)
     if src.len > 0 && src[0] == '#' {
+      if !isImm(src) { a.fail(s, "bad immediate")  return }
       let v = numAt(src, 1)
       // a negative or wide immediate needs MOVN / MOVZ+MOVK; the backend only
-      // emits values that fit MOVZ, plus small negatives
+      // emits values that fit MOVZ, plus small negatives. Anything wider is
+      // refused: MOVZ used to keep its low 16 bits.
+      if !inRange(v, 0 - 65536, 65535) { a.fail(s, "mov immediate out of range [-65536, 65535]")  return }
       // a W destination selects the 32-bit form
       let w32 = d.len > 0 && d[0] == 'w'
       if v < 0 {
@@ -352,11 +404,14 @@ func encodeOne(a: *Asm, s: string) {
       a.emit(0x91000000 + rn * 32 + rd)
       return
     }
+    if opAt(ops, 3) != "" { a.fail(s, "a shifted add/sub operand is not encoded")  return }
     if third.len > 0 && third[0] == '#' {
+      if !isImm(third) { a.fail(s, "bad immediate")  return }
       let v = numAt(third, 1)
+      if !inRange(v, 0, 4095) { a.fail(s, "immediate out of range [0, 4095]")  return }
       var base = 0xD1000000
       if mn == "add" { base = 0x91000000 }
-      a.emit(base + maskN(v, 4096) * 1024 + rn * 32 + rd)
+      a.emit(base + v * 1024 + rn * 32 + rd)
       return
     }
     let rm = regOf(third)
@@ -369,7 +424,7 @@ func encodeOne(a: *Asm, s: string) {
   if mn == "adrp" {
     let rd = regOf(opAt(ops, 0))
     let lbl = pageLabel(ops)
-    if lbl == "" { a.fail(s)  return }
+    if lbl == "" { a.fail(s, "adrp takes label@PAGE")  return }
     a.addReloc(lbl, 3)
     a.emit(0x90000000 + rd)
     return
@@ -379,9 +434,11 @@ func encodeOne(a: *Asm, s: string) {
     let isldr = mn[0] == 'l'
     let rt = regOf(opAt(ops, 0))
     let inside = memInside(ops)
+    if memBaseTok(ops) == "" { a.fail(s, "not a [Xn…] memory operand")  return }
     let second = opAt(inside, 1)
     if second.len > 0 && (second[0] == 'x' || second[0] == 'w') {
       // register offset: ldrb Wt,[Xn,Xm]
+      if opAt(inside, 2) != "" { a.fail(s, "a shifted byte index is not encoded")  return }
       let rn = regOf(opAt(inside, 0))
       let rm = regOf(second)
       var b = 0x38206800
@@ -389,9 +446,12 @@ func encodeOne(a: *Asm, s: string) {
       a.emit(b + rm * 65536 + rn * 32 + rt)
       return
     }
+    if !memImmOk(ops) { a.fail(s, "bad memory offset")  return }
     let rn2 = memBase(ops)
     let off = memOff(ops)
     let mode = memMode(ops)
+    if mode == 0 && !inRange(off, 0, 4095) { a.fail(s, "offset out of range [0, 4095]")  return }
+    if mode != 0 && !inRange(off, 0 - 256, 255) { a.fail(s, "pre/post-index offset out of range [-256, 255]")  return }
     var base = 0x39000000
     if isldr { base = 0x39400000 }
     if mode == 1 { base = 0x38000C00  if isldr { base = 0x38400C00 } }
@@ -413,7 +473,9 @@ func encodeOne(a: *Asm, s: string) {
     var wadj: i64 = 0
     var oscale: i64 = 8
     if isw { wadj = 0 - 1073741824  oscale = 4 }
+    if !(isf || isw || (rtTok.len > 0 && rtTok[0] == 'x')) { a.fail(s, "only X, W and D transfer registers are encoded")  return }
     let rt = regOf(rtTok)
+    if memBaseTok(ops) == "" { a.fail(s, "not a [Xn…] memory operand")  return }
     let inside = memInside(ops)
     let second = opAt(inside, 1)
     if second.len > 0 && (second[0] == 'x' || second[0] == 'w') {
@@ -421,7 +483,14 @@ func encodeOne(a: *Asm, s: string) {
       let rn = regOf(opAt(inside, 0))
       let rm = regOf(second)
       var sbit = 0
-      if hasSub(inside, "lsl") { sbit = 1 }
+      let sh = opAt(inside, 2)
+      if sh != "" {
+        // the shift must be the access size: lsl #3 for X/D, lsl #2 for W
+        var want = "lsl #3"
+        if isw { want = "lsl #2" }
+        if sh != want { a.fail(s, "index shift must equal the access size")  return }
+        sbit = 1
+      }
       var base = 0xF8207800
       if isf { base = 0xFC207800 }
       if isldr { base = 0xF8607800  if isf { base = 0xFC607800 } }
@@ -429,9 +498,15 @@ func encodeOne(a: *Asm, s: string) {
       a.emit(base + wadj - 4096 + sbit * 4096 + rm * 65536 + rn * 32 + rt)
       return
     }
+    if !memImmOk(ops) { a.fail(s, "bad memory offset")  return }
     let rn2 = memBase(ops)
     let off = memOff(ops)
     let mode = memMode(ops)
+    if mode == 0 && (off < 0 || maskN(off, oscale) != 0 || off / oscale > 4095) {
+      a.fail(s, "offset out of range for an unsigned scaled immediate")
+      return
+    }
+    if mode != 0 && !inRange(off, 0 - 256, 255) { a.fail(s, "pre/post-index offset out of range [-256, 255]")  return }
     var base2 = 0xF9000000
     if isldr { base2 = 0xF9400000 }
     if isf { base2 = 0xFD000000  if isldr { base2 = 0xFD400000 } }
@@ -445,7 +520,7 @@ func encodeOne(a: *Asm, s: string) {
       if isldr { base2 = 0xF8400400 }
       if isf { base2 = 0xFC000400  if isldr { base2 = 0xFC400400 } }
     }
-    if mode == 0 { a.emit(base2 + wadj + maskN(off / oscale, 4096) * 1024 + rn2 * 32 + rt) }
+    if mode == 0 { a.emit(base2 + wadj + (off / oscale) * 1024 + rn2 * 32 + rt) }
     else { a.emit(base2 + wadj + maskN(off, 512) * 4096 + rn2 * 32 + rt) }
     return
   }
@@ -454,12 +529,21 @@ func encodeOne(a: *Asm, s: string) {
     let isldp = mn[0] == 'l'
     let rt1 = regOf(opAt(ops, 0))
     let rt2 = regOf(opAt(ops, 1))
+    if memBaseTok(ops) == "" || !memImmOk(ops) { a.fail(s, "not a [Xn{, #imm}] memory operand")  return }
+    let t1 = opAt(ops, 0)
+    let t2 = opAt(ops, 1)
+    if t1.len == 0 || t2.len == 0 || t1[0] != 'x' || t2[0] != 'x' { a.fail(s, "ldp/stp take two X registers")  return }
     let rn = memBase(ops)
     let off = memOff(ops)
     let mode = memMode(ops)
+    // a signed 7-bit count of 8-byte words: `[sp, #-592]!` used to wrap to +432
+    if maskN(off, 8) != 0 || !inRange(off, 0 - 512, 504) {
+      a.fail(s, "offset must be a multiple of 8 in [-512, 504]")
+      return
+    }
     var base = 0xA9000000
     if isldp { base = 0xA9400000 }
-    if mode == 1 { base = 0xA9800000  if isldp { base = 0xA8C00000 } }
+    if mode == 1 { base = 0xA9800000  if isldp { base = 0xA9C00000 } }
     if mode == 2 { base = 0xA8800000  if isldp { base = 0xA8C00000 } }
     a.emit(base + maskN(off / 8, 128) * 32768 + rt2 * 1024 + rn * 32 + rt1)
     return
@@ -487,14 +571,14 @@ func encodeOne(a: *Asm, s: string) {
     let third = opAt(ops, 2)
     if third.len > 0 && third[0] == '#' {
       // eor-immediate is never emitted by our codegen; refuse it loudly
-      if mn == "eor" { a.fail(s)  return }
+      if mn == "eor" { a.fail(s, "eor with an immediate is not encoded")  return }
       // logical immediate (N:immr:imms bitmask). We encode the case our codegen
       // emits: a contiguous run of low ones, 2^k-1 → N=1, immr=0, imms=k-1.
       let v = numAt(third, 1)
       var k = 0
       var t = v
       while t % 2 == 1 { t = t / 2  k = k + 1 }
-      if t != 0 || k == 0 || k > 63 { a.fail(s)  return }
+      if t != 0 || k == 0 || k > 63 { a.fail(s, "only a run of low ones is encoded as a logical immediate")  return }
       var ibase = 0xB2000000
       if mn == "and" { ibase = 0x92000000 }
       a.emit(ibase + 4194304 + (k - 1) * 1024 + regOf(opAt(ops, 1)) * 32 + regOf(opAt(ops, 0)))
@@ -510,8 +594,10 @@ func encodeOne(a: *Asm, s: string) {
     let third = opAt(ops, 2)
     if third.len > 0 && third[0] == '#' {
       // immediate shift — only `lsl #n` is emitted, as UBFM Rd,Rn,#(-sh mod 64),#(63-sh)
-      if mn != "lsl" { a.fail(s)  return }
+      if mn != "lsl" { a.fail(s, "only lsl takes an immediate shift")  return }
+      if !isImm(third) { a.fail(s, "bad immediate")  return }
       let sh = immOf(third)
+      if !inRange(sh, 0, 63) { a.fail(s, "shift out of range [0, 63]")  return }
       a.emit(0xD3400000 + maskN(0 - sh, 64) * 65536 + (63 - sh) * 1024 +
              regOf(opAt(ops, 1)) * 32 + regOf(opAt(ops, 0)))
       return
@@ -531,17 +617,25 @@ func encodeOne(a: *Asm, s: string) {
     return
   }
   if mn == "movz" || mn == "movk" {
+    let imm = opAt(ops, 1)
+    if !isImm(imm) || !inRange(numAt(imm, 1), 0, 65535) { a.fail(s, "immediate out of range [0, 65535]")  return }
     var hw = 0
-    let ls = subIndex(ops, "lsl")
-    if ls >= 0 { hw = immOf(ops[ls..<ops.len]) / 16 }
+    let sh = opAt(ops, 2)
+    if sh != "" {
+      if sh != "lsl #0" && sh != "lsl #16" && sh != "lsl #32" && sh != "lsl #48" {
+        a.fail(s, "shift must be lsl #0, #16, #32 or #48")
+        return
+      }
+      hw = immOf(sh) / 16
+    }
     var base = 0xF2800000
     if mn == "movz" { base = 0xD2800000 }
-    a.emit(base + hw * 2097152 + maskN(immOf(ops), 65536) * 32 + regOf(opAt(ops, 0)))
+    a.emit(base + hw * 2097152 + numAt(imm, 1) * 32 + regOf(opAt(ops, 0)))
     return
   }
   if mn == "csel" {
     let cc = condOf(opAt(ops, 3))
-    if cc < 0 { a.fail(s)  return }
+    if cc < 0 { a.fail(s, "bad condition")  return }
     a.emit(0x9A800000 + regOf(opAt(ops, 2)) * 65536 + cc * 4096 +
            regOf(opAt(ops, 1)) * 32 + regOf(opAt(ops, 0)))
     return
@@ -551,6 +645,11 @@ func encodeOne(a: *Asm, s: string) {
   if mn == "fmov" {
     let d = opAt(ops, 0)
     let n = opAt(ops, 1)
+    // between D registers, or a D and an X register; an `fmov d0, #1.0` used to
+    // read the immediate as a register number
+    let dk = d.len > 0 && (d[0] == 'd' || d[0] == 'x')
+    let nk = n.len > 0 && (n[0] == 'd' || n[0] == 'x')
+    if !dk || !nk || (d[0] == 'x' && n[0] == 'x') { a.fail(s, "only fmov between D and X registers is encoded")  return }
     if d[0] == 'd' && n[0] == 'd' { a.emit(0x1E604000 + numAt(n, 1) * 32 + numAt(d, 1)) }
     else if d[0] == 'd' { a.emit(0x9E670000 + regOf(n) * 32 + numAt(d, 1)) }   // Xn → Dd
     else { a.emit(0x9E660000 + numAt(n, 1) * 32 + regOf(d)) }                  // Dn → Xd
@@ -569,6 +668,7 @@ func encodeOne(a: *Asm, s: string) {
     return
   }
   if mn == "fcmp" {
+    if opAt(ops, 1).len == 0 || opAt(ops, 1)[0] != 'd' { a.fail(s, "fcmp takes two D registers")  return }
     a.emit(0x1E602000 + numAt(opAt(ops, 1), 1) * 65536 + numAt(opAt(ops, 0), 1) * 32)
     return
   }
@@ -585,7 +685,8 @@ func encodeOne(a: *Asm, s: string) {
     let rn = regOf(opAt(ops, 0))
     let m = opAt(ops, 1)
     if m.len > 0 && m[0] == '#' {
-      a.emit(0xF100001F + maskN(numAt(m, 1), 4096) * 1024 + rn * 32)
+      if !isImm(m) || !inRange(numAt(m, 1), 0, 4095) { a.fail(s, "immediate out of range [0, 4095]")  return }
+      a.emit(0xF100001F + numAt(m, 1) * 1024 + rn * 32)
     } else {
       a.emit(0xEB00001F + regOf(m) * 65536 + rn * 32)
     }
@@ -593,7 +694,7 @@ func encodeOne(a: *Asm, s: string) {
   }
   if mn == "cset" {                      // CSINC Rd,XZR,XZR,invert(cond)
     let cc = condOf(opAt(ops, 1))
-    if cc < 0 { a.fail(s)  return }
+    if cc < 0 || cc == 14 { a.fail(s, "bad condition")  return }
     var inv = cc + 1
     if cc % 2 == 1 { inv = cc - 1 }      // cond ^ 1, without bitwise ops
     a.emit(0x9A9F07E0 + inv * 4096 + regOf(opAt(ops, 0)))
@@ -611,10 +712,16 @@ func encodeOne(a: *Asm, s: string) {
     return
   }
   if isLocalBranch(mn) {
+    var tgt = opAt(ops, 0)
+    if mn == "cbz" || mn == "cbnz" { tgt = opAt(ops, 1) }
+    let k = a.labIndex(tgt)
+    // an undefined target used to stay a word of zeros
+    if k < 0 { a.fail(s, "branch to an undefined label")  return }
+    if a.labSect[k] != 1 { a.fail(s, "branch to a label outside __text")  return }
     a.emit(0)                            // patched once labels are known
     return
   }
-  a.fail(s)
+  a.fail(s, "unknown mnemonic")
 }
 
 // ---- driver: three passes over the assembly text ----
@@ -647,6 +754,35 @@ func sectionOf(s: string, cur: i64) -> i64 {
   return cur
 }
 
+// why a directive cannot be assembled exactly, or "" if it can. Unknown
+// directives used to be skipped, and data in the wrong section to land elsewhere.
+func directiveWhy(s: string, sect: i64) -> string {
+  let d = mnemonic(s)
+  if d == ".text" || d == ".globl" { return "" }
+  if d == ".section" {
+    if hasSub(s, "__cstring") || hasSub(s, "__data") || hasSub(s, "__const") { return "" }
+    return "unsupported section"
+  }
+  if d == ".p2align" {
+    let k = numAt(s, 8)
+    if !isImm(format("#{}", trim(s[8..<s.len]))) || k < 0 || k > 12 { return "bad alignment" }
+    return ""
+  }
+  if d == ".asciz" {
+    if sect != 2 { return "a string outside __cstring" }
+    if !ascizOk(s) { return "an escape this assembler would have to guess" }
+    return ""
+  }
+  if d == ".space" || d == ".quad" || d == ".double" {
+    if sect != 3 { return "data outside __data" }
+    let arg = trim(s[d.len..<s.len])
+    if d == ".space" && (!isImm(format("#{}", arg)) || numAt(arg, 0) < 0) { return "bad .space size" }
+    if arg.len == 0 { return "missing operand" }
+    return ""
+  }
+  return "unsupported directive"
+}
+
 // decode one .asciz string body into bytes appended to the given section
 func emitAsciz(a: *Asm, s: string, sect: i64) {
   let q = chIndex(s, '"')
@@ -661,12 +797,33 @@ func emitAsciz(a: *Asm, s: string, sect: i64) {
       else if e == 't' { c = 9 }
       else if e == '0' { c = 0 }
       else if e == 'r' { c = 13 }
-      else { c = e }
+      else { c = e }                     // \\ and \" (others are refused by ascizOk)
     }
     a.put8(sect, c)
     i = i + 1
   }
   a.put8(sect, 0)
+}
+
+// is this .asciz body one we decode exactly? \n \t \r \\ \" and a lone \0;
+// an octal, hex or any other escape (\u{…} from a source literal, say) used to
+// become its letter
+func ascizOk(s: string) -> bool {
+  let q = chIndex(s, '"')
+  if q < 0 { return false }
+  var i = q + 1
+  while i < s.len && s[i] != '"' {
+    if s[i] == '\\' {
+      if i + 1 >= s.len { return false }
+      let e = s[i + 1]
+      let ok = e == 'n' || e == 't' || e == 'r' || e == '\\' || e == '"' ||
+               (e == '0' && !(i + 2 < s.len && s[i + 2] >= '0' && s[i + 2] <= '7'))
+      if !ok { return false }
+      i = i + 1
+    }
+    i = i + 1
+  }
+  return i < s.len && trim(s[i + 1..<s.len]) == ""
 }
 
 // the byte length a .asciz directive contributes
@@ -691,7 +848,7 @@ func newAsm() -> Asm {
     drelAddr: List<i64>{}, drelSym: List<string>{},
     brAddr: List<i64>{}, brMn: List<string>{}, brTgt: List<string>{}, brRt: List<i64>{},
     brW: List<i64>{},
-    failed: false, failLine: ""
+    failed: false, failLine: "", failWhy: ""
   }
 }
 
@@ -720,6 +877,8 @@ pub func assemble(src: string) -> Asm {
     }
     if s.len > 0 {
       if s[0] == '.' {
+        let why = directiveWhy(s, sect)
+        if why != "" { a.fail(s, why) }
         sect = sectionOf(s, sect)
         if startsWith(s, ".asciz") { cn = cn + ascizLen(s) }
         else if startsWith(s, ".space") { dn = dn + numAt(s, 6) }
@@ -733,10 +892,13 @@ pub func assemble(src: string) -> Asm {
         }
       } else if sect == 1 {
         tn = tn + 4
+      } else {
+        a.fail(s, "instruction outside __text")
       }
     }
     i = i + 1
   }
+  if a.failed { return a }
   // mark exported symbols
   i = 0
   while i < lines.len {
@@ -771,13 +933,19 @@ pub func assemble(src: string) -> Asm {
           let n = numAt(s, 6)
           while k < n { a.put8(3, 0)  k = k + 1 }
         } else if startsWith(s, ".quad") {
-          a.drelAddr.append(a.data.len)
-          a.drelSym.append(trim(s[5..<s.len]))
-          a.put64(3, 0)
+          let q = trim(s[5..<s.len])
+          if isImm(format("#{}", q)) {
+            a.put64(3, numAt(q, 0))          // a number is its own value
+          } else {
+            a.drelAddr.append(a.data.len)      // a label is a pointer the linker fills
+            a.drelSym.append(q)
+            a.put64(3, 0)
+          }
         } else if startsWith(s, ".double") {
-          // emit the double's bit pattern
+          // emit the double's bit pattern, or refuse a literal it cannot convert exactly
           var k = 0
           let bits = doubleBits(trim(s[7..<s.len]))
+          if bits.len != 8 { a.fail(s, "a float literal outside the exactly-converted range")  return a }
           while k < 8 { a.put8(3, bits[k])  k = k + 1 }
         }
       } else if sect == 1 {
@@ -801,6 +969,7 @@ pub func assemble(src: string) -> Asm {
           }
         }
         encodeOne(&a, s)
+        if a.failed { return a }
       }
     }
     i = i + 1
@@ -814,6 +983,13 @@ pub func assemble(src: string) -> Asm {
       let here = a.brAddr[i]
       let rel = (a.labOff[k] - here) / 4
       let mn = a.brMn[i]
+      // b/bl reach +/-128 MB (26 bits of words), cbz/b.cond +/-1 MB (19 bits)
+      var reach = 33554432
+      if mn != "b" && mn != "bl" { reach = 262144 }
+      if !inRange(rel, 0 - reach, reach - 1) {
+        a.fail(format("{}\t{}", mn, a.brTgt[i]), "branch out of range")
+        return a
+      }
       if mn == "b" {
         a.patch(here, 0x14000000 + maskN(rel, 67108864))
       } else if mn == "bl" {
@@ -837,51 +1013,95 @@ pub func assemble(src: string) -> Asm {
   return a
 }
 
-// the 8 little-endian bytes of a double literal, parsed from its text
+// the 8 little-endian bytes of a double literal, parsed from its text — or an
+// empty list when it cannot be converted exactly. The digits form one integer
+// M and a decimal exponent E; when M < 2^53 and |E| <= 22 both M and 10^|E| are
+// exact doubles, so a single multiply or divide is correctly rounded (Clinger's
+// fast path), which is what clang's strtod gives. Anything else — an exponent
+// or a digit string past that range, inf, nan — used to be read up to the first
+// character it did not expect (`1e10` became 1.0); it is refused now.
 func doubleBits(lit: string) -> List<i64> {
-  // decompose into sign, exponent and mantissa without any bit operations
   var out = List<i64>{}
   var neg = false
   var i = 0
   if i < lit.len && lit[i] == '-' { neg = true  i = i + 1 }
-  var ip = 0.0
+  var mant = 0
+  var full = false                      // M has reached 2^53: no more digits fit
+  var inexact = false                   // ...and a dropped one was not zero
+  var nd = 0
+  var e10 = 0
   while i < lit.len && lit[i] >= '0' && lit[i] <= '9' {
-    ip = ip * 10.0 + (lit[i] - '0')
+    let dg = lit[i] - '0'
+    if !full && mant * 10 + dg <= 9007199254740991 { mant = mant * 10 + dg }
+    else {
+      full = true
+      if dg != 0 { inexact = true }
+      e10 = e10 + 1
+    }
+    nd = nd + 1
     i = i + 1
   }
-  var fp = 0.0
-  var scale = 1.0
   if i < lit.len && lit[i] == '.' {
     i = i + 1
     while i < lit.len && lit[i] >= '0' && lit[i] <= '9' {
-      scale = scale * 10.0
-      fp = fp * 10.0 + (lit[i] - '0')
+      let dg = lit[i] - '0'
+      if !full && mant * 10 + dg <= 9007199254740991 { mant = mant * 10 + dg  e10 = e10 - 1 }
+      else {
+        full = true
+        if dg != 0 { inexact = true }
+      }
+      nd = nd + 1
       i = i + 1
     }
   }
-  var v = ip + fp / scale
-  var e = 1023
-  if v == 0.0 {
-    var k = 0
-    while k < 8 { out.append(0)  k = k + 1 }
+  if nd == 0 { return out }
+  if i < lit.len && (lit[i] == 'e' || lit[i] == 'E') {
+    i = i + 1
+    var eneg = false
+    if i < lit.len && (lit[i] == '+' || lit[i] == '-') { eneg = lit[i] == '-'  i = i + 1 }
+    var ev = 0
+    var ed = 0
+    while i < lit.len && lit[i] >= '0' && lit[i] <= '9' {
+      if ev < 100000 { ev = ev * 10 + (lit[i] - '0') }
+      ed = ed + 1
+      i = i + 1
+    }
+    if ed == 0 { return out }
+    if eneg { e10 = e10 - ev } else { e10 = e10 + ev }
+  }
+  if i != lit.len { return out }
+  if mant == 0 {
+    var z = 0
+    while z < 7 { out.append(0)  z = z + 1 }
+    if neg { out.append(128) } else { out.append(0) }
     return out
   }
+  // a dropped digit was not zero, or the exponent is past exact powers of ten
+  if inexact || e10 < 0 - 22 || e10 > 22 { return out }
+  var p10 = 1.0
+  var k = 0
+  var ae = e10
+  if ae < 0 { ae = 0 - ae }
+  while k < ae { p10 = p10 * 10.0  k = k + 1 }
+  var v = f64(mant)
+  if e10 < 0 { v = v / p10 } else { v = v * p10 }
+  var e = 1023
   while v >= 2.0 { v = v / 2.0  e = e + 1 }
   while v < 1.0 { v = v * 2.0  e = e - 1 }
-  // v is now in [1,2): the mantissa is (v-1) * 2^52
+  // v is now in [1,2): the mantissa is (v-1) * 2^52, exactly
   var frac = v - 1.0
-  var mant = 0
+  var m = 0
   var b = 0
   while b < 52 {
     frac = frac * 2.0
-    mant = mant * 2
-    if frac >= 1.0 { mant = mant + 1  frac = frac - 1.0 }
+    m = m * 2
+    if frac >= 1.0 { m = m + 1  frac = frac - 1.0 }
     b = b + 1
   }
   // assemble: [sign(1) | exponent(11) | mantissa(52)]
-  var lo = mant % 4294967296
-  var hi = mant / 4294967296            // 20 bits
-  hi = hi + maskN(e, 2048) * 1048576
+  var lo = m % 4294967296
+  var hi = m / 4294967296            // 20 bits
+  hi = hi + e * 1048576
   if neg { hi = hi + 2147483648 }
   out.append(maskN(lo, 256))
   out.append(maskN(lo / 256, 256))
@@ -894,22 +1114,35 @@ func doubleBits(lit: string) -> List<i64> {
   return out
 }
 
-func main(ctx: Context) {
+// every failure is a message on stderr and a non-zero exit (the thrown error);
+// a script that checks `$?` must never see success without the output
+error AsmFail { failed }
+
+func main(ctx: Context) throws {
   let path = ctx.args.get(1) orelse ""
   if path.len == 0 {
-    ctx.io.println("usage: opo run selfhost/assembler.opo <file.s> [-o out.bin]")
-    return
+    eprintln("usage: opo run selfhost/assembler.opo <file.s> [out.bin]")
+    throw error.failed
   }
-  let src = ctx.fs.readAll(path) catch ""
+  let src = ctx.fs.readAll(path) catch {
+    eprintln(format("asm: cannot read {}", path))
+    throw error.failed
+  }
   var a = assemble(src)
   if a.failed {
-    ctx.io.println(format("asm: cannot encode: {}", a.failLine))
-    return
+    eprintln(format("asm: cannot encode: {} ({})", a.failLine, a.failWhy))
+    throw error.failed
   }
   ctx.io.println(format("text {} bytes, cstring {}, data {}, {} labels, {} relocs",
                         a.text.len, a.cstr.len, a.data.len, a.labName.len, a.relAddr.len))
   let out = ctx.args.get(2) orelse ""
-  if out.len > 0 { let n = ctx.fs.writeBytes(out, a.text) }
+  if out.len > 0 {
+    let n = ctx.fs.writeBytes(out, a.text)
+    if n != a.text.len {
+      eprintln(format("asm: cannot write {}", out))
+      throw error.failed
+    }
+  }
 }
 
 test "encodes ret, mov and arithmetic" {
@@ -966,6 +1199,13 @@ test "encodes a double literal to its IEEE-754 bytes" {
   assert(b[0] == 0)
   var z = doubleBits("0.0")
   assert(z[7] == 0)
+  var t = doubleBits("1e10")          // 0x4202A05F20000000, not 1.0
+  assert(t.len == 8 && t[7] == 0x42 && t[6] == 0x02 && t[5] == 0xA0 && t[4] == 0x5F && t[3] == 0x20)
+  var c = doubleBits("123.456")       // 0x405EDD2F1A9FBE77, correctly rounded
+  assert(c[7] == 0x40 && c[6] == 0x5E && c[5] == 0xDD && c[4] == 0x2F && c[3] == 0x1A && c[2] == 0x9F && c[1] == 0xBE && c[0] == 0x77)
+  assert(doubleBits("1e300").len == 0)          // past the exact range: refused
+  assert(doubleBits("1.5x").len == 0)
+  assert(doubleBits("inf").len == 0)
 }
 
 test "encodes bitwise and shift instructions" {
@@ -992,4 +1232,54 @@ test "32-bit ldr/str keep the w width and the 4-byte offset scale" {
   assert(a.text[24] == 0x8B && a.text[25] == 0x79 && a.text[26] == 0x2D && a.text[27] == 0xB8)
   // the 64-bit and double forms are untouched: ldr x0, [x1, #8] → F9400420
   assert(a.text[28] == 0x20 && a.text[29] == 0x04 && a.text[30] == 0x40 && a.text[31] == 0xF9)
+}
+
+test "refuses an operand it cannot encode instead of wrapping it" {
+  // each of these used to assemble into a different instruction, a word of
+  // zeros, or nothing at all, without a word of warning
+  var bad = List<string>{}
+  bad.append("\tstp\tx29, x30, [sp, #-592]!\n")       // F36: wrapped to +432
+  bad.append("\tldp\tx29, x30, [sp], #592\n")
+  bad.append("\tstp\tx29, x30, [sp, #-20]!\n")
+  bad.append("\tldr\tx0, [x29, #32768]\n")
+  bad.append("\tldr\tx0, [x29, #12]\n")
+  bad.append("\tldr\tx0, [x29, #-8]\n")
+  bad.append("\tldrb\tw0, [x0, #4096]\n")
+  bad.append("\tstr\tx0, [sp, #-272]!\n")
+  bad.append("\tldr\tx0, [x1, x2, lsl #2]\n")
+  bad.append("\tldr\ts0, [x0]\n")
+  bad.append("\tldr\tx0, =5\n")
+  bad.append("\tadd\tx0, x29, #4096\n")
+  bad.append("\tsub\tsp, sp, #-16\n")
+  bad.append("\tadd\tx0, x0, #1, lsl #12\n")
+  bad.append("\tadd\tx0, x1, x2, lsl #3\n")
+  bad.append("\tcmp\tx0, #4096\n")
+  bad.append("\tmov\tx0, #65536\n")
+  bad.append("\tmov\tx0, #-65537\n")
+  bad.append("\tmovz\tx0, #65536\n")
+  bad.append("\tmovk\tx0, #1, lsl #8\n")
+  bad.append("\tlsl\tx0, x0, #64\n")
+  bad.append("\tfmov\td0, #1.0\n")
+  bad.append("\tfcmp\td0, #0.0\n")
+  bad.append("\tb\tLnowhere\n")
+  bad.append("\tcbnz\tx0, Lnowhere\n")
+  bad.append("\tbr\tx16\n")
+  bad.append("\t.word\t5\n")
+  bad.append("\t.section __TEXT,__cstring,cstring_literals\nLs:\t.asciz \"\\u{E9}\"\n")
+  bad.append("\t.section __DATA,__data\nLd:\t.double 1e300\n")
+  bad.append("\t.section __DATA,__data\n\tret\n")
+  bad.append("L1:\n\tret\nL1:\n\tret\n")
+  var i = 0
+  while i < bad.len {
+    var a = assemble(bad[i])
+    if !a.failed { eprintln(format("accepted: {}", bad[i])) }
+    assert(a.failed)
+    assert(a.failWhy.len > 0)
+    i = i + 1
+  }
+  // and the in-range forms next to them still assemble
+  var ok = assemble("\tstp\tx29, x30, [sp, #-512]!\n\tsub\tsp, sp, #592\n\tstp\tx29, x30, [sp]\n\tldp\tx29, x30, [sp, #16]!\n\tldr\tx0, [x29, #32760]\n\tmov\tx0, #-65536\n\tmovk\tx0, #65535, lsl #48\n\tlsl\tx0, x0, #63\n\tldr\tx0, [x1, x0, lsl #3]\n\tret\n\t.section __DATA,__data\nLz:\t.quad 0\n")
+  assert(!ok.failed)
+  assert(ok.text[12] == 0xFD && ok.text[13] == 0x7B && ok.text[14] == 0xC1 && ok.text[15] == 0xA9)  // ldp pre-index: A9C17BFD
+  assert(ok.drelSym.len == 0)        // `.quad 0` is a number, not a label
 }
