@@ -12538,6 +12538,36 @@ else
 fi
 
 echo
+echo "== an index is an integer =="
+# `xs[Color.blue]` read the element at the enum's backing integer, `xs[true]` the
+# one at 1 and `xs[1.0]` the one at 1, with no diagnostic, in both backends (F41's
+# hole, and its bool and float cousins). An index, or a bound of a sub-slice, is
+# an integer: anything else is E0012, a float literal E0045.
+idx_rejects() {  # $1 = label, $2 = code, $3 = line:col, $4 = a line of main
+  printf 'profile app\nenum Color { red, green, blue }\nfunc main(ctx: Context) {\n  let xs: []i64 = [10, 20, 30]\n  var ys = List<i64>{}\n  ys.append(5)\n  let s = "abc"\n  let k: u8 = 1\n  ctx.io.println(xs[k] + ys[0] + i64(s[k]) + xs[1..<k].len)\n%s\n}\n' "$4" > $SCRATCH/opo_ixt.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_ixt.opo >$SCRATCH/ixt.txt 2>&1; xc=$?
+  ./build/opo run $SCRATCH/opo_ixt.opo >$SCRATCH/ixt_r.txt 2>&1; xr=$?
+  ./build/opo native $SCRATCH/opo_ixt.opo >$SCRATCH/ixt_n.txt 2>&1; xn=$?
+  set -e
+  if [ "$xc" -eq 0 ] || [ "$xr" -eq 0 ] || [ "$xn" -eq 0 ]; then
+    printf "  FAIL  %s was accepted (check %s, run %s, native %s)\n" "$1" "$xc" "$xr" "$xn"; status=1
+  elif grep -q "opo_ixt.opo:$3: error\[$2\]" $SCRATCH/ixt.txt && grep -q ': 1 error(s)' $SCRATCH/ixt.txt &&
+       grep -q "opo_ixt.opo:$3: error\[$2\]" $SCRATCH/ixt_r.txt &&
+       grep -q "opo_ixt.opo:$3: error\[$2\]" $SCRATCH/ixt_n.txt; then
+    printf "  ok    %s is error[%s] at %s, in both backends\n" "$1" "$2" "$3"
+  else
+    printf "  FAIL  %s: expected only error[%s] at %s, got: %s\n" "$1" "$2" "$3" "$(tr '\n' ' ' < $SCRATCH/ixt.txt)"; status=1
+  fi
+}
+idx_rejects "a slice indexed by an enum case" E0012 10:21 '  ctx.io.println(xs[Color.blue])'
+idx_rejects "a slice indexed by a bool" E0012 10:21 '  ctx.io.println(xs[true])'
+idx_rejects "a List indexed by an enum case" E0012 10:21 '  ctx.io.println(ys[Color.red])'
+idx_rejects "a string indexed by an enum case" E0012 10:20 '  ctx.io.println(s[Color.red])'
+idx_rejects "a slice indexed by a float literal" E0045 10:21 '  ctx.io.println(xs[1.0])'
+idx_rejects "a sub-slice bounded by an enum case" E0012 10:25 '  ctx.io.println(xs[0..<Color.blue].len)'
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

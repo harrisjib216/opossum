@@ -1173,6 +1173,7 @@ static Node *ret_tnode(Node *fn);
 static Node *find_kid_kind(Node *n, NodeKind k);
 static int is_local_name(Ctx *c, Token t);
 static void type_text(Type t, char *buf, size_t cap);
+static Node *nominal_decl(Ctx *c, Token name);
 static Node *value_tnode(Ctx *c, Node *e, int depth);
 static Node *call_tnode(Ctx *c, Node *n, int depth);
 static Type tn_type(Ctx *c, Node *tn);
@@ -1240,6 +1241,36 @@ static int check_enum_compare(Ctx *c, Token at, Type a, Type b) {
       "cannot compare a `%.*s` with %s: an enum value is not a number (§9)",
       e.name.len, e.name.start, got);
   return 1;
+}
+
+/* An index is an integer (§11d): `xs[Color.blue]`, `xs[true]` and `xs[1.0]`
+ * read the element at the backing integer, at 1 and at 1. */
+static void check_index_value(Ctx *c, Node *ix) {
+  Type it = quiet_type(c, ix);
+  if (it.kind == T_FLOAT && it.untyped) {
+    ERR(c, SEMA_E_FLOAT_AT_INT, first_tok(ix),
+        "a float literal cannot be an index (§6: no silent narrowing — write an integer)");
+    return;
+  }
+  if (!(it.kind == T_BOOL || it.kind == T_STRING || it.kind == T_FLOAT || it.kind == T_OPT ||
+        (it.kind == T_NAMED && nominal_decl(c, it.name))))
+    return;
+  char got[80];
+  type_text(it, got, sizeof got);
+  ERR(c, SEMA_E_ASSIGN_TYPE, first_tok(ix), "an index is an integer, but this value is %s",
+      got);
+}
+/* ...of a string, an array, a slice or a List (`bt` is what is indexed); a
+ * Map's key is no index */
+static void check_index_type(Ctx *c, Node *n, Type bt) {
+  if (n->nkids < 2) return;
+  if (bt.kind != T_STRING && !elem_tnode(c, value_tnode(c, n->kids[0], 0))) return;
+  Node *ix = n->kids[1];
+  if (ix->kind != ND_RANGE) {
+    check_index_value(c, ix);
+    return;
+  }
+  for (int i = 0; i < ix->nkids; i++) check_index_value(c, ix->kids[i]);
 }
 
 /* infer a type for an expression, checking it (and its children) as we go */
@@ -1470,6 +1501,7 @@ static Type infer(Ctx *c, Node *n) {
         if (i == 0) bt = t;
       }
       if (n->nkids < 2) return t_of(T_UNKNOWN);
+      check_index_type(c, n, bt);
       int range = n->kids[1]->kind == ND_RANGE;
       /* a string's byte is a `u8`, as `for b in s` gives it (§5) */
       if (bt.kind == T_STRING)

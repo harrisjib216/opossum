@@ -603,6 +603,11 @@ int main(void) {
          "func f(c: Color) -> bool { t(Color.red)\n var l = List<Color>{}\n l.append(c)\n"
          " return c == Color.red && c != l[0] && Color.red < c }",
          0);
+  expect("a slice indexed by an enum case",
+         COLOR "func f(s: []i64) -> i64 { return s[Color.blue] }", SEMA_E_ASSIGN_TYPE);
+  expect("a slice indexed by a bool", "func f(s: []i64) -> i64 { return s[true] }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("a slice indexed by a u8 ok", "func f(s: []i64, k: u8) -> i64 { return s[k] }", 0);
 #undef COLOR
 
   expect("an enumerate index against a .len ok",
