@@ -1401,15 +1401,25 @@ static Type infer(Ctx *c, Node *n) {
       /* `Shape.rect(3, 4)` is a `Shape` */
       EnumSig *ec = enum_case_of(c, n);
       if (ec) return (Type){T_NAMED, 0, ec->name};
-      /* `T(x)` converts a number (§6); an enum value is none (§9), so
-       * `i64(Color.blue)` is no way to its backing integer */
-      if (callee->kind == ND_IDENT && nargs == 1 && enum_of_type(c, a0) &&
+      /* `T(x)` converts a number (§6). An enum value is none (§9), so
+       * `i64(Color.blue)` is no way to its backing integer; `i64(true)` was 1,
+       * and `i64("abc")` the string's address */
+      if (callee->kind == ND_IDENT && nargs == 1 &&
+          (a0.kind == T_BOOL || a0.kind == T_STRING || a0.kind == T_OPT ||
+           (a0.kind == T_NAMED && nominal_decl(c, a0.name))) &&
           (is_int_name(callee->tok) || is_float_name(callee->tok)) &&
           !is_local_name(c, callee->tok)) {
-        ERR(c, SEMA_E_ASSIGN_TYPE, first_tok(call_arg(n, 0)),
-            "`%.*s(…)` converts a number, but this value is a `%.*s` (§9: an enum "
-            "value is not a number)",
-            callee->tok.len, callee->tok.start, a0.name.len, a0.name.start);
+        char got[80];
+        type_text(a0, got, sizeof got);
+        if (enum_of_type(c, a0))
+          ERR(c, SEMA_E_ASSIGN_TYPE, first_tok(call_arg(n, 0)),
+              "`%.*s(…)` converts a number, but this value is a `%.*s` (§9: an enum "
+              "value is not a number)",
+              callee->tok.len, callee->tok.start, a0.name.len, a0.name.start);
+        else
+          ERR(c, SEMA_E_ASSIGN_TYPE, first_tok(call_arg(n, 0)),
+              "`%.*s(…)` converts a number, but this value is %s (§6)",
+              callee->tok.len, callee->tok.start, got);
         return (Type){is_int_name(callee->tok) ? T_INT : T_FLOAT, 0, callee->tok};
       }
       if (callee->kind == ND_IDENT) {

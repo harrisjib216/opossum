@@ -608,6 +608,9 @@ int main(void) {
   expect("a slice indexed by a bool", "func f(s: []i64) -> i64 { return s[true] }",
          SEMA_E_ASSIGN_TYPE);
   expect("a slice indexed by a u8 ok", "func f(s: []i64, k: u8) -> i64 { return s[k] }", 0);
+  expect("i64(true)", "func f() -> i64 { return i64(true) }", SEMA_E_ASSIGN_TYPE);
+  expect("i64 of a string", "func f(s: string) -> i64 { return i64(s) }", SEMA_E_ASSIGN_TYPE);
+  expect("i64 of a u8 ok", "func f(b: u8) -> i64 { return i64(b) }", 0);
 #undef COLOR
 
   expect("an enumerate index against a .len ok",

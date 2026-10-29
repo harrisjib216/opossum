@@ -12568,6 +12568,34 @@ idx_rejects "a slice indexed by a float literal" E0045 10:21 '  ctx.io.println(x
 idx_rejects "a sub-slice bounded by an enum case" E0012 10:25 '  ctx.io.println(xs[0..<Color.blue].len)'
 
 echo
+echo "== a conversion T(x) converts a number =="
+# `i64(true)` was 1 and `i64("abc")` the string's address, in both backends; a
+# struct or an optional reached clang as invalid C. T(x) converts a number (§6):
+# anything else is E0012 at the value.
+conv_rejects() {  # $1 = label, $2 = line:col, $3 = a line of main
+  printf 'profile app\nstruct P { x: i64 }\nfunc main(ctx: Context) {\n  let s = "abc"\n  let p = P{ x: 1 }\n  let o: i64? = 2\n  let b: u8 = 200\n  ctx.io.println(i64(b) + i64(p.x) + i64(o orelse 0) + i64(s.len))\n%s\n}\n' "$3" > $SCRATCH/opo_cvt.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_cvt.opo >$SCRATCH/cvt.txt 2>&1; vc=$?
+  ./build/opo run $SCRATCH/opo_cvt.opo >$SCRATCH/cvt_r.txt 2>&1; vr=$?
+  ./build/opo native $SCRATCH/opo_cvt.opo >$SCRATCH/cvt_n.txt 2>&1; vn=$?
+  set -e
+  if [ "$vc" -eq 0 ] || [ "$vr" -eq 0 ] || [ "$vn" -eq 0 ]; then
+    printf "  FAIL  %s was accepted (check %s, run %s, native %s)\n" "$1" "$vc" "$vr" "$vn"; status=1
+  elif grep -q "opo_cvt.opo:$2: error\[E0012\]" $SCRATCH/cvt.txt && grep -q ': 1 error(s)' $SCRATCH/cvt.txt &&
+       grep -q "opo_cvt.opo:$2: error\[E0012\]" $SCRATCH/cvt_r.txt &&
+       grep -q "opo_cvt.opo:$2: error\[E0012\]" $SCRATCH/cvt_n.txt; then
+    printf "  ok    %s is error[E0012] at %s, in both backends\n" "$1" "$2"
+  else
+    printf "  FAIL  %s: expected only error[E0012] at %s, got: %s\n" "$1" "$2" "$(tr '\n' ' ' < $SCRATCH/cvt.txt)"; status=1
+  fi
+}
+conv_rejects "i64(true)" 9:22 '  ctx.io.println(i64(true))'
+conv_rejects "i64 of a string" 9:22 '  ctx.io.println(i64(s) > 0)'
+conv_rejects "f64(true)" 9:22 '  ctx.io.println(f64(true))'
+conv_rejects "u8 of a struct" 9:21 '  ctx.io.println(u8(p))'
+conv_rejects "i64 of an optional" 9:22 '  ctx.io.println(i64(o))'
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else
