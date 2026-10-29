@@ -2895,6 +2895,87 @@ if ./build/opo elf $SCRATCH/opo_bfp.opo -o $SCRATCH/opo_bfp.elf >/dev/null 2>&1;
 else
   printf "  FAIL  opo elf rejected the float program\n"; status=1
 fi
+
+echo
+echo "== bare metal: print renders integers, bools, floats and enums (F44) =="
+# opo elf wrote every printed value to the UART as a string: println(42),
+# (true) and (1.5) read their bits as a pointer and each printed an empty line.
+# The image now carries decimal and %g routines; the text is the C backend's
+# (an exact .5 at the sixth digit rounds half to even, as printf does).
+cat > $SCRATCH/opo_bpr.opo <<'BPREOF'
+profile core
+enum Color { red, green, blue }
+func big(x: i64) -> bool { return x > 100 }
+func main() {
+  println("before")
+  println(42)
+  println(true)
+  println(1.5)
+  let n: i8 = -128
+  println(n)
+  let w: u64 = 18446744073709551615
+  println(w)
+  let lo: i64 = -9223372036854775807 - 1
+  println(lo)
+  println(big(7))
+  println(Color.blue)
+  let s: f32 = 0.1
+  println(s)
+  println(0.0001)
+  println(0.00001)
+  println(123456789.0)
+  println(-2.5e-300)
+  println(1234565.0)
+  println(100000.5)
+  print(7)
+  print(" ")
+  print(false)
+  print(" ")
+  println(2.0 / 3.0)
+  eprint(5)
+  eprintln(true)
+  println("after")
+}
+BPREOF
+cat > $SCRATCH/opo_bpr.want <<'BPRWANT'
+before
+42
+true
+1.5
+-128
+18446744073709551615
+-9223372036854775808
+false
+2
+0.1
+0.0001
+1e-05
+1.23457e+08
+-2.5e-300
+1.23456e+06
+100000
+7 false 0.666667
+5true
+after
+BPRWANT
+if ./build/opo elf $SCRATCH/opo_bpr.opo -o $SCRATCH/opo_bpr.elf >/dev/null 2>&1; then
+  if command -v qemu-system-aarch64 >/dev/null 2>&1; then
+    qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel $SCRATCH/opo_bpr.elf >$SCRATCH/opo_bpr_q.txt 2>&1 &
+    bprpid=$!
+    sleep 3
+    kill "$bprpid" >/dev/null 2>&1; wait "$bprpid" 2>/dev/null
+    grep -v '^qemu-system-aarch64: ' $SCRATCH/opo_bpr_q.txt > $SCRATCH/opo_bpr_got.txt || true
+    if cmp -s $SCRATCH/opo_bpr.want $SCRATCH/opo_bpr_got.txt; then
+      printf "  ok    opo elf: println of an int, u64, i8, bool, enum, f32 and f64 prints what opo run does\n"
+    else
+      printf "  FAIL  bare-metal print of non-strings on QEMU printed: %s\n" "$(tr '\n' '|' < $SCRATCH/opo_bpr_got.txt)"; status=1
+    fi
+  else
+    printf "  skip  QEMU not installed — bare-metal number printing not booted\n"
+  fi
+else
+  printf "  FAIL  opo elf rejected the number-printing program\n"; status=1
+fi
 # VBAR_EL1 is 0 out of reset and nothing set it, so any CPU exception jumped to
 # address 0 and the image hung without a word. _start now installs a vector
 # table whose handler names the exception class (ESR_EL1) and the pc over the

@@ -158,6 +158,8 @@ typedef struct {
   int nloops;
   int used_format;   /* format() used → emit the shared snprintf buffer */
   int used_bool;     /* a bool was rendered by name outside format() */
+  int used_bare_int;   /* bare metal printed an integer → emit the decimal routines */
+  int used_bare_float; /* bare metal printed a float → emit the %g routine */
   Token errs[64];    /* error variant names; code = index + 1 */
   int nerr;
   int used_errname;  /* an error was rendered → emit the name table */
@@ -2008,6 +2010,13 @@ static int gen_print(Asm *a, Node *call) {
     is_str = 1;
   }
   /* format ids: 0 %lld, 1 %lld\n, 2 %s, 3 %s\n, 4 %g, 5 %g\n, 6 %llu, 7 %llu\n */
+  if (g_freestanding) { /* no printf: the UART routines (emit_bare_print_runtime) */
+    if (is_str) bput(&a->text, "\tbl\t_opo_uart_puts\n");
+    else if (is_flt) { a->used_bare_float = 1; bput(&a->text, "\tbl\tLopo_uart_putg\n"); }
+    else { a->used_bare_int = 1; bfmt(&a->text, "\tbl\tLopo_uart_put%c\n", is_uns ? 'u' : 'i'); }
+    if (nl) bput(&a->text, "\tmovz\tx1, #0x0900, lsl #16\n\tmovz\tw2, #10\n\tstrb\tw2, [x1]\n");
+    return 1;
+  }
   int fmt = is_flt ? (nl ? 5 : 4) : is_str ? (nl ? 3 : 2)
           : is_uns ? (nl ? 7 : 6) : (nl ? 1 : 0);
   call_printf(a, fmt, is_flt);
@@ -2547,17 +2556,9 @@ static void gen_expr(Asm *a, Node *n) {
       return;
     }
     case ND_CALL:
-      /* freestanding: bare print/println(str) → write over the UART */
-      if (g_freestanding && n->kids[0]->kind == ND_IDENT &&
-          (name_is(n->kids[0]->tok, "print") || name_is(n->kids[0]->tok, "println"))) {
-        Node *arg = NULL;
-        for (int i = 1; i < n->nkids; i++)
-          if (n->kids[i]->kind == ND_ARG) { arg = n->kids[i]->kids[n->kids[i]->nkids - 1]; break; }
-        if (arg) { gen_expr(a, arg); bput(&a->text, "\tbl\t_opo_uart_puts\n"); }
-        if (name_is(n->kids[0]->tok, "println")) /* emit a trailing newline */
-          bput(&a->text, "\tmovz\tx1, #0x0900, lsl #16\n\tmovz\tw2, #10\n\tstrb\tw2, [x1]\n");
-        return;
-      }
+      /* bare metal prints over the UART in gen_print: it used to be caught
+       * here and every value written as a string, so println(42), (true) and
+       * (1.5) each read their bits as a pointer and printed an empty line */
       if (n->kids[0]->kind == ND_IDENT && name_is(n->kids[0]->tok, "format")) {
         gen_format(a, n);
         return;
@@ -3987,6 +3988,313 @@ static void emit_exception_vectors(Asm *a) {
     bfmt(&a->text, "%s\tmov\tx9, #%d\n\tb\tLopo_exc\n", k ? "\t.p2align 7\n" : "", k);
 }
 
+/* Bare metal: print an integer or a float over the UART with the same text as
+ * the C backend's printf (%lld, %llu, %g). There is no libc, so these are
+ * hand-written leaf routines that write each byte to the PL011 data register
+ * and touch no stack (the prologue's bare-metal stack check does not count
+ * them). They use only what our encoder and assembler.opo both encode, which
+ * is why the divides are sdiv and a u64 of 2^63 or more prints its last digit
+ * on its own: x0 / 10 is then (x0 >> 1) / 5, which fits a signed divide.
+ * Clobbers x0-x15, x30 and d0-d7, d16-d23, as any call may. */
+static const char *k_bare_int_rt =
+  "Lopo_uart_puti:\n"                /* x0 as a signed integer (%lld) */
+  "\tcmp\tx0, #0\n"
+  "\tb.ge\tLopo_uart_putu\n"
+  "\tmovz\tx1, #0x0900, lsl #16\n"
+  "\tmov\tx2, #45\n"
+  "\tstrb\tw2, [x1]\n"
+  "\tneg\tx0, x0\n"                  /* i64 MIN stays 2^63, which putu reads unsigned */
+  "Lopo_uart_putu:\n"                /* x0 as an unsigned integer (%llu) */
+  "\tmovz\tx1, #0x0900, lsl #16\n"
+  "\tmov\tx3, #10\n"
+  "\tmov\tx6, #0\n"                  /* 1: the last digit, in x5, is held back */
+  "\tcmp\tx0, #0\n"
+  "\tb.ge\tLopo_putu_top\n"
+  "\tmov\tx2, #1\n"
+  "\tlsr\tx2, x0, x2\n"
+  "\tmov\tx4, #5\n"
+  "\tsdiv\tx2, x2, x4\n"             /* x0 / 10, now below 2^63 */
+  "\tmsub\tx5, x2, x3, x0\n"
+  "\tmov\tx0, x2\n"
+  "\tmov\tx6, #1\n"
+  "Lopo_putu_top:\n"
+  "\tmov\tx2, #1\n"                  /* the place value of the first digit */
+  "Lopo_putu_up:\n"
+  "\tsdiv\tx4, x0, x2\n"
+  "\tcmp\tx4, #10\n"
+  "\tb.lt\tLopo_putu_down\n"
+  "\tmul\tx2, x2, x3\n"
+  "\tb\tLopo_putu_up\n"
+  "Lopo_putu_down:\n"
+  "\tsdiv\tx4, x0, x2\n"
+  "\tmsub\tx0, x4, x2, x0\n"
+  "\tadd\tx4, x4, #48\n"
+  "\tstrb\tw4, [x1]\n"
+  "\tsdiv\tx2, x2, x3\n"
+  "\tcbnz\tx2, Lopo_putu_down\n"
+  "\tcbz\tx6, Lopo_putu_ret\n"
+  "\tadd\tx5, x5, #48\n"
+  "\tstrb\tw5, [x1]\n"
+  "Lopo_putu_ret:\n"
+  "\tret\n";
+
+/* d0 as C's %g: six significant digits, trailing zeros dropped, %e style when
+ * the decimal exponent X is below -4 or 6 or more. The value is scaled to
+ * 1e5 <= y < 1e6 and rounded to an integer, half to even as printf does. For
+ * X from -17 to 27 the scale is one exact power of ten, so y is x * 10^k
+ * correctly rounded; when y ends in exactly .5 the exact product (Dekker's
+ * two-product, since neither encoder has an FMA) says which way the true value
+ * lies, so the digits are exact. Past that range the scale takes several
+ * steps and the sixth digit can be off by one when the value sits within
+ * about 1e-15 of a rounding boundary. A NaN prints `nan` with no sign, as the
+ * C backend's printf does here. */
+static const char *k_bare_float_rt =
+  "Lopo_uart_putg:\n"
+  "\tmov\tx15, x30\n"
+  "\tmovz\tx1, #0x0900, lsl #16\n"
+  "\tfmov\tx2, d0\n"
+  "\tmov\tx4, #52\n"
+  "\tlsr\tx3, x2, x4\n"
+  "\tand\tx3, x3, #2047\n"           /* the biased exponent */
+  "\tmov\tx4, #63\n"
+  "\tlsr\tx14, x2, x4\n"             /* the sign */
+  "\tcmp\tx3, #2047\n"
+  "\tb.ne\tLopo_g_finite\n"
+  "\tmov\tx4, #12\n"
+  "\tlsl\tx4, x2, x4\n"
+  "\tcbz\tx4, Lopo_g_inf\n"
+  "\tmov\tx4, #110\n\tstrb\tw4, [x1]\n"
+  "\tmov\tx4, #97\n\tstrb\tw4, [x1]\n"
+  "\tmov\tx4, #110\n\tstrb\tw4, [x1]\n"
+  "\tb\tLopo_g_done\n"
+  "Lopo_g_inf:\n"
+  "\tcbz\tx14, Lopo_g_inf_pos\n"
+  "\tmov\tx4, #45\n\tstrb\tw4, [x1]\n"
+  "Lopo_g_inf_pos:\n"
+  "\tmov\tx4, #105\n\tstrb\tw4, [x1]\n"
+  "\tmov\tx4, #110\n\tstrb\tw4, [x1]\n"
+  "\tmov\tx4, #102\n\tstrb\tw4, [x1]\n"
+  "\tb\tLopo_g_done\n"
+  "Lopo_g_finite:\n"
+  "\tcbz\tx14, Lopo_g_pos\n"
+  "\tmov\tx4, #45\n\tstrb\tw4, [x1]\n"
+  "\tfneg\td0, d0\n"
+  "Lopo_g_pos:\n"
+  "\tmov\tx4, #1\n"
+  "\tlsl\tx4, x2, x4\n"
+  "\tcbnz\tx4, Lopo_g_nonzero\n"
+  "\tmov\tx4, #48\n\tstrb\tw4, [x1]\n"
+  "\tb\tLopo_g_done\n"
+  "Lopo_g_nonzero:\n"
+  "\tsub\tx3, x3, #1023\n"           /* the binary exponent (a subnormal reads -1023) */
+  "\tmovz\tx4, #0x3441\n"
+  "\tmovk\tx4, #1, lsl #16\n"        /* 78913 / 2^18 is about log10(2) */
+  "\tmul\tx5, x3, x4\n"
+  "\tmov\tx4, #18\n"
+  "\tasr\tx5, x5, x4\n"              /* x5: a guess at the decimal exponent X */
+  "\tmov\tx12, #0\n"                 /* 1 once the guess has moved up */
+  "\tmovz\tx4, #0x40f8, lsl #48\n\tmovk\tx4, #0x6a00, lsl #32\n\tfmov\td4, x4\n" /* 1e5 */
+  "\tmovz\tx4, #0x412e, lsl #48\n\tmovk\tx4, #0x8480, lsl #32\n\tfmov\td5, x4\n" /* 1e6 */
+  "\tmovz\tx4, #0x4024, lsl #48\n\tfmov\td6, x4\n"                               /* 10 */
+  "\tmovz\tx4, #0x4480, lsl #48\n\tmovk\tx4, #0xf0cf, lsl #32\n"
+  "\tmovk\tx4, #0x064d, lsl #16\n\tmovk\tx4, #0xd592\n\tfmov\td7, x4\n"          /* 1e22 */
+  "Lopo_g_scale:\n"                  /* y = x * 10^k, k = 5 - X */
+  "\tmov\tx6, #5\n"
+  "\tsub\tx6, x6, x5\n"
+  "\tfmov\td2, d0\n"
+  "\tmov\tx13, #0\n"                 /* 0: y = d2 * d1, 1: y = d2 / d1 */
+  "\tcmp\tx6, #0\n"
+  "\tb.ge\tLopo_g_big\n"
+  "\tneg\tx6, x6\n"
+  "\tmov\tx13, #1\n"
+  "Lopo_g_big:\n"                    /* a power past 1e22 is inexact: step by 1e22 */
+  "\tcmp\tx6, #22\n"
+  "\tb.le\tLopo_g_pow\n"
+  "\tsub\tx6, x6, #22\n"
+  "\tcbnz\tx13, Lopo_g_big_div\n"
+  "\tfmul\td2, d2, d7\n"
+  "\tb\tLopo_g_big\n"
+  "Lopo_g_big_div:\n"
+  "\tfdiv\td2, d2, d7\n"
+  "\tb\tLopo_g_big\n"
+  "Lopo_g_pow:\n"
+  "\tmovz\tx4, #0x3ff0, lsl #48\n"
+  "\tfmov\td1, x4\n"                 /* d1 = 10^x6, exact */
+  "Lopo_g_pow_loop:\n"
+  "\tcbz\tx6, Lopo_g_pow_done\n"
+  "\tfmul\td1, d1, d6\n"
+  "\tsub\tx6, x6, #1\n"
+  "\tb\tLopo_g_pow_loop\n"
+  "Lopo_g_pow_done:\n"
+  "\tcbnz\tx13, Lopo_g_div\n"
+  "\tfmul\td3, d2, d1\n"
+  "\tb\tLopo_g_scaled\n"
+  "Lopo_g_div:\n"
+  "\tfdiv\td3, d2, d1\n"
+  "Lopo_g_scaled:\n"                 /* want 1e5 <= y < 1e6; once up, never back down */
+  "\tfcmp\td3, d5\n"
+  "\tb.ge\tLopo_g_up\n"
+  "\tcbnz\tx12, Lopo_g_round\n"
+  "\tfcmp\td3, d4\n"
+  "\tb.ge\tLopo_g_round\n"
+  "\tsub\tx5, x5, #1\n"
+  "\tb\tLopo_g_scale\n"
+  "Lopo_g_up:\n"
+  "\tadd\tx5, x5, #1\n"
+  "\tmov\tx12, #1\n"
+  "\tb\tLopo_g_scale\n"
+  "Lopo_g_round:\n"
+  "\tfcvtzs\tx7, d3\n"               /* x7 = floor(y) */
+  "\tscvtf\td4, x7\n"
+  "\tfsub\td4, d3, d4\n"             /* y's fraction, exactly */
+  "\tmovz\tx4, #0x3fe0, lsl #48\n"
+  "\tfmov\td5, x4\n"                 /* 0.5 */
+  "\tfcmp\td4, d5\n"
+  "\tb.lt\tLopo_g_rounded\n"
+  "\tb.gt\tLopo_g_roundup\n"
+  /* y ends in .5 exactly: a * b = p + err, exactly (Dekker) */
+  "\tfmov\td16, d2\n"                /* a = x when y = x * b */
+  "\tcbz\tx13, Lopo_g_tp\n"
+  "\tfmov\td16, d3\n"                /* a = y when y = x / b */
+  "Lopo_g_tp:\n"
+  "\tmovz\tx4, #0x41a0, lsl #48\n"
+  "\tmovk\tx4, #0x0200, lsl #16\n"
+  "\tfmov\td21, x4\n"                /* 2^27 + 1 splits a double in two halves */
+  "\tfmul\td22, d21, d16\n"
+  "\tfsub\td17, d22, d16\n"
+  "\tfsub\td17, d22, d17\n"          /* a's high half */
+  "\tfsub\td18, d16, d17\n"          /* a's low half */
+  "\tfmul\td22, d21, d1\n"
+  "\tfsub\td19, d22, d1\n"
+  "\tfsub\td19, d22, d19\n"          /* b's high half */
+  "\tfsub\td20, d1, d19\n"           /* b's low half */
+  "\tfmul\td22, d16, d1\n"           /* p */
+  "\tfmul\td23, d17, d19\n"
+  "\tfsub\td23, d23, d22\n"
+  "\tfmul\td21, d17, d20\n"
+  "\tfadd\td23, d23, d21\n"
+  "\tfmul\td21, d18, d19\n"
+  "\tfadd\td23, d23, d21\n"
+  "\tfmul\td21, d18, d20\n"
+  "\tfadd\td23, d23, d21\n"          /* err */
+  "\tcbnz\tx13, Lopo_g_tp_div\n"
+  "\tfmov\td22, d23\n"               /* x * b = y + err: compare err with 0 */
+  "\tmov\tx4, #0\n"
+  "\tfmov\td23, x4\n"
+  "\tb\tLopo_g_tp_cmp\n"
+  "Lopo_g_tp_div:\n"
+  "\tfsub\td22, d2, d22\n"           /* x - b*y = (x - p) - err; x - p is exact */
+  "Lopo_g_tp_cmp:\n"
+  "\tfcmp\td22, d23\n"
+  "\tb.gt\tLopo_g_roundup\n"
+  "\tb.lt\tLopo_g_rounded\n"
+  "\tand\tx4, x7, #1\n"              /* a true tie goes to the even digit */
+  "\tcbz\tx4, Lopo_g_rounded\n"
+  "Lopo_g_roundup:\n"
+  "\tadd\tx7, x7, #1\n"
+  "Lopo_g_rounded:\n"
+  "\tmovz\tx4, #0x4240\n"
+  "\tmovk\tx4, #0xf, lsl #16\n"      /* 999999.5 and up round to 1000000 */
+  "\tcmp\tx7, x4\n"
+  "\tb.ne\tLopo_g_digits\n"
+  "\tmovz\tx7, #0x86a0\n"
+  "\tmovk\tx7, #1, lsl #16\n"
+  "\tadd\tx5, x5, #1\n"
+  "Lopo_g_digits:\n"                 /* x7: six digits; x8: how many before the zeros */
+  "\tmov\tx11, #10\n"
+  "\tmov\tx8, #6\n"
+  "\tmov\tx9, x7\n"
+  "Lopo_g_tz:\n"
+  "\tsdiv\tx10, x9, x11\n"
+  "\tmsub\tx4, x10, x11, x9\n"
+  "\tcbnz\tx4, Lopo_g_tz_done\n"
+  "\tmov\tx9, x10\n"
+  "\tsub\tx8, x8, #1\n"
+  "\tb\tLopo_g_tz\n"
+  "Lopo_g_tz_done:\n"
+  "\tmovz\tx9, #0x86a0\n"
+  "\tmovk\tx9, #1, lsl #16\n"        /* x9: the place value of x7's next digit */
+  "\tadd\tx4, x5, #4\n"
+  "\tcmp\tx4, #0\n"
+  "\tb.lt\tLopo_g_exp\n"             /* X < -4 */
+  "\tcmp\tx5, #6\n"
+  "\tb.ge\tLopo_g_exp\n"             /* X >= 6 */
+  "\tcmp\tx5, #0\n"
+  "\tb.lt\tLopo_g_small\n"
+  "\tadd\tx6, x5, #1\n"              /* digits before the point */
+  "\tmov\tx3, #0\n"
+  "Lopo_g_int:\n"
+  "\tbl\tLopo_g_digit\n"
+  "\tadd\tx3, x3, #1\n"
+  "\tcmp\tx3, x6\n"
+  "\tb.lt\tLopo_g_int\n"
+  "\tcmp\tx8, x6\n"
+  "\tb.le\tLopo_g_done\n"
+  "\tmov\tx4, #46\n\tstrb\tw4, [x1]\n"
+  "Lopo_g_frac:\n"
+  "\tbl\tLopo_g_digit\n"
+  "\tadd\tx3, x3, #1\n"
+  "\tcmp\tx3, x8\n"
+  "\tb.lt\tLopo_g_frac\n"
+  "\tb\tLopo_g_done\n"
+  "Lopo_g_small:\n"                  /* -4 <= X < 0: 0.000ddd */
+  "\tmov\tx4, #48\n\tstrb\tw4, [x1]\n"
+  "\tmov\tx4, #46\n\tstrb\tw4, [x1]\n"
+  "\tneg\tx6, x5\n"
+  "\tsub\tx6, x6, #1\n"
+  "Lopo_g_small_zero:\n"
+  "\tcbz\tx6, Lopo_g_small_digits\n"
+  "\tmov\tx4, #48\n\tstrb\tw4, [x1]\n"
+  "\tsub\tx6, x6, #1\n"
+  "\tb\tLopo_g_small_zero\n"
+  "Lopo_g_small_digits:\n"
+  "\tmov\tx3, #0\n"
+  "Lopo_g_small_loop:\n"
+  "\tbl\tLopo_g_digit\n"
+  "\tadd\tx3, x3, #1\n"
+  "\tcmp\tx3, x8\n"
+  "\tb.lt\tLopo_g_small_loop\n"
+  "\tb\tLopo_g_done\n"
+  "Lopo_g_exp:\n"                    /* d.ddddde+XX */
+  "\tbl\tLopo_g_digit\n"
+  "\tcmp\tx8, #1\n"
+  "\tb.le\tLopo_g_exp_e\n"
+  "\tmov\tx4, #46\n\tstrb\tw4, [x1]\n"
+  "\tmov\tx3, #1\n"
+  "Lopo_g_exp_frac:\n"
+  "\tbl\tLopo_g_digit\n"
+  "\tadd\tx3, x3, #1\n"
+  "\tcmp\tx3, x8\n"
+  "\tb.lt\tLopo_g_exp_frac\n"
+  "Lopo_g_exp_e:\n"
+  "\tmov\tx4, #101\n\tstrb\tw4, [x1]\n"
+  "\tmov\tx4, #43\n"                 /* '+' */
+  "\tcmp\tx5, #0\n"
+  "\tb.ge\tLopo_g_exp_sign\n"
+  "\tmov\tx4, #45\n"                 /* '-' */
+  "\tneg\tx5, x5\n"
+  "Lopo_g_exp_sign:\n"
+  "\tstrb\tw4, [x1]\n"
+  "\tmov\tx7, x5\n"
+  "\tmov\tx9, #10\n"                 /* at least two exponent digits */
+  "\tcmp\tx5, #100\n"
+  "\tb.lt\tLopo_g_exp_digits\n"
+  "\tmov\tx9, #100\n"
+  "\tbl\tLopo_g_digit\n"
+  "Lopo_g_exp_digits:\n"
+  "\tbl\tLopo_g_digit\n"
+  "\tbl\tLopo_g_digit\n"
+  "Lopo_g_done:\n"
+  "\tmov\tx30, x15\n"
+  "\tret\n"
+  "Lopo_g_digit:\n"                  /* print x7's digit at place x9, then x9 /= 10 */
+  "\tsdiv\tx10, x7, x9\n"
+  "\tmsub\tx7, x10, x9, x7\n"
+  "\tsdiv\tx9, x9, x11\n"
+  "\tadd\tx10, x10, #48\n"
+  "\tstrb\tw10, [x1]\n"
+  "\tret\n";
+
 char *codegen_asm(Node *root, Diagnostics *out) {
   Asm *a = calloc(1, sizeof(Asm));
   a->d = out;
@@ -4079,6 +4387,9 @@ char *codegen_asm(Node *root, Diagnostics *out) {
   for (int i = 0; i < root->nkids; i++)
     if (root->kids[i]->kind == ND_FUNC && name_is(root->kids[i]->tok, "main"))
       gen_function(a, root->kids[i], (Token){0});
+  /* bare metal: the decimal and %g printers, if anything printed a number */
+  if (g_freestanding && a->used_bare_int) bput(&a->text, k_bare_int_rt);
+  if (g_freestanding && a->used_bare_float) bput(&a->text, k_bare_float_rt);
 
   /* rodata: printf format strings + collected string literals */
   Buf out_buf = {0};
