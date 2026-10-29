@@ -565,6 +565,18 @@ int main(void) {
          SEMA_E_INT_RANGE);
   expect("a comp block's 200 at a u8 ok", "func f() { let x: u8 = comp { return 200 } }", 0);
 
+  /* a length is an i64 (F39) */
+  expect("an array's .len handed to an i8",
+         "func t(x: i8) {}\nfunc f(a: [4]i64) { t(a.len) }", SEMA_E_ASSIGN_TYPE);
+  expect("a string's .len handed to an i32", T32 "func f(s: string) { t(s.len) }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("an i32 compared with a List's .len",
+         "func f(l: List<i64>, i: i32) -> bool { return i < l.len }", SEMA_E_NUM_MIX);
+  expect("a .len with an i64 and with a constant ok",
+         "func f(s: []i64, i: i64) -> bool { return i < s.len && s.len > 0 }", 0);
+  expect("a struct's own len field ok",
+         "struct S { len: i8 }\nfunc t(x: i8) {}\nfunc f(s: S) { t(s.len) }", 0);
+
   if (failures == 0) {
     printf("  all sema unit tests passed\n");
     return 0;

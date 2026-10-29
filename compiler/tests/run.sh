@@ -8555,7 +8555,7 @@ pub func fill(n: i32) -> i32 {
   for i in 0..<n { xs[i] = i * i }
   var total = 0
   for v in xs { total += v }
-  return total * 100 + zeroes * 10 + xs.len
+  return i32(total * 100 + zeroes * 10 + xs.len)
 }
 func main(ctx: Context) {
   ctx.io.println(format("{} {} {}", fill(5), fill(1), fill(4)))
@@ -12420,6 +12420,40 @@ if [ "$spo" = "4.5 " ]; then
 else
   printf "  FAIL  C: shadowing payload binding printed: %s\n" "$spo"; status=1
 fi
+
+echo
+echo "== a length is an i64 (F39) =="
+# `.len` was untyped, so it adapted to whatever it was handed: `takes8(a.len)`
+# on a `[200]i64` printed -56 in both backends. A length is an `i64`, as Go's
+# `len` is an `int`; a struct's own `len` field keeps its declared type.
+len_rejects() {  # $1 = label, $2 = code, $3 = line:col, $4 = a line of main
+  printf 'profile app\nstruct S { len: i8 }\nfunc takes8(x: i8) -> i8 { return x }\nfunc main(ctx: Context) {\n  var a: [200]i64\n  let sl: []i64 = a[0..<200]\n  var xs = List<i64>{}\n  let s = "hello"\n  var m = Map<string, i64>{}\n  let st = S{ len: 3 }\n  ctx.io.println(takes8(st.len) + i8(sl.len - 199))\n%s\n}\n' "$4" > $SCRATCH/opo_len.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_len.opo >$SCRATCH/len.txt 2>&1; lc=$?
+  ./build/opo run $SCRATCH/opo_len.opo >$SCRATCH/len_r.txt 2>&1; lr=$?
+  ./build/opo native $SCRATCH/opo_len.opo >$SCRATCH/len_n.txt 2>&1; ln=$?
+  set -e
+  if [ "$lc" -eq 0 ] || [ "$lr" -eq 0 ] || [ "$ln" -eq 0 ]; then
+    printf "  FAIL  %s was accepted (check %s, run %s, native %s)\n" "$1" "$lc" "$lr" "$ln"; status=1
+  elif grep -q "opo_len.opo:$3: error\[$2\]" $SCRATCH/len.txt && grep -q ': 1 error(s)' $SCRATCH/len.txt &&
+       grep -q "opo_len.opo:$3: error\[$2\]" $SCRATCH/len_r.txt &&
+       grep -q "opo_len.opo:$3: error\[$2\]" $SCRATCH/len_n.txt; then
+    printf "  ok    %s is error[%s] at %s, in both backends\n" "$1" "$2" "$3"
+  else
+    printf "  FAIL  %s: expected only error[%s] at %s, got: %s\n" "$1" "$2" "$3" "$(tr '\n' ' ' < $SCRATCH/len.txt)"; status=1
+  fi
+}
+len_rejects "an array's .len handed to an i8" E0012 12:25 '  ctx.io.println(takes8(a.len))'
+len_rejects "a slice's .len handed to an i8" E0012 12:25 '  ctx.io.println(takes8(sl.len))'
+len_rejects "a List's .len handed to an i8" E0012 12:25 '  ctx.io.println(takes8(xs.len))'
+len_rejects "a string's .len handed to an i8" E0012 12:25 '  ctx.io.println(takes8(s.len))'
+len_rejects "a Map's .len handed to an i8" E0012 12:25 '  ctx.io.println(takes8(m.len))'
+len_rejects "a sub-slice's .len handed to an i8" E0012 12:25 '  ctx.io.println(takes8(a[1..<3].len))'
+len_rejects "a let: usize of a .len" E0012 12:7 '  let n: usize = xs.len'
+len_rejects "an i32 index compared with a .len" E0011 13:11 '  var i: i32 = 0
+  while i < s.len { i += 1 }'
+len_rejects "a .len appended to a List<i32>" E0012 13:13 '  var ys = List<i32>{}
+  ys.append(s.len)'
 
 echo
 if [ "$status" -eq 0 ]; then

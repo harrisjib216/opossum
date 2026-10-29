@@ -1191,6 +1191,18 @@ static Type quiet_type(Ctx *c, Node *e);
 static void check_value_type_v(Ctx *c, Node *tn, Node *expr, const char *what,
                                const char *verb);
 
+/* Does `base` (of type `bt`) have the built-in `.len`: a string, a `[N]T`, a
+ * `[]T`, or a `List`, `Map` or `Channel` that no struct of that name shadows? */
+static int has_builtin_len(Ctx *c, Node *base, Type bt) {
+  if (bt.kind == T_STRING) return 1;
+  Node *tn = value_tnode(c, base, 0);
+  if (!tn) return 0;
+  if (tn->kind == ND_TYPE_SLICE || tn->kind == ND_TYPE_ARRAY) return 1;
+  return tn->kind == ND_TYPE_NAME && !struct_lookup(c, tn->tok) &&
+         (name_is(tn->tok, "string") || name_is(tn->tok, "List") ||
+          name_is(tn->tok, "Map") || name_is(tn->tok, "Channel"));
+}
+
 /* infer a type for an expression, checking it (and its children) as we go */
 static Type infer(Ctx *c, Node *n) {
   if (!n) return t_of(T_UNKNOWN);
@@ -1381,6 +1393,11 @@ static Type infer(Ctx *c, Node *n) {
         for (int f = 0; f < s->nfields; f++)
           if (tok_eq(s->fields[f].name, n->tok))
             return through_targs(c, s, s->fields[f].tnode, s->fields[f].type, targs);
+      /* the length of a string, an array, a slice or a collection is an
+       * `i64`, as Go's `len` is an `int`; untyped, it adapted to whatever it
+       * was handed, and `takes8(a.len)` on a `[200]i64` printed -56 (F39) */
+      if (!s && name_is(n->tok, "len") && has_builtin_len(c, n->kids[0], base))
+        return named_type(T_INT, "i64", n->tok);
       return t_of(T_UNKNOWN);
     }
     case ND_INDEX: {

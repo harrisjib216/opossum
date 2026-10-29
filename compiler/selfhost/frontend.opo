@@ -35,21 +35,21 @@ struct Parser {
   // --- allocate AST nodes, returning their index ---
   func mkNum(self: *Parser, v: i32) -> i32 {
     self.nodes.append(Node{ kind: Kind.num, value: v, left: -1, right: -1 })
-    return self.nodes.len - 1
+    return i32(self.nodes.len) - 1
   }
   func mkBin(self: *Parser, k: Kind, l: i32, r: i32) -> i32 {
     self.nodes.append(Node{ kind: k, value: 0, left: l, right: r })
-    return self.nodes.len - 1
+    return i32(self.nodes.len) - 1
   }
 
   // --- lexer: one-token lookahead scanned from the source ---
   func advance(self: *Parser) {
-    while self.pos < self.src.len && self.src[self.pos] == ' ' { self.pos = self.pos + 1 }
-    if self.pos >= self.src.len { self.cur = "" return }
+    while self.pos < i32(self.src.len) && self.src[self.pos] == ' ' { self.pos = self.pos + 1 }
+    if self.pos >= i32(self.src.len) { self.cur = "" return }
     let c = self.src[self.pos]
     if c >= '0' && c <= '9' {
       let start = self.pos
-      while self.pos < self.src.len && self.src[self.pos] >= '0' && self.src[self.pos] <= '9' {
+      while self.pos < i32(self.src.len) && self.src[self.pos] >= '0' && self.src[self.pos] <= '9' {
         self.pos = self.pos + 1
       }
       self.cur = self.src[start..<self.pos]

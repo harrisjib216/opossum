@@ -23,7 +23,7 @@ pub struct RingBuffer<T> {
   }
 
   pub func isFull(self) -> bool {
-    return self.len == self.buf.len
+    return self.len == usize(self.buf.len)
   }
 
   // mutating method — pointer receiver; callable only on a `var` binding
@@ -45,8 +45,8 @@ pub struct RingBuffer<T> {
 
   // private helper
   func advance(self, index: usize) -> usize {
-    assert(index < self.buf.len)        // interior invariant — a bug if it ever fails
-    return (index + 1) % self.buf.len
+    assert(index < usize(self.buf.len))        // interior invariant — a bug if it ever fails
+    return (index + 1) % usize(self.buf.len)
   }
 }
 

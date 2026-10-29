@@ -487,7 +487,7 @@ struct Arm {
   }
   func strLabel(self: *Arm, node: i32) -> i32 {
     var i: i32 = 0
-    while i < self.strNodes.len {
+    while i < i32(self.strNodes.len) {
       if self.strNodes[i] == node { return i }
       i = i + 1
     }
@@ -828,7 +828,7 @@ struct Arm {
   }
   func fltLabel(self: *Arm, node: i32) -> i32 {
     var i: i32 = 0
-    while i < self.fltNodes.len {
+    while i < i32(self.fltNodes.len) {
       if self.fltNodes[i] == node { return i }
       i = i + 1
     }
@@ -872,7 +872,7 @@ struct Arm {
   }
   func lamLabel(self: *Arm, node: i32) -> i32 {
     var i: i32 = 0
-    while i < self.lamNodes.len {
+    while i < i32(self.lamNodes.len) {
       if self.lamNodes[i] == node { return i }
       i = i + 1
     }
@@ -3094,7 +3094,7 @@ struct Arm {
     if i < 0 { return }
     let n = p.nodes[i]
     if n.kind == NK.block {
-      let k = self.visNames.len
+      let k = i32(self.visNames.len)
       self.vScopeKids(p, i)
       self.visTrunc(k)
       return
@@ -3108,7 +3108,7 @@ struct Arm {
     }
     if n.kind == NK.forst {
       self.vScope(p, p.kid(i, 0))
-      let k = self.visNames.len
+      let k = i32(self.visNames.len)
       self.vDeclare(p, i, n.text, self.forDeclType(p, i), "")
       self.vScope(p, p.kid(i, 1))
       self.visTrunc(k)
@@ -3116,7 +3116,7 @@ struct Arm {
     }
     if n.kind == NK.ifst && n.text != "" {               // if-let: bound in `then` only
       self.vScope(p, p.kid(i, 0))
-      let k = self.visNames.len
+      let k = i32(self.visNames.len)
       self.vDeclare(p, i, n.text, self.exprType(p, p.kid(i, 0)), "")   // as collect() types it
       self.vScope(p, p.kid(i, 1))
       self.visTrunc(k)
@@ -3124,7 +3124,7 @@ struct Arm {
       return
     }
     if n.kind == NK.arm {                                 // payload names: this arm only
-      let k = self.visNames.len
+      let k = i32(self.visNames.len)
       var c = n.first
       while c != -1 {
         if p.nodes[c].kind == NK.variant {
@@ -3148,7 +3148,7 @@ struct Arm {
     }
     if n.kind == NK.binop && n.text == "catch" && n.typ != "" {   // `catch (e)`
       self.vScope(p, p.kid(i, 0))
-      let k = self.visNames.len
+      let k = i32(self.visNames.len)
       self.vDeclare(p, i, n.typ, "error", "")
       self.vScope(p, p.kid(i, 1))
       self.visTrunc(k)
@@ -3156,7 +3156,7 @@ struct Arm {
     }
     if n.kind == NK.lambda {                              // its own frame and names
       let base = self.visBase
-      let k = self.visNames.len
+      let k = i32(self.visNames.len)
       self.visBase = k
       self.visLam = self.visLam + 1
       var c = n.first
@@ -4241,7 +4241,7 @@ struct Arm {
         while m != -1 {                        // codes start at 1 so 0 stays "no error"
           if p.nodes[m].kind == NK.variant {
             self.errNames.append(p.nodes[m].text)
-            self.errCodes.append(self.errNames.len)
+            self.errCodes.append(i32(self.errNames.len))
           }
           m = p.nodes[m].next
         }
@@ -4413,7 +4413,7 @@ struct Arm {
       io.println("\tret")
     }
     var lk: i32 = 0                             // hoisted lambda bodies
-    while lk < self.lamNodes.len {
+    while lk < i32(self.lamNodes.len) {
       self.genLambda(p, self.lamNodes[lk], lk, io)
       lk = lk + 1
     }

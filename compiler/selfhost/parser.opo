@@ -105,21 +105,21 @@ pub struct Parser {
 
   // ---- token cursor ----
   func curText(self: *Parser) -> string {
-    if self.pos >= self.toks.len { return "" }
+    if self.pos >= i32(self.toks.len) { return "" }
     return self.toks[self.pos].text
   }
   func curKind(self: *Parser) -> TokKind {
-    if self.pos >= self.toks.len { return TokKind.op }
+    if self.pos >= i32(self.toks.len) { return TokKind.op }
     return self.toks[self.pos].kind
   }
   func peekKind(self: *Parser, k: i32) -> TokKind {
     let j = self.pos + k
-    if j >= self.toks.len { return TokKind.op }
+    if j >= i32(self.toks.len) { return TokKind.op }
     return self.toks[j].kind
   }
   func peekText(self: *Parser, k: i32) -> string {
     let j = self.pos + k
-    if j >= self.toks.len { return "" }
+    if j >= i32(self.toks.len) { return "" }
     return self.toks[j].text
   }
   func advance(self: *Parser) { self.pos = self.pos + 1 }
@@ -128,24 +128,24 @@ pub struct Parser {
   // where the cursor currently is — a node is stamped with the position of the
   // token it starts at, so a backend can point at the construct it cannot lower
   func curLine(self: *Parser) -> i32 {
-    if self.pos < self.toks.len { return self.toks[self.pos].line }
+    if self.pos < i32(self.toks.len) { return self.toks[self.pos].line }
     if self.toks.len > 0 { return self.toks[self.toks.len - 1].line }
     return 1
   }
   func curCol(self: *Parser) -> i32 {
-    if self.pos < self.toks.len { return self.toks[self.pos].col }
+    if self.pos < i32(self.toks.len) { return self.toks[self.pos].col }
     if self.toks.len > 0 { return self.toks[self.toks.len - 1].col }
     return 1
   }
   func curFile(self: *Parser) -> string {
-    if self.pos < self.toks.len { return self.toks[self.pos].file }
+    if self.pos < i32(self.toks.len) { return self.toks[self.pos].file }
     if self.toks.len > 0 { return self.toks[self.toks.len - 1].file }
     return ""
   }
   func mk(self: *Parser, k: NK, text: string) -> i32 {
     self.nodes.append(Node{ kind: k, text: text, typ: "", typ2: "", opt: false, first: -1, next: -1,
                             file: self.curFile(), line: self.curLine(), col: self.curCol() })
-    return self.nodes.len - 1
+    return i32(self.nodes.len) - 1
   }
   // consume a type, returning its base name (skips *, and <…> generic args).
   // `[]T` and `[N]T` return "[]" with the element type in lastTypeArg — the
@@ -433,7 +433,7 @@ pub struct Parser {
       // line begins the next one, as in parse_binary (parser.c). Reading it as
       // a continuation made `log(e)` and `-1` on the next line one expression,
       // `log(e) - 1`. `catch` may still start a line, as in parse_expr.
-      if op != "catch" && self.pos > 0 && self.pos < self.toks.len &&
+      if op != "catch" && self.pos > 0 && self.pos < i32(self.toks.len) &&
          self.toks[self.pos].line > self.toks[self.pos - 1].line { break }
       self.advance()
       if op == "catch" && self.curText() == "(" {

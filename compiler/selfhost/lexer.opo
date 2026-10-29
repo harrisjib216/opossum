@@ -56,12 +56,13 @@ func isKeyword(w: string) -> bool {
 
 // length of a multi-character operator starting at `i`, else 0
 func opLen(src: string, i: i32) -> i32 {
-  if i + 3 <= src.len {
+  let srcLen = i32(src.len)
+  if i + 3 <= srcLen {
     let three = src[i..<i + 3]
     if three == "..<" || three == "..=" || three == "..." ||
        three == "<<=" || three == ">>=" { return 3 }
   }
-  if i + 2 <= src.len {
+  if i + 2 <= srcLen {
     let two = src[i..<i + 2]
     if two == "->" || two == "==" || two == "!=" || two == "<=" || two == ">=" ||
        two == "&&" || two == "||" || two == "+=" || two == "-=" || two == "*=" ||
@@ -82,7 +83,8 @@ pub func lexIn(src: string, file: string) -> List<Token> {
   var line: i32 = 1
   var lineStart: i32 = 0
   var scanned: i32 = 0
-  while i < src.len {
+  let srcLen = i32(src.len)          // positions are i32s; a length is an i64
+  while i < srcLen {
     // walk the line counter forward to this token's first byte (tokens are
     // produced left to right, so `scanned` only ever moves forward: O(n))
     while scanned < i {
@@ -94,31 +96,31 @@ pub func lexIn(src: string, file: string) -> List<Token> {
     let c = src[i]
     if isSpace(c) {
       i += 1
-    } else if c == '/' && i + 1 < src.len && src[i + 1] == '/' {
-      while i < src.len && src[i] != '\n' { i += 1 }               // line comment
+    } else if c == '/' && i + 1 < srcLen && src[i + 1] == '/' {
+      while i < srcLen && src[i] != '\n' { i += 1 }               // line comment
     } else if isDigit(c) {
       let start = i
-      if c == '0' && i + 1 < src.len &&
+      if c == '0' && i + 1 < srcLen &&
          (src[i + 1] == 'x' || src[i + 1] == 'X' || src[i + 1] == 'o' ||
           src[i + 1] == 'O' || src[i + 1] == 'b' || src[i + 1] == 'B') {
         i += 2                                                       // 0x / 0o / 0b
-        while i < src.len && (isAlnum(src[i]) || src[i] == '_') { i += 1 }
+        while i < srcLen && (isAlnum(src[i]) || src[i] == '_') { i += 1 }
         toks.append(Token{ kind: TokKind.intlit, text: src[start..<i], file: file, line: tl, col: tc })
       } else {
-        while i < src.len && (isDigit(src[i]) || src[i] == '_') { i += 1 }
+        while i < srcLen && (isDigit(src[i]) || src[i] == '_') { i += 1 }
         var isFloat = false
-        if i + 1 < src.len && src[i] == '.' && isDigit(src[i + 1]) { // fractional part
+        if i + 1 < srcLen && src[i] == '.' && isDigit(src[i + 1]) { // fractional part
           isFloat = true
           i += 1
-          while i < src.len && (isDigit(src[i]) || src[i] == '_') { i += 1 }
+          while i < srcLen && (isDigit(src[i]) || src[i] == '_') { i += 1 }
         }
-        if i < src.len && (src[i] == 'e' || src[i] == 'E') {        // exponent
+        if i < srcLen && (src[i] == 'e' || src[i] == 'E') {        // exponent
           var j = i + 1
-          if j < src.len && (src[j] == '+' || src[j] == '-') { j += 1 }
-          if j < src.len && isDigit(src[j]) {
+          if j < srcLen && (src[j] == '+' || src[j] == '-') { j += 1 }
+          if j < srcLen && isDigit(src[j]) {
             isFloat = true
             i = j
-            while i < src.len && (isDigit(src[i]) || src[i] == '_') { i += 1 }
+            while i < srcLen && (isDigit(src[i]) || src[i] == '_') { i += 1 }
           }
         }
         let k = if isFloat { TokKind.floatlit } else { TokKind.intlit }
@@ -126,33 +128,33 @@ pub func lexIn(src: string, file: string) -> List<Token> {
       }
     } else if isAlpha(c) {
       let start = i
-      while i < src.len && isAlnum(src[i]) { i += 1 }
+      while i < srcLen && isAlnum(src[i]) { i += 1 }
       let w = src[start..<i]
       let k = if isKeyword(w) { TokKind.kw } else { TokKind.ident }
       toks.append(Token{ kind: k, text: w, file: file, line: tl, col: tc })
     } else if c == '"' {
       let start = i
-      if i + 2 < src.len && src[i + 1] == '"' && src[i + 2] == '"' {  // """ ... """
+      if i + 2 < srcLen && src[i + 1] == '"' && src[i + 2] == '"' {  // """ ... """
         i += 3
-        while i + 2 < src.len && !(src[i] == '"' && src[i + 1] == '"' && src[i + 2] == '"') { i += 1 }
+        while i + 2 < srcLen && !(src[i] == '"' && src[i + 1] == '"' && src[i + 2] == '"') { i += 1 }
         i += 3
       } else {
         i += 1
-        while i < src.len && src[i] != '"' {
+        while i < srcLen && src[i] != '"' {
           if src[i] == '\\' { i += 1 }                               // skip escape
           i += 1
         }
         i += 1
       }
       toks.append(Token{ kind: TokKind.strlit, text: src[start..<i], file: file, line: tl, col: tc })
-    } else if c == '\\' && i + 1 < src.len && src[i + 1] == '\\' {
+    } else if c == '\\' && i + 1 < srcLen && src[i + 1] == '\\' {
       let start = i                                                 // Zig-style raw
-      while i < src.len && src[i] != '\n' { i += 1 }                // string line: \\ …
+      while i < srcLen && src[i] != '\n' { i += 1 }                // string line: \\ …
       toks.append(Token{ kind: TokKind.strlit, text: src[start..<i], file: file, line: tl, col: tc })
     } else if c == '\'' {
       let start = i
       i += 1
-      while i < src.len && src[i] != '\'' {
+      while i < srcLen && src[i] != '\'' {
         if src[i] == '\\' { i += 1 }
         i += 1
       }
