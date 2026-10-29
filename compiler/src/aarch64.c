@@ -2,6 +2,7 @@
 #include "codegen.h"
 #include "lexer.h"
 #include "mono.h"
+#include "num.h"
 
 /* freestanding (bare-metal) mode: emit a _start entry + UART output instead of
  * a libc main + printf. Set by `opo elf`. */
@@ -690,22 +691,13 @@ static void mov_imm(Asm *a, const char *reg, long long v) {
   if ((u >> 48) & 0xffff) bfmt(&a->text, "\tmovk\t%s, #%llu, lsl #48\n", reg, (u >> 48) & 0xffff);
 }
 
-/* parse an opossum integer-literal token to a long long:
-   `_` separators are stripped and 0x / 0o / 0b prefixes select the base.
-   (strtoll's base-0 mode understands 0x but not opossum's 0o and 0b, which it
-   would silently read as plain 0.) */
+/* parse an opossum integer-literal token to its 64-bit pattern: any length,
+   `_` separators, and the 0x / 0o / 0b prefixes (strtoll's base-0 mode reads
+   0o and 0b as a plain 0, and a fixed buffer read a long literal short, F43).
+   A literal wider than 64 bits has no pattern; gen_expr refuses it. */
 static long long int_value(Token t) {
-  char buf[80];
-  int j = 0;
-  for (int i = 0; i < t.len && j < 79; i++)
-    if (t.start[i] != '_') buf[j++] = t.start[i];
-  buf[j] = '\0';
-  int base = 10;
-  const char *s = buf;
-  if (buf[0] == '0' && (buf[1] == 'x' || buf[1] == 'X')) { base = 16; s = buf + 2; }
-  else if (buf[0] == '0' && (buf[1] == 'o' || buf[1] == 'O')) { base = 8; s = buf + 2; }
-  else if (buf[0] == '0' && (buf[1] == 'b' || buf[1] == 'B')) { base = 2; s = buf + 2; }
-  return (long long)strtoull(s, NULL, base);
+  uint64_t v = 0;
+  return num_lit_u64(t.start, t.len, &v) ? (long long)v : 0;
 }
 
 /* fold a `[N]T` length to a positive constant: an integer literal, or a
@@ -1201,15 +1193,8 @@ static int binop_f32(Asm *a, Node *l, Node *r) {
 static void push_x0(Asm *a) { bput(&a->text, "\tstr\tx0, [sp, #-16]!\n"); }
 static void push_d0(Asm *a) { bput(&a->text, "\tstr\td0, [sp, #-16]!\n"); }
 
-/* parse a float-literal token (underscores allowed) to a double */
-static double float_value(Token t) {
-  char buf[64];
-  int j = 0;
-  for (int i = 0; i < t.len && j < 63; i++)
-    if (t.start[i] != '_') buf[j++] = t.start[i];
-  buf[j] = '\0';
-  return strtod(buf, NULL);
-}
+/* parse a float-literal token (underscores allowed, any length) to a double */
+static double float_value(Token t) { return num_lit_f64(t.start, t.len); }
 
 /* load a double constant into d0 (via its bit pattern in a scratch x-reg) */
 static void load_float_lit(Asm *a, double dv) {
@@ -2251,9 +2236,15 @@ static void gen_struct_eq(Asm *a, Node *n, Token sa, Token sb) {
 
 static void gen_expr(Asm *a, Node *n) {
   switch (n->kind) {
-    case ND_INT:
-      mov_imm(a, "x0", int_value(n->tok));
+    case ND_INT: {
+      uint64_t v;
+      if (!num_lit_u64(n->tok.start, n->tok.len, &v)) {
+        unsupported(a, n->tok, "an integer literal wider than 64 bits");
+        return;
+      }
+      mov_imm(a, "x0", (long long)v);
       return;
+    }
     case ND_FLOAT:
       load_float_lit(a, float_value(n->tok));
       return;

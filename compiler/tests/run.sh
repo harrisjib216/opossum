@@ -728,6 +728,65 @@ else
   printf "  skip  clang not installed — self-hosted aarch64 literals not exercised\n"
 fi
 
+# F43: a numeric literal of any length reads as written. Each backend copied
+# the token into a fixed buffer, so `0x` + 90 zeros + `ff` printed 0 and `1.` +
+# 90 zeros + `e5` printed 1 (the exponent fell off the end), with no diagnostic.
+z90=000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+cat > $SCRATCH/opo_longlit.opo <<LLEOF
+func main() {
+  println(0x${z90}ff)
+  println(1.${z90}e5)
+  println(${z90}42)
+  println(0.${z90}25e93)
+  let u: u64 = 0x${z90}FFFF_FFFF_FFFF_FFFF
+  println(u)
+  println(0b${z90}101)
+}
+LLEOF
+llwant="255 100000 42 250 18446744073709551615 5 "
+for nb in run native; do
+  llgot=$(./build/opo $nb $SCRATCH/opo_longlit.opo 2>&1 | tr '\n' ' ')
+  if [ "$llgot" = "$llwant" ]; then
+    printf "  ok    F43: long literals (90 leading zeros, a 90-digit fraction) read in full (opo %s)\n" "$nb"
+  else
+    printf "  FAIL  F43: long literals in opo %s printed: %s (want %s)\n" "$nb" "$llgot" "$llwant"; status=1
+  fi
+done
+# the self-hosted lexer read no exponent at all (`2.5e3` was `2.5` then a name
+# `e3`), its backends took `1e5` for an integer, and the aarch64 one kept the
+# low 64 bits of a literal wider than that
+if command -v clang >/dev/null 2>&1; then
+  cat > $SCRATCH/opo_longlit_sh.opo <<LLEOF
+profile app
+func run() {
+  println(0x${z90}ff)
+  let f = 1.${z90}e5
+  println(f)
+  let g = 2.5e3
+  println(g)
+  let h = 1e2
+  println(h)
+}
+LLEOF
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_longlit_sh.opo > $SCRATCH/opo_longlit_sh.s 2>/dev/null || true
+  rm -f $SCRATCH/opo_longlit_shbin
+  clang $SCRATCH/opo_longlit_sh.s -o $SCRATCH/opo_longlit_shbin 2>/dev/null || true
+  set +e; llsh=$($SCRATCH/opo_longlit_shbin 2>/dev/null | tr '\n' ' '); set -e
+  if [ "$llsh" = "255 100000 2500 100 " ]; then
+    printf "  ok    F43: self-hosted aarch64 reads long literals and exponents (255 100000 2500 100)\n"
+  else
+    printf "  FAIL  F43: self-hosted aarch64 long literals/exponents printed: %s\n" "$llsh"; status=1
+  fi
+  printf 'profile app\nfunc run() {\n  println(0x1_0000_0000_0000_0005)\n}\n' > $SCRATCH/opo_widelit_sh.opo
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_widelit_sh.opo > $SCRATCH/opo_widelit_sh.out 2>&1 || true
+  if grep -qF "opo_widelit_sh.opo:3:" $SCRATCH/opo_widelit_sh.out &&
+     grep -qF 'error[E9001]: self-hosted backend does not support the integer literal `0x1_0000_0000_0000_0005` (wider than 64 bits)' $SCRATCH/opo_widelit_sh.out; then
+    printf "  ok    F43: self-hosted aarch64 refuses a literal wider than 64 bits (E9001, located)\n"
+  else
+    printf "  FAIL  F43: self-hosted aarch64 on a 65-bit literal: %s\n" "$(head -c 300 $SCRATCH/opo_widelit_sh.out)"; status=1
+  fi
+fi
+
 echo
 echo "== F3: sized and unsigned integers keep their width and signedness =="
 # Every integer used to be a signed 64-bit value in the operators and printing:

@@ -1,6 +1,7 @@
 #include "codegen.h"
 #include "lexer.h"
 #include "mono.h"
+#include "num.h"
 
 #include <stdarg.h>
 
@@ -68,33 +69,32 @@ static void bemit_tok(Buf *b, Token t) {
 }
 
 /* Rewrite an opossum numeric literal into text C accepts, preserving its value:
-   `1_000_000` → `1000000`, `0o755` → `0755`, `0b1010` → `0xa`, `0xFF` unchanged.
-   Underscore separators are stripped from float literals too. */
-static void norm_num_lit(Token t, char *out, size_t cap) {
-  char buf[80];
-  size_t j = 0;
-  for (int i = 0; i < t.len && j + 1 < sizeof buf; i++)
-    if (t.start[i] != '_') buf[j++] = t.start[i];
-  buf[j] = '\0';
-  if (buf[0] == '0' && (buf[1] == 'b' || buf[1] == 'B')) {
-    unsigned long long v = strtoull(buf + 2, NULL, 2);
-    snprintf(out, cap, "0x%llx", v);
-    return;
+   `1_000_000` → `1000000`, `0o755` → `0755`, `0b1010` → `0xa`, `0xFF` → `0xff`.
+   A literal of any length reads correctly — leading zeros, separators and a
+   long fraction or exponent included (F43) — so a float is written back as the
+   shortest decimal that is the same double. Returns 0 for an integer literal
+   wider than 64 bits, which has no C spelling. */
+static int norm_num_lit(Token t, char *out, size_t cap) {
+  if (t.kind == TOK_FLOAT) {
+    num_float_text(num_lit_f64(t.start, t.len), out, (int)cap);
+    return 1;
   }
-  if (buf[0] == '0' && (buf[1] == 'o' || buf[1] == 'O')) {
-    snprintf(out, cap, "0%s", buf + 2); /* C spells octal with a bare leading 0 */
-    return;
+  uint64_t v;
+  if (!num_lit_u64(t.start, t.len, &v)) return 0;
+  int base = 10;
+  if (t.len > 2 && t.start[0] == '0') {
+    char p = t.start[1];
+    if (p == 'x' || p == 'X' || p == 'b' || p == 'B') base = 16;
+    else if (p == 'o' || p == 'O') base = 8;
   }
-  /* a decimal literal above INT64_MAX (a u64 such as 18446744073709551615) is
-     spelled unsigned so C neither warns nor guesses its type */
-  if (buf[0] >= '1' && buf[0] <= '9' && !strpbrk(buf, ".eExX")) {
-    size_t n = strlen(buf);
-    if (n > 19 || (n == 19 && strcmp(buf, "9223372036854775807") > 0)) {
-      snprintf(out, cap, "%sULL", buf);
-      return;
-    }
-  }
-  snprintf(out, cap, "%s", buf);
+  /* the base is kept, which keeps the C type C gives the literal; a decimal
+     above INT64_MAX (a u64 such as 18446744073709551615) is spelled unsigned
+     so C neither warns nor guesses its type */
+  if (base == 16) snprintf(out, cap, "0x%llx", (unsigned long long)v);
+  else if (base == 8) snprintf(out, cap, "0%llo", (unsigned long long)v);
+  else snprintf(out, cap, v > 9223372036854775807ULL ? "%lluULL" : "%llu",
+                (unsigned long long)v);
+  return 1;
 }
 /* emit bytes as the inside of a C string literal (no quotes): everything that
  * is not plain printable ASCII becomes a 3-digit octal escape, so the C
@@ -119,11 +119,6 @@ static void bemit_strlit(Buf *b, Token t) {
   bemit_cbytes(b, bytes, n);
   bemit(b, "\"");
   free(bytes);
-}
-static void bemit_num(Buf *b, Token t) {
-  char nb[96];
-  norm_num_lit(t, nb, sizeof nb);
-  bemit(b, nb);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2653,17 +2648,11 @@ typedef struct { int ok; long long v; } CTVal;
  * unsigned, like the native backend's int_value(): strtoll saturates at
  * INT64_MAX, so 9223372036854775808 (the operand of the i64 minimum) folded to
  * one less than the value the program wrote. */
-static long long ct_int(Token t) {
-  char buf[40]; int j = 0;
-  for (int i = 0; i < t.len && j < 39; i++)
-    if (t.start[i] != '_') buf[j++] = t.start[i];
-  buf[j] = '\0';
-  int base = 10;
-  const char *s = buf;
-  if (buf[0] == '0' && (buf[1] == 'x' || buf[1] == 'X')) { base = 16; s = buf + 2; }
-  else if (buf[0] == '0' && (buf[1] == 'o' || buf[1] == 'O')) { base = 8; s = buf + 2; }
-  else if (buf[0] == '0' && (buf[1] == 'b' || buf[1] == 'B')) { base = 2; s = buf + 2; }
-  return (long long)strtoull(s, NULL, base);
+static int ct_int(Token t, long long *out) {
+  uint64_t v;
+  if (!num_lit_u64(t.start, t.len, &v)) return 0; /* wider than 64 bits */
+  *out = (long long)v;
+  return 1;
 }
 /* `target.arch` — the one target field the minimal model knows about */
 static int is_target_arch(Node *n) {
@@ -2810,7 +2799,10 @@ static CTVal ct_expr(Node *root, Node *n, CTEnv *env, int *budget) {
   CTVal bad = {0, 0};
   if (!n || (*budget)-- <= 0) return bad;
   switch (n->kind) {
-    case ND_INT: return (CTVal){1, ct_int(n->tok)};
+    case ND_INT: {
+      long long v;
+      return ct_int(n->tok, &v) ? (CTVal){1, v} : bad;
+    }
     case ND_CHAR: return (CTVal){1, (long long)lex_char_value(n->tok)};
     case ND_BOOL: return (CTVal){1, name_is(n->tok, "true") ? 1 : 0};
     case ND_IDENT: {
@@ -3267,9 +3259,15 @@ static void gen_expr(Gen *g, Node *n) {
       }
       bemit_tok(&g->out, n->tok);
       return;
-    case ND_INT: case ND_FLOAT:
-      bemit_num(&g->out, n->tok);
+    case ND_INT: case ND_FLOAT: {
+      char nb[96];
+      if (!norm_num_lit(n->tok, nb, sizeof nb)) {
+        unsupported(g, n->tok, "an integer literal wider than 64 bits");
+        return;
+      }
+      bemit(&g->out, nb);
       return;
+    }
     case ND_BOOL:
       bemit_tok(&g->out, n->tok);
       return;

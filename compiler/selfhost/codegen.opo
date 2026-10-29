@@ -428,11 +428,13 @@ func intLitVal(lit: string) -> i64 {
 func cNumLit(lit: string) -> string {
   if lit.len == 0 { return lit }
   if lit[0] == '\'' { return lit }
+  // a point or an exponent (`2.5`, `1e5`); the `e` of `0xE5` is a digit
+  let hex = lit.len > 1 && lit[0] == '0' && (lit[1] == 'x' || lit[1] == 'X')
   var isFloat = false
   var out = ""
   var i = 0
   while i < lit.len {
-    if lit[i] == '.' { isFloat = true }
+    if lit[i] == '.' || (!hex && (lit[i] == 'e' || lit[i] == 'E')) { isFloat = true }
     if lit[i] != '_' { out = format("{}{}", out, lit[i..<(i + 1)]) }
     i = i + 1
   }

@@ -817,9 +817,11 @@ struct Arm {
   func isFloatLit(self: *Arm, t: string) -> bool {
     if t.len == 0 { return false }
     if t[0] < '0' || t[0] > '9' { return false }   // not a char literal like '.'
+    // a point or an exponent (`2.5`, `1e5`), but the `e` of `0xE5` is a digit
+    if t.len > 1 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X') { return false }
     var i = 0
     while i < t.len {
-      if t[i] == '.' { return true }
+      if t[i] == '.' || t[i] == 'e' || t[i] == 'E' { return true }
       i = i + 1
     }
     return false
@@ -3420,9 +3422,13 @@ struct Arm {
       // 2^63 or more: its bits load, but this backend prints and compares in
       // signed 64 bits, so it would read as negative. `-9223372036854775808`
       // (the i64 minimum) is the negation of such a literal, and is fine.
-      if n.kind == NK.num && !self.isFloatLit(n.text) && n.text[0] != '\'' &&
-         intLitChunks(n.text)[3] >= 32768 {
-        self.bad(p, i, format("the integer literal `{}` (2^63 or more: a u64 this large would read as negative here)", n.text))
+      if n.kind == NK.num && !self.isFloatLit(n.text) && n.text[0] != '\'' {
+        let ch = intLitChunks(n.text)
+        if ch[4] != 0 {
+          self.bad(p, i, format("the integer literal `{}` (wider than 64 bits)", n.text))
+        } else if ch[3] >= 32768 {
+          self.bad(p, i, format("the integer literal `{}` (2^63 or more: a u64 this large would read as negative here)", n.text))
+        }
       }
     } else if n.kind == NK.name {
       if n.text != "true" && n.text != "false" && n.text != "null" &&
@@ -4947,6 +4953,8 @@ func charOrd(lit: string) -> u8 {
 // the chunks are emitted as plain decimal numbers. The value is accumulated in
 // 16-bit limbs rather than one i64, so a u64 literal above the i64 maximum
 // (18446744073709551615) keeps its bits instead of overflowing on the way in.
+// A fifth element is 1 when the literal is wider than 64 bits (the chunks then
+// hold only its low bits, so the verifier refuses it).
 func intLitChunks(lit: string) -> List<i64> {
   var base: i64 = 10
   var i = 0
@@ -4962,6 +4970,7 @@ func intLitChunks(lit: string) -> List<i64> {
     ch.append(0)
     k = k + 1
   }
+  var wide: i64 = 0
   while i < lit.len {
     let c = lit[i]
     var d: i64 = 0 - 1
@@ -4977,9 +4986,11 @@ func intLitChunks(lit: string) -> List<i64> {
         carry = t / 65536
         j = j + 1
       }
+      if carry != 0 { wide = 1 }
     }
     i = i + 1
   }
+  ch.append(wide)
   return ch
 }
 
