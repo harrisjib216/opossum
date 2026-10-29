@@ -12352,7 +12352,7 @@ coll_rejects "a select arm's binding" E0012 8:32 '  let ch = Channel<i64>(buffer
 echo
 echo "== a string method's result has the type the runtime returns =="
 # `s.toInt()` was untyped, so `takes(s.toInt() catch 0)` for `takes(x: i32)`
-# printed 705032704 for "5000000000"; `indexOf` returns a `usize?`.
+# printed 705032704 for "5000000000"; `indexOf` returns an `i64?`.
 strm_rejects() {  # $1 = label, $2 = line:col, $3 = body of main
   printf 'func takes(x: i32) -> i64 { return i64(x) }\nfunc main() {\n  let s = "5000000000"\n%s\n}\n' "$3" > $SCRATCH/opo_strm.opo
   set +e
@@ -12368,7 +12368,7 @@ strm_rejects() {  # $1 = label, $2 = line:col, $3 = body of main
   fi
 }
 strm_rejects "s.toInt() catch 0 (an i64)" 4:17 '  println(takes(s.toInt() catch 0))'
-strm_rejects "s.indexOf(x) orelse 0 (a usize)" 4:17 '  println(takes(s.indexOf("0") orelse 0))'
+strm_rejects "s.indexOf(x) orelse 0 (an i64)" 4:17 '  println(takes(s.indexOf("0") orelse 0))'
 
 echo
 echo "== a function-typed parameter takes a function or a lambda (C) =="
@@ -12523,6 +12523,19 @@ enum_rejects "an enum case as a pattern of an i64 switch" E0011 13:29 '  let n: 
   ctx.io.println(switch n { Color.blue => "b"  else => "x" })'
 enum_rejects "an integer pattern of an enum switch" E0011 12:29 '  ctx.io.println(switch c { 2 => "b"  else => "x" })'
 enum_rejects "an enum case as an if condition" E0009 12:12 '  if Color.red { ctx.io.println(1) }'
+
+echo
+echo "== a string index is an i64? (F39) =="
+# `indexOf`/`lastIndexOf` returned a `usize?`, so C trapped on `(s.indexOf("a")
+# orelse 0) - 1`, and `let k: i64 = s.lastIndexOf("c") orelse 0` and `orelse -1`
+# were errors. An index is an `i64`, as a length is. (Native has neither method.)
+printf 'profile app\nfunc main(ctx: Context) {\n  let s = "abcabc"\n  let d = (s.indexOf("a") orelse 0) - 1\n  let k: i64 = s.lastIndexOf("c") orelse 0\n  let m = s.indexOf("z") orelse -1\n  ctx.io.println(format("{} {} {}", d, k, m))\n}\n' > $SCRATCH/opo_sidx.opo
+sidx=$(./build/opo run $SCRATCH/opo_sidx.opo 2>&1) || true
+if [ "$sidx" = "-1 5 -1" ]; then
+  printf "  ok    C: indexOf/lastIndexOf are i64? (an index minus one, -1 for none: -1 5 -1)\n"
+else
+  printf "  FAIL  C: string indexes gave '%s', want '-1 5 -1'\n" "$(printf '%s' "$sidx" | tr '\n' ' ')"; status=1
+fi
 
 echo
 if [ "$status" -eq 0 ]; then

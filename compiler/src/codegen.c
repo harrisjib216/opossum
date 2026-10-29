@@ -1174,10 +1174,11 @@ static Token opt_elem_of(Gen *g, Node *n) {
     if (name_is(callee->tok, "get") && callee->kids[0]->kind == ND_MEMBER &&
         name_is(callee->kids[0]->tok, "args"))
       return mk_tok("string");
-    /* string.indexOf / lastIndexOf yield usize? */
+    /* string.indexOf / lastIndexOf yield i64?: an index is an i64, as a
+     * length is (sema, F39) */
     if ((name_is(callee->tok, "indexOf") || name_is(callee->tok, "lastIndexOf")) &&
         is_string(g, callee->kids[0]))
-      return mk_tok("usize");
+      return mk_tok("i64");
     StructInfo *s = recv_struct(g, callee->kids[0]);
     MethodInfo *m = s ? method_find(s, callee->tok) : NULL;
     if (m && m->ret_type && m->ret_type->kind == ND_TYPE_OPTIONAL)
@@ -6889,9 +6890,9 @@ static const char *RUNTIME =
     "static long opo_coll_live_count(void){ return opo_coll_live; }\n"
     "static void opo_list_free(OpoList *l){ if(l->p){ free(l->p); l->p=0; opo_coll_live--; } }\n"
     "static void opo_map_free(OpoMap *m){ if(m->k){ free(m->k); free(m->v); m->k=0; opo_coll_live--; } }\n"
-    "static Opt_usize opo_str_index(const char *s, const char *p){\n"
-    "  const char *at = strstr(s,p); Opt_usize r;\n"
-    "  r.has = at!=NULL; r.val = at? (size_t)(at-s):0; return r; }\n"
+    "static Opt_i64 opo_str_index(const char *s, const char *p){\n"
+    "  const char *at = strstr(s,p); Opt_i64 r;\n"
+    "  r.has = at!=NULL; r.val = at? (int64_t)(at-s):0; return r; }\n"
     "static OpoSlice opo_str_split(const char *s, const char *sep){\n"
     "  size_t sl = strlen(sep); if (!sl) { OpoSlice z={0,0}; return z; }\n"
     "  size_t cap = 8, n = 0; const char **v = (const char**)malloc(cap*sizeof(*v));\n"
@@ -6912,10 +6913,10 @@ static const char *RUNTIME =
     /* --- string library (byte-oriented; case mapping is ASCII only) --- */
     "static bool opo_str_ends(const char *s, const char *p){\n"
     "  size_t n=strlen(s), m=strlen(p); return m<=n && memcmp(s+n-m,p,m)==0; }\n"
-    "static Opt_usize opo_str_last_index(const char *s, const char *p){\n"
-    "  Opt_usize r={false,0}; size_t n=strlen(s), m=strlen(p);\n"
+    "static Opt_i64 opo_str_last_index(const char *s, const char *p){\n"
+    "  Opt_i64 r={false,0}; size_t n=strlen(s), m=strlen(p);\n"
     "  if (m>n) return r;\n"
-    "  for (size_t i=n-m+1; i-- > 0;) if (memcmp(s+i,p,m)==0){ r.has=true; r.val=i; return r; }\n"
+    "  for (size_t i=n-m+1; i-- > 0;) if (memcmp(s+i,p,m)==0){ r.has=true; r.val=(int64_t)i; return r; }\n"
     "  return r; }\n"
     "static bool opo_is_ws(char c){ return c==' '||c=='\\t'||c=='\\n'||c=='\\r'; }\n"
     "static const char *opo_str_trim_start(const char *s){\n"

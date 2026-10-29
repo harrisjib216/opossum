@@ -540,6 +540,8 @@ int main(void) {
 
   expect("s.toInt() is an i64",
          T32 "func f(s: string) { t(s.toInt() catch 0) }", SEMA_E_ASSIGN_TYPE);
+  expect("s.indexOf() is an i64?",
+         "func f(s: string) -> i64 { return s.indexOf(\"a\") orelse -1 }", 0);
 
   /* an untyped constant is exact until it gets a type (§6, F33) */
   expect("a let of a constant past i64", "func f() { let big = 18446744073709551615 }",
