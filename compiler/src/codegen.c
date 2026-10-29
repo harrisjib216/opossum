@@ -129,6 +129,9 @@ static void bemit_strlit(Buf *b, Token t) {
   bemit(b, "\"");
   free(bytes);
 }
+/* forward: the string literal as a value — an immortal string with a header */
+typedef struct Gen Gen;
+static void gen_str_lit(Gen *g, const char *bytes, int n);
 
 /* ------------------------------------------------------------------ */
 /* Types & tables                                                      */
@@ -153,7 +156,14 @@ typedef struct {
                      * table keyed by name, so a same-named sibling is not it. */
   long long arrlen; /* N when the binding holds a `[N]T` value: an array, not
                      * a slice view, so a copy of it copies the elements (§5) */
+  int owns;         /* ARC (§11a): the binding holds references of its own and
+                     * releases them where it goes out of scope — OWN_STR, a
+                     * string; OWN_OPTSTR, a `string?`; OWN_STRUCT, the
+                     * strings inside a struct value (0: borrowed or no strings) */
+  char alias[16];   /* a pointer to it, declared where a later binding hides
+                     * its name, so an exit there can still release it */
 } Binding;
+enum { OWN_NONE, OWN_STR, OWN_OPTSTR, OWN_STRUCT };
 
 typedef struct {
   Token name;
@@ -216,7 +226,7 @@ typedef struct {
   Node *type;
 } ResInfo;
 
-typedef struct {
+struct Gen {
   Buf out;
   Diagnostics *d;
   FuncInfo funcs[256];
@@ -285,7 +295,9 @@ typedef struct {
     int brk_id;   /* id of the `goto` label placed after the loop, or -1 */
     int cont_id;  /* id of the one placed at the end of its body, or -1 */
     int isval;    /* a `loop` in value position: `break v` fills `slot` */
+    int sown;     /* ...with a string: `break v` hands over a reference */
     int nsel;     /* g->nsel when the frame was pushed */
+    int nvars0;   /* g->nvars when it was pushed: what a jump out releases */
     char slot[24]; /* the C temporary holding its value (isval only) */
   } loops[32];
   int nloops;
@@ -299,7 +311,24 @@ typedef struct {
   Node *arr_ctx;        /* a call returning `[N]T` whose consumer copies or only
                          * reads the result before the function returns: it may
                          * use frame storage instead of a heap copy */
-} Gen;
+  /* --- ARC for strings (§11a) ---
+   * smode says what the consumer of the next gen_expr needs from a string:
+   * SM_OWN (the default) a reference of its own, which it keeps — a borrowed
+   * value is retained, so a consumer this file knows nothing about leaks
+   * rather than dangles; SM_BORROW only a value that lives to the end of the
+   * statement — a fresh string becomes a statement temporary; SM_RAW the
+   * expression exactly as written (an lvalue, or a caller that wraps it). */
+  int smode;
+  int tmps_ok;          /* statement temporaries can be hoisted here */
+  int nslot;            /* `__st[0..nslot)`: this function's temporaries */
+  int pend[512];        /* temporaries of the statements being emitted */
+  int npend;
+  Buf lits;             /* immortal string literals, spliced in after the runtime */
+  char **litv;          /* ...their bytes (deduplicated) */
+  int *litl;
+  int nlit, litcap;
+};
+enum { SM_OWN, SM_BORROW, SM_RAW };
 
 static Token mk_tok(const char *lit); /* an identifier token for a literal name */
 
@@ -337,6 +366,43 @@ static int call_returns_box(Gen *g, Node *init) {
   if (!init || init->kind != ND_CALL || init->kids[0]->kind != ND_IDENT) return 0;
   FuncInfo *fi = func_info(g, init->kids[0]->tok);
   return fi && fi->res_name.len && name_is(fi->res_name, "Box");
+}
+
+/* A string literal as a value: an immortal string whose header precedes its
+ * bytes, defined once at file scope (and shared by every use of the same
+ * bytes), so retain and release see the header and leave it alone. A plain C
+ * literal has no header: reading one before it is outside the object. */
+static void gen_str_lit(Gen *g, const char *bytes, int n) {
+  int id = -1;
+  for (int i = 0; i < g->nlit && id < 0; i++)
+    if (g->litl[i] == n && memcmp(g->litv[i], bytes, (size_t)n) == 0) id = i;
+  if (id < 0) {
+    if (g->nlit == g->litcap) {
+      g->litcap = g->litcap ? g->litcap * 2 : 64;
+      g->litv = realloc(g->litv, sizeof(char *) * (size_t)g->litcap);
+      g->litl = realloc(g->litl, sizeof(int) * (size_t)g->litcap);
+    }
+    id = g->nlit++;
+    g->litv[id] = malloc((size_t)n + 1);
+    memcpy(g->litv[id], bytes, (size_t)n);
+    g->litl[id] = n;
+    char hd[160];
+    snprintf(hd, sizeof(hd),
+             "static const struct { OpoStrHdr h; char s[%d]; } __opo_lit%d = { OPO_STR_LIT(%d), \"",
+             n + 1, id, n);
+    bemit(&g->lits, hd);
+    bemit_cbytes(&g->lits, bytes, n);
+    bemit(&g->lits, "\" };\n");
+  }
+  char ref[40];
+  snprintf(ref, sizeof(ref), "__opo_lit%d.s", id);
+  bemit(&g->out, ref);
+}
+static void gen_str_lit_tok(Gen *g, Token t) {
+  int n;
+  char *bytes = lex_string_bytes(t, &n);
+  gen_str_lit(g, bytes, n);
+  free(bytes);
 }
 
 static void unsupported(Gen *g, Token at, const char *what) {
@@ -404,7 +470,7 @@ static Ty var_ty(Gen *g, Token name) {
 static void var_set(Gen *g, Token name, Ty ty, Token sname, int is_ptr) {
   if (g->nvars >= 256) return;
   g->vars[g->nvars++] =
-      (Binding){name, ty, sname, is_ptr, (Token){0}, (Token){0}, 0, (Token){0}, NULL, 0, 0};
+      (Binding){name, ty, sname, is_ptr, (Token){0}, (Token){0}, 0, (Token){0}, NULL, 0, 0, 0, {0}};
 }
 static Token num_canon(Token t); /* fwd */
 /* a scalar binding whose declared type is the type name `tname` (a sized
@@ -417,13 +483,13 @@ static void var_set_n(Gen *g, Token name, Ty ty, Token sname, int is_ptr, Token 
 static void var_set_opt(Gen *g, Token name, Ty elem_ty, Token elem) {
   if (g->nvars >= 256) return;
   g->vars[g->nvars++] =
-      (Binding){name, elem_ty, (Token){0}, 0, elem, (Token){0}, 0, (Token){0}, NULL, 0, 0};
+      (Binding){name, elem_ty, (Token){0}, 0, elem, (Token){0}, 0, (Token){0}, NULL, 0, 0, 0, {0}};
 }
 /* a slice/array binding: `elem` is the element type name (len 0 = unknown). */
 static void var_set_slice(Gen *g, Token name, Token elem) {
   if (g->nvars >= 256) return;
   g->vars[g->nvars++] =
-      (Binding){name, TY_UNK, (Token){0}, 0, (Token){0}, elem, 0, (Token){0}, NULL, 0, 0};
+      (Binding){name, TY_UNK, (Token){0}, 0, (Token){0}, elem, 0, (Token){0}, NULL, 0, 0, 0, {0}};
 }
 /* ...and the declared type node with it, so `[]List<i64>` keeps the inner args */
 static void var_set_slice_t(Gen *g, Token name, Token elem, Node *type) {
@@ -434,13 +500,13 @@ static void var_set_slice_t(Gen *g, Token name, Token elem, Node *type) {
 static void var_set_err(Gen *g, Token name) {
   if (g->nvars >= 256) return;
   g->vars[g->nvars++] =
-      (Binding){name, TY_INT, (Token){0}, 0, (Token){0}, (Token){0}, 1, (Token){0}, NULL, 0, 0};
+      (Binding){name, TY_INT, (Token){0}, 0, (Token){0}, (Token){0}, 1, (Token){0}, NULL, 0, 0, 0, {0}};
 }
 /* a Channel<T> binding: sname marks it a channel, slice_elem is T. */
 static void var_set_chan(Gen *g, Token name, Token elem) {
   if (g->nvars >= 256) return;
   g->vars[g->nvars++] =
-      (Binding){name, TY_UNK, mk_tok("Channel"), 0, (Token){0}, elem, 0, (Token){0}, NULL, 0, 0};
+      (Binding){name, TY_UNK, mk_tok("Channel"), 0, (Token){0}, elem, 0, (Token){0}, NULL, 0, 0, 0, {0}};
 }
 static FuncInfo *func_info(Gen *g, Token name) {
   for (int i = 0; i < g->nfuncs; i++)
@@ -828,8 +894,9 @@ static Ty infer(Gen *g, Node *n) {
         if (name_is(callee->tok, "intFromPtr") || name_is(callee->tok, "volatileLoad") ||
             name_is(callee->tok, "ptrFromInt") || name_is(callee->tok, "bitCast"))
           return TY_INT; /* pointer / MMIO intrinsics */
-        if (name_is(callee->tok, "arcLive") || name_is(callee->tok, "rcOf") ||
-            name_is(callee->tok, "collLive"))
+        if ((name_is(callee->tok, "arcLive") || name_is(callee->tok, "rcOf") ||
+             name_is(callee->tok, "collLive") || name_is(callee->tok, "strLive")) &&
+            !func_info(g, callee->tok))
           return TY_INT; /* ARC introspection */
         if (name_is(callee->tok, "weakAlive")) return TY_BOOL;
         /* call through a lambda-valued local: its recorded return type */
@@ -1255,6 +1322,13 @@ static Token opt_elem_of(Gen *g, Node *n) {
   }
   /* optional chaining `a?.v` yields an optional of the field's type */
   if (n->kind == ND_OPTMEMBER) return optmember_field_type(g, n);
+  /* a `T?` field */
+  if (n->kind == ND_MEMBER) {
+    FieldInfo *f = member_field(g, n);
+    if (f && f->type && f->type->kind == ND_TYPE_OPTIONAL && f->type->nkids > 0 &&
+        f->type->kids[0]->kind == ND_TYPE_NAME)
+      return f->type->kids[0]->tok;
+  }
   if (n->kind == ND_CALL && n->kids[0]->kind == ND_MEMBER) {
     Node *callee = n->kids[0];
     /* Map.get yields string? */
@@ -1439,7 +1513,7 @@ static void bind_elem(Gen *g, Token name, Token elem, Node *etype) {
         (args && args->nkids > 0) ? args->kids[args->nkids - 1]->tok : (Token){0};
     if (g->nvars < 256)
       g->vars[g->nvars++] = (Binding){name,       TY_UNK, elem, 0, (Token){0},
-                                      inner, 0,   (Token){0}, etype, 0, 0};
+                                      inner, 0,   (Token){0}, etype, 0, 0, 0, {0}};
     return;
   }
   if (etype && (etype->kind == ND_TYPE_SLICE || etype->kind == ND_TYPE_ARRAY)) {
@@ -1678,7 +1752,7 @@ static long long array_type_len(Gen *g, Node *t);
 /* the element type token of a slice/array expression, len 0 if not a slice */
 static Token slice_elem_of(Gen *g, Node *n);
 static void emit_switch_ternary(Gen *g, Node *sw);
-static void gen_arm_value(Gen *g, Node *body);
+static void gen_arm_value_k(Gen *g, Node *body, int sown);
 static void gen_switch_stmt(Gen *g, Node *sw);
 static void gen_select(Gen *g, Node *sel);
 static void emit_defers(Gen *g, int on_error);
@@ -1731,15 +1805,54 @@ static int is_fs_recv(Gen *g, Node *recv) {
   return 0;
 }
 
-/* wrap a value/null into an Opt_<elem> literal (or copy an optional through) */
-static void gen_opt_rhs(Gen *g, Token elem, Node *rhs) {
+/* ARC (§11a) — defined with the expression emitter below */
+static int arc_on(Gen *g);
+static int type_is_str(Node *t);
+static int type_is_optstr(Node *t);
+static StructInfo *arc_struct(Gen *g, Token sname);
+static Node *own_call_ret(Gen *g, Node *call, int *throws);
+static int str_fresh(Gen *g, Node *e);
+static int str_value(Gen *g, Node *n);
+static int str_fresh_throwing(Gen *g, Node *call);
+static void gen_raw(Gen *g, Node *n);
+static void gen_borrow(Gen *g, Node *n);
+static void gen_str_own(Gen *g, Node *e);
+static void gen_struct_own(Gen *g, Node *e, StructInfo *s);
+static void gen_own_as(Gen *g, Node *e, Node *t);
+static void gen_str_arg(Gen *g, Node *e);
+static int tmp_open(Gen *g);
+static void emit_releases(Gen *g, int from);
+static void own_last(Gen *g, Token name, int k);
+static int place_owned(Gen *g, Node *e);
+/* does a `string?` expression hand over a reference of its own? (a function
+ * of ours returning one, or `f() catch null` on one returning a string) */
+static int optstr_fresh(Gen *g, Node *e) {
+  int th = 0;
+  if (e->kind == ND_CALL) {
+    Node *rt = own_call_ret(g, e, &th);
+    return rt && !th && type_is_optstr(rt);
+  }
+  if (e->kind == ND_CATCH && e->kids[e->nkids - 1]->kind == ND_NULLLIT)
+    return str_fresh_throwing(g, e->kids[0]);
+  return 0;
+}
+/* Wrap a value/null into an Opt_<elem> literal (or copy an optional through).
+ * `keep`: the consumer keeps it — a `string?` gets a reference of its own,
+ * and so does a struct payload — rather than only reading it. */
+static void gen_opt_rhs_k(Gen *g, Token elem, Node *rhs, int keep) {
+  int ostr = arc_on(g) && name_is(elem, "string");
   /* an expression that already yields an optional (an optional var, a
    * Map.get/indexOf, a method returning T?) passes straight through */
-  if (rhs && opt_elem_of(g, rhs).len) { gen_expr(g, rhs); return; }
-  /* `x catch null` also already yields an optional */
-  if (rhs && rhs->kind == ND_CATCH &&
-      rhs->kids[rhs->nkids - 1]->kind == ND_NULLLIT) {
-    gen_expr(g, rhs);
+  if ((rhs && opt_elem_of(g, rhs).len) ||
+      /* `x catch null` also already yields an optional */
+      (rhs && rhs->kind == ND_CATCH && rhs->kids[rhs->nkids - 1]->kind == ND_NULLLIT)) {
+    if (ostr && keep && !optstr_fresh(g, rhs)) {
+      bemit(&g->out, "opo_optstr_retain(");
+      gen_raw(g, rhs);
+      bemit(&g->out, ")");
+    } else {
+      gen_raw(g, rhs);
+    }
     return;
   }
   bemit(&g->out, "(Opt_");
@@ -1748,10 +1861,14 @@ static void gen_opt_rhs(Gen *g, Token elem, Node *rhs) {
     bemit(&g->out, "){ .has = false, .val = 0 }");
   } else {
     bemit(&g->out, "){ .has = true, .val = ");
-    gen_expr(g, rhs);
+    if (ostr && keep) gen_str_own(g, rhs);
+    else if (ostr) gen_borrow(g, rhs);
+    else if (keep && arc_struct(g, elem)) gen_struct_own(g, rhs, arc_struct(g, elem));
+    else gen_expr(g, rhs);
     bemit(&g->out, " }");
   }
 }
+static void gen_opt_rhs(Gen *g, Token elem, Node *rhs) { gen_opt_rhs_k(g, elem, rhs, 1); }
 
 /* an error-code binding (catch capture) — printed by name, not as a number */
 static int is_err_arg(Gen *g, Node *n) {
@@ -1843,7 +1960,7 @@ static void gen_format(Gen *g, Node *n) {
     else if (used[k] == TY_INT) { bemit(&g->out, "(long long)("); gen_expr(g, a); bemit(&g->out, ")"); }
     else if (used[k] == TY_FLOAT) { bemit(&g->out, "(double)("); gen_expr(g, a); bemit(&g->out, ")"); }
     else if (used[k] == TY_BOOL) { bemit(&g->out, "(("); gen_expr(g, a); bemit(&g->out, ") ? \"true\" : \"false\")"); }
-    else gen_expr(g, a);
+    else gen_borrow(g, a); /* read while formatting */
   }
   bemit(&g->out, ")");
 }
@@ -1950,8 +2067,10 @@ static void gen_structlit(Gen *g, Node *n) {
          (!opt_elem_of(g, val).len && val->kind != ND_CATCH &&
           (infer(g, val) != TY_UNK || val->kind == ND_STRUCTLIT))))
       gen_opt_rhs(g, ft->kids[0]->tok, val);
+    else if (type_is_optstr(ft))
+      gen_opt_rhs(g, ft->kids[0]->tok, val); /* an optional passed through, owned */
     else
-      gen_expr(g, val);
+      gen_own_as(g, val, ft); /* the struct owns its strings (§11a) */
   }
   bemit(&g->out, "}");
   if (!late) return;
@@ -2170,7 +2289,7 @@ static void gen_call(Gen *g, Node *n) {
         return;
       }
       if (name_is(callee->tok, "typeName")) {
-        bemit(&g->out, "\""); bemit_tok(&g->out, arg->tok); bemit(&g->out, "\"");
+        gen_str_lit(g, arg->tok.start, arg->tok.len);
         return;
       }
       if (name_is(callee->tok, "fieldCount")) {
@@ -2207,12 +2326,12 @@ static void gen_call(Gen *g, Node *n) {
         }
         bemit(&g->out, smap[i].fn);
         bemit(&g->out, "(");
-        gen_expr(g, recv);
+        gen_borrow(g, recv); /* read during the call */
         for (int k = 1; k < n->nkids; k++) {
           if (n->kids[k]->kind != ND_ARG) continue;
           bemit(&g->out, ", ");
           if (name_is(callee->tok, "repeat")) bemit(&g->out, "(long long)(");
-          gen_expr(g, arg_value(n->kids[k]));
+          gen_borrow(g, arg_value(n->kids[k]));
           if (name_is(callee->tok, "repeat")) bemit(&g->out, ")");
         }
         /* a trap names where it fired, like the bounds checks */
@@ -2228,10 +2347,10 @@ static void gen_call(Gen *g, Node *n) {
   if (callee->kind == ND_MEMBER && callee->kids[0]->kind == ND_IDENT &&
       name_is(callee->kids[0]->tok, "string") &&
       name_is(callee->tok, "fromBytesLossy")) {
-    bemit(&g->out, "((const char*)(");
+    bemit(&g->out, "opo_str_from_bytes(");
     for (int k = 1; k < n->nkids; k++)
       if (n->kids[k]->kind == ND_ARG) { gen_expr(g, arg_value(n->kids[k])); break; }
-    bemit(&g->out, ").ptr)");
+    bemit(&g->out, ")");
     return;
   }
 
@@ -2276,15 +2395,18 @@ static void gen_call(Gen *g, Node *n) {
       if (n->kids[i]->kind == ND_ARG) { arg = arg_value(n->kids[i]); break; }
     if (reject_unprintable(g, arg)) return;
     bemit(&g->out, "opo_console_write(");
-    gen_expr(g, recv);
+    gen_raw(g, recv);
     bemit(&g->out, ", ");
     Ty t = arg ? infer(g, arg) : TY_STR;
+    /* a number is rendered into a statement temporary (it was never freed) */
+    int numtmp = arg && (t == TY_INT || t == TY_FLOAT) && tmp_open(g);
     if (!arg) bemit(&g->out, "\"\"");
     else if (t == TY_INT && is_unsigned_arg(g, arg)) { bemit(&g->out, "opo_format(\"%llu\", (unsigned long long)("); gen_expr(g, arg); bemit(&g->out, "))"); }
     else if (t == TY_INT) { bemit(&g->out, "opo_format(\"%lld\", (long long)("); gen_expr(g, arg); bemit(&g->out, "))"); }
     else if (t == TY_FLOAT) { bemit(&g->out, "opo_format(\"%g\", (double)("); gen_expr(g, arg); bemit(&g->out, "))"); }
     else if (t == TY_BOOL) { bemit(&g->out, "(("); gen_expr(g, arg); bemit(&g->out, ") ? \"true\" : \"false\")"); }
-    else gen_expr(g, arg);
+    else gen_borrow(g, arg);
+    if (numtmp) bemit(&g->out, ")");
     char tail[24];
     snprintf(tail, sizeof(tail), ", %d, %d)", nl, err);
     bemit(&g->out, tail);
@@ -2325,10 +2447,10 @@ static void gen_call(Gen *g, Node *n) {
   if (callee->kind == ND_MEMBER && name_is(callee->tok, "readAll") &&
       is_fs_recv(g, callee->kids[0])) {
     bemit(&g->out, "opo_fs_read(");
-    gen_expr(g, callee->kids[0]);
+    gen_raw(g, callee->kids[0]);
     bemit(&g->out, ", ");
     for (int i = 1; i < n->nkids; i++)
-      if (n->kids[i]->kind == ND_ARG) { gen_expr(g, arg_value(n->kids[i])); break; }
+      if (n->kids[i]->kind == ND_ARG) { gen_borrow(g, arg_value(n->kids[i])); break; }
     bemit(&g->out, ")");
     return;
   }
@@ -2356,11 +2478,11 @@ static void gen_call(Gen *g, Node *n) {
     for (int i = 1; i < n->nkids; i++)
       if (n->kids[i]->kind == ND_ARG) { if (!a0) a0 = arg_value(n->kids[i]); else a1 = arg_value(n->kids[i]); }
     bemit(&g->out, "opo_fs_put(&(");
-    gen_expr(g, callee->kids[0]);
+    gen_raw(g, callee->kids[0]);
     bemit(&g->out, "), ");
-    gen_expr(g, a0);
+    gen_str_own(g, a0); /* its map owns the name and the content */
     bemit(&g->out, ", ");
-    gen_expr(g, a1);
+    gen_str_own(g, a1);
     bemit(&g->out, ")");
     return;
   }
@@ -2383,7 +2505,7 @@ static void gen_call(Gen *g, Node *n) {
       bemit(&g->out, base);
       bemit(&g->out, suffix);
       bemit(&g->out, "(");
-      if (arg) gen_expr(g, arg); else bemit(&g->out, "\"\"");
+      if (arg) gen_borrow(g, arg); else bemit(&g->out, "\"\"");
       bemit(&g->out, ")");
       return;
     }
@@ -2454,6 +2576,12 @@ static void gen_call(Gen *g, Node *n) {
   }
   if (callee->kind == ND_IDENT && name_is(callee->tok, "collLive") && call_argc(n) == 0) {
     bemit(&g->out, "opo_coll_live_count()");
+    return;
+  }
+  /* strLive(): how many heap strings are alive — proves strings are freed */
+  if (callee->kind == ND_IDENT && name_is(callee->tok, "strLive") && call_argc(n) == 0 &&
+      !var_find(g, callee->tok) && !func_info(g, callee->tok)) {
+    bemit(&g->out, "opo_str_live_count()");
     return;
   }
   if (callee->kind == ND_IDENT && name_is(callee->tok, "rcOf") && call_argc(n) == 1) {
@@ -2547,9 +2675,9 @@ static void gen_call(Gen *g, Node *n) {
     int list = name_is(coll_name(g, recv), "List");
     if (call_argc(n) != 1) { unsupported(g, n->tok, "join without exactly one separator"); return; }
     bemit(&g->out, list ? "opo_str_join_list(" : "opo_str_join_slice(");
-    gen_expr(g, recv);
+    gen_raw(g, recv);
     for (int k = 1; k < n->nkids; k++)
-      if (n->kids[k]->kind == ND_ARG) { bemit(&g->out, ", "); gen_expr(g, arg_value(n->kids[k])); }
+      if (n->kids[k]->kind == ND_ARG) { bemit(&g->out, ", "); gen_borrow(g, arg_value(n->kids[k])); }
     bemit(&g->out, ")");
     return;
   }
@@ -2574,18 +2702,24 @@ static void gen_call(Gen *g, Node *n) {
           return;
         }
         if (name_is(callee->tok, "get")) {
-          bemit(&g->out, "opo_map_get("); gen_expr(g, recv); bemit(&g->out, ", "); gen_expr(g, a0); bemit(&g->out, ")");
+          bemit(&g->out, "opo_map_get("); gen_raw(g, recv); bemit(&g->out, ", "); gen_borrow(g, a0); bemit(&g->out, ")");
           return;
         }
-        if (name_is(callee->tok, "put")) {
-          bemit(&g->out, "opo_map_put(&("); gen_expr(g, recv); bemit(&g->out, "), "); gen_expr(g, a0); bemit(&g->out, ", "); gen_expr(g, a1); bemit(&g->out, ")");
+        if (name_is(callee->tok, "put")) { /* the map owns its keys and values */
+          bemit(&g->out, "opo_map_put(&("); gen_raw(g, recv); bemit(&g->out, "), "); gen_str_own(g, a0); bemit(&g->out, ", "); gen_str_own(g, a1); bemit(&g->out, ")");
           return;
         }
       } else { /* List */
         Token elem = coll_elem_of(g, recv); /* element type (list local OR field) */
         if (name_is(callee->tok, "append")) {
+          /* the list owns its elements (§11a): a string or a struct with
+           * strings goes in with a reference of its own */
           bemit(&g->out, "(*("); emit_elem_ctype(g, elem); bemit(&g->out, "*)opo_list_slot(&(");
-          gen_expr(g, recv); bemit(&g->out, ")) = ("); gen_expr(g, a0); bemit(&g->out, "))");
+          gen_raw(g, recv); bemit(&g->out, ")) = (");
+          if (arc_on(g) && name_is(elem, "string")) gen_str_own(g, a0);
+          else if (arc_struct(g, elem)) gen_struct_own(g, a0, arc_struct(g, elem));
+          else gen_expr(g, a0);
+          bemit(&g->out, "))");
           return;
         }
       }
@@ -2613,19 +2747,22 @@ static void gen_call(Gen *g, Node *n) {
       if (srn) { emit_sret_arg(g, m->ret_type, srn); printed = 1; }
       if (m->has_self && !associated) {
         if (printed) bemit(&g->out, ", ");
+        /* the receiver is borrowed (or addressed): no reference is taken */
         if (m->self_ptr) {
           if (!recv_ptr) bemit(&g->out, "&");
-          gen_expr(g, recv);
+          gen_raw(g, recv);
         } else {
-          if (recv_ptr) { bemit(&g->out, "(*"); gen_expr(g, recv); bemit(&g->out, ")"); }
-          else gen_expr(g, recv);
+          if (recv_ptr) { bemit(&g->out, "(*"); gen_raw(g, recv); bemit(&g->out, ")"); }
+          else gen_raw(g, recv);
         }
         printed = 1;
       }
       for (int i = 1; i < n->nkids; i++) {
         if (n->kids[i]->kind != ND_ARG) continue;
         if (printed++) bemit(&g->out, ", ");
-        gen_arr_use(g, arg_value(n->kids[i]));
+        Node *av = arg_value(n->kids[i]);
+        if (arc_on(g) && str_value(g, av)) gen_str_arg(g, av); /* the callee borrows it */
+        else { g->smode = SM_BORROW; gen_arr_use(g, av); }
       }
       bemit(&g->out, ")");
       if (srn && !arr_frame) {
@@ -2652,7 +2789,7 @@ static void gen_call(Gen *g, Node *n) {
       for (int i = 1; i < n->nkids; i++) {
         if (n->kids[i]->kind != ND_ARG) continue;
         bemit(&g->out, ", ");
-        gen_expr(g, arg_value(n->kids[i]));
+        gen_str_arg(g, arg_value(n->kids[i]));
       }
       bemit(&g->out, ")");
       return;
@@ -2669,6 +2806,10 @@ static void gen_call(Gen *g, Node *n) {
       return;
     long long srn = (fi && !var_find(g, callee->tok)) ? fn_sret_len(g, fi->decl) : 0;
     if (srn && !arr_frame) bemit(&g->out, "opo_arr_dup(");
+    /* a string from C has no header: copy it into one of ours (a fresh one) */
+    int xstr = arc_on(g) && fi && fi->decl && !var_find(g, callee->tok) &&
+               codegen_is_extern_decl(fi->decl) && type_is_str(fi->res_type);
+    if (xstr) bemit(&g->out, "opo_str_from_c(");
     bemit_tok(&g->out, callee->tok);
     bemit(&g->out, "(");
     int printed = 0, pi = 0;
@@ -2681,18 +2822,20 @@ static void gen_call(Gen *g, Node *n) {
       Node *pt = params && pi < params->nkids ? param_type(params->kids[pi]) : NULL;
       if (pt && pt->kind == ND_TYPE_OPTIONAL && pt->kids[0]->kind == ND_TYPE_NAME &&
           !opt_elem_of(g, arg).len && arg->kind != ND_NULLLIT)
-        gen_opt_rhs(g, pt->kids[0]->tok, arg);
+        gen_opt_rhs_k(g, pt->kids[0]->tok, arg, 0); /* the callee borrows it */
       else {
         /* an array literal passed to a `[]T` parameter is built with element T */
         if (arg->kind == ND_ARRAYLIT && pt && (pt->kind == ND_TYPE_SLICE || pt->kind == ND_TYPE_ARRAY) &&
             pt->nkids > 0 && pt->kids[0]->kind == ND_TYPE_NAME)
           g->lit_elem = pt->kids[0]->tok;
-        gen_arr_use(g, arg);
+        if (arc_on(g) && str_value(g, arg)) gen_str_arg(g, arg); /* the callee borrows it */
+        else { g->smode = SM_BORROW; gen_arr_use(g, arg); }
         g->lit_elem = (Token){0};
       }
       pi++;
     }
     bemit(&g->out, ")");
+    if (xstr) bemit(&g->out, ")");
     if (srn && !arr_frame) {
       bemit(&g->out, ", sizeof(");
       emit_elem_ctype(g, seq_elem_type(fi->res_type)->tok);
@@ -2742,7 +2885,7 @@ static void gen_member(Gen *g, Node *n) {
   /* string.len → strlen (strings are const char*, not a {ptr,len} struct) */
   if (name_is(n->tok, "len") && is_string(g, base)) {
     bemit(&g->out, "opo_strlen(");
-    gen_expr(g, base);
+    gen_borrow(g, base);
     bemit(&g->out, ")");
     return;
   }
@@ -2792,8 +2935,8 @@ static void gen_member(Gen *g, Node *n) {
   /* parenthesized: the view is often a macro argument, and the comma inside
    * the braces would otherwise split it */
   if (alen) bemit(&g->out, "((OpoSlice){ (void*)");
-  if (deref) { bemit(&g->out, "(*"); gen_expr(g, base); bemit(&g->out, ")"); }
-  else gen_arr_use(g, base); /* `make().len` only reads the result */
+  if (deref) { bemit(&g->out, "(*"); gen_raw(g, base); bemit(&g->out, ")"); }
+  else { g->smode = SM_RAW; gen_arr_use(g, base); } /* `make().len` only reads the result */
   bemit(&g->out, ".");
   bemit_tok(&g->out, n->tok);
   if (alen) {
@@ -3124,7 +3267,423 @@ static void emit_sized_binop(Gen *g, TokenKind op, const NumInfo *k, Node *l,
   }
 }
 
+
+/* ------------------------------------------------------------------ */
+/* ARC for strings (§11a)                                              */
+/* ------------------------------------------------------------------ */
+/* Ownership rules the emitted C follows:
+ *  - an expression that builds a string (format(), a string method that
+ *    makes a new one, a call to a function of this program returning one)
+ *    hands over a reference of its own (+1); a literal is immortal; anything
+ *    else (a name, a field, an element) is borrowed;
+ *  - an owner — a string, `string?` or struct local, a struct field, a List
+ *    element, a Map entry, a returned value — holds +1, taken by retaining a
+ *    borrowed value, and gives it up where it goes out of scope or is
+ *    overwritten;
+ *  - a parameter is borrowed: the callee retains what it keeps;
+ *  - a fresh string only read by its statement (an argument, an operand) is
+ *    a statement temporary, released when the statement ends.
+ * A consumer not taught here gets a reference of its own (the default mode),
+ * so it leaks rather than dangles. `profile core` has no ARC (§4). */
+static int arc_on(Gen *g) { return g->profile_app; }
+static int type_is_str(Node *t) {
+  return t && t->kind == ND_TYPE_NAME && name_is(t->tok, "string");
+}
+static int type_is_optstr(Node *t) {
+  return t && t->kind == ND_TYPE_OPTIONAL && t->nkids > 0 && type_is_str(t->kids[0]);
+}
+/* does a struct value hold strings it owns: a `string` or `string?` field, or
+ * a struct field (by value) that does? */
+static int struct_owns_strs(Gen *g, StructInfo *s, int depth) {
+  if (!s || depth > 16) return 0;
+  for (int f = 0; f < s->nfields; f++) {
+    Node *t = s->fields[f].type;
+    if (type_is_str(t) || type_is_optstr(t)) return 1;
+    if (t && t->kind == ND_TYPE_NAME && !tok_eq(t->tok, s->name) &&
+        struct_owns_strs(g, struct_find(g, t->tok), depth + 1))
+      return 1;
+  }
+  return 0;
+}
+/* the struct named `sname` when ARC manages strings inside it, else NULL */
+static StructInfo *arc_struct(Gen *g, Token sname) {
+  if (!arc_on(g) || !sname.len) return NULL;
+  StructInfo *s = struct_find(g, sname);
+  return s && struct_owns_strs(g, s, 0) ? s : NULL;
+}
+
+/* opo_rel_S / opo_ret_S: release / retain every string a struct value owns;
+ * opo_retv_S: a copy of a value with its strings retained */
+static void gen_struct_arc(Gen *g) {
+  if (!arc_on(g)) return;
+  for (int i = 0; i < g->nstructs; i++) {
+    StructInfo *s = &g->structs[i];
+    if (!struct_owns_strs(g, s, 0)) continue;
+    const char *fn[2] = {"rel", "ret"};
+    for (int k = 0; k < 2; k++) {
+      bemit(&g->out, "static void opo_"); bemit(&g->out, fn[k]); bemit(&g->out, "_");
+      bemit_tok(&g->out, s->name); bemit(&g->out, "("); bemit_tok(&g->out, s->name);
+      bemit(&g->out, " *p);\n");
+    }
+    bemit(&g->out, "static "); bemit_tok(&g->out, s->name); bemit(&g->out, " opo_retv_");
+    bemit_tok(&g->out, s->name); bemit(&g->out, "("); bemit_tok(&g->out, s->name);
+    bemit(&g->out, " v);\n");
+  }
+  for (int i = 0; i < g->nstructs; i++) {
+    StructInfo *s = &g->structs[i];
+    if (!struct_owns_strs(g, s, 0)) continue;
+    const char *fn[2] = {"rel", "ret"};
+    const char *op[2] = {"opo_str_release", "opo_str_retain"};
+    for (int k = 0; k < 2; k++) {
+      bemit(&g->out, "static void opo_"); bemit(&g->out, fn[k]); bemit(&g->out, "_");
+      bemit_tok(&g->out, s->name); bemit(&g->out, "("); bemit_tok(&g->out, s->name);
+      bemit(&g->out, " *p){");
+      for (int f = 0; f < s->nfields; f++) {
+        Node *t = s->fields[f].type;
+        Token fnm = s->fields[f].name;
+        if (type_is_str(t)) {
+          bemit(&g->out, " "); bemit(&g->out, op[k]); bemit(&g->out, "(p->");
+          bemit_tok(&g->out, fnm); bemit(&g->out, ");");
+        } else if (type_is_optstr(t)) {
+          bemit(&g->out, " if (p->"); bemit_tok(&g->out, fnm); bemit(&g->out, ".has) ");
+          bemit(&g->out, op[k]); bemit(&g->out, "(p->"); bemit_tok(&g->out, fnm);
+          bemit(&g->out, ".val);");
+        } else if (t && t->kind == ND_TYPE_NAME && arc_struct(g, t->tok) &&
+                   !tok_eq(t->tok, s->name)) {
+          bemit(&g->out, " opo_"); bemit(&g->out, fn[k]); bemit(&g->out, "_");
+          bemit_tok(&g->out, t->tok); bemit(&g->out, "(&p->"); bemit_tok(&g->out, fnm);
+          bemit(&g->out, ");");
+        }
+      }
+      bemit(&g->out, " }\n");
+    }
+    bemit(&g->out, "static "); bemit_tok(&g->out, s->name); bemit(&g->out, " opo_retv_");
+    bemit_tok(&g->out, s->name); bemit(&g->out, "("); bemit_tok(&g->out, s->name);
+    bemit(&g->out, " v){ opo_ret_"); bemit_tok(&g->out, s->name);
+    bemit(&g->out, "(&v); return v; }\n");
+  }
+  bemit(&g->out, "\n");
+}
+
+/* the free function a call reaches directly (one of this program's, not
+ * hidden by a local), or NULL */
+static FuncInfo *direct_func(Gen *g, Node *call) {
+  if (call->kind != ND_CALL || call->kids[0]->kind != ND_IDENT) return NULL;
+  if (var_find(g, call->kids[0]->tok)) return NULL;
+  FuncInfo *fi = func_info(g, call->kids[0]->tok);
+  return fi && fi->decl ? fi : NULL;
+}
+static MethodInfo *direct_method(Gen *g, Node *call) {
+  if (call->kind != ND_CALL || call->kids[0]->kind != ND_MEMBER) return NULL;
+  StructInfo *s = recv_struct(g, call->kids[0]->kids[0]);
+  return s ? method_find(s, call->kids[0]->tok) : NULL;
+}
+/* The declared result of a call to a function or method compiled here — it
+ * hands its result over with a reference of its own — and whether it throws.
+ * An @extern string result is copied into a fresh string where it is called.
+ * NULL for a call through a function value or a builtin. */
+static Node *own_call_ret(Gen *g, Node *call, int *throws) {
+  FuncInfo *fi = direct_func(g, call);
+  if (fi) { *throws = fi->throws; return fi->res_type; }
+  MethodInfo *m = direct_method(g, call);
+  if (m) { *throws = m->throws; return m->ret_type; }
+  return NULL;
+}
+static int is_fs_read(Gen *g, Node *call);
+/* `try`/`catch` on this call yields a string of its own */
+static int str_fresh_throwing(Gen *g, Node *call) {
+  if (is_fs_read(g, call)) return 1;
+  int th = 0;
+  Node *rt = own_call_ret(g, call, &th);
+  return rt && th && type_is_str(rt);
+}
+/* does this string expression hand over a reference of its own? (see above;
+ * an if/switch/loop/orelse/catch value of type string is emitted with every
+ * arm owned, so it is one too) */
+static int str_fresh(Gen *g, Node *e) {
+  switch (e->kind) {
+    case ND_CALL: {
+      Node *c = e->kids[0];
+      if (c->kind == ND_IDENT && name_is(c->tok, "format") && !var_find(g, c->tok)) return 1;
+      if (c->kind == ND_MEMBER) {
+        if (name_is(c->tok, "fromBytesLossy") && c->kids[0]->kind == ND_IDENT &&
+            name_is(c->kids[0]->tok, "string"))
+          return 1;
+        if (is_string(g, c->kids[0]) &&
+            (name_is(c->tok, "trim") || name_is(c->tok, "trimStart") ||
+             name_is(c->tok, "trimEnd") || name_is(c->tok, "replace") ||
+             name_is(c->tok, "toUpper") || name_is(c->tok, "toLower") ||
+             name_is(c->tok, "repeat") || name_is(c->tok, "dropPrefix")))
+          return 1;
+        if (is_string_join(g, e)) return 1;
+      }
+      int th = 0;
+      Node *rt = own_call_ret(g, e, &th);
+      if (rt) return !th && type_is_str(rt);
+      /* a call through a lambda or function value: every lambda and every
+       * function of ours returns a string with a reference of its own */
+      if (c->kind == ND_IDENT) {
+        Binding *lb = var_find(g, c->tok);
+        return lb && lb->ty == TY_STR && !lb->opt_elem.len && !lb->sname.len &&
+               !lb->slice_elem.len;
+      }
+      return 0;
+    }
+    case ND_INDEX: /* s[lo..<hi] copies */
+      return e->kids[1]->kind == ND_RANGE && is_string(g, e->kids[0]);
+    case ND_MEMBER: /* console.out copies what was captured */
+      if (name_is(e->tok, "out") && e->kids[0]->kind == ND_IDENT) {
+        Binding *cb = var_find(g, e->kids[0]->tok);
+        return cb && name_is(cb->sname, "Console");
+      }
+      return 0;
+    case ND_UNARY: /* a received value: the sender handed it over */
+      return e->tok.kind == TOK_CHANARROW;
+    case ND_IF: case ND_SWITCH: /* every arm is emitted owned */
+      return str_value(g, e);
+    case ND_LOOP: /* every `break v` hands its reference over */
+      return infer(g, e) == TY_STR;
+    case ND_ORELSE: /* the payload is retained, the default owned */
+      return str_value(g, e) && name_is(opt_elem_of(g, e->kids[0]), "string");
+    case ND_TRY:
+      return str_fresh_throwing(g, e->kids[0]);
+    case ND_CATCH:
+      return e->kids[e->nkids - 1]->kind != ND_NULLLIT && infer(g, e) == TY_STR &&
+             str_fresh_throwing(g, e->kids[0]);
+    default:
+      return 0;
+  }
+}
+/* does this struct expression hand over references of its own? */
+static int struct_fresh(Gen *g, Node *e) {
+  if (e->kind == ND_STRUCTLIT) return 1;
+  if (e->kind == ND_CALL) {
+    int th = 0;
+    Node *rt = own_call_ret(g, e, &th);
+    return rt && !th && rt->kind == ND_TYPE_NAME && struct_find(g, rt->tok);
+  }
+  return 0;
+}
+
+static void gen_expr_node(Gen *g, Node *n);
+static void gen_stmt_node(Gen *g, Node *n);
+/* an expression whose kind can be a string or a struct value worth a look */
+static int arc_candidate(NodeKind k) {
+  return k == ND_IDENT || k == ND_MEMBER || k == ND_INDEX || k == ND_CALL || k == ND_IF ||
+         k == ND_SWITCH || k == ND_ORELSE || k == ND_TRY || k == ND_CATCH ||
+         k == ND_LOOP || k == ND_UNARY;
+}
+/* a statement temporary: `__st[k]` holds the string until the statement ends */
+static int tmp_open(Gen *g) {
+  if (!g->tmps_ok || g->npend >= (int)(sizeof(g->pend) / sizeof(g->pend[0]))) return 0;
+  int k = g->nslot++;
+  g->pend[g->npend++] = k;
+  char b[48];
+  snprintf(b, sizeof(b), "opo_str_tmp(&__st[%d], ", k);
+  bemit(&g->out, b);
+  return 1;
+}
+/* a plain string value (a `string?` binding infers as its payload's type) */
+static int str_value(Gen *g, Node *n) {
+  return infer(g, n) == TY_STR && !opt_elem_of(g, n).len;
+}
 static void gen_expr(Gen *g, Node *n) {
+  int mode = g->smode;
+  g->smode = SM_OWN; /* sub-expressions start from the default */
+  if (mode != SM_RAW && arc_on(g) && arc_candidate(n->kind)) {
+    if (str_value(g, n)) {
+      int fresh = str_fresh(g, n);
+      if (mode == SM_OWN && !fresh) {
+        bemit(&g->out, "opo_str_retain(");
+        gen_expr_node(g, n);
+        bemit(&g->out, ")");
+        return;
+      }
+      if (mode == SM_BORROW && fresh && tmp_open(g)) {
+        gen_expr_node(g, n);
+        bemit(&g->out, ")");
+        return;
+      }
+    } else if (mode == SM_OWN && (n->kind == ND_IDENT || n->kind == ND_MEMBER ||
+                                  n->kind == ND_INDEX)) {
+      StructInfo *s = arc_struct(g, expr_struct_name(g, n));
+      if (s) { /* a struct copied somewhere: its strings get a reference each */
+        bemit(&g->out, "opo_retv_");
+        bemit_tok(&g->out, s->name);
+        bemit(&g->out, "(");
+        gen_expr_node(g, n);
+        bemit(&g->out, ")");
+        return;
+      }
+    }
+  }
+  gen_expr_node(g, n);
+}
+/* the expression exactly as written: an lvalue, an address-of operand, or a
+ * caller that adds the reference itself */
+static void gen_raw(Gen *g, Node *n) { g->smode = SM_RAW; gen_expr(g, n); }
+/* a value only read until the statement ends */
+static void gen_borrow(Gen *g, Node *n) { g->smode = SM_BORROW; gen_expr(g, n); }
+/* a string the consumer keeps (it knows the value is a string, whatever
+ * inference says): retain it unless it hands over a reference of its own */
+static void gen_str_own(Gen *g, Node *e) {
+  if (!arc_on(g) || e->kind == ND_STRING || str_fresh(g, e)) { gen_raw(g, e); return; }
+  bemit(&g->out, "opo_str_retain(");
+  gen_raw(g, e);
+  bemit(&g->out, ")");
+}
+/* a struct value the consumer keeps */
+static void gen_struct_own(Gen *g, Node *e, StructInfo *s) {
+  if (!s || struct_fresh(g, e)) { gen_raw(g, e); return; }
+  bemit(&g->out, "opo_retv_");
+  bemit_tok(&g->out, s->name);
+  bemit(&g->out, "(");
+  gen_raw(g, e);
+  bemit(&g->out, ")");
+}
+/* a value of declared type `t` that the consumer keeps */
+static void gen_own_as(Gen *g, Node *e, Node *t) {
+  if (arc_on(g) && type_is_str(t)) { gen_str_own(g, e); return; }
+  StructInfo *s = (t && t->kind == ND_TYPE_NAME) ? arc_struct(g, t->tok) : NULL;
+  if (s) { gen_struct_own(g, e, s); return; }
+  gen_expr(g, e);
+}
+/* An argument to a function of this program: the callee borrows it. A fresh
+ * string is a statement temporary; a name stays as it is; anything else (a
+ * field, an element) is retained for the statement, since the callee could
+ * overwrite the place it was read from while it still uses the value. */
+static void gen_str_arg(Gen *g, Node *e) {
+  if (!arc_on(g) || !str_value(g, e) || e->kind == ND_STRING ||
+      e->kind == ND_IDENT) {
+    gen_borrow(g, e);
+    return;
+  }
+  if (str_fresh(g, e)) { gen_borrow(g, e); return; }
+  if (tmp_open(g)) {
+    bemit(&g->out, "opo_str_retain(");
+    gen_raw(g, e);
+    bemit(&g->out, "))");
+    return;
+  }
+  gen_expr(g, e); /* no temporaries here: keep a reference (a leak, not a dangle) */
+}
+
+/* --- releasing owners ----------------------------------------------- */
+/* is binding i hidden in C by a later one of the same name? */
+static int binding_hidden(Gen *g, int i) {
+  for (int j = i + 1; j < g->nvars; j++)
+    if (tok_eq(g->vars[j].name, g->vars[i].name)) return 1;
+  return 0;
+}
+/* release what bindings [from, nvars) own, innermost first. A binding a later
+ * one hides cannot be named here, so it keeps its reference (a leak). */
+static void emit_releases(Gen *g, int from) {
+  if (!arc_on(g)) return;
+  for (int i = g->nvars - 1; i >= from && i >= 0; i--) {
+    Binding *b = &g->vars[i];
+    if (!b->owns) continue;
+    int hid = binding_hidden(g, i);
+    if (hid && !b->alias[0]) continue;
+    /* by name, or through the pointer declared where a later name hid it */
+    char pre[24], self[24];
+    if (hid) { snprintf(pre, sizeof(pre), "(*%s)", b->alias); snprintf(self, sizeof(self), "%s", b->alias); }
+    if (b->owns == OWN_STR) {
+      bemit(&g->out, "opo_str_release(");
+      if (hid) bemit(&g->out, pre); else bemit_tok(&g->out, b->name);
+      bemit(&g->out, ");\n");
+    } else if (b->owns == OWN_OPTSTR) {
+      bemit(&g->out, "if (");
+      if (hid) bemit(&g->out, pre); else bemit_tok(&g->out, b->name);
+      bemit(&g->out, ".has) opo_str_release(");
+      if (hid) bemit(&g->out, pre); else bemit_tok(&g->out, b->name);
+      bemit(&g->out, ".val);\n");
+    } else if (b->owns == OWN_STRUCT && b->sname.len) {
+      bemit(&g->out, "opo_rel_"); bemit_tok(&g->out, b->sname); bemit(&g->out, "(");
+      if (hid) bemit(&g->out, self); else { bemit(&g->out, "&"); bemit_tok(&g->out, b->name); }
+      bemit(&g->out, ");\n");
+    }
+  }
+}
+/* every statement temporary of the function (an early exit leaves some set) */
+static void emit_tmps_release(Gen *g) {
+  if (!arc_on(g) || !g->nslot) return;
+  char b[64];
+  snprintf(b, sizeof(b), "opo_str_tmps_end(__st, %d);\n", g->nslot);
+  bemit(&g->out, b);
+}
+/* mark the binding just made for `name` as an owner of kind `k` */
+static void own_last(Gen *g, Token name, int k) {
+  if (arc_on(g) && g->nvars > 0 && tok_eq(g->vars[g->nvars - 1].name, name))
+    g->vars[g->nvars - 1].owns = k;
+}
+/* Does the storage an lvalue names own the references in it — a local that
+ * owns, an element of a List, a field of such a place, or what a pointer
+ * points at? A parameter, an array element or a global does not: assigning
+ * to one leaves the old value alone (a leak, not a dangle). */
+static int place_owned(Gen *g, Node *e) {
+  switch (e->kind) {
+    case ND_IDENT: {
+      Binding *b = var_find(g, e->tok);
+      return b && b->owns;
+    }
+    case ND_MEMBER: {
+      Node *base = e->kids[0];
+      if (base->kind == ND_SELF) return g->self_ptr;
+      if (base->kind == ND_IDENT) {
+        Binding *b = var_find(g, base->tok);
+        return b && (b->is_ptr || b->owns == OWN_STRUCT);
+      }
+      FieldInfo *bf = base->kind == ND_MEMBER ? member_field(g, base) : NULL;
+      if (bf && bf->type && bf->type->kind == ND_TYPE_PTR) return 1;
+      return place_owned(g, base);
+    }
+    case ND_INDEX:
+      return e->kids[1]->kind != ND_RANGE && name_is(coll_name(g, e->kids[0]), "List");
+    case ND_UNARY:
+      return e->tok.kind == TOK_STAR;
+    default:
+      return 0;
+  }
+}
+/* a statement releases the temporaries it made */
+static void gen_stmt(Gen *g, Node *n) {
+  int pm = g->npend;
+  gen_stmt_node(g, n);
+  for (int i = g->npend - 1; i >= pm; i--) {
+    char b[48];
+    snprintf(b, sizeof(b), "opo_str_tmp_end(&__st[%d]);\n", g->pend[i]);
+    bemit(&g->out, b);
+  }
+  g->npend = pm;
+}
+/* the start and end of a C function body: hoisted storage and temporaries */
+static void fn_begin(Gen *g, int temps) {
+  hoist_begin(g);
+  g->nslot = 0;
+  g->npend = 0;
+  g->tmps_ok = temps && arc_on(g);
+}
+static void fn_end(Gen *g) {
+  if (g->nslot) {
+    char b[64];
+    snprintf(b, sizeof(b), "const char *__st[%d] = {0};\n", g->nslot);
+    Buf keep = g->out;
+    g->out = g->hoist;
+    bemit(&g->out, b);
+    g->hoist = g->out;
+    g->out = keep;
+  }
+  hoist_end(g);
+  g->nslot = 0;
+  g->npend = 0;
+  g->tmps_ok = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Expressions                                                          */
+/* ------------------------------------------------------------------ */
+
+static void gen_expr_node(Gen *g, Node *n) {
   /* comptime: a `comp <expr>` folds to its constant value */
   if ((n->flags & F_COMP) && n->kind != ND_INT) {
     CTVal c = cteval(g->root, n);
@@ -3175,7 +3734,7 @@ static void gen_expr(Gen *g, Node *n) {
     }
     case ND_SELF: bemit(&g->out, "self"); return;
     case ND_STRING: /* escapes decoded; a """ block is raw */
-      bemit_strlit(&g->out, n->tok);
+      gen_str_lit_tok(g, n->tok);
       return;
     case ND_BINARY: {
       /* channel send: `ch <- value` */
@@ -3227,7 +3786,7 @@ static void gen_expr(Gen *g, Node *n) {
             bemit(&g->out, "opo_streq(");
             bemit(&g->out, o);
             bemit(&g->out, ".val, ");
-            gen_expr(g, val);
+            gen_borrow(g, val);
             bemit(&g->out, ")");
           } else {
             bemit(&g->out, o);
@@ -3264,7 +3823,7 @@ static void gen_expr(Gen *g, Node *n) {
           bemit(&g->out, va);
           bemit(&g->out, " = ");
           if (pa) bemit(&g->out, "(*");
-          gen_expr(g, n->kids[0]);
+          gen_raw(g, n->kids[0]);
           if (pa) bemit(&g->out, ")");
           bemit(&g->out, "; ");
           bemit_tok(&g->out, sa);
@@ -3272,7 +3831,7 @@ static void gen_expr(Gen *g, Node *n) {
           bemit(&g->out, vb);
           bemit(&g->out, " = ");
           if (pb) bemit(&g->out, "(*");
-          gen_expr(g, n->kids[1]);
+          gen_raw(g, n->kids[1]);
           if (pb) bemit(&g->out, ")");
           bemit(&g->out, "; ");
           bemit(&g->out, n->tok.kind == TOK_EQEQ ? "(" : "!(");
@@ -3286,9 +3845,9 @@ static void gen_expr(Gen *g, Node *n) {
            n->tok.kind == TOK_GE) &&
           is_string(g, n->kids[0]) && is_string(g, n->kids[1])) {
         bemit(&g->out, "(strcmp(");
-        gen_expr(g, n->kids[0]);
+        gen_borrow(g, n->kids[0]);
         bemit(&g->out, ", ");
-        gen_expr(g, n->kids[1]);
+        gen_borrow(g, n->kids[1]);
         bemit(&g->out, ") ");
         bemit(&g->out, binop_c(n->tok.kind));
         bemit(&g->out, " 0)");
@@ -3299,9 +3858,9 @@ static void gen_expr(Gen *g, Node *n) {
           is_string(g, n->kids[0]) && is_string(g, n->kids[1])) {
         if (n->tok.kind == TOK_BANGEQ) bemit(&g->out, "(!");
         bemit(&g->out, "opo_streq(");
-        gen_expr(g, n->kids[0]);
+        gen_borrow(g, n->kids[0]);
         bemit(&g->out, ", ");
-        gen_expr(g, n->kids[1]);
+        gen_borrow(g, n->kids[1]);
         bemit(&g->out, ")");
         if (n->tok.kind == TOK_BANGEQ) bemit(&g->out, ")");
         return;
@@ -3366,7 +3925,10 @@ static void gen_expr(Gen *g, Node *n) {
       const char *op = unop_c(n->tok.kind);
       if (!op) { unsupported(g, n->tok, "this operator"); return; }
       bemit(&g->out, op);
-      gen_expr(g, n->kids[0]);
+      /* `&x` takes an address and `*p` reads through one: the operand is
+       * the place itself, never a retained copy */
+      if (n->tok.kind == TOK_AMP || n->tok.kind == TOK_STAR) gen_raw(g, n->kids[0]);
+      else gen_expr(g, n->kids[0]);
       return;
     }
     case ND_INDEX: {
@@ -3374,7 +3936,7 @@ static void gen_expr(Gen *g, Node *n) {
       /* string[lo..<hi] -> substring */
       if (idx->kind == ND_RANGE && is_string(g, base)) {
         bemit(&g->out, "opo_str_slice(");
-        gen_expr(g, base);
+        gen_borrow(g, base);
         bemit(&g->out, ", ");
         gen_expr(g, idx->kids[0]);
         bemit(&g->out, ", ");
@@ -3386,7 +3948,7 @@ static void gen_expr(Gen *g, Node *n) {
       /* string[i] -> the byte at i as an integer (0..255) */
       if (idx->kind != ND_RANGE && is_string(g, base)) {
         bemit(&g->out, "((unsigned char)(");
-        gen_expr(g, base);
+        gen_borrow(g, base);
         bemit(&g->out, ")[");
         gen_expr(g, idx);
         bemit(&g->out, "])");
@@ -3489,6 +4051,7 @@ static void gen_expr(Gen *g, Node *n) {
       }
       int fi = gen_loop_push(g, n);
       if (fi < 0) return;
+      g->loops[fi].sown = arc_on(g) && lt == TY_STR; /* see str_fresh */
       char slot[24];
       snprintf(slot, sizeof(slot), "__lv%d", g->tmp++);
       snprintf(g->loops[fi].slot, sizeof(g->loops[fi].slot), "%s", slot);
@@ -3507,12 +4070,13 @@ static void gen_expr(Gen *g, Node *n) {
       /* a block branch runs its statements, in order, before its value; taking
        * only the last expression skipped them (`hits += 1; 10` never counted) */
       Node *then = n->kids[1], *els = n->nkids > 2 ? n->kids[2] : NULL;
+      int sown = arc_on(g) && str_value(g, n); /* each arm owns its string */
       bemit(&g->out, "(");
       gen_expr(g, n->kids[0]);
       bemit(&g->out, " ? (");
-      gen_arm_value(g, then);
+      gen_arm_value_k(g, then, sown);
       bemit(&g->out, ") : (");
-      if (els) gen_arm_value(g, els); else bemit(&g->out, "0");
+      if (els) gen_arm_value_k(g, els, sown); else bemit(&g->out, "0");
       bemit(&g->out, "))");
       return;
     }
@@ -3559,6 +4123,34 @@ static void gen_expr(Gen *g, Node *n) {
                     def->kind == ND_RETURN;
       char o[32];
       snprintf(o, sizeof(o), "__or%d", g->tmp++);
+      /* a string result is owned (see str_fresh): the payload is retained
+       * unless the optional handed over its own reference, the default is
+       * owned like any kept string */
+      if (arc_on(g) && str_value(g, n) && name_is(opt_elem_of(g, n->kids[0]), "string")) {
+        int ofresh = optstr_fresh(g, n->kids[0]);
+        bemit(&g->out, "({ Opt_string ");
+        bemit(&g->out, o);
+        bemit(&g->out, " = ");
+        gen_raw(g, n->kids[0]);
+        bemit(&g->out, "; ");
+        if (diverts) {
+          bemit(&g->out, "if (!"); bemit(&g->out, o); bemit(&g->out, ".has) { ");
+          if (def->kind == ND_UNREACHABLE) bemit(&g->out, "opo_unreachable();");
+          else gen_stmt(g, def);
+          bemit(&g->out, " } ");
+          bemit(&g->out, ofresh ? "" : "opo_str_retain(");
+          bemit(&g->out, o);
+          bemit(&g->out, ofresh ? ".val; })" : ".val); })");
+        } else {
+          bemit(&g->out, o);
+          bemit(&g->out, ofresh ? ".has ? " : ".has ? opo_str_retain(");
+          bemit(&g->out, o);
+          bemit(&g->out, ofresh ? ".val : (" : ".val) : (");
+          gen_str_own(g, n->kids[1]);
+          bemit(&g->out, "); })");
+        }
+        return;
+      }
       bemit(&g->out, "({ __auto_type ");
       bemit(&g->out, o);
       bemit(&g->out, " = ");
@@ -3599,6 +4191,8 @@ static void gen_expr(Gen *g, Node *n) {
       emit_err_test(g, tmp, fi->res_void);
       bemit(&g->out, ") {\n");
       emit_defers(g, 1);
+      emit_releases(g, 0);
+      emit_tmps_release(g);
       bemit(&g->out, "return ");
       if (g->cur_throw_kind == 2) {
         bemit(&g->out, "(Res_");
@@ -3812,7 +4406,7 @@ static FuncInfo *emit_guard(Gen *g, Node *call, char *tmp) {
   else { bemit(&g->out, "Res_"); bemit_tok(&g->out, fi->res_name); bemit(&g->out, " "); }
   bemit(&g->out, tmp);
   bemit(&g->out, " = ");
-  gen_expr(g, call);
+  gen_raw(g, call); /* a Res_<T>, whatever its value's type */
   bemit(&g->out, ";\n");
   return fi;
 }
@@ -3858,15 +4452,17 @@ static void gen_catch_value(Gen *g, Node *n, FuncInfo *fi, const char *tmp) {
     bemit(&g->out, ";\n");
     var_set_err(g, cap->tok);
   }
+  /* a fresh string result (str_fresh): the fallback is owned as well */
+  int sown = arc_on(g) && str_fresh(g, n);
   if (handler->kind != ND_BLOCK) {
-    gen_expr(g, handler);
+    if (sown) gen_str_own(g, handler); else gen_expr(g, handler);
   } else if (handler->nkids > 0 && stmt_diverts(handler->kids[handler->nkids - 1])) {
     for (int i = 0; i < handler->nkids; i++) gen_stmt(g, handler->kids[i]);
     bemit(&g->out, tmp);
     bemit(&g->out, ".value");
   } else if (block_yields_value(handler)) {
     for (int i = 0; i + 1 < handler->nkids; i++) gen_stmt(g, handler->kids[i]);
-    gen_expr(g, block_value(handler));
+    if (sown) gen_str_own(g, block_value(handler)); else gen_expr(g, block_value(handler));
   } else {
     unsupported(g, handler->tok, "a `catch` handler block that ends without a value");
   }
@@ -3887,6 +4483,8 @@ static void gen_try(Gen *g, Node *tryNode, Node *bind) {
   emit_err_test(g, tmp, fi->res_void);
   bemit(&g->out, ") {\n");
   emit_defers(g, 1); /* error propagation runs defers + errdefers */
+  emit_releases(g, 0);
+  emit_tmps_release(g);
   bemit(&g->out, "return ");
   if (g->cur_throw_kind == 2) {
     bemit(&g->out, "(Res_");
@@ -3903,11 +4501,14 @@ static void gen_try(Gen *g, Node *tryNode, Node *bind) {
     emit_ctype(g, fi->res_type);
     bemit(&g->out, " ");
     bemit_tok(&g->out, bind->tok);
-    bemit(&g->out, " = ");
+    int bstr = arc_on(g) && type_is_str(fi->res_type);
+    int fresh = bstr && str_fresh_throwing(g, tryNode->kids[0]);
+    bemit(&g->out, bstr && !fresh ? " = opo_str_retain(" : " = ");
     bemit(&g->out, tmp);
-    bemit(&g->out, ".value;\n");
+    bemit(&g->out, bstr && !fresh ? ".value);\n" : ".value;\n");
     Token bsn = fi->res_name.len && struct_find(g, fi->res_name) ? fi->res_name : (Token){0};
     var_set_n(g, bind->tok, fi->ret, bsn, 0, fi->res_name);
+    if (bstr) own_last(g, bind->tok, OWN_STR);
   }
 }
 
@@ -3950,7 +4551,7 @@ static void gen_catch(Gen *g, Node *catchNode, Node *bind) {
     } else if (binds && block_yields_value(handler)) {
       bemit_tok(&g->out, bind->tok);
       bemit(&g->out, " = ");
-      gen_expr(g, block_value(handler));
+      gen_own_as(g, block_value(handler), fi->res_type);
       bemit(&g->out, ";\n");
     } else if (binds) {
       unsupported(g, handler->tok, "a `catch` handler block that ends without a value");
@@ -3958,21 +4559,27 @@ static void gen_catch(Gen *g, Node *catchNode, Node *bind) {
   } else if (bind) {
     bemit_tok(&g->out, bind->tok);
     bemit(&g->out, " = ");
-    gen_expr(g, handler);
+    gen_own_as(g, handler, fi->res_type);
     bemit(&g->out, ";\n");
   } else {
-    gen_expr(g, handler);
+    gen_borrow(g, handler);
     bemit(&g->out, ";\n");
   }
+  emit_releases(g, save);
   g->nvars = save;
   bemit(&g->out, "}");
   if (bind) {
+    /* the binding owns a string: the call's result is its reference when
+     * the function is one of ours, and the handler's value was owned above */
+    int bstr = arc_on(g) && type_is_str(fi->res_type);
+    int fresh = bstr && str_fresh_throwing(g, catchNode->kids[0]);
     bemit(&g->out, " else { ");
     bemit_tok(&g->out, bind->tok);
-    bemit(&g->out, " = ");
+    bemit(&g->out, bstr && !fresh ? " = opo_str_retain(" : " = ");
     bemit(&g->out, tmp);
-    bemit(&g->out, ".value; }");
+    bemit(&g->out, bstr && !fresh ? ".value); }" : ".value; }");
     var_set_n(g, bind->tok, fi->ret, (Token){0}, 0, fi->res_name);
+    if (bstr) own_last(g, bind->tok, OWN_STR);
   }
   bemit(&g->out, "\n");
 }
@@ -3985,21 +4592,42 @@ static int node_refs_ident(Node *n, Token name) {
     if (node_refs_ident(n->kids[i], name)) return 1;
   return 0;
 }
+/* does `n` use the collection `name` itself as a value — not an element of
+ * it (`xs[i]`), its `.len` or a method on it, all of which leave it where it
+ * is? (`xs[a..<b]` is a view into it, so that counts) */
+static int coll_value_use(Node *n, Token name) {
+  if (!n) return 0;
+  if (n->kind == ND_IDENT) return tok_eq(n->tok, name);
+  if (n->kind == ND_INDEX && n->nkids > 1 && n->kids[1]->kind != ND_RANGE &&
+      n->kids[0]->kind == ND_IDENT && tok_eq(n->kids[0]->tok, name))
+    return coll_value_use(n->kids[1], name);
+  if (n->kind == ND_MEMBER && n->kids[0]->kind == ND_IDENT && tok_eq(n->kids[0]->tok, name))
+    return 0;
+  for (int i = 0; i < n->nkids; i++)
+    if (coll_value_use(n->kids[i], name)) return 1;
+  return 0;
+}
 /* conservatively: does collection local `name` ESCAPE its scope? (returned,
- * stored in a struct literal, aliased by another let, or passed to a call) */
+ * stored in a struct literal, an array or another place, aliased by another
+ * let, passed to a call, sent, or captured) */
 static int coll_escapes(Node *n, Token name) {
   if (!n) return 0;
-  if (n->kind == ND_RETURN) { for (int i=0;i<n->nkids;i++) if (node_refs_ident(n->kids[i], name)) return 1; }
+  if (n->kind == ND_RETURN) { for (int i=0;i<n->nkids;i++) if (coll_value_use(n->kids[i], name)) return 1; }
   if (n->kind == ND_STRUCTLIT)
     for (int i = 1; i < n->nkids; i++) {
       Node *f = n->kids[i];
       Node *v = f->kind == ND_FIELDINIT ? f->kids[0] : f;
-      if (node_refs_ident(v, name)) return 1;
+      if (coll_value_use(v, name)) return 1;
     }
   if (n->kind == ND_VARDECL)
     for (int i = 0; i < n->nkids; i++)
-      if (!type_node(n->kids[i]->kind) && node_refs_ident(n->kids[i], name)) return 1;
-  if (n->kind == ND_ARG && node_refs_ident(arg_value(n), name)) return 1;
+      if (!type_node(n->kids[i]->kind) && coll_value_use(n->kids[i], name)) return 1;
+  if (n->kind == ND_ARG && coll_value_use(arg_value(n), name)) return 1;
+  if (n->kind == ND_ASSIGN && n->nkids > 1 && coll_value_use(n->kids[1], name)) return 1;
+  if (n->kind == ND_ARRAYLIT && coll_value_use(n, name)) return 1;
+  if (n->kind == ND_BINARY && n->tok.kind == TOK_CHANARROW && coll_value_use(n->kids[1], name))
+    return 1;
+  if (n->kind == ND_LAMBDA && node_refs_ident(n, name)) return 1;
   for (int i = 0; i < n->nkids; i++) if (coll_escapes(n->kids[i], name)) return 1;
   return 0;
 }
@@ -4009,7 +4637,11 @@ static Token vardecl_coll_name(Node *vd) {
   for (int i = 0; i < vd->nkids; i++) {
     if (type_node(vd->kids[i]->kind)) type = vd->kids[i]; else init = vd->kids[i];
   }
-  if (type && type->kind == ND_TYPE_NAME &&
+  /* only a collection this local created: one initialized from another
+   * (a name, a field, a call that may hand back a stored one) shares that
+   * one's backing, and freeing it would free the other's too */
+  int fresh = !init || (init->kind == ND_STRUCTLIT && init->kids[0]->kind == ND_GENERIC);
+  if (fresh && type && type->kind == ND_TYPE_NAME &&
       (name_is(type->tok, "List") || name_is(type->tok, "Map"))) return vd->tok;
   if (init && init->kind == ND_STRUCTLIT && init->kids[0]->kind == ND_GENERIC &&
       (name_is(init->kids[0]->tok, "List") || name_is(init->kids[0]->tok, "Map")))
@@ -4032,7 +4664,22 @@ static void emit_coll_frees(Gen *g) {
   for (int i = 0; i < g->nfreecoll; i++) {
     Binding *b = var_find(g, g->freecolls[i]);
     if (!b) continue;
-    bemit(&g->out, name_is(b->sname, "Map") ? "opo_map_free(&" : "opo_list_free(&");
+    /* a List owns its elements (§11a): their strings go with it */
+    StructInfo *es = name_is(b->sname, "List") ? arc_struct(g, b->slice_elem) : NULL;
+    if (es) {
+      bemit(&g->out, "for (size_t __fi = 0; __fi < ");
+      bemit_tok(&g->out, g->freecolls[i]);
+      bemit(&g->out, ".len; __fi++) opo_rel_");
+      bemit_tok(&g->out, es->name);
+      bemit(&g->out, "(&((");
+      bemit_tok(&g->out, es->name);
+      bemit(&g->out, " *)");
+      bemit_tok(&g->out, g->freecolls[i]);
+      bemit(&g->out, ".p)[__fi]);\n");
+    }
+    bemit(&g->out, name_is(b->sname, "Map") ? "opo_map_free(&"
+                   : (arc_on(g) && name_is(b->sname, "List") && name_is(b->slice_elem, "string"))
+                       ? "opo_list_free_str(&" : "opo_list_free(&");
     bemit_tok(&g->out, g->freecolls[i]);
     bemit(&g->out, ");\n");
   }
@@ -4149,6 +4796,8 @@ static int gen_loop_push(Gen *g, Node *n) {
   g->loops[i].label = n->label;
   g->loops[i].isval = (n->kind == ND_LOOP) && (n->flags & F_LOOPVAL) != 0;
   g->loops[i].nsel = g->nsel;
+  g->loops[i].nvars0 = g->nvars;
+  g->loops[i].sown = 0;
   g->loops[i].slot[0] = 0;
   g->loops[i].brk_id =
       (g->loops[i].isval || cross || ast_loop_has_labeled_jump(n, ND_BREAK))
@@ -4167,6 +4816,9 @@ static void gen_loop_body(Gen *g, Node *body, int fi) {
   if (body->kind == ND_BLOCK)
     for (int i = 0; i < body->nkids; i++) gen_stmt(g, body->kids[i]);
   else gen_stmt(g, body);
+  /* an iteration's end releases what the body and the loop variable own
+   * (a `continue` released them before it jumped here) */
+  emit_releases(g, fi >= 0 ? g->loops[fi].nvars0 : save);
   g->nvars = save;
   if (fi >= 0 && g->loops[fi].cont_id >= 0) {
     snprintf(buf, sizeof(buf), "__opo_c%d: ;\n", g->loops[fi].cont_id);
@@ -4213,11 +4865,15 @@ static void gen_break(Gen *g, Node *n) {
     bemit(&g->out, "{ ");
     bemit(&g->out, g->loops[ti].slot);
     bemit(&g->out, " = (");
-    gen_expr(g, n->kids[0]);
-    snprintf(buf, sizeof(buf), "); goto __opo_b%d; }\n", g->loops[ti].brk_id);
+    if (g->loops[ti].sown) gen_str_own(g, n->kids[0]); /* handed over */
+    else gen_expr(g, n->kids[0]);
+    bemit(&g->out, ");\n");
+    emit_releases(g, g->loops[ti].nvars0);
+    snprintf(buf, sizeof(buf), "goto __opo_b%d; }\n", g->loops[ti].brk_id);
     bemit(&g->out, buf);
     return;
   }
+  emit_releases(g, g->loops[ti].nvars0); /* what the loop's iteration owns */
   if (gen_plain_jump_ok(g, ti)) { bemit(&g->out, "break;\n"); return; }
   if (g->loops[ti].brk_id < 0) { unsupported(g, n->tok, "this `break`"); return; }
   snprintf(buf, sizeof(buf), "goto __opo_b%d;\n", g->loops[ti].brk_id);
@@ -4228,6 +4884,7 @@ static void gen_continue(Gen *g, Node *n) {
   char buf[64];
   int ti = gen_loop_target(g, n);
   if (ti < 0) { unsupported(g, n->tok, "this `continue`"); return; }
+  emit_releases(g, g->loops[ti].nvars0); /* what the loop's iteration owns */
   if (gen_plain_jump_ok(g, ti)) { bemit(&g->out, "continue;\n"); return; }
   if (g->loops[ti].cont_id < 0) { unsupported(g, n->tok, "this `continue`"); return; }
   snprintf(buf, sizeof(buf), "goto __opo_c%d;\n", g->loops[ti].cont_id);
@@ -4328,15 +4985,16 @@ static void gen_ret_value(Gen *g, Node *e) {
     bemit(&g->out, "))");
     return;
   }
-  gen_expr(g, e);
+  gen_own_as(g, e, rt); /* a returned string/struct hands the caller a reference */
 }
 
-static void gen_stmt(Gen *g, Node *n) {
+static void gen_stmt_node(Gen *g, Node *n) {
   switch (n->kind) {
     case ND_BLOCK: { /* a block is a scope: its bindings end with it */
       int save = g->nvars;
       bemit(&g->out, "{\n");
       for (int i = 0; i < n->nkids; i++) gen_stmt(g, n->kids[i]);
+      emit_releases(g, save);
       bemit(&g->out, "}\n");
       g->nvars = save;
       return;
@@ -4364,6 +5022,21 @@ static void gen_stmt(Gen *g, Node *n) {
         gen_stmt(g, n);
         n->kids[ki] = init;
         return;
+      }
+      /* an owner this declaration hides keeps a pointer to it, so a return
+       * from in here can still release it */
+      {
+        Binding *hb = arc_on(g) ? var_find(g, n->tok) : NULL;
+        if (hb && hb->owns && (hb->owns != OWN_STRUCT || hb->sname.len)) {
+          snprintf(hb->alias, sizeof(hb->alias), "__hid%d", g->tmp++);
+          if (hb->owns == OWN_STR) bemit(&g->out, "const char **");
+          else if (hb->owns == OWN_OPTSTR) bemit(&g->out, "Opt_string *");
+          else { bemit_tok(&g->out, hb->sname); bemit(&g->out, " *"); }
+          bemit(&g->out, hb->alias);
+          bemit(&g->out, " = &");
+          bemit_tok(&g->out, n->tok);
+          bemit(&g->out, ";\n");
+        }
       }
       /* error-handling initializers: `let x = try f()` / `let x = f() catch ...` */
       if (init && init->kind == ND_TRY) { gen_try(g, init, n); return; }
@@ -4518,9 +5191,10 @@ static void gen_stmt(Gen *g, Node *n) {
         bemit(&g->out, " ");
         bemit_tok(&g->out, n->tok);
         bemit(&g->out, " = ");
-        gen_expr(g, init);
+        gen_opt_rhs(g, elem, init); /* a `string?` local owns its string */
         bemit(&g->out, ";\n");
         var_set_opt(g, n->tok, ty_from_name(elem), elem);
+        if (name_is(elem, "string")) own_last(g, n->tok, OWN_OPTSTR);
         return;
       }
       /* optional-typed variable: `var x: T? = null | value` */
@@ -4534,6 +5208,7 @@ static void gen_stmt(Gen *g, Node *n) {
         gen_opt_rhs(g, elem, init);
         bemit(&g->out, ";\n");
         var_set_opt(g, n->tok, ty_from_name(elem), elem);
+        if (name_is(elem, "string")) own_last(g, n->tok, OWN_OPTSTR);
         return;
       }
       /* channel variable: let ch = Channel<T>(buffer: n) */
@@ -4609,7 +5284,7 @@ static void gen_stmt(Gen *g, Node *n) {
           if (g->nvars < 256)
             g->vars[g->nvars++] = (Binding){n->tok, TY_UNK, coll,       0,
                                             (Token){0}, elem, 0, (Token){0},
-                                            ctype, 0, 0};
+                                            ctype, 0, 0, 0, {0}};
           return;
         }
       }
@@ -4629,13 +5304,20 @@ static void gen_stmt(Gen *g, Node *n) {
       else if (init && expr_enum_name(g, init).len)
         sname = expr_enum_name(g, init);
       if (sname.len) {
+        /* a struct local owns the strings inside it (§11a) */
+        StructInfo *as = arc_struct(g, sname);
         bemit_tok(&g->out, sname);
         bemit(&g->out, " ");
         bemit_tok(&g->out, n->tok);
-        if (init) { bemit(&g->out, " = "); gen_expr(g, init); }
+        if (init) {
+          bemit(&g->out, " = ");
+          if (as) gen_struct_own(g, init, as);
+          else gen_expr(g, init);
+        }
         else bemit(&g->out, enum_find(g, sname) ? " = 0" : " = {0}"); /* zero-init (§3) */
         bemit(&g->out, ";\n");
         var_set(g, n->tok, TY_UNK, sname, 0);
+        if (as) own_last(g, n->tok, OWN_STRUCT);
         /* ARC: a struct local co-owns its strong Box fields — retain them now,
          * and register the holder so they're released at scope exit. */
         StructInfo *si = g->profile_app ? struct_find(g, sname) : NULL;
@@ -4827,10 +5509,15 @@ static void gen_stmt(Gen *g, Node *n) {
       bemit(&g->out, ct);
       bemit(&g->out, " ");
       bemit_tok(&g->out, n->tok);
-      if (init) { bemit(&g->out, " = "); gen_expr(g, init); }
+      /* a string local owns its string (§11a): a reference of its own */
+      int sown = arc_on(g) && ty == TY_STR && !strcmp(ct, "const char*");
+      if (init && sown) { bemit(&g->out, " = "); gen_str_own(g, init); }
+      else if (init) { bemit(&g->out, " = "); gen_expr(g, init); }
+      else if (sown) { bemit(&g->out, " = "); gen_str_lit(g, "", 0); } /* zero-init (§3) */
       else bemit(&g->out, " = 0"); /* zero-init (§3) */
       bemit(&g->out, ";\n");
       var_set_n(g, n->tok, ty, (Token){0}, 0, nty);
+      if (sown) own_last(g, n->tok, OWN_STR);
       return;
     }
     case ND_ASSIGN: {
@@ -4838,17 +5525,52 @@ static void gen_stmt(Gen *g, Node *n) {
       if (n->tok.kind == TOK_EQ && n->kids[0]->kind == ND_IDENT &&
           name_is(n->kids[0]->tok, "_")) {
         bemit(&g->out, "(void)(");
-        gen_expr(g, n->kids[1]);
+        gen_borrow(g, n->kids[1]);
         bemit(&g->out, ");\n");
         return;
       }
       /* plain assignment to an optional var wraps the rhs into Opt_<elem> */
       if (n->tok.kind == TOK_EQ && n->kids[0]->kind == ND_IDENT) {
         Binding *b = var_find(g, n->kids[0]->tok);
+        if (b && b->owns == OWN_OPTSTR) {
+          /* the new value first (it may be the old one), then the old goes */
+          bemit(&g->out, "{ Opt_string __on = ");
+          gen_opt_rhs(g, b->opt_elem, n->kids[1]);
+          bemit(&g->out, "; if (");
+          gen_raw(g, n->kids[0]);
+          bemit(&g->out, ".has) opo_str_release(");
+          gen_raw(g, n->kids[0]);
+          bemit(&g->out, ".val); ");
+          gen_raw(g, n->kids[0]);
+          bemit(&g->out, " = __on; }\n");
+          return;
+        }
         if (b && b->opt_elem.len) {
-          gen_expr(g, n->kids[0]);
+          gen_raw(g, n->kids[0]);
           bemit(&g->out, " = ");
           gen_opt_rhs(g, b->opt_elem, n->kids[1]);
+          bemit(&g->out, ";\n");
+          return;
+        }
+      }
+      /* assigning to an optional field wraps the rhs into Opt_<elem> too (it
+       * stored a bare value into the Opt struct: invalid C) */
+      if (n->tok.kind == TOK_EQ && n->kids[0]->kind == ND_MEMBER) {
+        FieldInfo *of = member_field(g, n->kids[0]);
+        Node *ot = of ? of->type : NULL;
+        if (ot && ot->kind == ND_TYPE_OPTIONAL && ot->nkids > 0 &&
+            ot->kids[0]->kind == ND_TYPE_NAME) {
+          if (arc_on(g) && type_is_optstr(ot) && place_owned(g, n->kids[0])) {
+            bemit(&g->out, "{ Opt_string __on = ");
+            gen_opt_rhs(g, ot->kids[0]->tok, n->kids[1]);
+            bemit(&g->out, "; Opt_string *__ap = &(");
+            gen_raw(g, n->kids[0]);
+            bemit(&g->out, "); if (__ap->has) opo_str_release(__ap->val); *__ap = __on; }\n");
+            return;
+          }
+          gen_raw(g, n->kids[0]);
+          bemit(&g->out, " = ");
+          gen_opt_rhs(g, ot->kids[0]->tok, n->kids[1]);
           bemit(&g->out, ";\n");
           return;
         }
@@ -4881,7 +5603,7 @@ static void gen_stmt(Gen *g, Node *n) {
         const NumInfo *k = bop ? binop_num(g, bop, n->kids[0], n->kids[1]) : NULL;
         if (bop && sized_binop_ok(k, bop)) {
           if (n->kids[0]->kind == ND_IDENT) {
-            gen_expr(g, n->kids[0]);
+            gen_raw(g, n->kids[0]);
             bemit(&g->out, " = ");
             emit_sized_binop(g, bop, k, n->kids[0], NULL, n->kids[1], n->tok);
             bemit(&g->out, ";\n");
@@ -4891,16 +5613,53 @@ static void gen_stmt(Gen *g, Node *n) {
           snprintf(p, sizeof(p), "__cp%d", g->tmp++);
           snprintf(dp, sizeof(dp), "(*%s)", p);
           bemit(&g->out, "{ __typeof__(");
-          gen_expr(g, n->kids[0]);
+          gen_raw(g, n->kids[0]);
           bemit(&g->out, ") *"); bemit(&g->out, p); bemit(&g->out, " = &(");
-          gen_expr(g, n->kids[0]);
+          gen_raw(g, n->kids[0]);
           bemit(&g->out, "); "); bemit(&g->out, dp); bemit(&g->out, " = ");
           emit_sized_binop(g, bop, k, NULL, dp, n->kids[1], n->tok);
           bemit(&g->out, "; }\n");
           return;
         }
       }
-      gen_expr(g, n->kids[0]);
+      /* ARC (§11a): the place takes a reference of its own to the new value
+       * and, when it owns what it held, releases the old one after */
+      if (arc_on(g) && n->tok.kind == TOK_EQ) {
+        Node *lhs = n->kids[0], *rhs = n->kids[1];
+        StructInfo *as = NULL;
+        int is_s = str_value(g, lhs);
+        if (!is_s) as = arc_struct(g, expr_struct_name(g, lhs));
+        if (is_s || as) {
+          int owned = place_owned(g, lhs);
+          if (!owned) { /* the old value is left alone (a leak, not a dangle) */
+            gen_raw(g, lhs);
+            bemit(&g->out, " = ");
+            if (is_s) gen_str_own(g, rhs); else gen_struct_own(g, rhs, as);
+            bemit(&g->out, ";\n");
+            return;
+          }
+          bemit(&g->out, "{ ");
+          if (is_s) bemit(&g->out, "const char *");
+          else { bemit_tok(&g->out, as->name); bemit(&g->out, " "); }
+          bemit(&g->out, "*__ap = &(");
+          gen_raw(g, lhs);
+          bemit(&g->out, "); ");
+          if (is_s) {
+            bemit(&g->out, "const char *__an = ");
+            gen_str_own(g, rhs);
+            bemit(&g->out, "; const char *__ao = *__ap; *__ap = __an; opo_str_release(__ao); }\n");
+          } else {
+            bemit_tok(&g->out, as->name);
+            bemit(&g->out, " __an = ");
+            gen_struct_own(g, rhs, as);
+            bemit(&g->out, "; opo_rel_");
+            bemit_tok(&g->out, as->name);
+            bemit(&g->out, "(__ap); *__ap = __an; }\n");
+          }
+          return;
+        }
+      }
+      gen_raw(g, n->kids[0]);
       bemit(&g->out, " ");
       bemit_tok(&g->out, n->tok);
       bemit(&g->out, " ");
@@ -4920,6 +5679,8 @@ static void gen_stmt(Gen *g, Node *n) {
       return;
     case ND_THROW:
       emit_defers(g, 1); /* error exit: run defers + errdefers */
+      emit_releases(g, 0);
+      emit_tmps_release(g);
       if (g->cur_throw_kind == 2) {
         bemit(&g->out, "return (Res_");
         bemit_tok(&g->out, g->cur_res_name);
@@ -4935,7 +5696,9 @@ static void gen_stmt(Gen *g, Node *n) {
     case ND_RETURN: {
       /* success exit. with defers OR ARC box locals, capture the value first so
        * cleanup runs after the return value is computed (no use-after-free). */
-      if ((g->ndefer > 0 || (g->profile_app && g->nbox > 0)) &&
+      /* the value is computed before anything it may read is released */
+      int arc_rel = arc_on(g); /* (its temporaries are only known once it is emitted) */
+      if ((g->ndefer > 0 || (g->profile_app && g->nbox > 0) || arc_rel) &&
           g->cur_throw_kind != 1 &&
           (g->cur_throw_kind == 2 || g->ret_opt.len || g->cur_ret_type)) {
         char r[32];
@@ -4961,7 +5724,9 @@ static void gen_stmt(Gen *g, Node *n) {
         bemit(&g->out, ";\n");
         emit_defers(g, 0);
         emit_box_releases(g, n->nkids > 0 ? n->kids[0] : NULL);
-emit_coll_frees(g);
+        emit_coll_frees(g);
+        emit_releases(g, 0);
+        emit_tmps_release(g);
         bemit(&g->out, "return ");
         bemit(&g->out, r);
         bemit(&g->out, ";\n");
@@ -4969,7 +5734,9 @@ emit_coll_frees(g);
       }
       emit_defers(g, 0); /* no return value depends on the defers */
       emit_box_releases(g, n->nkids > 0 ? n->kids[0] : NULL);
-emit_coll_frees(g);
+      emit_coll_frees(g);
+      emit_releases(g, 0);
+      emit_tmps_release(g);
       if (g->cur_throw_kind == 1) { bemit(&g->out, "return 0;\n"); return; }
       if (g->cur_throw_kind == 2) {
         bemit(&g->out, "return (Res_");
@@ -4993,7 +5760,7 @@ emit_coll_frees(g);
     case ND_EXPRSTMT:
       if (n->kids[0]->kind == ND_TRY) { gen_try(g, n->kids[0], NULL); return; }
       if (n->kids[0]->kind == ND_CATCH) { gen_catch(g, n->kids[0], NULL); return; }
-      gen_expr(g, n->kids[0]);
+      gen_borrow(g, n->kids[0]); /* a value nobody keeps */
       bemit(&g->out, ";\n");
       return;
     case ND_IF:
@@ -5027,11 +5794,17 @@ emit_coll_frees(g);
       bemit(&g->out, " ");
       bemit_tok(&g->out, n->tok); /* bound name */
       bemit(&g->out, " = ");
+      /* a string payload gets a reference of its own: the optional it came
+       * from may be overwritten while the body runs */
+      int own_s = arc_on(g) && name_is(elem, "string");
+      if (own_s) bemit(&g->out, "opo_str_retain(");
       bemit(&g->out, tmp);
-      bemit(&g->out, ".val;\n");
+      bemit(&g->out, own_s ? ".val);\n" : ".val;\n");
       int save = g->nvars; /* the bound name is in scope in `then` only */
       var_set_n(g, n->tok, ty_from_name(elem), elem_struct ? elem : (Token){0}, 0, elem);
+      if (own_s) own_last(g, n->tok, OWN_STR);
       for (int i = 0; i < body->nkids; i++) gen_stmt(g, body->kids[i]);
+      emit_releases(g, save);
       g->nvars = save;
       bemit(&g->out, "}\n");
       if (n->nkids > 2) { bemit(&g->out, "else "); gen_stmt(g, n->kids[2]); }
@@ -5096,6 +5869,19 @@ emit_coll_frees(g);
   }
 }
 
+/* A loop variable bound to an element: it takes a reference of its own to a
+ * string (or the strings in a struct), so the body may overwrite the element
+ * it came from; the reference goes when the iteration ends. Opens the
+ * wrapping call; for_elem_close ends it and marks the binding. */
+static int for_elem_open(Gen *g, Token elem) {
+  if (arc_on(g) && name_is(elem, "string")) { bemit(&g->out, "opo_str_retain("); return OWN_STR; }
+  StructInfo *as = arc_struct(g, elem);
+  if (as) {
+    bemit(&g->out, "opo_retv_"); bemit_tok(&g->out, as->name); bemit(&g->out, "(");
+    return OWN_STRUCT;
+  }
+  return OWN_NONE;
+}
 /* `for` in all its shapes. `fi` is the loop frame gen_stmt opened for it. */
 static void gen_for(Gen *g, Node *n, int fi) {
     Node *pat = n->kids[0], *iter = n->kids[1], *body = n->kids[2];
@@ -5136,15 +5922,18 @@ static void gen_for(Gen *g, Node *n, int fi) {
       emit_elem_ctype(g, elem);
       bemit(&g->out, " ");
       bemit_tok(&g->out, ename->tok);
-      bemit(&g->out, " = OPO_AT(");
+      bemit(&g->out, " = ");
+      int eo = for_elem_open(g, elem);
+      bemit(&g->out, "OPO_AT(");
       emit_elem_ctype(g, elem);
       bemit(&g->out, ", ");
       bemit(&g->out, sv);
       bemit(&g->out, ", ");
       bemit(&g->out, iv);
-      bemit(&g->out, ");\n");
+      bemit(&g->out, eo ? "));\n" : ");\n");
       Token esn = (struct_find(g, elem) || tagged_find(g, elem)) ? elem : (Token){0};
       var_set_n(g, ename->tok, ty_from_name(elem), esn, 0, elem);
+      if (eo) own_last(g, ename->tok, eo);
       gen_loop_body(g, body, fi);
       bemit(&g->out, "}\n}\n");
       return;
@@ -5164,6 +5953,8 @@ static void gen_for(Gen *g, Node *n, int fi) {
       bemit(&g->out, ")) ");
       Token esn = (struct_find(g, elem) || tagged_find(g, elem)) ? elem : (Token){0};
       var_set_n(g, pat->tok, ty_from_name(elem), esn, 0, elem);
+      /* a received string is the sender's reference, handed over */
+      if (arc_on(g) && name_is(elem, "string")) own_last(g, pat->tok, OWN_STR);
       gen_loop_body(g, body, fi);
       bemit(&g->out, "}\n");
       return;
@@ -5178,7 +5969,7 @@ static void gen_for(Gen *g, Node *n, int fi) {
       bemit(&g->out, "{\nconst char *");
       bemit(&g->out, sv);
       bemit(&g->out, " = ");
-      gen_expr(g, iter);
+      gen_borrow(g, iter); /* read while the loop runs: the statement's temporary */
       bemit(&g->out, ";\nsize_t ");
       bemit(&g->out, nv); bemit(&g->out, " = strlen("); bemit(&g->out, sv);
       bemit(&g->out, ");\nfor (size_t ");
@@ -5211,11 +6002,14 @@ static void gen_for(Gen *g, Node *n, int fi) {
       emit_elem_ctype(g, elem);
       bemit(&g->out, " ");
       bemit_tok(&g->out, pat->tok);
-      bemit(&g->out, " = OPO_LIST_AT(");
+      bemit(&g->out, " = ");
+      int eo = for_elem_open(g, elem);
+      bemit(&g->out, "OPO_LIST_AT(");
       emit_elem_ctype(g, elem);
       bemit(&g->out, ", "); bemit(&g->out, lv); bemit(&g->out, ", "); bemit(&g->out, iv);
-      bemit(&g->out, ");\n");
+      bemit(&g->out, eo ? "));\n" : ");\n");
       bind_elem(g, pat->tok, elem, elem_type_node(g, iter));
+      if (eo) own_last(g, pat->tok, eo);
       gen_loop_body(g, body, fi);
       bemit(&g->out, "}\n}\n");
       return;
@@ -5243,14 +6037,17 @@ static void gen_for(Gen *g, Node *n, int fi) {
       emit_elem_ctype(g, elem);
       bemit(&g->out, " ");
       bemit_tok(&g->out, pat->tok);
-      bemit(&g->out, " = OPO_AT(");
+      bemit(&g->out, " = ");
+      int eo = for_elem_open(g, elem);
+      bemit(&g->out, "OPO_AT(");
       emit_elem_ctype(g, elem);
       bemit(&g->out, ", ");
       bemit(&g->out, sv);
       bemit(&g->out, ", ");
       bemit(&g->out, iv);
-      bemit(&g->out, ");\n");
+      bemit(&g->out, eo ? "));\n" : ");\n");
       bind_elem(g, pat->tok, elem, elem_type_node(g, iter));
+      if (eo) own_last(g, pat->tok, eo);
       gen_loop_body(g, body, fi);
       bemit(&g->out, "}\n}\n");
       return;
@@ -5313,9 +6110,9 @@ static void emit_pat_cond(Gen *g, Node *subj, Node *pat) {
     bemit(&g->out, ")");
   } else {
     bemit(&g->out, "(");
-    gen_expr(g, subj);
+    gen_borrow(g, subj);
     bemit(&g->out, " == ");
-    gen_expr(g, pat);
+    gen_borrow(g, pat);
     bemit(&g->out, ")");
   }
 }
@@ -5471,17 +6268,19 @@ static Token switch_value_nty(Gen *g, Node *sw) {
 /* a `=>` arm body or an `if` branch in value position: a block runs its
  * statements, then yields its last expression (a GNU statement-expression).
  * Taking only the last expression dropped the statements before it. */
-static void gen_arm_value(Gen *g, Node *body) {
+/* the value of an arm; `sown`: the arm's string value is owned (every arm of
+ * a string if/switch/loop value is, so the whole is a fresh reference) */
+static void gen_arm_value_k(Gen *g, Node *body, int sown) {
   if (body->kind == ND_BLOCK && body->nkids > 1) {
     int save = g->nvars;
     bemit(&g->out, "({\n");
     for (int i = 0; i + 1 < body->nkids; i++) gen_stmt(g, body->kids[i]);
-    gen_expr(g, block_value(body));
+    if (sown) gen_str_own(g, block_value(body)); else gen_expr(g, block_value(body));
     bemit(&g->out, ";\n})");
     g->nvars = save;
     return;
   }
-  gen_expr(g, block_value(body));
+  if (sown) gen_str_own(g, block_value(body)); else gen_expr(g, block_value(body));
 }
 
 /* the variant name token of a tagged pattern (`circle` or `circle(r)`) */
@@ -5560,6 +6359,7 @@ static void emit_tagged_switch(Gen *g, Node *sw, TaggedInfo *ti) {
   Node *subj = sw->kids[0];
   Node *arms[64], *else_arm;
   int na = collect_arms(sw, arms, &else_arm);
+  int sown = arc_on(g) && str_value(g, sw); /* each arm owns its string */
   char res[32];
   snprintf(res, sizeof(res), "__sw%d", g->tmp++);
   bemit(&g->out, "({ ");
@@ -5575,7 +6375,7 @@ static void emit_tagged_switch(Gen *g, Node *sw, TaggedInfo *ti) {
     if (arms[k]->nkids - 1 == 1) emit_tagged_bindings(g, subj, ti, arms[k]->kids[0]);
     bemit(&g->out, res);
     bemit(&g->out, " = (");
-    gen_arm_value(g, arms[k]->kids[arms[k]->nkids - 1]);
+    gen_arm_value_k(g, arms[k]->kids[arms[k]->nkids - 1], sown);
     bemit(&g->out, ");\n}\n");
     g->nvars = save; /* the payload names end with their arm */
   }
@@ -5583,7 +6383,7 @@ static void emit_tagged_switch(Gen *g, Node *sw, TaggedInfo *ti) {
     bemit(&g->out, na ? "else {\n" : "{\n");
     bemit(&g->out, res);
     bemit(&g->out, " = (");
-    gen_arm_value(g, else_arm->kids[else_arm->nkids - 1]);
+    gen_arm_value_k(g, else_arm->kids[else_arm->nkids - 1], sown);
     bemit(&g->out, ");\n}\n");
   } else {
     bemit(&g->out, na ? "else { " : "{ ");
@@ -5605,6 +6405,7 @@ static void emit_switch_ternary(Gen *g, Node *sw) {
 
   Node *fallback;
   int conds;
+  int sown = arc_on(g) && str_value(g, sw); /* each arm owns its string */
   if (else_arm) { fallback = else_arm->kids[else_arm->nkids - 1]; conds = na; }
   else if (na > 0) { fallback = arms[na - 1]->kids[arms[na - 1]->nkids - 1]; conds = na - 1; }
   else { unsupported(g, sw->tok, "empty switch"); return; }
@@ -5612,7 +6413,7 @@ static void emit_switch_ternary(Gen *g, Node *sw) {
   for (int k = 0; k < conds; k++) {
     emit_arm_cond(g, subj, arms[k]);
     bemit(&g->out, " ? (");
-    gen_arm_value(g, arms[k]->kids[arms[k]->nkids - 1]);
+    gen_arm_value_k(g, arms[k]->kids[arms[k]->nkids - 1], sown);
     bemit(&g->out, ") : ");
   }
   if (!else_arm) {
@@ -5623,12 +6424,12 @@ static void emit_switch_ternary(Gen *g, Node *sw) {
     bemit(&g->out, " ? (void)0 : ");
     emit_switch_fail(g, sw);
     bemit(&g->out, "), (");
-    gen_arm_value(g, fallback);
+    gen_arm_value_k(g, fallback, sown);
     bemit(&g->out, "))");
     return;
   }
   bemit(&g->out, "(");
-  gen_arm_value(g, fallback);
+  gen_arm_value_k(g, fallback, sown);
   bemit(&g->out, ")");
 }
 
@@ -5642,7 +6443,7 @@ static void gen_arm_body(Gen *g, Node *body) {
   if (body->kind == ND_BLOCK) gen_stmt(g, body);
   else if (arm_body_is_stmt(body)) {
     bemit(&g->out, "{\n"); gen_stmt(g, body); bemit(&g->out, "}\n");
-  } else { bemit(&g->out, "{ "); gen_expr(g, body); bemit(&g->out, "; }\n"); }
+  } else { bemit(&g->out, "{ "); gen_borrow(g, body); bemit(&g->out, "; }\n"); }
 }
 
 /* switch as a statement → if / else if / else */
@@ -5662,7 +6463,8 @@ static void gen_switch_stmt(Gen *g, Node *sw) {
     if (body->kind == ND_BLOCK)
       for (int i = 0; i < body->nkids; i++) gen_stmt(g, body->kids[i]);
     else if (arm_body_is_stmt(body)) gen_stmt(g, body);
-    else { gen_expr(g, body); bemit(&g->out, ";\n"); }
+    else { gen_borrow(g, body); bemit(&g->out, ";\n"); }
+    emit_releases(g, save);
     g->nvars = save;
     bemit(&g->out, "}\n");
   }
@@ -5699,6 +6501,8 @@ static void gen_select(Gen *g, Node *sel) {
     bemit(&g->out, sr);
     bemit(&g->out, ")) {\n");
     int save = g->nvars; /* the received name ends with its arm */
+    /* a received string is the sender's reference, handed over */
+    int rstr = arc_on(g) && name_is(elem, "string");
     if (arm->flags & F_NAMED) {
       emit_elem_ctype(g, elem);
       bemit(&g->out, " ");
@@ -5708,10 +6512,14 @@ static void gen_select(Gen *g, Node *sel) {
       bemit(&g->out, ";\n");
       Token esn = (struct_find(g, elem) || tagged_find(g, elem)) ? elem : (Token){0};
       var_set_n(g, arm->tok, ty_from_name(elem), esn, 0, elem);
+      if (rstr) own_last(g, arm->tok, OWN_STR);
+    } else if (rstr) {
+      bemit(&g->out, "opo_str_release("); bemit(&g->out, sr); bemit(&g->out, ");\n");
     }
     if (body->kind == ND_BLOCK)
       for (int j = 0; j < body->nkids; j++) gen_stmt(g, body->kids[j]);
     else gen_stmt(g, body);
+    emit_releases(g, save);
     g->nvars = save;
     bemit(&g->out, "break;\n} }\n");
   }
@@ -5905,7 +6713,7 @@ static void seed_body(Gen *g, Node *fn, Token sname, int self_is_ptr) {
                        ? args->kids[args->nkids - 1]->tok : (Token){0};
       if (g->nvars < 256)
         g->vars[g->nvars++] = (Binding){p->tok, TY_UNK,     pt->tok, 0,
-                                        (Token){0}, elem, 0, (Token){0}, pt, 0, 0};
+                                        (Token){0}, elem, 0, (Token){0}, pt, 0, 0, 0, {0}};
       continue;
     }
     if (pt && pt->kind == ND_TYPE_NAME && name_is(pt->tok, "Channel")) {
@@ -6178,11 +6986,12 @@ static void gen_lambda_defs(Gen *g) {
       }
     else if (!ncap) bemit(&g->out, "void");
     bemit(&g->out, ") { ");
-    hoist_begin(g);
+    fn_begin(g, 0);
     bemit(&g->out, "return ");
-    gen_expr(g, bodyexpr);
+    /* a string result hands over its own reference, as a function's does */
+    if (rt == TY_STR) gen_str_own(g, bodyexpr); else gen_expr(g, bodyexpr);
     bemit(&g->out, "; }\n");
-    hoist_end(g);
+    fn_end(g);
     g->cur_caps = NULL;
     g->cur_ncap = 0;
   }
@@ -6194,7 +7003,7 @@ static void gen_body(Gen *g, Node *fn) {
   Node *body = find_kid(fn, ND_BLOCK);
   collect_free_colls(g, body, body); /* non-escaping collections to auto-free */
   bemit(&g->out, " {\n");
-  hoist_begin(g);
+  fn_begin(g, 1);
   emit_requires(g, fn);
   /* the body is a scope inside the parameters' (C puts both in one, so a
    * `let x` shadowing parameter `x` was a redefinition) */
@@ -6205,10 +7014,11 @@ static void gen_body(Gen *g, Node *fn) {
   emit_defers(g, 0); /* defers run on fall-through (success) exit */
   emit_box_releases(g, NULL); /* ARC: release box locals at scope end */
   emit_coll_frees(g);         /* ARC: free non-escaping collection locals */
+  emit_releases(g, 0);        /* ARC: strings the locals own */
   bemit(&g->out, "}\n");
   if (g->cur_throw_kind == 1) bemit(&g->out, "return 0;\n"); /* throws-void: ok */
   bemit(&g->out, "}\n\n");
-  hoist_end(g);
+  fn_end(g);
 }
 
 /* collect the distinct free functions spawned with `go` anywhere in the tree */
@@ -6276,7 +7086,7 @@ static void gen_free_func(Gen *g, Node *fn) {
     g->in_main = 1;
     bemit(&g->out, "int main(int argc, char **argv) {\n");
     bemit(&g->out, "  opo_argc = argc; opo_argv = argv; (void)argc; (void)argv;\n");
-    hoist_begin(g);
+    fn_begin(g, 1);
     /* main's capability params become unused zero locals so they can be passed on */
     Node *params = find_kid(fn, ND_PARAMS);
     if (params)
@@ -6297,8 +7107,9 @@ static void gen_free_func(Gen *g, Node *fn) {
     emit_defers(g, 0);
     emit_box_releases(g, NULL);
     emit_coll_frees(g);
+    emit_releases(g, 0);
     bemit(&g->out, "}\nreturn 0;\n}\n\n");
-    hoist_end(g);
+    fn_end(g);
     return;
   }
   seed_body(g, fn, (Token){0}, 0);
@@ -6330,7 +7141,7 @@ static void gen_test_func(Gen *g, Node *t, int idx) {
   char sig[64];
   snprintf(sig, sizeof(sig), "static int opo_test_%d(void) {\n", idx);
   bemit(&g->out, sig);
-  hoist_begin(g);
+  fn_begin(g, 1);
   Node *body = find_kid(t, ND_BLOCK);
   collect_free_colls(g, body, body);
   if (body)
@@ -6338,8 +7149,9 @@ static void gen_test_func(Gen *g, Node *t, int idx) {
   emit_defers(g, 0);
   emit_box_releases(g, NULL);
   emit_coll_frees(g);
+  emit_releases(g, 0);
   bemit(&g->out, "return 0;\n}\n\n");
-  hoist_end(g);
+  fn_end(g);
 }
 
 /* `typedef struct Rect Rect;` — declared for every struct and tagged union
@@ -6786,6 +7598,7 @@ static const char *RUNTIME =
     "#include <stdlib.h>\n"
     "#include <string.h>\n"
     "#include <pthread.h>\n"
+    "#include <stdatomic.h>\n"
     "#include <unistd.h>\n\n"
     "typedef struct { void *ptr; size_t len; } OpoSlice;\n"
     /* a `[N]T` returned from a function outlives the callee's frame: hand back
@@ -6802,14 +7615,65 @@ static const char *RUNTIME =
     "  if (k < n) memset((char *)dst + k * esz, 0, (n - k) * esz);\n"
     "  return (OpoSlice){ dst, n }; }\n"
     "#define OPO_AT(T, s, i) (((T*)(s).ptr)[opo_idx_chk((long long)(i), (long long)(s).len, __FILE__, __LINE__)])\n\n"
+    /* --- strings are reference-counted (§11a). A string is a `const char *`
+       to NUL-terminated bytes, so every runtime call reads it as before; the
+       bytes of a heap string follow a header holding its count, its length
+       and a magic word. A literal is immortal: it carries a header too, with
+       a flag that makes retain and release no-ops on it. The count is atomic,
+       since `go` shares strings between threads. A string is freed when its
+       count reaches 0; `strLive()` is how many heap strings are alive. --- */
+    "typedef struct { _Atomic long rc; long len; unsigned magic, flags; } OpoStrHdr;\n"
+    "#define OPO_STR_MAGIC 0x0957A11Eu\n"
+    "#define OPO_STR_IMMORTAL 1u\n"
+    "#define OPO_STR_LIT(n) { 0, (n), OPO_STR_MAGIC, OPO_STR_IMMORTAL }\n"
+    "static _Atomic long opo_str_live = 0;\n"
+    "static long opo_str_live_count(void){ return atomic_load(&opo_str_live); }\n"
+    /* a fresh heap string of n bytes (plus the NUL), count 1 */
+    "static char *opo_str_alloc(size_t n){\n"
+    "  OpoStrHdr *h = (OpoStrHdr *)malloc(sizeof(OpoStrHdr) + n + 1);\n"
+    "  if (!h){ fputs(\"opossum: out of memory allocating a string\\n\", stderr); abort(); }\n"
+    "  atomic_init(&h->rc, 1); h->len = (long)n; h->magic = OPO_STR_MAGIC; h->flags = 0;\n"
+    "  atomic_fetch_add_explicit(&opo_str_live, 1, memory_order_relaxed);\n"
+    "  char *s = (char *)(h + 1); s[n] = 0; return s; }\n"
+    /* the header of a counted string, or NULL (no string, or an immortal one) */
+    "static OpoStrHdr *opo_str_hdr(const char *s){\n"
+    "  if (!s) return NULL;\n"
+    "  OpoStrHdr *h = (OpoStrHdr *)(void *)s - 1;\n"
+    "  return (h->magic == OPO_STR_MAGIC && !(h->flags & OPO_STR_IMMORTAL)) ? h : NULL; }\n"
+    /* `profile core` has no ARC (§4): nothing is counted or freed */
+    "static const char *opo_str_retain(const char *s){\n"
+    "  if (!OPO_ARC) return s;\n"
+    "  OpoStrHdr *h = opo_str_hdr(s);\n"
+    "  if (h) atomic_fetch_add_explicit(&h->rc, 1, memory_order_relaxed);\n"
+    "  return s; }\n"
+    "static void opo_str_release(const char *s){\n"
+    "  if (!OPO_ARC) return;\n"
+    "  OpoStrHdr *h = opo_str_hdr(s);\n"
+    "  if (h && atomic_fetch_sub_explicit(&h->rc, 1, memory_order_acq_rel) == 1){\n"
+    "    h->magic = 0; free(h);\n"
+    "    atomic_fetch_sub_explicit(&opo_str_live, 1, memory_order_relaxed); } }\n"
+    /* a statement's temporary: the string stays alive until the statement
+       ends and `opo_str_tmp_end` releases it (a re-run in a loop condition
+       releases the previous one first) */
+    "static const char *opo_str_tmp(const char **slot, const char *s){\n"
+    "  const char *old = *slot; *slot = s; opo_str_release(old); return s; }\n"
+    "static void opo_str_tmp_end(const char **slot){\n"
+    "  const char *old = *slot; *slot = NULL; opo_str_release(old); }\n"
+    "static void opo_str_tmps_end(const char **v, int n){\n"
+    "  for (int i = 0; i < n; i++) opo_str_tmp_end(&v[i]); }\n"
+    /* an immortal copy: never counted, never freed (the program's arguments) */
+    "static const char *opo_str_immortal(const char *s){\n"
+    "  size_t n = strlen(s); OpoStrHdr *h = (OpoStrHdr *)malloc(sizeof(OpoStrHdr) + n + 1);\n"
+    "  if (!h){ fputs(\"opossum: out of memory\\n\", stderr); abort(); }\n"
+    "  atomic_init(&h->rc, 0); h->len = (long)n; h->magic = OPO_STR_MAGIC; h->flags = OPO_STR_IMMORTAL;\n"
+    "  char *r = (char *)(h + 1); memcpy(r, s, n + 1); return r; }\n"
     /* every format() result is its own heap string of exactly the length it
        needs: a result held across later calls keeps its text, and nothing is
-       cut short. Strings are not reference-counted yet, so it is never freed. */
+       cut short */
     "static const char *opo_format(const char *fmt, ...){\n"
     "  va_list ap; va_start(ap, fmt); int n = vsnprintf(NULL, 0, fmt, ap); va_end(ap);\n"
     "  if (n < 0) n = 0;\n"
-    "  char *buf = (char *)malloc((size_t)n + 1);\n"
-    "  if (!buf){ fputs(\"opossum: out of memory in format()\\n\", stderr); abort(); }\n"
+    "  char *buf = opo_str_alloc((size_t)n);\n"
     "  va_start(ap, fmt); vsnprintf(buf, (size_t)n + 1, fmt, ap); va_end(ap);\n"
     "  return buf;\n}\n"
     "static void opo_println(const char *s){ printf(\"%s\\n\", s); }\n"
@@ -6967,7 +7831,7 @@ static const char *RUNTIME =
     "static bool opo_streq(const char *a, const char *b){ return strcmp(a,b)==0; }\n"
     "static long long opo_strlen(const char *s){ return (long long)strlen(s); }\n"
     "static char *opo_str_dup_n(const char *s, size_t n){\n"
-    "  char *r = (char*)malloc(n+1); memcpy(r,s,n); r[n]='\\0'; return r; }\n"
+    "  char *r = opo_str_alloc(n); memcpy(r,s,n); return r; }\n"
     "static const char *opo_str_trim(const char *s){\n"
     "  while (*s==' '||*s=='\\t'||*s=='\\n'||*s=='\\r') s++;\n"
     "  size_t n = strlen(s);\n"
@@ -6977,23 +7841,31 @@ static const char *RUNTIME =
     "  size_t n = strlen(p); return strncmp(s,p,n)==0; }\n"
     "static bool opo_str_contains(const char *s, const char *p){ return strstr(s,p)!=NULL; }\n"
     "static const char *opo_str_drop_prefix(const char *s, const char *p){\n"
-    "  size_t n = strlen(p); return opo_str_starts(s,p) ? s+n : s; }\n"
+    "  size_t n = strlen(p); if (opo_str_starts(s,p)) s += n; return opo_str_dup_n(s, strlen(s)); }\n"
     "static const char *opo_str_slice(const char *s, long long lo, long long hi){\n"
     "  if (lo<0) lo=0; long long L=(long long)strlen(s); if (hi>L) hi=L;\n"
     "  if (hi<lo) hi=lo; return opo_str_dup_n(s+lo, (size_t)(hi-lo)); }\n"
     "typedef struct { bool has; long long val; } Opt_isize;\n"
     "typedef struct { bool has; size_t val; } Opt_usize;\n"
     "typedef struct { bool has; const char* val; } Opt_string;\n"
+    "static Opt_string opo_optstr_retain(Opt_string o){ if (o.has) opo_str_retain(o.val); return o; }\n"
     "typedef struct { bool has; int32_t val; } Opt_i32;\n"
     "typedef struct { bool has; int64_t val; } Opt_i64;\n"
     "typedef struct { bool has; float val; } Opt_f32;\n"
     "typedef struct { bool has; double val; } Opt_f64;\n"
     /* --- string->string map (linear probe over parallel arrays) --- */
     "typedef struct { const char **k, **v; size_t len, cap; } OpoMap;\n"
+    /* bytes, or a string from C: copied into a fresh string of ours */
+    "static const char *opo_str_from_bytes(OpoSlice b){\n"
+    "  return opo_str_dup_n((const char *)b.ptr, b.len); }\n"
+    "static const char *opo_str_from_c(const char *s){ return s ? opo_str_dup_n(s, strlen(s)) : s; }\n"
     "static OpoMap opo_map_new(void){ OpoMap m={0,0,0,0}; return m; }\n"
     "static void opo_coll_born(void);\n"
+    /* the map owns its keys and values: a put hands it one reference to
+       each, and replacing a value releases the old one (and the spare key) */
     "static void opo_map_put(OpoMap *m, const char *k, const char *v){\n"
-    "  for (size_t i=0;i<m->len;i++) if (strcmp(m->k[i],k)==0){ m->v[i]=v; return; }\n"
+    "  for (size_t i=0;i<m->len;i++) if (strcmp(m->k[i],k)==0){\n"
+    "    const char *old=m->v[i]; m->v[i]=v; opo_str_release(old); opo_str_release(k); return; }\n"
     "  if (m->len==m->cap){ if(!m->k) opo_coll_born(); m->cap=m->cap?m->cap*2:8;\n"
     "    m->k=(const char**)realloc(m->k,m->cap*sizeof(char*));\n"
     "    m->v=(const char**)realloc(m->v,m->cap*sizeof(char*)); }\n"
@@ -7058,25 +7930,29 @@ static const char *RUNTIME =
     "static void opo_console_write(OpoConsole c, const char *s, int nl, int err){\n"
     "  if (c.buf){ opo_sbuf_add(c.buf,s); if(nl) opo_sbuf_add(c.buf,\"\\n\"); }\n"
     "  else { FILE *f=err?stderr:stdout; fputs(s,f); if(nl) fputc('\\n',f); } }\n"
-    "static const char *opo_console_out(OpoConsole c){ return (c.buf&&c.buf->s)?c.buf->s:\"\"; }\n"
+    "static const char *opo_console_out(OpoConsole c){\n"
+    "  return (c.buf&&c.buf->s) ? opo_str_dup_n(c.buf->s, c.buf->len) : opo_str_dup_n(\"\", 0); }\n"
     "typedef struct { int fake; OpoMap files; } OpoFS;\n"
     "static OpoFS opo_fs_real(void){ OpoFS f; f.fake=0; f.files=opo_map_new(); return f; }\n"
     "static OpoFS opo_fs_fake(void){ OpoFS f; f.fake=1; f.files=opo_map_new(); return f; }\n"
     "static void opo_fs_put(OpoFS *f, const char *name, const char *c){ opo_map_put(&f->files,name,c); }\n"
     "typedef struct { int err; const char *value; } Res_string;\n"
     "static Res_string opo_fs_read(OpoFS f, const char *path){ Res_string r={0,0};\n"
-    "  if (f.fake){ Opt_string o=opo_map_get(f.files,path); if(!o.has){r.err=1;return r;} r.value=o.val; return r; }\n"
+    "  if (f.fake){ Opt_string o=opo_map_get(f.files,path); if(!o.has){r.err=1;return r;} r.value=opo_str_retain(o.val); return r; }\n"
     "  FILE *fp=fopen(path,\"rb\"); if(!fp){r.err=1;return r;}\n"
     "  fseek(fp,0,SEEK_END); long n=ftell(fp); fseek(fp,0,SEEK_SET);\n"
-    "  char *b=malloc(n+1); size_t rd=fread(b,1,n,fp); b[rd]=0; fclose(fp); r.value=b; return r; }\n"
+    "  char *b=opo_str_alloc(n<0?0:(size_t)n); size_t rd=fread(b,1,n,fp); b[rd]=0; fclose(fp); r.value=b; return r; }\n"
     /* write a List of byte values (0-255) to a file — how a compiler emits a binary */
     "static long long opo_fs_write(OpoFS f, const char *path, OpoList b){ (void)f;\n"
     "  FILE *fp=fopen(path,\"wb\"); if(!fp) return 0;\n"
     "  for (size_t i=0;i<b.len;i++) fputc((int)((unsigned char*)b.p)[i*b.esz],fp);\n"
     "  fclose(fp); return (long long)b.len; }\n"
-    "static int opo_argc; static char **opo_argv;\n"
+    "static int opo_argc; static char **opo_argv; static const char **opo_args_s;\n"
     "static Opt_string opo_args_get(long long i){ Opt_string r={false,0};\n"
-    "  if (i>=0 && i<opo_argc){ r.has=true; r.val=opo_argv[i]; } return r; }\n"
+    "  if (i>=0 && i<opo_argc){\n"
+    "    if (!opo_args_s){ opo_args_s = (const char **)calloc((size_t)opo_argc, sizeof(char *));\n"
+    "      for (int k=0;k<opo_argc;k++) opo_args_s[k] = opo_str_immortal(opo_argv[k]); }\n"
+    "    r.has=true; r.val=opo_args_s[i]; } return r; }\n"
     /* concurrency: a bounded channel backed by a mutex + condition variables */
     "typedef struct { char *buf; size_t esz, cap, len, head; int closed;\n"
     "  pthread_mutex_t mu; pthread_cond_t ne, nf; } OpoChan;\n"
@@ -7117,7 +7993,13 @@ static const char *RUNTIME =
     "static void opo_coll_born(void){ opo_coll_live++; }\n"
     "static long opo_coll_live_count(void){ return opo_coll_live; }\n"
     "static void opo_list_free(OpoList *l){ if(l->p){ free(l->p); l->p=0; opo_coll_live--; } }\n"
-    "static void opo_map_free(OpoMap *m){ if(m->k){ free(m->k); free(m->v); m->k=0; opo_coll_live--; } }\n"
+    "static void opo_map_free(OpoMap *m){ if(m->k){\n"
+    "  for (size_t i=0;i<m->len;i++){ opo_str_release(m->k[i]); opo_str_release(m->v[i]); }\n"
+    "  free(m->k); free(m->v); m->k=0; m->len=0; opo_coll_live--; } }\n"
+    /* a List<string> owns its elements: release them before the backing goes */
+    "static void opo_list_free_str(OpoList *l){\n"
+    "  for (size_t i=0;i<l->len;i++) opo_str_release(((const char **)l->p)[i]);\n"
+    "  l->len=0; opo_list_free(l); }\n"
     "static Opt_i64 opo_str_index(const char *s, const char *p){\n"
     "  const char *at = strstr(s,p); Opt_i64 r;\n"
     "  r.has = at!=NULL; r.val = at? (int64_t)(at-s):0; return r; }\n"
@@ -7155,7 +8037,7 @@ static const char *RUNTIME =
     "  size_t fl=strlen(from), tl=strlen(to), n=strlen(s), cnt=0;\n"
     "  if (!fl) return opo_str_dup_n(s, n);\n"
     "  for (const char *p=s; (p=strstr(p,from)); p+=fl) cnt++;\n"
-    "  char *r=(char*)malloc(n - cnt*fl + cnt*tl + 1), *w=r; const char *p=s, *at;\n"
+    "  char *r=opo_str_alloc(n - cnt*fl + cnt*tl), *w=r; const char *p=s, *at;\n"
     "  while ((at=strstr(p,from))){ memcpy(w,p,(size_t)(at-p)); w+=at-p; memcpy(w,to,tl); w+=tl; p=at+fl; }\n"
     "  size_t rest=strlen(p); memcpy(w,p,rest); w[rest]=0; return r; }\n"
     "static const char *opo_str_upper(const char *s){\n"
@@ -7169,14 +8051,14 @@ static const char *RUNTIME =
     "  if (k<0 || (n && (unsigned long long)k > (SIZE_MAX-1)/n)){\n"
     "    fprintf(stderr, \"opossum: repeat count %lld is out of range at %s:%d\\n\", k, file, line);\n"
     "    abort(); }\n"
-    "  size_t tot=n*(size_t)k; char *r=(char*)malloc(tot+1);\n"
+    "  size_t tot=n*(size_t)k; char *r=opo_str_alloc(tot);\n"
     "  for (size_t i=0;i<tot;i+=n) memcpy(r+i,s,n);\n"
     "  r[tot]=0; return r; }\n"
     "static const char *opo_str_join_n(const char **v, size_t cnt, const char *sep){\n"
     "  size_t sl=strlen(sep), tot=0;\n"
     "  for (size_t i=0;i<cnt;i++) tot+=strlen(v[i]);\n"
     "  if (cnt) tot+=sl*(cnt-1);\n"
-    "  char *r=(char*)malloc(tot+1), *w=r;\n"
+    "  char *r=opo_str_alloc(tot), *w=r;\n"
     "  for (size_t i=0;i<cnt;i++){ if (i){ memcpy(w,sep,sl); w+=sl; }\n"
     "    size_t l=strlen(v[i]); memcpy(w,v[i],l); w+=l; }\n"
     "  *w=0; return r; }\n"
@@ -7292,7 +8174,9 @@ char *codegen_c(Node *root, Diagnostics *out) {
   collect_optionals(g, root);
   collect_errors(g, root);
 
+  bemit(&g->out, g->profile_app ? "#define OPO_ARC 1\n" : "#define OPO_ARC 0\n");
   bemit(&g->out, RUNTIME);
+  size_t lit_at = g->out.n; /* the literals' definitions go here, at the end */
 
   /* errors, plain enums and tag enums first — none of them holds another type.
    * Then struct, tagged-union and Opt_<T> bodies in dependency order: a struct
@@ -7306,6 +8190,7 @@ char *codegen_c(Node *root, Diagnostics *out) {
       gen_enum_def(g, root->kids[i]);
   for (int i = 0; i < g->ntagged; i++) gen_tagged_tag(g, &g->tagged[i]);
   gen_type_bodies(g, root);
+  gen_struct_arc(g); /* release/retain the strings inside struct values */
   gen_res_defs(g);
 
   /* top-level declarations: `const NAME: T = literal` → a file-scope C const;
@@ -7397,7 +8282,7 @@ char *codegen_c(Node *root, Diagnostics *out) {
         bemit(&g->out, " = {0};\n");
       }
       g->gbind[g->ngbind++] = (Binding){it->tok, TY_UNK, (Token){0}, 0,
-                                        (Token){0}, elem, 0, (Token){0}, type, 0, 0};
+                                        (Token){0}, elem, 0, (Token){0}, type, 0, 0, 0, {0}};
       continue;
     }
     /* a struct-typed global: `const R = Rect{ width: 3.0 }` (a file-scope
@@ -7418,7 +8303,7 @@ char *codegen_c(Node *root, Diagnostics *out) {
       gen_expr(g, init);
       bemit(&g->out, ";\n");
       g->gbind[g->ngbind++] =
-          (Binding){it->tok, TY_UNK, sname, 0, (Token){0}, (Token){0}, 0, (Token){0}, NULL, 0, 0};
+          (Binding){it->tok, TY_UNK, sname, 0, (Token){0}, (Token){0}, 0, (Token){0}, NULL, 0, 0, 0, {0}};
       continue;
     }
     /* the storage type: an annotation wins, else infer it from the value, so
@@ -7451,7 +8336,8 @@ char *codegen_c(Node *root, Diagnostics *out) {
       bemit(&g->out, " = ");
       gen_expr(g, init);
     } else if (cty == TY_STR) {
-      bemit(&g->out, " = \"\""); /* zero-init (§3): the empty string, not NULL */
+      bemit(&g->out, " = "); /* zero-init (§3): the empty string, not NULL */
+      gen_str_lit(g, "", 0);
     } else {
       bemit(&g->out, " = 0");
     }
@@ -7560,6 +8446,7 @@ char *codegen_c(Node *root, Diagnostics *out) {
     bemit(&g->out, "  return 0;\n}\n");
   }
 
+  buf_insert(&g->out, lit_at, g->lits.s ? g->lits.s : "", g->lits.n);
   char *result = g->out.s;
   int had_errors = out->error_count > 0;
   free(g);

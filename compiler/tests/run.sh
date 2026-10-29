@@ -9877,6 +9877,288 @@ else
 fi
 
 echo
+echo "== ARC: strings are reference-counted (C) =="
+# §11a: strings are ARC-managed in the app profile, but nothing ever freed
+# one: every format() result, string method result and copy leaked (F38), so
+# 10M format() calls grew to 323 MB. A heap string now carries a header with
+# its count; literals are immortal. Locals, struct fields, `string?` values,
+# List elements and Map entries own what they hold and release it on
+# overwrite and where they go out of scope (on early returns, break and
+# continue too); a fresh string only read by its statement is released when
+# the statement ends. strLive() counts the heap strings alive.
+cat > $SCRATCH/opo_arcs.opo <<'PROG'
+profile app
+error Bad { neg }
+struct Person {
+  name: string
+  nick: string?
+  age: i64
+}
+struct Team {
+  lead: Person
+  title: string
+}
+func greet(p: Person) -> string { return format("hi {}", p.name) }
+func pick(i: i64) -> string {
+  if i % 2 == 0 { return "even" }
+  return format("odd {}", i)
+}
+func maybe(i: i64) -> string? {
+  if i % 3 == 0 { return null }
+  return format("m{}", i)
+}
+func check(i: i64) throws -> string {
+  if i % 5 == 0 { throw error.neg }
+  return format("ok{}", i)
+}
+func firstLong(xs: List<string>) -> string {
+  for x in xs {
+    if x.len > 6 { return x }
+  }
+  return "none"
+}
+func listWork(n: i64) -> i64 {
+  var xs = List<string>{}
+  var i = 0
+  while i < n {
+    xs.append(format("item {}", i))
+    i += 1
+  }
+  var total = 0
+  for x in xs {
+    if x.len > 100 { break }
+    let y = format("<{}>", x)
+    if y.len == 0 { continue }
+    total += y.len
+  }
+  xs[0] = "replaced"
+  xs[1] = format("again {}", n)
+  return total + xs[0].len + xs[1].len
+}
+func structWork(i: i64) -> i64 {
+  var p = Person{ name: format("p{}", i), nick: null, age: i }
+  p.name = format("renamed {}", i)
+  p.nick = format("n{}", i)
+  let q = p
+  var t = Team{ lead: q, title: format("t{}", i) }
+  t.lead.name = "lit"
+  t.lead = Person{ name: format("new {}", i), nick: q.nick, age: 1 }
+  var ps = List<Person>{}
+  ps.append(p)
+  ps.append(Person{ name: format("x{}", i), nick: null, age: 0 })
+  ps[0].name = format("edited {}", i)
+  return greet(p).len + t.title.len + ps[1].name.len + ps[0].name.len + t.lead.name.len
+}
+func optWork(i: i64) -> i64 {
+  var o: string? = maybe(i)
+  if let v = o { return v.len }
+  o = format("again {}", i)
+  let w = o orelse "none"
+  o = null
+  let z = maybe(i + 1) orelse format("dflt {}", i)
+  return w.len + z.len
+}
+func valueWork(i: i64) -> i64 {
+  let a = if i % 2 == 0 { format("a{}", i) } else { "b" }
+  let b = check(i) catch "bad"
+  let c = check(i + 1) catch format("caught {}", i)
+  var m = Map<string, string>{}
+  m.put(format("k{}", i), format("v{}", i))
+  m.put(format("k{}", i), format("w{}", i))
+  let got = m.get(format("k{}", i)) orelse "missing"
+  return a.len + b.len + c.len + got.len
+}
+func tryWork(i: i64) throws -> i64 {
+  let s = try check(i)
+  let t = format("{}!", s)
+  return t.len
+}
+func main(ctx: Context) {
+  let start = strLive()
+  var held = List<string>{}
+  var i = 0
+  var acc = 0
+  while i < 100000 {
+    let s = format("{} {}", i, "x")
+    var t = s
+    t = format("{}!", t)
+    acc += t.len + pick(i).len
+    acc += structWork(i) + optWork(i) + valueWork(i)
+    acc += tryWork(i) catch 7
+    if i % 1000 == 0 {
+      acc += listWork(10)
+      held.append(format("held {}", i))
+    }
+    i += 1
+  }
+  var ok = 0
+  var k = 0
+  for h in held {
+    if h == format("held {}", k * 1000) { ok += 1 }
+    k += 1
+  }
+  ctx.io.println(format("acc {} held {}/{} {}", acc, ok, held.len, firstLong(held)))
+  ctx.io.println(format("live {}", strLive() - start - held.len))
+}
+PROG
+cat > $SCRATCH/opo_arcs2.opo <<'PROG'
+profile app
+error Bad { neg }
+struct Box2 {
+  name: string
+  func get(self: Box2) -> string { return self.name }
+  func set(self: *Box2, n: string) { self.name = n }
+}
+func passOpt(o: string?) -> string? { return o }
+func relay(s: string) -> string { return s }
+func deep(i: i64) -> string { return relay(relay(format("d{}", i))) }
+func worker(ch: Channel<string>, n: i64) {
+  var i = 0
+  while i < n {
+    ch <- format("msg {}", i)
+    i += 1
+  }
+  ch.close()
+}
+func withDefer(i: i64) -> i64 {
+  let s = format("def {}", i)
+  var out = 0
+  defer { out = s.len }
+  if i % 2 == 0 { return s.len }
+  return 1
+}
+func nested(n: i64) -> i64 {
+  var found = 0
+  outer: for i in 0..<n {
+    let a = format("a{}", i)
+    for j in 0..<n {
+      let b = format("{}-{}", a, j)
+      if j == 3 { continue }
+      if b.len > 5 && i == 2 { found += b.len
+        break :outer }
+    }
+  }
+  return found
+}
+func shadow(i: i64) -> i64 {
+  let s = format("outer {}", i)
+  if i > 0 {
+    let s = format("inner {}", i)
+    if i % 2 == 0 { return s.len }
+  }
+  return s.len
+}
+func sw(i: i64) -> string {
+  let k = i % 3
+  return switch k {
+    0 => format("zero {}", i)
+    1 => "one"
+    else => relay(format("other {}", i))
+  }
+}
+func loopVal(i: i64) -> string {
+  var j = 0
+  let r = loop {
+    j += 1
+    if j > 3 { break format("loop {}", i) }
+  }
+  return r
+}
+func blockCatch(i: i64) -> string {
+  let v = check(i) catch {
+    let t = format("handler {}", i)
+    t
+  }
+  return v
+}
+func check(i: i64) throws -> string {
+  if i % 2 == 0 { throw error.neg }
+  return format("checked {}", i)
+}
+func main(ctx: Context) {
+  let start = strLive()
+  var acc = 0
+  var i = 0
+  while i < 20000 {
+    var b = Box2{ name: format("box {}", i) }
+    acc += b.get().len
+    b.set(format("set {}", i))
+    b.set("lit")
+    acc += b.name.len + deep(i).len
+    let o = passOpt(format("p{}", i))
+    if let v = o { acc += v.len }
+    let none: string? = null
+    let o2 = passOpt(none)
+    acc += (o2 orelse "x").len
+    acc += withDefer(i) + nested(5) + shadow(i) + sw(i).len + loopVal(i).len + blockCatch(i).len
+    let f = (x: i64) => format("lam {}", x)
+    acc += f(i).len
+    i += 1
+  }
+  let ch = Channel<string>(buffer: 4)
+  go worker(ch, 1000)
+  for m in ch { acc += m.len }
+  ctx.io.println(format("acc {}", acc))
+  ctx.io.println(format("live {}", strLive() - start))
+}
+PROG
+arcsout=$(OPO_TMP_PREFIX=$SCRATCH/arcs_c ./build/opo run $SCRATCH/opo_arcs.opo 2>&1 | tr '\n' '|' || true)
+if [ "$arcsout" = "acc 10343697 held 100/100 held 1000|live 0|" ]; then
+  printf "  ok    C: 100k iterations through locals, structs, optionals, Lists and Maps leave no string alive\n"
+else
+  printf "  FAIL  C string ARC: %s (want acc 10343697 held 100/100 held 1000|live 0|)\n" "$arcsout"; status=1
+fi
+arcsout2=$(OPO_TMP_PREFIX=$SCRATCH/arcs2_c ./build/opo run $SCRATCH/opo_arcs2.opo 2>&1 | tr '\n' '|' || true)
+if [ "$arcsout2" = "acc 1536154|live 0|" ]; then
+  printf "  ok    C: methods, defer, labeled break, shadowing, switch/loop/catch values, lambdas and a channel free their strings\n"
+else
+  printf "  FAIL  C string ARC (control flow): %s (want acc 1536154|live 0|)\n" "$arcsout2"; status=1
+fi
+# no use-after-free: the same programs under AddressSanitizer, same output
+if [ -s $SCRATCH/arcs_c.c ] && clang -std=c11 -O1 -g -fsanitize=address -fwrapv -Wno-parentheses-equality \
+     -o $SCRATCH/arcs_asan $SCRATCH/arcs_c.c >/dev/null 2>&1 && \
+   clang -std=c11 -O1 -g -fsanitize=address -fwrapv -Wno-parentheses-equality \
+     -o $SCRATCH/arcs2_asan $SCRATCH/arcs2_c.c >/dev/null 2>&1; then
+  aso=$($SCRATCH/arcs_asan 2>&1 | tr '\n' '|' || true)
+  aso2=$($SCRATCH/arcs2_asan 2>&1 | tr '\n' '|' || true)
+  if [ "$aso" = "acc 10343697 held 100/100 held 1000|live 0|" ] && [ "$aso2" = "acc 1536154|live 0|" ]; then
+    printf "  ok    C: both run clean under -fsanitize=address (no use-after-free or double free)\n"
+  else
+    printf "  FAIL  C string ARC under ASan: %s / %s\n" "$(printf '%s' "$aso" | head -c 300)" "$(printf '%s' "$aso2" | head -c 300)"; status=1
+  fi
+else
+  printf "  --    skipped the AddressSanitizer run (clang cannot build with -fsanitize=address here)\n"
+fi
+# 10M format() calls stay in a small fixed amount of memory
+cat > $SCRATCH/opo_arcrss.opo <<'PROG'
+profile app
+func main(ctx: Context) {
+  var i = 0
+  var total = 0
+  var last = ""
+  while i < 10000000 {
+    let s = format("format call {}", i)
+    total += s.len
+    last = s
+    i += 1
+  }
+  ctx.io.println(format("{} {}", total, last))
+}
+PROG
+if ./build/opo build $SCRATCH/opo_arcrss.opo -o $SCRATCH/opo_arcrss >/dev/null 2>&1 && \
+   [ "$(uname)" = Darwin ] && [ -x /usr/bin/time ]; then
+  /usr/bin/time -l $SCRATCH/opo_arcrss > $SCRATCH/arcrss.out 2> $SCRATCH/arcrss.err || true
+  rssb=$(grep "maximum resident set size" $SCRATCH/arcrss.err | awk '{print $1}')
+  if [ "$(cat $SCRATCH/arcrss.out)" = "188888890 format call 9999999" ] && [ -n "$rssb" ] && [ "$rssb" -lt 33554432 ]; then
+    printf "  ok    C: 10M format() calls peak at %s KB of RSS (under 32 MB; 323 MB when nothing was freed)\n" "$((rssb / 1024))"
+  else
+    printf "  FAIL  C: 10M format() calls: output '%s', max RSS %s bytes (want under 33554432)\n" "$(cat $SCRATCH/arcrss.out)" "$rssb"; status=1
+  fi
+else
+  printf "  --    skipped the RSS bound (needs macOS /usr/bin/time -l)\n"
+fi
+
+echo
 echo "== §7: named and default arguments bind by name and fill in (both backends) =="
 # A named argument was bound by position and its name never read, so
 # `f(1, c: 5, b: 2)` printed 152 in both backends and `g(1, zz: 5, qq: 2)` on a
