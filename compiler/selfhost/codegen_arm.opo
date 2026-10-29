@@ -64,6 +64,10 @@ struct Arm {
   visLam: i32                // verify: > 0 inside a lambda body (its own frame)
   visBase: i32               // verify: visNames below this belong to an enclosing frame
   arrNames: List<string>     // locals/params holding a fixed array or slice (`[N]T`/`[]T`)
+  optNames: List<string>     // locals/params declared T?: two slots, the payload then presence
+  fnOpts: List<bool>         // parallel to fnNames: it returns T? (x0 payload, x1 presence)
+  fpOpt: List<bool>          // parallel to fpFn: the parameter is T? (two registers)
+  sfOpt: List<bool>          // parallel to sfStruct: the field is T? (one word, a reference)
 
   func nextLbl(self: *Arm) -> i32 { self.lbl = self.lbl + 1  return self.lbl }
   // The label every exit of the current function branches to. A test block is
@@ -399,6 +403,7 @@ struct Arm {
         self.fpFn.append(name)
         self.fpIdx.append(k)
         self.fpType.append(p.nodes[c].typ)
+        self.fpOpt.append(p.nodes[c].opt)
         k = k + 1
       }
       c = p.nodes[c].next
@@ -610,6 +615,197 @@ struct Arm {
     if i < 0 { return false }
     return p.nodes[i].kind == NK.name && p.nodes[i].text == "null"
   }
+  // ---- optionals (F45) --------------------------------------------------------
+  // A local, parameter or result of type T? is two words: the payload, then a
+  // presence flag, as in the bootstrap. Null used to be the 0 sentinel, so a
+  // present 0 read as null: `let k: i64? = 0` then `k orelse 5` gave 5, and a
+  // present 0.0 or `false` the same. An optional in flight is x0 = payload,
+  // x1 = presence, and null's payload is always 0: a reference (a string, a
+  // struct, a list) is never 0 when present, so where only one word is kept —
+  // an optional struct field of reference type — 0 still means null.
+  func isOptName(self: *Arm, name: string) -> bool {
+    var k = 0
+    while k < self.optNames.len {
+      if self.optNames[k] == name { return true }
+      k = k + 1
+    }
+    return false
+  }
+  func fnIsOpt(self: *Arm, name: string) -> bool {
+    var k = 0
+    while k < self.fnNames.len {
+      if self.fnNames[k] == name { return self.fnOpts[k] }
+      k = k + 1
+    }
+    return false
+  }
+  func paramIsOpt(self: *Arm, fn: string, idx: i32) -> bool {
+    var k = 0
+    while k < self.fpFn.len {
+      if self.fpFn[k] == fn && self.fpIdx[k] == idx { return self.fpOpt[k] }
+      k = k + 1
+    }
+    return false
+  }
+  func fieldIsOpt(self: *Arm, st: string, field: string) -> bool {
+    var k = 0
+    while k < self.sfStruct.len {
+      if self.sfStruct[k] == st && self.sfField[k] == field { return self.sfOpt[k] }
+      k = k + 1
+    }
+    return false
+  }
+  // a value held by reference, which is never 0 when present
+  func isRefType(self: *Arm, t: string) -> bool {
+    return t == "string" || t == "List" || t == "Map" || t == "Box" || t == "Arena" ||
+           t == "fn" || self.isStructName(t)
+  }
+  // `a?.f`: the parser marks an optional-chaining member with typ "?"
+  func isChain(self: *Arm, p: *Parser, i: i32) -> bool {
+    return i >= 0 && p.nodes[i].kind == NK.member && p.nodes[i].typ == "?"
+  }
+  // does this expression yield an optional as (payload, presence)?
+  func optSrc(self: *Arm, p: *Parser, i: i32) -> bool {
+    if i < 0 { return false }
+    let n = p.nodes[i]
+    if n.kind == NK.name { return self.isOptName(n.text) }
+    if self.isChain(p, i) { return true }
+    if n.kind == NK.binop && n.text == "orelse" { return self.optCtx(p, p.kid(i, 1)) }
+    if n.kind != NK.call { return false }
+    if n.text.len > 0 { return self.localType(n.text) != "fn" && self.fnIsOpt(n.text) }
+    let callee = n.first
+    if callee < 0 || p.nodes[callee].kind != NK.member || self.isChain(p, callee) { return false }
+    let recv = p.kid(callee, 0)
+    let mname = p.nodes[callee].text
+    if p.nodes[recv].kind == NK.name && self.isStructName(p.nodes[recv].text) {
+      return self.isStaticMethod(p.nodes[recv].text, mname) && self.fnIsOpt(mname)
+    }
+    let st = self.exprType(p, recv)
+    if st == "Map" && mname == "get" { return true }     // _opo_map_get: x1 = found
+    return self.isStructName(st) && self.fnIsOpt(mname)
+  }
+  // `s.f` where f is declared T? — one word, a reference that is 0 when null
+  func optField(self: *Arm, p: *Parser, i: i32) -> bool {
+    if i < 0 || p.nodes[i].kind != NK.member || self.isChain(p, i) { return false }
+    return self.fieldIsOpt(self.exprType(p, p.kid(i, 0)), p.nodes[i].text)
+  }
+  // an optional, or the literal null
+  func optCtx(self: *Arm, p: *Parser, i: i32) -> bool {
+    return self.isNullLit(p, i) || self.optSrc(p, i) || self.optField(p, i)
+  }
+  // a call to a function or method declared `-> T?` (not Map.get, which the
+  // runtime answers with or without a key)
+  func userOptCall(self: *Arm, p: *Parser, i: i32) -> bool {
+    if i < 0 || p.nodes[i].kind != NK.call || !self.optSrc(p, i) { return false }
+    if p.nodes[i].text.len > 0 { return true }
+    let callee = p.nodes[i].first
+    return !(p.nodes[callee].text == "get" && self.exprType(p, p.kid(callee, 0)) == "Map")
+  }
+  // functions and methods are looked up by bare name here (as fnRet is), so
+  // two declarations of one name that differ in which parameters or result
+  // are optional would share one register layout: refuse the call instead
+  func optShapeClash(self: *Arm, name: string) -> bool {
+    var seen = false
+    var first = false
+    var k = 0
+    while k < self.fnNames.len {
+      if self.fnNames[k] == name {
+        if seen && self.fnOpts[k] != first { return true }
+        seen = true
+        first = self.fnOpts[k]
+      }
+      k = k + 1
+    }
+    k = 0
+    while k < self.fpFn.len {
+      if self.fpFn[k] == name {
+        var j = k + 1
+        while j < self.fpFn.len {
+          if self.fpFn[j] == name && self.fpIdx[j] == self.fpIdx[k] && self.fpOpt[j] != self.fpOpt[k] {
+            return true
+          }
+          j = j + 1
+        }
+      }
+      k = k + 1
+    }
+    return false
+  }
+  // a `let`/`var` that is an optional: declared `T?`, or unannotated with an
+  // optional initializer (`let v = find(k)`)
+  func letIsOpt(self: *Arm, p: *Parser, i: i32) -> bool {
+    let n = p.nodes[i]
+    if n.opt { return true }
+    if n.typ != "" || n.first == -1 { return false }
+    let init = p.kid(i, 0)
+    return !self.isNullLit(p, init) && self.optSrc(p, init)
+  }
+  // an optional value → x0 = payload, x1 = presence (1 or 0, payload 0 when
+  // null). `want` is the payload's type where known: an int stored into an
+  // f64? converts, as it would into an f64.
+  func genOpt(self: *Arm, p: *Parser, i: i32, want: string, io: Console) {
+    let n = p.nodes[i]
+    if self.isNullLit(p, i) {
+      io.println("\tmov\tx0, #0")
+      io.println("\tmov\tx1, #0")
+      return
+    }
+    if n.kind == NK.name && self.isOptName(n.text) {
+      let o = self.off(n.text)
+      io.println(format("\tldr\tx0, [x29, #{}]", o))
+      io.println(format("\tldr\tx1, [x29, #{}]", o + 8))
+      return
+    }
+    if self.isChain(p, i) {
+      // a?.f: null when a is; otherwise a's field f, itself null when f is an
+      // optional field holding a null reference
+      let id = self.nextLbl()
+      let base = p.kid(i, 0)
+      let st = self.exprType(p, base)
+      self.genOpt(p, base, "", io)
+      io.println(format("\tcbz\tx1, Lchain{}", id))
+      io.println(format("\tldr\tx0, [x0, #{}]", self.fieldIndex(st, n.text) * 8))
+      if self.fieldIsOpt(st, n.text) {
+        io.println("\tcmp\tx0, #0")
+        io.println("\tcset\tx1, ne")
+      } else {
+        io.println("\tmov\tx1, #1")
+      }
+      io.println(format("Lchain{}:", id))
+      return
+    }
+    if n.kind == NK.binop && n.text == "orelse" && self.optCtx(p, p.kid(i, 1)) {
+      let id = self.nextLbl()                     // a orelse b, b optional too
+      self.genOpt(p, p.kid(i, 0), want, io)
+      io.println(format("\tcbnz\tx1, Loptor{}", id))
+      self.genOpt(p, p.kid(i, 1), want, io)
+      io.println(format("Loptor{}:", id))
+      return
+    }
+    self.genExpr(p, i, io)
+    if self.optSrc(p, i) { return }               // a call returning T?: x1 is set
+    if self.isRefType(self.exprType(p, i)) {
+      io.println("\tcmp\tx0, #0")                 // a reference is 0 only when null
+      io.println("\tcset\tx1, ne")
+    } else {
+      self.coerce(p, i, want, io)
+      io.println("\tmov\tx1, #1")                 // any other plain value is present
+    }
+  }
+  // push one call argument; an optional parameter takes two registers (the
+  // payload, then presence), so this says how many it pushed
+  func pushArg(self: *Arm, p: *Parser, a: i32, fn: string, idx: i32, io: Console) -> i32 {
+    if self.paramIsOpt(fn, idx) {
+      self.genOpt(p, a, self.paramType(fn, idx), io)
+      io.println("\tstr\tx0, [sp, #-16]!")
+      io.println("\tstr\tx1, [sp, #-16]!")
+      return 2
+    }
+    self.genExpr(p, a, io)
+    self.coerce(p, a, self.paramType(fn, idx), io)
+    io.println("\tstr\tx0, [sp, #-16]!")
+    return 1
+  }
   // an untyped int literal adapts to a float target (Rect{ width: 3 })
   func coerce(self: *Arm, p: *Parser, val: i32, want: string, io: Console) {
     if self.isFloat(want) && !self.isFloat(self.exprType(p, val)) {
@@ -743,6 +939,13 @@ struct Arm {
           // for v in <iterable>: a struct element binds by address
           ty = self.forDeclType(p, i)
           if self.isStructName(ty) { kind = 2 }
+        }
+        var isOpt = false
+        if n.kind == NK.param { isOpt = n.opt }
+        else if n.kind == NK.letd { isOpt = self.letIsOpt(p, i) }
+        if isOpt {                                 // T?: the payload, then presence
+          size = 16
+          self.optNames.append(n.text)
         }
         self.scopeNames.append(n.text)
         self.scopeOffs.append(self.cursor)
@@ -932,6 +1135,10 @@ struct Arm {
       return
     }
     let n = p.nodes[i]
+    if self.isChain(p, i) {                      // a?.f: an optional (see genOpt)
+      self.genOpt(p, i, "", io)
+      return
+    }
     if n.kind == NK.num && self.isFloatLit(n.text) {
       let k = self.fltLabel(i)                   // load the double's bit pattern
       io.println(format("\tadrp\tx1, Lflt{}@PAGE", k))
@@ -1107,15 +1314,13 @@ struct Arm {
     } else if n.kind == NK.switchst {
       self.genSwitch(p, i, io)                      // switch is also an expression
     } else if n.kind == NK.binop {
-      if (n.text == "==" || n.text == "!=") && self.isNullLit(p, p.kid(i, 0)) {
-        self.genExpr(p, p.kid(i, 1), io)          // null == x: presence, not contents
-        io.println("\tcmp\tx0, #0")
-        if n.text == "==" { io.println("\tcset\tx0, eq") } else { io.println("\tcset\tx0, ne") }
-        return
-      }
-      if (n.text == "==" || n.text == "!=") && self.isNullLit(p, p.kid(i, 1)) {
-        self.genExpr(p, p.kid(i, 0), io)
-        io.println("\tcmp\tx0, #0")
+      if (n.text == "==" || n.text == "!=") &&
+         (self.isNullLit(p, p.kid(i, 0)) || self.isNullLit(p, p.kid(i, 1))) {
+        // x == null: presence, not contents — the flag, since a present 0 is 0
+        var o = p.kid(i, 0)
+        if self.isNullLit(p, o) { o = p.kid(i, 1) }
+        self.genOpt(p, o, "", io)
+        io.println("\tcmp\tx1, #0")
         if n.text == "==" { io.println("\tcset\tx0, eq") } else { io.println("\tcset\tx0, ne") }
         return
       }
@@ -1209,13 +1414,14 @@ struct Arm {
         return
       }
       if n.text == "orelse" {
-        // optional fallback: a present (non-null/non-0) → a, else the default b.
-        // null/absent is the 0 sentinel; short-circuits (b only evaluated if a==0).
+        // optional fallback: a's payload when it is present, else the default b,
+        // which is only evaluated then. Presence is a's flag (genOpt): a present
+        // 0 used to be the null sentinel and gave the default.
         let id = self.nextLbl()
-        self.genExpr(p, p.kid(i, 0), io)        // a → x0
-        io.println("\tcmp\tx0, #0")
-        io.println(format("\tb.ne\tLorelse{}", id))
+        self.genOpt(p, p.kid(i, 0), "", io)    // a → x0 payload, x1 presence
+        io.println(format("\tcbnz\tx1, Lorelse{}", id))
         self.genExpr(p, p.kid(i, 1), io)        // else default → x0
+        self.coerce(p, p.kid(i, 1), self.exprType(p, p.kid(i, 0)), io)
         io.println(format("Lorelse{}:", id))
         return
       }
@@ -1336,15 +1542,14 @@ struct Arm {
       if n.text.len > 0 {
         var c = n.first
         var argc: i32 = 0
+        var nreg: i32 = 0
         while c != -1 {                          // evaluate + push each argument
-          self.genExpr(p, c, io)
-          self.coerce(p, c, self.paramType(n.text, argc), io)
-          io.println("\tstr\tx0, [sp, #-16]!")
+          nreg = nreg + self.pushArg(p, c, n.text, argc, io)
           argc = argc + 1
           c = p.nodes[c].next
         }
-        var k = argc - 1
-        while k >= 0 {                           // pop into x{argc-1}..x0
+        var k = nreg - 1
+        while k >= 0 {                           // pop into x{nreg-1}..x0
           io.println(format("\tldr\tx{}, [sp], #16", k))
           k = k - 1
         }
@@ -1409,14 +1614,13 @@ struct Arm {
            self.isStaticMethod(p.nodes[recv].text, mname) {
           var sa = p.nodes[callee].next
           var sargc: i32 = 0
+          var sreg: i32 = 0
           while sa != -1 {
-            self.genExpr(p, sa, io)
-            self.coerce(p, sa, self.paramType(mname, sargc), io)
-            io.println("\tstr\tx0, [sp, #-16]!")
+            sreg = sreg + self.pushArg(p, sa, mname, sargc, io)
             sargc = sargc + 1
             sa = p.nodes[sa].next
           }
-          var sk = sargc - 1
+          var sk = sreg - 1
           while sk >= 0 {
             io.println(format("\tldr\tx{}, [sp], #16", sk))
             sk = sk - 1
@@ -1512,14 +1716,13 @@ struct Arm {
         io.println("\tstr\tx0, [sp, #-16]!")
         var a = p.nodes[callee].next
         var argc: i32 = 1
+        var nreg: i32 = 1
         while a != -1 {                          // remaining arguments
-          self.genExpr(p, a, io)
-          self.coerce(p, a, self.paramType(mname, argc), io)
-          io.println("\tstr\tx0, [sp, #-16]!")
+          nreg = nreg + self.pushArg(p, a, mname, argc, io)
           argc = argc + 1
           a = p.nodes[a].next
         }
-        var k = argc - 1
+        var k = nreg - 1
         while k >= 0 {                           // pop self→x0, args→x1..
           io.println(format("\tldr\tx{}, [sp], #16", k))
           k = k - 1
@@ -1563,6 +1766,12 @@ struct Arm {
     if n.kind == NK.letd {
       let it = p.kid(i, 0)
       let o = self.off(n.text)
+      if self.isOptName(n.text) {                 // T?: the payload, then presence
+        self.genOpt(p, it, self.localType(n.text), io)
+        io.println(format("\tstr\tx0, [x29, #{}]", o))
+        io.println(format("\tstr\tx1, [x29, #{}]", o + 8))
+        return
+      }
       self.genExpr(p, it, io)
       io.println(format("\tstr\tx0, [x29, #{}]", o))
     } else if n.kind == NK.assign {
@@ -1590,6 +1799,11 @@ struct Arm {
           else if n.text == ">>=" { io.println("\tasr\tx0, x2, x0") }
           io.println("\tstr\tx0, [x1]")
         }
+      } else if p.nodes[lv].kind == NK.name && self.isOptName(p.nodes[lv].text) {
+        let oo = self.off(p.nodes[lv].text)     // `k = v` on a T?: both words
+        self.genOpt(p, p.kid(i, 1), self.localType(p.nodes[lv].text), io)
+        io.println(format("\tstr\tx0, [x29, #{}]", oo))
+        io.println(format("\tstr\tx1, [x29, #{}]", oo + 8))
       } else if p.nodes[lv].kind == NK.name {
         let o = self.off(p.nodes[lv].text)
         self.genExpr(p, p.kid(i, 1), io)        // rhs → x0
@@ -1611,17 +1825,22 @@ struct Arm {
         }
       }
     } else if n.kind == NK.ret {
-      if p.kidCount(i) > 0 {
+      if p.kidCount(i) > 0 && self.fnIsOpt(self.fnName) {
+        self.genOpt(p, p.kid(i, 0), self.fnRet(self.fnName), io)   // x0 payload, x1 presence
+      } else if p.kidCount(i) > 0 {
         self.genExpr(p, p.kid(i, 0), io)
         self.coerce(p, p.kid(i, 0), self.fnRet(self.fnName), io)
       }
       io.println(format("\tb\t{}", self.retLbl()))
     } else if n.kind == NK.ifst {
       let id = self.nextLbl()
-      self.genExpr(p, p.kid(i, 0), io)
-      if n.text != "" {                          // if-let: bind, then test presence
+      if n.text != "" {                          // if-let: bind the payload, test presence
+        self.genOpt(p, p.kid(i, 0), "", io)
         let bo = self.off(n.text)
         if bo >= 0 { io.println(format("\tstr\tx0, [x29, #{}]", bo)) }
+        io.println("\tmov\tx0, x1")
+      } else {
+        self.genExpr(p, p.kid(i, 0), io)
       }
       if p.kidCount(i) >= 3 {
         io.println(format("\tcbz\tx0, Lelse{}", id))
@@ -2129,7 +2348,9 @@ struct Arm {
     io.println("\tldp\tx29, x30, [sp], #80")
     io.println("\tret")
     io.println("\t.p2align 2")
-    io.println("_opo_map_get:")                 // (x0=map, x1=key) -> val or 0
+    // (x0=map, x1=key) -> x0 = val or 0, x1 = found: a V? (genOpt), so a
+    // present 0 is not taken for a missing key
+    io.println("_opo_map_get:")
     io.println("\tstp\tx29, x30, [sp, #-32]!")
     io.println("\tmov\tx29, sp")
     io.println("\tstr\tx0, [x29, #16]")
@@ -2139,10 +2360,12 @@ struct Arm {
     io.println("\tldr\tx1, [x29, #16]")
     io.println("\tldr\tx1, [x1, #8]")           // vals
     io.println("\tldr\tx0, [x1, x0, lsl #3]")
+    io.println("\tmov\tx1, #1")
     io.println("\tldp\tx29, x30, [sp], #32")
     io.println("\tret")
     io.println("Lmgno:")
     io.println("\tmov\tx0, #0")
+    io.println("\tmov\tx1, #0")
     io.println("\tldp\tx29, x30, [sp], #32")
     io.println("\tret")
     io.println("\t.p2align 2")
@@ -2578,6 +2801,7 @@ struct Arm {
   }
   func resetFrame(self: *Arm) {
     self.arrNames = List<string>{}
+    self.optNames = List<string>{}
     self.scopeNames = List<string>{}
     self.scopeOffs = List<i32>{}
     self.scopeTypes = List<string>{}
@@ -2601,6 +2825,13 @@ struct Arm {
         var m = n.first
         while m != -1 {
           if p.nodes[m].kind == NK.fn { self.vFunc(p, m, n.text) }
+          if p.nodes[m].kind == NK.field && p.nodes[m].opt && !self.isRefType(p.nodes[m].typ) {
+            // a field is one word: only a reference can say null (as 0) there
+            self.bad(p, m, format("the optional field `{}: {}?` (a field is one word here; only a reference type can hold null in it)", p.nodes[m].text, p.nodes[m].typ))
+          }
+          if p.nodes[m].kind == NK.field && p.nodes[m].typ2.contains("?") {
+            self.bad(p, m, format("the field `{}`, a container of optionals (an element is one word here, with no presence flag)", p.nodes[m].text))
+          }
           if p.nodes[m].kind == NK.unsup {
             self.bad(p, c, format("the generic struct `{}` (type parameters need monomorphization)", n.text))
           }
@@ -2610,6 +2841,18 @@ struct Arm {
         if self.testMode {
           self.vTest(p, c, nt)
           nt = nt + 1
+        }
+      } else if n.kind == NK.enumd {
+        var ev = n.first
+        while ev != -1 {
+          var ef = p.nodes[ev].first
+          while ef != -1 {
+            if p.nodes[ef].kind == NK.param && p.nodes[ef].opt {
+              self.bad(p, ef, format("the optional payload `{}` (a payload field is one word here)", p.nodes[ef].text))
+            }
+            ef = p.nodes[ef].next
+          }
+          ev = p.nodes[ev].next
         }
       } else if n.kind == NK.unsup {
         self.bad(p, c, format("a top-level `{}` declaration", n.text))
@@ -2630,6 +2873,14 @@ struct Arm {
       self.resetFrame()
       self.collect(p, lam)
       self.vFrame(p, lam)
+      self.vOptLayout(p, lam)
+      var lp = p.nodes[lam].first
+      while lp != -1 {
+        if p.nodes[lp].kind == NK.param && p.nodes[lp].opt {
+          self.bad(p, lp, format("the optional lambda parameter `{}` (a lambda's parameters are one word each)", p.nodes[lp].text))
+        }
+        lp = p.nodes[lp].next
+      }
       self.vBlockOrExpr(p, p.kid(lam, p.kidCount(lam) - 1))
       lk = lk + 1
     }
@@ -2651,14 +2902,22 @@ struct Arm {
     self.resetFrame()
     self.collect(p, i)
     self.vFrame(p, i)
+    self.vOptLayout(p, i)
     var np = 0
+    var nr = 0                                 // registers: a T? parameter takes two
     var c = n.first
     while c != -1 {
-      if p.nodes[c].kind == NK.param { np = np + 1 }
+      if p.nodes[c].kind == NK.param {
+        np = np + 1
+        nr = nr + 1
+        if p.nodes[c].opt { nr = nr + 1 }
+      }
       c = p.nodes[c].next
     }
     if np > 8 {
       self.bad(p, i, format("a function with {} parameters (only 8 arrive in registers)", np))
+    } else if nr > 8 {
+      self.bad(p, i, format("a function whose parameters need {} registers (only 8 arrive in registers; a `T?` takes two)", nr))
     }
     var g = n.first                            // `func f<T>(…)`: recorded by the parser
     while g != -1 {
@@ -2674,18 +2933,77 @@ struct Arm {
     if body >= 0 && p.nodes[body].kind == NK.block { self.vBlock(p, body) }
     self.vScopeFn(p, i)
   }
-  // ---- optionals of float and bool type --------------------------------------
-  // An optional is its payload here, with null the 0 sentinel (the parser
-  // drops the `?`). For a float a present 0.0 is that sentinel too, and for a
-  // bool a present `false`, so `v orelse d`, `if let x = v` and `v == null`
-  // would take it for null. Refuse them.
-  func vFloatOpt(self: *Arm, p: *Parser, v: i32, at: i32) {
-    if v < 0 { return }
+  // ---- optionals (F45) ---------------------------------------------------------
+  // `v orelse d`, `if let x = v` and `v == null` read v's presence flag. Only a
+  // declared optional (a T? local, parameter or result, a?.f, m.get(k)) has
+  // one; a reference is 0 only when null, so a string, struct or list is
+  // tested by that. Any other value has no flag to read: a present 0 would be
+  // taken for null, as every optional's was before it had a flag.
+  func vPresence(self: *Arm, p: *Parser, v: i32, at: i32) {
+    if v < 0 || self.optCtx(p, v) { return }
     let t = self.exprType(p, v)
-    if self.isFloat(t) {
-      self.bad(p, at, "an optional of float type (null is the 0 sentinel here, and so is a present 0.0)")
-    } else if t == "bool" {
-      self.bad(p, at, "an optional of bool type (null is the 0 sentinel here, and so is a present `false`)")
+    if !self.isRefType(t) {
+      self.bad(p, at, format("a presence test on a `{}` value that is not a declared optional (only a `T?` has a presence flag here)", t))
+    }
+  }
+  // an expression in an optional context: stored into a T?, passed to a T?
+  // parameter, returned from a `-> T?`, or tested for presence. An optional
+  // name is read whole here (and nowhere else: see vExpr).
+  func vOpt(self: *Arm, p: *Parser, i: i32) {
+    if i < 0 { return }
+    let n = p.nodes[i]
+    if n.kind == NK.name && self.isOptName(n.text) { return }
+    if self.isChain(p, i) {
+      self.vChain(p, i)
+      return
+    }
+    if n.kind == NK.binop && n.text == "orelse" && self.optCtx(p, p.kid(i, 1)) {
+      self.vPresence(p, p.kid(i, 0), i)
+      self.vOpt(p, p.kid(i, 0))
+      self.vOpt(p, p.kid(i, 1))
+      return
+    }
+    // a value-producing `if`/`switch`/`catch` is lowered as a plain value, so
+    // a null arm would read as present
+    if n.kind == NK.call {                     // T? or a plain value: both fit
+      self.vCall(p, i)
+      return
+    }
+    if (n.kind == NK.ifst || n.kind == NK.switchst || (n.kind == NK.binop && n.text == "catch")) &&
+       !self.isRefType(self.exprType(p, i)) {
+      var what = "catch"
+      if n.kind == NK.ifst { what = "if" } else if n.kind == NK.switchst { what = "switch" }
+      self.bad(p, i, format("a `{}` value stored as an optional (a null arm would read as present)", what))
+      return
+    }
+    self.vExpr(p, i)
+  }
+  // `a?.f`: a must be an optional struct, and f one of its fields. A `?.`
+  // method call or assignment is refused where it appears (vCall, vAddr).
+  func vChain(self: *Arm, p: *Parser, i: i32) {
+    let n = p.nodes[i]
+    let base = p.kid(i, 0)
+    if self.isNullLit(p, base) || !self.optCtx(p, base) {
+      self.bad(p, i, format("`?.{}` on a value that is not a declared optional", n.text))
+      return
+    }
+    self.vOpt(p, base)
+    let st = self.exprType(p, base)
+    if !self.isStructName(st) {
+      self.bad(p, i, format("`?.{}` on an optional of type `{}`", n.text, st))
+    } else if !self.hasField(st, n.text) {
+      self.bad(p, i, format("the field `{}`, which struct `{}` does not declare", n.text, st))
+    }
+  }
+  // after collect(): a container of optionals keeps one word per element, so
+  // its elements have no presence flag (`List<T?>`, `[N]T?`)
+  func vOptLayout(self: *Arm, p: *Parser, at: i32) {
+    var k = 0
+    while k < self.scopeNames.len {
+      if self.scopeElem[k].contains("?") {
+        self.bad(p, at, format("`{}`, a container of optionals (an element is one word here, with no presence flag)", self.scopeNames[k]))
+      }
+      k = k + 1
     }
   }
   // ---- F30: arrays are values -----------------------------------------------
@@ -2753,10 +3071,15 @@ struct Arm {
     if name == "" || name == "_" { return }
     if self.visHas(name) {
       self.bad(p, at, format("redeclaring `{}` while an outer `{}` is in scope (one frame slot per name)", name, name))
-    } else if self.visLam == 0 && (self.localType(name) != ty || self.localElem(name) != elem) {
-      self.bad(p, at, format("`{}` declared again as a `{}`, where an earlier `{}` in this function is a `{}` (one frame slot per name)", name, ty, name, self.localType(name)))
+    } else if self.visLam == 0 && (self.slotType(name) != ty || self.localElem(name) != elem) {
+      self.bad(p, at, format("`{}` declared again as a `{}`, where an earlier `{}` in this function is a `{}` (one frame slot per name)", name, ty, name, self.slotType(name)))
     }
     self.visNames.append(name)
+  }
+  // the type a name's one frame slot was laid out for: T? is two words
+  func slotType(self: *Arm, name: string) -> string {
+    if self.isOptName(name) { return format("{}?", self.localType(name)) }
+    return self.localType(name)
   }
   func vScopeKids(self: *Arm, p: *Parser, i: i32) {
     var c = p.nodes[i].first
@@ -2776,7 +3099,9 @@ struct Arm {
     }
     if n.kind == NK.letd {
       if n.first != -1 { self.vScope(p, p.kid(i, 0)) }   // read in the outer scope
-      self.vDeclare(p, i, n.text, self.letDeclType(p, i), self.letDeclElem(p, i))
+      var lty = self.letDeclType(p, i)
+      if self.letIsOpt(p, i) { lty = format("{}?", lty) }
+      self.vDeclare(p, i, n.text, lty, self.letDeclElem(p, i))
       return
     }
     if n.kind == NK.forst {
@@ -2853,6 +3178,7 @@ struct Arm {
     self.resetFrame()
     self.collect(p, i)
     self.vFrame(p, i)
+    self.vOptLayout(p, i)
     let body = p.kid(i, 0)
     if body >= 0 && p.nodes[body].kind == NK.block { self.vBlock(p, body) }
     self.vScopeFn(p, i)
@@ -2906,7 +3232,9 @@ struct Arm {
     if n.kind == NK.letd {
       if self.off(n.text) < 0 { self.bad(p, i, format("the binding `{}`", n.text)) }
       let init = p.kid(i, 0)                   // a catch's value: see vBlock
-      if self.isValuelessCatch(p, init) { self.vCatch(p, init) } else { self.vExpr(p, init) }
+      if self.isValuelessCatch(p, init) { self.vCatch(p, init) }
+      else if self.isOptName(n.text) { self.vOpt(p, init) }
+      else { self.vExpr(p, init) }
       self.vArrayCopy(p, p.kid(i, 0))
     } else if n.kind == NK.assign {
       let lv = p.kid(i, 0)
@@ -2923,12 +3251,24 @@ struct Arm {
       } else {
         self.vAddr(p, lv)
       }
-      self.vExpr(p, p.kid(i, 1))
+      var optLv = p.nodes[lv].kind == NK.name && self.isOptName(p.nodes[lv].text)
+      if p.nodes[lv].kind == NK.member && self.fieldIsOpt(self.exprType(p, p.kid(lv, 0)), p.nodes[lv].text) {
+        optLv = true                           // a reference field: 0 is null
+      }
+      if optLv && n.text != "=" {
+        self.bad(p, i, format("the `{}` operator on an optional", n.text))
+      }
+      if optLv { self.vOpt(p, p.kid(i, 1)) } else { self.vExpr(p, p.kid(i, 1)) }
     } else if n.kind == NK.ret {
-      if p.kidCount(i) > 0 { self.vExpr(p, p.kid(i, 0)) }
+      if p.kidCount(i) > 0 && self.fnIsOpt(self.fnName) { self.vOpt(p, p.kid(i, 0)) }
+      else if p.kidCount(i) > 0 { self.vExpr(p, p.kid(i, 0)) }
     } else if n.kind == NK.ifst {
-      if n.text != "" { self.vFloatOpt(p, p.kid(i, 0), i) }
-      self.vExpr(p, p.kid(i, 0))
+      if n.text != "" {                          // if-let reads the presence flag
+        self.vPresence(p, p.kid(i, 0), i)
+        self.vOpt(p, p.kid(i, 0))
+      } else {
+        self.vExpr(p, p.kid(i, 0))
+      }
       if n.text != "" && self.off(n.text) < 0 { self.bad(p, i, format("the if-let binding `{}`", n.text)) }
       self.vBlockOrStmt(p, p.kid(i, 1))
       if p.kidCount(i) >= 3 { self.vBlockOrStmt(p, p.kid(i, 2)) }
@@ -2956,6 +3296,8 @@ struct Arm {
       let e = p.kid(i, 0)                      // a statement `catch` drops its value
       if e >= 0 && p.nodes[e].kind == NK.binop && p.nodes[e].text == "catch" {
         self.vCatch(p, e)
+      } else if self.userOptCall(p, e) {
+        self.vCall(p, e)                       // an optional result, dropped
       } else {
         self.vExpr(p, e)
       }
@@ -2971,6 +3313,8 @@ struct Arm {
     let n = p.nodes[i]
     if n.kind == NK.name {
       if self.off(n.text) < 0 { self.bad(p, i, format("the address of `{}`", n.text)) }
+    } else if self.isChain(p, i) {
+      self.bad(p, i, format("assigning through `?.{}`", n.text))
     } else if n.kind == NK.member {
       let base = p.kid(i, 0)
       let st = self.exprType(p, base)
@@ -3084,6 +3428,10 @@ struct Arm {
       if n.text != "true" && n.text != "false" && n.text != "null" &&
          n.text != "unreachable" && self.off(n.text) < 0 {
         self.bad(p, i, format("the name `{}` (no parameter or local of that name; module-level `var`/`let` has no storage here)", n.text))
+      } else if self.isOptName(n.text) {
+        // optional contexts read it whole (vOpt); as a plain value it would be
+        // its payload, present or not — the C backend rejects it too
+        self.bad(p, i, format("reading the optional `{}` as a plain value (use `orelse` or `if let`)", n.text))
       }
     } else if n.kind == NK.member {
       self.vMember(p, i)
@@ -3102,7 +3450,11 @@ struct Arm {
           if !self.hasField(n.text, p.nodes[fc].text) {
             self.bad(p, fc, format("the field `{}`, which struct `{}` does not declare", p.nodes[fc].text, n.text))
           }
-          if p.nodes[fc].first != -1 { self.vExpr(p, p.nodes[fc].first) }
+          if p.nodes[fc].first != -1 && self.fieldIsOpt(n.text, p.nodes[fc].text) {
+            self.vOpt(p, p.nodes[fc].first)       // a reference field: 0 is null
+          } else if p.nodes[fc].first != -1 {
+            self.vExpr(p, p.nodes[fc].first)
+          }
           fc = p.nodes[fc].next
         }
       } else {
@@ -3140,6 +3492,10 @@ struct Arm {
         self.bad(p, i, format("the prefix operator `{}`", n.text))
       }
     } else if n.kind == NK.tryx {
+      if self.optSrc(p, p.kid(i, 0)) {
+        // the error check reuses x1, which holds the optional's presence
+        self.bad(p, i, "`try` on a call that returns an optional")
+      }
       self.vExpr(p, p.kid(i, 0))
     } else if n.kind == NK.ifst {
       self.vStmt(p, i)
@@ -3148,6 +3504,10 @@ struct Arm {
     } else if n.kind == NK.binop {
       self.vBinop(p, i)
     } else if n.kind == NK.call {
+      if self.userOptCall(p, i) {
+        // its payload, present or not, as the value: the C backend rejects it
+        self.bad(p, i, "using an optional result as a plain value (use `orelse` or `if let`)")
+      }
       self.vCall(p, i)
     } else if n.kind == NK.range {
       self.bad(p, i, "a range outside a `for` header, a slice, or a switch pattern")
@@ -3158,6 +3518,10 @@ struct Arm {
   func vMember(self: *Arm, p: *Parser, i: i32) {
     let n = p.nodes[i]
     let base = p.kid(i, 0)
+    if self.isChain(p, i) {                    // a?.f is an optional itself
+      self.bad(p, i, format("reading `?.{}` as a plain value (use `orelse` or `if let`)", n.text))
+      return
+    }
     if p.nodes[base].kind == NK.name && p.nodes[base].text == "error" {
       if !self.hasErrVariant(n.text) {
         self.bad(p, i, format("`error.{}` (no error set declares that variant)", n.text))
@@ -3187,6 +3551,10 @@ struct Arm {
   }
   func vCatch(self: *Arm, p: *Parser, i: i32) {
     let n = p.nodes[i]
+    if self.optSrc(p, p.kid(i, 0)) {
+      // the error check reuses x1, which holds the optional's presence
+      self.bad(p, i, "`catch` on a call that returns an optional")
+    }
     self.vExpr(p, p.kid(i, 0))
     if n.typ != "" && self.off(n.typ) < 0 { self.bad(p, i, format("the catch binding `{}`", n.typ)) }
     self.vBlockOrExpr(p, p.kid(i, 1))
@@ -3219,20 +3587,24 @@ struct Arm {
       return
     }
     if op == "orelse" {
-      self.vFloatOpt(p, p.kid(i, 0), i)
-      self.vExpr(p, p.kid(i, 0))
-      self.vBlockOrExpr(p, p.kid(i, 1))
+      self.vPresence(p, p.kid(i, 0), i)
+      self.vOpt(p, p.kid(i, 0))
+      if self.optCtx(p, p.kid(i, 1)) { self.vOpt(p, p.kid(i, 1)) }
+      else { self.vBlockOrExpr(p, p.kid(i, 1)) }
+      return
+    }
+    if (op == "==" || op == "!=") &&
+       (self.isNullLit(p, p.kid(i, 0)) || self.isNullLit(p, p.kid(i, 1))) {
+      var o = p.kid(i, 0)                      // a presence test, whatever the type
+      if self.isNullLit(p, o) { o = p.kid(i, 1) }
+      self.vPresence(p, o, i)
+      self.vOpt(p, o)
       return
     }
     self.vExpr(p, p.kid(i, 0))
     self.vExpr(p, p.kid(i, 1))
     let lt = self.exprType(p, p.kid(i, 0))
     let rt = self.exprType(p, p.kid(i, 1))
-    if (op == "==" || op == "!=") &&
-       (self.isNullLit(p, p.kid(i, 0)) || self.isNullLit(p, p.kid(i, 1))) {
-      if self.isNullLit(p, p.kid(i, 0)) { self.vFloatOpt(p, p.kid(i, 1), i) } else { self.vFloatOpt(p, p.kid(i, 0), i) }
-      return                                   // a presence test, whatever the type
-    }
     if op == "==" || op == "!=" {
       if self.isStructName(lt) && self.fieldCount(lt) == 0 {
         self.bad(p, i, format("comparing `{}` values (the struct has no fields to compare)", lt))
@@ -3367,14 +3739,19 @@ struct Arm {
       if !self.isDeclaredFn(n.text) && !self.isBuiltinFn(n.text) && self.localType(n.text) != "fn" {
         self.bad(p, i, format("a call to `{}`, which is defined nowhere", n.text))
       }
-      var argc = 0
+      if self.optShapeClash(n.text) {
+        self.bad(p, i, format("a call to `{}`, which two declarations make optional in different places (calls are matched by name here)", n.text))
+      }
+      var argc: i32 = 0
+      var nreg: i32 = 0
       var ac = n.first
       while ac != -1 {
-        self.vExpr(p, ac)
+        nreg = nreg + self.vArg(p, ac, n.text, argc)
         argc = argc + 1
         ac = p.nodes[ac].next
       }
       if argc > 8 { self.bad(p, i, format("a call with {} arguments (only 8 fit in registers)", argc)) }
+      else if nreg > 8 { self.bad(p, i, format("a call whose arguments need {} registers (only 8 fit; a `T?` takes two)", nreg)) }
       return
     }
     let callee = n.first
@@ -3382,9 +3759,18 @@ struct Arm {
       self.bad(p, i, "a call through a computed callee")
       return
     }
+    if self.isChain(p, callee) {
+      self.bad(p, i, format("the method call `?.{}()` (only `?.field` is lowered)", p.nodes[callee].text))
+      return
+    }
     let recv = p.kid(callee, 0)
     let mname = p.nodes[callee].text
     let a0 = p.nodes[callee].next                 // first argument, -1 if none
+    var recvSt = self.exprType(p, recv)        // a struct's method (Type.m or v.m)
+    if p.nodes[recv].kind == NK.name && self.isStructName(p.nodes[recv].text) { recvSt = p.nodes[recv].text }
+    if self.isStructName(recvSt) && self.optShapeClash(mname) {
+      self.bad(p, i, format("a call to `{}`, which two declarations make optional in different places (calls are matched by name here)", mname))
+    }
     // the receiver-specific forms come first, exactly as genExpr dispatches them:
     // some of them do NOT evaluate every argument (Arena.alloc's first argument
     // is a type), so a blanket walk of the arguments would be wrong
@@ -3400,8 +3786,8 @@ struct Arm {
     }
     if p.nodes[recv].kind == NK.name && self.isStructName(p.nodes[recv].text) &&
        self.isStaticMethod(p.nodes[recv].text, mname) {
-      let nsm = self.vArgs(p, a0)          // Type.method(args): no receiver
-      if nsm > 8 { self.bad(p, i, format("a call with {} arguments (only 8 fit in registers)", nsm)) }
+      let nsm = self.vArgsOf(p, a0, mname, 0)   // Type.method(args): no receiver
+      if nsm > 8 { self.bad(p, i, format("a call whose arguments need {} registers (only 8 fit; a `T?` takes two)", nsm)) }
       return
     }
     if p.nodes[recv].kind == NK.name && p.nodes[recv].text == "Box" && mname == "new" {
@@ -3438,13 +3824,36 @@ struct Arm {
       return
     }
     self.vExpr(p, recv)
-    let margc = self.vArgs(p, a0) + 1             // +1 for the implicit self
-    if margc > 8 { self.bad(p, i, format("a call with {} arguments (only 8 fit in registers)", margc)) }
+    let margc = self.vArgsOf(p, a0, mname, 1) + 1  // +1 for the implicit self
+    if margc > 8 { self.bad(p, i, format("a call whose arguments need {} registers (only 8 fit; a `T?` takes two)", margc)) }
     if !self.isStructName(st) {
       self.bad(p, i, format("the method call `{}` on a value of type `{}`", mname, st))
     } else if !self.isDeclaredFn(mname) {
       self.bad(p, i, format("a call to method `{}`, which is defined nowhere", mname))
     }
+  }
+  // one argument to parameter `idx` of `fn`: a T? parameter reads it whole,
+  // in two registers. Returns the registers it takes.
+  func vArg(self: *Arm, p: *Parser, a: i32, fn: string, idx: i32) -> i32 {
+    if self.paramIsOpt(fn, idx) {
+      self.vOpt(p, a)
+      return 2
+    }
+    self.vExpr(p, a)
+    return 1
+  }
+  // the arguments of a call to `fn`, the first one bound to parameter `start`;
+  // returns the registers they take
+  func vArgsOf(self: *Arm, p: *Parser, first: i32, fn: string, start: i32) -> i32 {
+    var k: i32 = 0
+    var nr: i32 = 0
+    var a = first
+    while a != -1 {
+      nr = nr + self.vArg(p, a, fn, start + k)
+      k = k + 1
+      a = p.nodes[a].next
+    }
+    return nr
   }
   // verify an argument list, returning how many arguments it holds
   func vArgs(self: *Arm, p: *Parser, first: i32) -> i32 {
@@ -3509,6 +3918,7 @@ struct Arm {
     // (with argc/argv) is emitted separately and calls it.
     if structName == "" && n.text == "main" { self.fnName = "opo_usermain" } else { self.fnName = n.text }
     self.fnTest = 0
+    self.optNames = List<string>{}
     self.scopeNames = List<string>{}
     self.scopeOffs = List<i32>{}
     self.scopeTypes = List<string>{}
@@ -3542,6 +3952,10 @@ struct Arm {
       if p.nodes[c].kind == NK.param {
         io.println(format("\tstr\tx{}, [x29, #{}]", pi, self.off(p.nodes[c].text)))
         pi = pi + 1
+        if p.nodes[c].opt {                      // a T? param: its presence comes next
+          io.println(format("\tstr\tx{}, [x29, #{}]", pi, self.off(p.nodes[c].text) + 8))
+          pi = pi + 1
+        }
       }
       c = p.nodes[c].next
     }
@@ -3563,8 +3977,10 @@ struct Arm {
     io.println(format("{}:", self.retLbl()))
     // every exit funnels through here, so the armed defers run once, in reverse
     // (LIFO) order, around the return value
+    let keepOpt = self.fnIsOpt(self.fnName)      // a T? result is x0 and x1
     if self.defOffs.len > 0 {
-      io.println("\tstr\tx0, [sp, #-16]!")      // preserve the result
+      if keepOpt { io.println("\tstp\tx0, x1, [sp, #-16]!") }
+      else { io.println("\tstr\tx0, [sp, #-16]!") }   // preserve the result
       var dj = self.defNodes.len - 1
       while dj >= 0 {
         let dn = self.defNodes[dj]
@@ -3582,7 +3998,8 @@ struct Arm {
         io.println(format("Ldef{}:", skip))
         dj = dj - 1
       }
-      io.println("\tldr\tx0, [sp], #16")
+      if keepOpt { io.println("\tldp\tx0, x1, [sp], #16") }
+      else { io.println("\tldr\tx0, [sp], #16") }
     }
     self.epilogue(frame, io)
   }
@@ -3740,6 +4157,7 @@ struct Arm {
     self.curStruct = ""
     self.fnName = ""
     self.fnTest = 0
+    self.optNames = List<string>{}
     self.scopeNames = List<string>{}
     self.scopeOffs = List<i32>{}
     self.scopeTypes = List<string>{}
@@ -3780,6 +4198,7 @@ struct Arm {
         self.fnNames.append(n.text)
         self.fnRets.append(n.typ)
         self.fnElems.append(n.typ2)
+        self.fnOpts.append(n.opt)
         self.noteParams(p, c, n.text)
       } else if n.kind == NK.structd {
         self.structNames.append(n.text)
@@ -3792,11 +4211,13 @@ struct Arm {
             self.sfType.append(if p.nodes[m].typ != "" { p.nodes[m].typ } else { "i32" })
             self.sfElem.append(p.nodes[m].typ2)
             self.sfIndex.append(fidx)
+            self.sfOpt.append(p.nodes[m].opt)
             fidx = fidx + 1
           } else if p.nodes[m].kind == NK.fn {
             self.fnNames.append(p.nodes[m].text)   // method name (stable); return type
             self.fnRets.append(p.nodes[m].typ)
             self.fnElems.append(p.nodes[m].typ2)
+            self.fnOpts.append(p.nodes[m].opt)
             self.noteParams(p, m, p.nodes[m].text)
             // `func from(v: i32) -> T?` inside a struct has no `self`: it is a
             // STATIC method, called as Type.from(v) with no receiver at all
@@ -4591,7 +5012,8 @@ func newArm() -> Arm {
     freestanding: false, testMode: false,
     loopId: 0, loopKind: 0, curStruct: "", fnName: "", fnTest: 0, lbl: 0,
     errs: List<string>{}, visNames: List<string>{}, visLam: 0, visBase: 0,
-    arrNames: List<string>{}
+    arrNames: List<string>{}, optNames: List<string>{}, fnOpts: List<bool>{},
+    fpOpt: List<bool>{}, sfOpt: List<bool>{}
   }
 }
 
@@ -4674,7 +5096,7 @@ func emitTwo(modSrc: string, mainSrc: string, io: Console) {
     toks.append(mt[i])
     i = i + 1
   }
-  var p = Parser{ toks: toks, pos: 0, nodes: List<Node>{}, nsl: false, lastTypeArg: "" }
+  var p = Parser{ toks: toks, pos: 0, nodes: List<Node>{}, nsl: false, lastTypeArg: "", lastOpt: false }
   let root = p.program()
   let errs = checkProgram(&p, root, false, wantRunner(&p, root, false))
   if errs.len > 0 {
@@ -4846,7 +5268,7 @@ func main(ctx: Context) throws {
   var m = Merger{ seen: List<string>{}, toks: List<Token>{}, dir: dirOf(path) }
   for d in importsOf(src) { m.addModule(d, ctx) }
   m.addTokens(src, false, path)                  // the root keeps its main/tests
-  var p = Parser{ toks: m.toks, pos: 0, nodes: List<Node>{}, nsl: false, lastTypeArg: "" }
+  var p = Parser{ toks: m.toks, pos: 0, nodes: List<Node>{}, nsl: false, lastTypeArg: "", lastOpt: false }
   let root = p.program()
   let errs = checkProgram(&p, root, wantFree, wantRunner(&p, root, wantTest))
   if errs.len > 0 {
@@ -5009,11 +5431,16 @@ test "emits enum ordinals and enum switch patterns" {
   assert(io.out.contains("b.eq\tLarm"))
 }
 
-test "emits optionals: null sentinel + orelse short-circuit" {
+test "emits optionals: a presence flag of their own, and orelse short-circuits" {
   var io = FakeConsole{}
-  emitAsm("func run() -> i32 { let x: i32? = null\n return x orelse 5 }", io)
-  assert(io.out.contains("cmp\tx0, #0"))     // present-check
-  assert(io.out.contains("b.ne\tLorelse"))   // short-circuit: skip default if present
+  emitAsm("func run() -> i32 { let x: i32? = 0\n return x orelse 5 }", io)
+  // a present 0 is not null (F45): the flag is a word of its own, after the payload
+  assert(io.out.contains("\tmov\tx1, #1\n\tstr\tx0, [x29, #16]\n\tstr\tx1, [x29, #24]\n"))
+  // orelse reads the flag, and skips the default when it is set
+  assert(io.out.contains("\tldr\tx0, [x29, #16]\n\tldr\tx1, [x29, #24]\n\tcbnz\tx1, Lorelse"))
+  var io2 = FakeConsole{}
+  emitAsm("func run() -> i32 { let x: i32? = null\n return x orelse 5 }", io2)
+  assert(io2.out.contains("\tmov\tx0, #0\n\tmov\tx1, #0\n\tstr\tx0, [x29, #16]\n"))
 }
 
 test "emits a malloc-based List (new/append/index/len/for-in)" {

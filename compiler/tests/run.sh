@@ -1741,18 +1741,20 @@ PROG
   else
     printf "  FAIL  self-hosted aarch64 enum end-to-end: exit %s (expected 37)\n" "$enrc"; status=1
   fi
-  # native optionals: null sentinel + orelse
+  # native optionals: a presence flag of their own + orelse (F45: a present 0
+  # was the null sentinel, so `z orelse 50` gave 50 and this exited 104)
   cat > $SCRATCH/opo_arm_opt.opo <<'PROG'
 profile app
-func pick(a: i32, b: i32) -> i32 { return a orelse b }
+func pick(a: i32?, b: i32) -> i32 { return a orelse b }
 func run() -> i32 { let x: i32? = null
-  return pick(0, 42) + pick(7, 99) + (x orelse 5) }
+  let z: i32? = 0
+  return pick(x, 42) + pick(7, 99) + (x orelse 5) + (z orelse 50) }
 PROG
   ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_opt.opo > $SCRATCH/opo_arm_opt.s 2>/dev/null || true
   clang $SCRATCH/opo_arm_opt.s -o $SCRATCH/opo_arm_optbin 2>/dev/null
   set +e; $SCRATCH/opo_arm_optbin; optrc=$?; set -e
   if [ "$optrc" = "54" ]; then
-    printf "  ok    self-hosted aarch64 optionals run natively (orelse: 42+7+5 = 54)\n"
+    printf "  ok    self-hosted aarch64 optionals run natively (orelse: 42+7+5+0 = 54)\n"
   else
     printf "  FAIL  self-hosted aarch64 optionals end-to-end: exit %s (expected 54)\n" "$optrc"; status=1
   fi
@@ -11291,9 +11293,9 @@ echo "== an optional of float type keeps its payload a float (C, native, self-ho
 # `f64?` parameter got 2.5 as the integer 2. The payload word now holds the
 # double's bits, and orelse, if-let, lets, assignments, returns and
 # parameters take it through the float registers. C was right. The
-# self-hosted backend's null is the 0 sentinel, so a present 0.0 read as null
-# (`orelse` gave the default, `== null` was true) and an if-let binding read
-# the bits as an integer; a presence test on a float is now E9001 there.
+# self-hosted backend's null was the 0 sentinel, so a present 0.0 read as null
+# (`orelse` gave the default, `== null` was true); that was E9001 until its
+# optionals got a presence flag (F45), and now it prints what C does.
 cat > $SCRATCH/opo_optfloat.opo <<'PROG'
 profile app
 struct Gauge {
@@ -11375,12 +11377,14 @@ for b in run native; do
     printf "  FAIL  %s float optionals: %s (want 2.5 0.25|0.5 3.75 2.5 0.125|2.5 0.25 2.5 0.25|4.5|4.5 0.25|5|2.75|none|0.5|0.1 0.1 0.5|true|0 0.1|)\n" "$bl" "$ofo"; status=1
   fi
 done
+rm -f $SCRATCH/optfloatsh_bin
 ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_optfloatsh.opo > $SCRATCH/optfloatsh.s 2>$SCRATCH/optfloatsh.err || true
-ofn=$(grep -c "error\[E9001\].*an optional of float type" $SCRATCH/optfloatsh.err || true)
-if [ "$ofn" = "3" ] && [ ! -s $SCRATCH/optfloatsh.s ]; then
-  printf "  ok    self-hosted: orelse, if-let and == null on a float optional are E9001\n"
+clang $SCRATCH/optfloatsh.s -o $SCRATCH/optfloatsh_bin 2>/dev/null || true
+ofs=$( [ -x $SCRATCH/optfloatsh_bin ] && $SCRATCH/optfloatsh_bin | tr '\n' '|' || true)
+if [ "$ofs" = "0|0|" ]; then
+  printf "  ok    self-hosted: a present 0.0 is present to orelse, if-let and == null\n"
 else
-  printf "  FAIL  self-hosted float optional: %s E9001s, %s bytes of assembly (want 3, 0)\n" "$ofn" "$(wc -c < $SCRATCH/optfloatsh.s)"; status=1
+  printf "  FAIL  self-hosted float optional printed '%s' (want 0|0|) %s\n" "$ofs" "$(head -1 $SCRATCH/optfloatsh.err)"; status=1
 fi
 
 echo
@@ -11389,7 +11393,8 @@ echo "== an optional's string, bool and sized payloads keep their class (C, nati
 # default alone: a string? printed its address, a bool? printed 0/1, and a
 # u64? bound by if-let printed -1 and compared as signed. The self-hosted
 # backend typed every if-let binding i32 (a string? printed its address), and
-# its null is the 0 sentinel, so a present `false` read as null.
+# its null was the 0 sentinel, so a present `false` read as null (E9001 until
+# F45 gave its optionals a presence flag).
 cat > $SCRATCH/opo_optclass.opo <<'PROG'
 profile app
 struct Shelf {
@@ -11503,12 +11508,133 @@ if [ "$oco" = "hi x some x|hi|some|tall|" ]; then
 else
   printf "  FAIL  self-hosted if-let string binding: %s (want hi x some x|hi|some|tall|)\n" "$oco"; status=1
 fi
+rm -f $SCRATCH/optboolsh_bin
 ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_optboolsh.opo > $SCRATCH/optboolsh.s 2>$SCRATCH/optboolsh.err || true
-obn=$(grep -c "error\[E9001\].*an optional of bool type" $SCRATCH/optboolsh.err || true)
-if [ "$obn" = "2" ] && [ ! -s $SCRATCH/optboolsh.s ]; then
-  printf "  ok    self-hosted: orelse and if-let on a bool optional are E9001\n"
+clang $SCRATCH/optboolsh.s -o $SCRATCH/optboolsh_bin 2>/dev/null || true
+obs=$( [ -x $SCRATCH/optboolsh_bin ] && $SCRATCH/optboolsh_bin | tr '\n' '|' || true)
+if [ "$obs" = "false|false|" ]; then
+  printf "  ok    self-hosted: a present false is present to orelse and if-let\n"
 else
-  printf "  FAIL  self-hosted bool optional: %s E9001s, %s bytes of assembly (want 2, 0)\n" "$obn" "$(wc -c < $SCRATCH/optboolsh.s)"; status=1
+  printf "  FAIL  self-hosted bool optional printed '%s' (want false|false|) %s\n" "$obs" "$(head -1 $SCRATCH/optboolsh.err)"; status=1
+fi
+
+echo
+echo "== F45: a self-hosted optional has a presence flag of its own =="
+# codegen_arm.opo's null was the 0 sentinel, so `let k: i64? = 0` then
+# `k orelse 5` gave 5 and `k == null` held, and the same for a 0 returned
+# from a `-> i64?` or passed to an `i64?` parameter. An optional local is now
+# two words (the payload, then presence), a `-> T?` returns presence in x1, a
+# `T?` parameter takes two registers, and `?.` reads a field of an optional
+# struct. What still has one word refuses an optional: a scalar `T?` field,
+# a `List<T?>`, and a presence test on a value that is not a declared optional.
+cat > $SCRATCH/opo_f45.opo <<'PROG'
+profile app
+struct Cfg {
+  port: i64
+  func portIf(self: Cfg, on: bool) -> i64? {
+    if on { return self.port }
+    return null
+  }
+  func bump(self: Cfg, d: i64?, by: i64) -> i64 {
+    return (d orelse 100) + by
+  }
+}
+func find(v: i64) -> i64? {
+  if v < 0 { return null }
+  return v
+}
+func show(o: i64?) -> i64 {
+  return o orelse 99
+}
+func portOr(c: Cfg?, dflt: i64) -> i64 {
+  return c?.port orelse dflt
+}
+func twice(n: i64?) -> i64? {
+  defer { println("deferred") }
+  if let v = n { return v * 2 }
+  return null
+}
+func main(ctx: Context) {
+  let k: i64? = 0
+  println(k orelse 5)
+  if k == null { println("null") } else { println("present") }
+  if let v = k { println(v) } else { println("none") }
+  var m: i64? = null
+  println(m orelse 7)
+  m = 0
+  println(m orelse 7)
+  if m != null { println("m present") }
+  let f = find(0)
+  println(f orelse 3)
+  println(find(0 - 1) orelse 3)
+  println(show(0))
+  println(show(k))
+  let c = Cfg{ port: 0 }
+  println(c.portIf(true) orelse 9)
+  println(c.portIf(false) orelse 9)
+  println(c.bump(m, 1))
+  println(portOr(c, 7))
+  let none: Cfg? = null
+  println(portOr(none, 7))
+  let t = twice(0)
+  println(t orelse 5)
+}
+PROG
+cat > $SCRATCH/opo_f45r.opo <<'PROG'
+profile app
+struct P {
+  n: i64?
+}
+struct A {
+  v: i64
+  func put(self: A, x: i64?, y: i64) -> i64 { return (x orelse 0) + y }
+}
+struct B {
+  v: i64
+  func put(self: B, x: i64, y: i64) -> i64 { return x + y }
+}
+func find(v: i64) -> i64? {
+  if v < 0 { return null }
+  return v
+}
+func main(ctx: Context) {
+  let a: i64 = 0
+  println(a orelse 5)
+  let k: i64? = 3
+  println(k + 1)
+  var xs = List<i64?>{}
+  xs.append(1)
+  println(find(0) * 2)
+  let b = B{ v: 1 }
+  println(b.put(5, 6))
+}
+PROG
+f45want="0|present|0|7|0|m present|0|3|0|0|0|9|1|0|7|deferred|0|"
+f45c=$(./build/opo run $SCRATCH/opo_f45.opo 2>&1 | tr '\n' '|' || true)
+rm -f $SCRATCH/opo_f45_bin
+./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_f45.opo > $SCRATCH/opo_f45.s 2>$SCRATCH/opo_f45.err || true
+clang $SCRATCH/opo_f45.s -o $SCRATCH/opo_f45_bin 2>/dev/null || true
+f45s=$( [ -x $SCRATCH/opo_f45_bin ] && $SCRATCH/opo_f45_bin | tr '\n' '|' || true)
+if [ "$f45c" = "$f45want" ] && [ "$f45s" = "$f45want" ]; then
+  printf "  ok    self-hosted: a present 0 through let, assignment, orelse, if-let, == null, ?., returns and arguments\n"
+else
+  printf "  FAIL  self-hosted optionals: C '%s', self-hosted '%s' (want %s) %s\n" "$f45c" "$f45s" "$f45want" "$(head -1 $SCRATCH/opo_f45.err)"; status=1
+fi
+./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_f45r.opo > $SCRATCH/opo_f45r.s 2>$SCRATCH/opo_f45r.err || true
+f45r=$(grep -c "error\[E9001\]" $SCRATCH/opo_f45r.err || true)
+f45rm=0
+for f45pat in "3:3: error\[E9001\]: self-hosted backend does not support the optional field \`n: i64?\`" \
+              "17:10: error\[E9001\]: self-hosted backend does not support \`xs\`, a container of optionals" \
+              "19:21: error\[E9001\]: self-hosted backend does not support a presence test on a \`i64\` value that is not a declared optional" \
+              "21:13: error\[E9001\]: self-hosted backend does not support reading the optional \`k\` as a plain value" \
+              "24:11: error\[E9001\]: self-hosted backend does not support using an optional result as a plain value" \
+              "26:17: error\[E9001\]: self-hosted backend does not support a call to \`put\`, which two declarations make optional in different places"; do
+  if grep -q "opo_f45r.opo:$f45pat" $SCRATCH/opo_f45r.err; then f45rm=$((f45rm + 1)); fi
+done
+if [ "$f45r" = "6" ] && [ "$f45rm" = "6" ] && [ ! -s $SCRATCH/opo_f45r.s ]; then
+  printf "  ok    self-hosted: a scalar T? field, a List<T?>, a presence test on an i64, a T? read plain and a name optional two ways are E9001\n"
+else
+  printf "  FAIL  self-hosted optional refusals: %s E9001s (%s as expected), %s bytes of assembly (want 6, 6, 0): %s\n" "$f45r" "$f45rm" "$(wc -c < $SCRATCH/opo_f45r.s)" "$(tr '\n' ' ' < $SCRATCH/opo_f45r.err)"; status=1
 fi
 
 echo
