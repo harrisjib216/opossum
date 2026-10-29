@@ -1172,6 +1172,7 @@ static Type through_targs(Ctx *c, StructSig *s, Node *tn, Type t, Node *targs);
 static Node *ret_tnode(Node *fn);
 static Node *find_kid_kind(Node *n, NodeKind k);
 static int is_local_name(Ctx *c, Token t);
+static void type_text(Type t, char *buf, size_t cap);
 static Node *value_tnode(Ctx *c, Node *e, int depth);
 static Node *call_tnode(Ctx *c, Node *n, int depth);
 static Type tn_type(Ctx *c, Node *tn);
@@ -1201,6 +1202,44 @@ static int has_builtin_len(Ctx *c, Node *base, Type bt) {
   return tn->kind == ND_TYPE_NAME && !struct_lookup(c, tn->tok) &&
          (name_is(tn->tok, "string") || name_is(tn->tok, "List") ||
           name_is(tn->tok, "Map") || name_is(tn->tok, "Channel"));
+}
+
+/* The enum whose case `e` names, `Color.blue` or `Shape.rect(…)`, or NULL. Its
+ * value has that enum's type, not its backing integer's: `takes(Color.blue)`
+ * passed 2 to an `i64` parameter (F41). */
+static EnumSig *enum_case_of(Ctx *c, Node *e) {
+  if (e && e->kind == ND_CALL && e->nkids) e = e->kids[0];
+  if (!e || e->kind != ND_MEMBER || !e->nkids || e->kids[0]->kind != ND_IDENT ||
+      is_local_name(c, e->kids[0]->tok))
+    return NULL;
+  EnumSig *en = enum_lookup(c, e->kids[0]->tok);
+  return en && enum_has_variant(en, e->tok) ? en : NULL;
+}
+
+/* the enum a value of type `t` belongs to, or NULL */
+static EnumSig *enum_of_type(Ctx *c, Type t) {
+  return t.kind == T_NAMED ? enum_lookup(c, t.name) : NULL;
+}
+
+/* An enum value is not a number (§9): comparing one with a number, or with a
+ * case of another enum, compared backing integers (F41). 1 if reported. */
+static int check_enum_compare(Ctx *c, Token at, Type a, Type b) {
+  EnumSig *ea = enum_of_type(c, a), *eb = enum_of_type(c, b);
+  if (!ea && !eb) return 0;
+  if (ea && eb) {
+    if (same_name(a, b)) return 0;
+    ERR(c, SEMA_E_NUM_MIX, at, "cannot compare a `%.*s` with a `%.*s`", a.name.len,
+        a.name.start, b.name.len, b.name.start);
+    return 1;
+  }
+  Type e = ea ? a : b, o = ea ? b : a;
+  if (!t_numeric(o)) return 0;
+  char got[80];
+  type_text(o, got, sizeof got);
+  ERR(c, SEMA_E_NUM_MIX, at,
+      "cannot compare a `%.*s` with %s: an enum value is not a number (§9)",
+      e.name.len, e.name.start, got);
+  return 1;
 }
 
 /* infer a type for an expression, checking it (and its children) as we go */
@@ -1244,6 +1283,7 @@ static Type infer(Ctx *c, Node *n) {
           if (left) a = p;
           else b = p;
         }
+        if (check_enum_compare(c, n->tok, a, b)) return t_of(T_BOOL);
         if (t_numeric(a) || t_numeric(b))
           check_untyped_operands(c, n, unify_numeric(c, n, a, b), a, b);
         /* two constants compare exactly, before either has a type (§6):
@@ -1289,7 +1329,13 @@ static Type infer(Ctx *c, Node *n) {
           ERR(c, SEMA_E_NONBOOL_OP, n->kids[0]->tok, "operand of `!` must be `bool`");
         return t_of(T_BOOL);
       }
-      if (n->tok.kind == TOK_MINUS || n->tok.kind == TOK_TILDE) return x;
+      if (n->tok.kind == TOK_MINUS || n->tok.kind == TOK_TILDE) {
+        if (enum_of_type(c, x)) { /* `-Color.blue` negated its backing integer */
+          ERR(c, SEMA_E_NUM_MIX, n->tok, "operator needs numeric operands");
+          return t_of(T_UNKNOWN);
+        }
+        return x;
+      }
       /* `*p` is its pointee and `<-ch` its channel's element */
       if (n->tok.kind == TOK_STAR || n->tok.kind == TOK_CHANARROW)
         return tn_type(c, value_tnode(c, n, 0));
@@ -1314,12 +1360,27 @@ static Type infer(Ctx *c, Node *n) {
     case ND_CALL: {
       Node *callee = n->kids[0];
       int nargs = 0;
-      Type a1 = t_of(T_UNKNOWN); /* the second argument's type */
+      Type a0 = t_of(T_UNKNOWN), a1 = t_of(T_UNKNOWN); /* the first two arguments' types */
       for (int i = 1; i < n->nkids; i++)
         if (n->kids[i]->kind == ND_ARG) {
           Type at = infer(c, arg_value(n->kids[i]));
+          if (nargs == 0) a0 = at;
           if (nargs++ == 1) a1 = at;
         } else infer(c, n->kids[i]); /* check other children */
+      /* `Shape.rect(3, 4)` is a `Shape` */
+      EnumSig *ec = enum_case_of(c, n);
+      if (ec) return (Type){T_NAMED, 0, ec->name};
+      /* `T(x)` converts a number (§6); an enum value is none (§9), so
+       * `i64(Color.blue)` is no way to its backing integer */
+      if (callee->kind == ND_IDENT && nargs == 1 && enum_of_type(c, a0) &&
+          (is_int_name(callee->tok) || is_float_name(callee->tok)) &&
+          !is_local_name(c, callee->tok)) {
+        ERR(c, SEMA_E_ASSIGN_TYPE, first_tok(call_arg(n, 0)),
+            "`%.*s(…)` converts a number, but this value is a `%.*s` (§9: an enum "
+            "value is not a number)",
+            callee->tok.len, callee->tok.start, a0.name.len, a0.name.start);
+        return (Type){is_int_name(callee->tok) ? T_INT : T_FLOAT, 0, callee->tok};
+      }
       if (callee->kind == ND_IDENT) {
         if (name_is(callee->tok, "format")) return t_of(T_STRING);
         if (name_is(callee->tok, "wrapTruncate"))
@@ -1384,6 +1445,8 @@ static Type infer(Ctx *c, Node *n) {
       for (int i = 1; i < n->nkids; i++) infer(c, n->kids[i]);
       return (Type){T_NAMED, 0, n->kids[0]->tok};
     case ND_MEMBER: {
+      EnumSig *ec = enum_case_of(c, n); /* `Color.blue` is a `Color` */
+      if (ec) return (Type){T_NAMED, 0, ec->name};
       Type base = infer(c, n->kids[0]);
       /* field access on a value of known struct type (or a pointer to one) →
        * the field's type, read through the value's type arguments */
@@ -2966,6 +3029,8 @@ static Node *subst_result(Ctx *c, Node *rt, Node *gens, TBind *b, int nb) {
 static Node *call_tnode(Ctx *c, Node *n, int depth) {
   Node *callee = n->nkids ? n->kids[0] : NULL;
   if (!callee) return NULL;
+  EnumSig *ec = enum_case_of(c, n); /* `Shape.rect(3, 4)` is a `Shape` */
+  if (ec) return keep_made(c, node_new(ND_TYPE_NAME, ec->name));
   if (callee->kind == ND_IDENT || callee->kind == ND_GENERIC) {
     Sym *fs = scope_lookup(c->scope, callee->tok);
     if (fs && fs->tnode && fs->tnode->kind == ND_TYPE_FUNC) return fn_type_ret(fs->tnode);
@@ -3049,9 +3114,13 @@ static Node *call_tnode(Ctx *c, Node *n, int depth) {
 static Node *value_tnode(Ctx *c, Node *e, int depth) {
   if (!e || depth > 16) return NULL;
   switch (e->kind) {
+    case ND_MEMBER: {
+      EnumSig *ec = enum_case_of(c, e); /* `Color.blue` is a `Color` */
+      if (ec) return keep_made(c, node_new(ND_TYPE_NAME, ec->name));
+      return storage_tnode(c, e);
+    }
     case ND_IDENT:
     case ND_SELF:
-    case ND_MEMBER:
       return storage_tnode(c, e);
     case ND_OPTMEMBER: {
       /* `p?.v` is a `V?`, one optional however long the chain */
@@ -3782,9 +3851,38 @@ static void check_switch_arm_ranges(Ctx *c, Node *sw) {
   }
 }
 
+/* An arm matches when its pattern equals the subject, so the two have one
+ * type: `switch n { Color.blue => … }` over an `i64` matched `n == 2`, and
+ * `switch c { 2 => … }` over a `Color` its backing integer (F41). */
+static void check_switch_arm_types(Ctx *c, Node *sw) {
+  if (!sw->nkids) return;
+  Type t = subject_type(c, sw->kids[0]);
+  if (!enum_of_type(c, t) && !t_numeric(t)) return;
+  for (int i = 1; i < sw->nkids; i++) {
+    Node *arm = sw->kids[i];
+    if (arm->kind != ND_ARM || (arm->flags & F_ELSE)) continue;
+    for (int p = 0; p + 1 < arm->nkids; p++) {
+      Node *pat = arm->kids[p];
+      Node *v = pat->kind == ND_RANGE && pat->nkids ? pat->kids[0] : pat;
+      Type pt = quiet_type(c, v);
+      if (!enum_of_type(c, t) && !enum_of_type(c, pt)) continue;
+      if (enum_of_type(c, t) && enum_of_type(c, pt) && same_name(t, pt)) continue;
+      if (!enum_of_type(c, pt) && !t_numeric(pt)) continue;
+      char want[80], got[80];
+      type_text(t, want, sizeof want);
+      type_text(pt, got, sizeof got);
+      ERR(c, SEMA_E_NUM_MIX, first_tok(pat),
+          "this pattern is %s, but the `switch` is over %s (an enum value is not "
+          "a number, §9)",
+          got, want);
+    }
+  }
+}
+
 static void check_switch(Ctx *c, Node *sw, int is_expr) {
   check_switch_exhaustive(c, sw, is_expr);
   check_switch_arm_ranges(c, sw);
+  check_switch_arm_types(c, sw);
   for (int i = 0; i < sw->nkids; i++) {
     Node *arm = sw->kids[i];
     if (i == 0 || arm->kind != ND_ARM) {

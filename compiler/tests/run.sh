@@ -12482,6 +12482,47 @@ enum_idx_rejects "a let: i32 of an enumerate index" E0012 8:9 '    let k: i32 = 
 enum_idx_rejects "an enumerate index compared with an i32" E0011 9:10 '    let n: i32 = 5
     if i == n { ctx.io.println(n) }'
 enum_idx_rejects "a slice's enumerate index handed to an i8" E0012 8:61 '    for (j, w) in words.enumerate() { ctx.io.println(takes8(j)) }'
+echo
+echo "== an enum value is its enum's type, not a number (F41) =="
+# `Color.blue` was untyped, so with `func takes(x: i64) -> i64 { return x * 10 }`
+# `takes(Color.blue)` printed 20 in both backends, and `c == 2`, `Color.blue + 1`,
+# `i64(Color.blue)` and `switch n { Color.blue => … }` over an `i64` all read the
+# backing integer. An enum value is a `Color`: handing it where a number is
+# declared is E0012, and comparing or computing with it as one is E0011. §9 gives
+# no conversion to the backing integer, so `i64(Color.blue)` is E0012 too.
+enum_rejects() {  # $1 = label, $2 = code, $3 = line:col, $4 = lines of main
+  printf 'profile app\nenum Color { red, green, blue }\nenum Level { low, high }\nenum Shape { circle(f64), point }\nstruct S { n: i64 }\nfunc takes(x: i64) -> i64 { return x * 10 }\nfunc takesf(x: f64) -> f64 { return x }\nfunc main(ctx: Context) {\n  let c = Color.blue\n  var xs = List<i64>{}\n  if c == Color.blue && xs.len == 0 && Level.low != Level.high { ctx.io.println(format("{} {}", c, Level.high)) }\n%s\n}\n' "$4" > $SCRATCH/opo_enty.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_enty.opo >$SCRATCH/enty.txt 2>&1; nc=$?
+  ./build/opo run $SCRATCH/opo_enty.opo >$SCRATCH/enty_r.txt 2>&1; nr=$?
+  ./build/opo native $SCRATCH/opo_enty.opo >$SCRATCH/enty_n.txt 2>&1; nn=$?
+  set -e
+  if [ "$nc" -eq 0 ] || [ "$nr" -eq 0 ] || [ "$nn" -eq 0 ]; then
+    printf "  FAIL  %s was accepted (check %s, run %s, native %s)\n" "$1" "$nc" "$nr" "$nn"; status=1
+  elif grep -q "opo_enty.opo:$3: error\[$2\]" $SCRATCH/enty.txt && grep -q ': 1 error(s)' $SCRATCH/enty.txt &&
+       grep -q "opo_enty.opo:$3: error\[$2\]" $SCRATCH/enty_r.txt &&
+       grep -q "opo_enty.opo:$3: error\[$2\]" $SCRATCH/enty_n.txt; then
+    printf "  ok    %s is error[%s] at %s, in both backends\n" "$1" "$2" "$3"
+  else
+    printf "  FAIL  %s: expected only error[%s] at %s, got: %s\n" "$1" "$2" "$3" "$(tr '\n' ' ' < $SCRATCH/enty.txt)"; status=1
+  fi
+}
+enum_rejects "an enum case handed to an i64 parameter" E0012 12:24 '  ctx.io.println(takes(Color.blue))'
+enum_rejects "an enum binding handed to an i64 parameter" E0012 12:24 '  ctx.io.println(takes(c))'
+enum_rejects "an enum case appended to a List<i64>" E0012 12:13 '  xs.append(Color.blue)'
+enum_rejects "an enum case in an i64 struct field" E0012 12:17 '  let s = S{ n: Color.blue }'
+enum_rejects "a let: i64 of an enum value" E0012 12:7 '  let k: i64 = c'
+enum_rejects "an enum value assigned to an i64" E0012 13:3 '  var m: i64 = 0
+  m = Color.green'
+enum_rejects "a tagged case handed to an f64 parameter" E0012 12:25 '  ctx.io.println(takesf(Shape.circle(2.0)))'
+enum_rejects "i64(Color.blue), a conversion §9 does not give" E0012 12:22 '  ctx.io.println(i64(Color.blue))'
+enum_rejects "an enum value compared with an integer" E0011 12:20 '  ctx.io.println(c == 2)'
+enum_rejects "a case of another enum compared with it" E0011 12:20 '  ctx.io.println(c == Level.high)'
+enum_rejects "arithmetic on an enum case" E0011 12:29 '  ctx.io.println(Color.blue + 1)'
+enum_rejects "an enum case as a pattern of an i64 switch" E0011 13:29 '  let n: i64 = 2
+  ctx.io.println(switch n { Color.blue => "b"  else => "x" })'
+enum_rejects "an integer pattern of an enum switch" E0011 12:29 '  ctx.io.println(switch c { 2 => "b"  else => "x" })'
+enum_rejects "an enum case as an if condition" E0009 12:12 '  if Color.red { ctx.io.println(1) }'
 
 echo
 if [ "$status" -eq 0 ]; then

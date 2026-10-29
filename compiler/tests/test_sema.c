@@ -581,6 +581,28 @@ int main(void) {
   expect("an enumerate index handed to an i8",
          "func t(x: i8) {}\nfunc f(a: [4]i64) { for (i, v) in a.enumerate() { t(i) } }",
          SEMA_E_ASSIGN_TYPE);
+  /* an enum value is its enum's type, not a number (F41) */
+#define COLOR "enum Color { red, green, blue }\nenum Level { low, high }\n"
+  expect("an enum case handed to an i64",
+         COLOR "func t(x: i64) {}\nfunc f() { t(Color.blue) }", SEMA_E_ASSIGN_TYPE);
+  expect("an enum case returned from -> i64",
+         COLOR "func f() -> i64 { return Color.blue }", SEMA_E_ASSIGN_TYPE);
+  expect("i64() of an enum case", COLOR "func f() { let n = i64(Color.blue) }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("an enum value compared with an integer",
+         COLOR "func f(c: Color) -> bool { return c == 1 }", SEMA_E_NUM_MIX);
+  expect("cases of two enums compared",
+         COLOR "func f(c: Color) -> bool { return c == Level.low }", SEMA_E_NUM_MIX);
+  expect("an integer pattern of an enum switch",
+         COLOR "func f(c: Color) -> i64 { return switch c { 1 => 1  else => 0 } }",
+         SEMA_E_NUM_MIX);
+  expect("an enum value within its own enum ok",
+         COLOR "func t(x: Color) {}\n"
+         "func f(c: Color) -> bool { t(Color.red)\n var l = List<Color>{}\n l.append(c)\n"
+         " return c == Color.red && c != l[0] && Color.red < c }",
+         0);
+#undef COLOR
+
   expect("an enumerate index against a .len ok",
          "func f(a: []i64) -> i64 { var n = 0\n"
          " for (i, v) in a.enumerate() { if i + 1 < a.len { n = n + i } }\n return n }",
