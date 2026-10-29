@@ -1,4 +1,5 @@
 #include "sema.h"
+#include "num.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -139,6 +140,15 @@ typedef struct {
   Node *decl;
 } EnumSig;
 
+/* a constant sema typed, to be written back as one literal (§6) */
+typedef struct {
+  Node *n;
+  Token at;      /* where it was: the literal keeps that position */
+  NodeKind kind; /* ND_INT, ND_FLOAT or ND_BOOL */
+  int neg;       /* a negative number becomes `-` over the literal */
+  char *text;
+} Fold;
+
 typedef struct {
   FnSig fns[256];
   int nfns;
@@ -153,6 +163,18 @@ typedef struct {
    * literal's type, …): never part of the tree, freed when sema is done */
   Node **made;
   int nmade, capmade;
+  /* constants that got a type, written back as literals when sema is done;
+   * the constant errors already reported, by where they start; the diagnostics
+   * that are real (a quiet probe writes to its own); and the untyped `const`
+   * declarations too wide for any backend's storage, dropped once every use of
+   * them is a literal */
+  Fold *folds;
+  int nfolds, capfolds;
+  Node **reported;
+  int nreported, capreported;
+  Diagnostics *main_d;
+  Node **drop;
+  int ndrop, capdrop;
 } SemaTables;
 
 /* one enclosing loop, for labels and `loop` as a value (§8) */
@@ -541,129 +563,15 @@ static void check_struct_eq(Ctx *c, Node *n, Type a, Type b) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Integer constants and the range of the type they adapt to (F26)      */
+/* Untyped constants (§6) and the type they take (F26, F33)             */
 /* ------------------------------------------------------------------ */
 
 static Node *top_decl(Ctx *c, NodeKind kind, Token name);
 static Node *value_kid(Node *n);
 static Token first_tok(Node *n);
 static int is_type_kind(NodeKind k);
-
-/* A folded integer constant, held as sign + magnitude so that all of `i64` and
- * all of `u64` fit one shape. `ok` is 0 for everything that is not an integer
- * constant — a local, a call, `x / 0`, a wrapping operator, a fold that ran
- * past 2^64 — and sema then says nothing about it. `over` marks a *literal*
- * too wide for 64 bits: no integer type can hold it, and `src` is the token to
- * report it at. */
-typedef struct {
-  int ok;
-  int neg;
-  int over;
-  unsigned long long mag;
-  Token src;
-} CInt;
-
-static CInt cint_none(void) {
-  CInt r = {0, 0, 0, 0, {0}};
-  return r;
-}
-static CInt cint_make(int neg, unsigned long long mag) {
-  CInt r = cint_none();
-  r.ok = 1;
-  r.neg = mag ? neg : 0; /* there is only one zero */
-  r.mag = mag;
-  return r;
-}
-
-/* `42`, `0xFF`, `0o755`, `0b1010`, `1_000_000` → its value */
-static CInt cint_literal(Token t) {
-  const char *p = t.start, *end = t.start + t.len;
-  int base = 10, digits = 0;
-  unsigned long long v = 0;
-  CInt r;
-  if (t.len > 2 && p[0] == '0') {
-    if (p[1] == 'x' || p[1] == 'X') { base = 16; p += 2; }
-    else if (p[1] == 'o' || p[1] == 'O') { base = 8; p += 2; }
-    else if (p[1] == 'b' || p[1] == 'B') { base = 2; p += 2; }
-  }
-  for (; p < end; p++) {
-    int d;
-    if (*p == '_') continue;
-    if (*p >= '0' && *p <= '9') d = *p - '0';
-    else if (*p >= 'a' && *p <= 'f') d = *p - 'a' + 10;
-    else if (*p >= 'A' && *p <= 'F') d = *p - 'A' + 10;
-    else return cint_none(); /* not a plain integer literal */
-    if (d >= base) return cint_none();
-    if (v > (ULLONG_MAX - (unsigned long long)d) / (unsigned long long)base) {
-      r = cint_make(0, ULLONG_MAX); /* wider than any integer type */
-      r.over = 1;
-      r.src = t;
-      return r;
-    }
-    v = v * (unsigned long long)base + (unsigned long long)d;
-    digits++;
-  }
-  if (!digits) return cint_none();
-  r = cint_make(0, v);
-  r.src = t;
-  return r;
-}
-
-static CInt cint_neg(CInt a) {
-  if (!a.ok) return cint_none();
-  CInt r = cint_make(!a.neg, a.mag);
-  r.over = a.over;
-  r.src = a.src;
-  return r;
-}
-static CInt cint_add(CInt a, CInt b) {
-  if (!a.ok || !b.ok || a.over || b.over) return cint_none();
-  if (a.neg == b.neg) {
-    if (a.mag > ULLONG_MAX - b.mag) return cint_none();
-    return cint_make(a.neg, a.mag + b.mag);
-  }
-  if (a.mag >= b.mag) return cint_make(a.neg, a.mag - b.mag);
-  return cint_make(b.neg, b.mag - a.mag);
-}
-static CInt cint_mul(CInt a, CInt b) {
-  if (!a.ok || !b.ok || a.over || b.over) return cint_none();
-  if (a.mag && b.mag > ULLONG_MAX / a.mag) return cint_none();
-  return cint_make(a.neg != b.neg, a.mag * b.mag);
-}
-/* `/` and `%` truncate toward zero, and `x / 0` is not a constant */
-static CInt cint_div(CInt a, CInt b) {
-  if (!a.ok || !b.ok || a.over || b.over || b.mag == 0) return cint_none();
-  return cint_make(a.neg != b.neg, a.mag / b.mag);
-}
-static CInt cint_rem(CInt a, CInt b) {
-  if (!a.ok || !b.ok || a.over || b.over || b.mag == 0) return cint_none();
-  return cint_make(a.neg, a.mag % b.mag);
-}
-/* bitwise ops only over non-negative constants: the bit pattern of a negative
- * one depends on a width the constant does not have yet */
-static CInt cint_bits(TokenKind op, CInt a, CInt b) {
-  if (!a.ok || !b.ok || a.over || b.over || a.neg || b.neg) return cint_none();
-  switch (op) {
-    case TOK_AMP: return cint_make(0, a.mag & b.mag);
-    case TOK_PIPE: return cint_make(0, a.mag | b.mag);
-    case TOK_CARET: return cint_make(0, a.mag ^ b.mag);
-    case TOK_SHL:
-      if (b.mag > 63 || (b.mag && a.mag > (ULLONG_MAX >> b.mag)))
-        return cint_none();
-      return cint_make(0, a.mag << b.mag);
-    case TOK_SHR:
-      return cint_make(0, b.mag > 63 ? 0 : a.mag >> b.mag);
-    default: return cint_none();
-  }
-}
-
-/* the value of a compile-time integer expression: literals, `-x`, the
- * arithmetic and bitwise operators over them, a conversion `T(c)` that keeps
- * the value, and a top-level `const` (which is why `comp 1 << 10` folds too —
- * `comp` is a flag on the expression). */
 static Node *call_arg(Node *n, int i); /* fwd */
-static int int_type_range(Token name, int *is_signed, unsigned long long *max,
-                          unsigned long long *min_mag); /* fwd */
+static Token owned_tok(Token at, const char *text);
 
 /* The value a `const` named `name` stands for, as seen from here: a local
  * `const` (its binding remembers it) or a top-level one. NULL when the name is
@@ -676,30 +584,92 @@ static Node *const_value(Ctx *c, Token name) {
   return d ? value_kid(d) : NULL;
 }
 
-static CInt cint_eval(Ctx *c, Node *n, int depth) {
-  if (!n || depth > 32) return cint_none();
+/* the inclusive range of a sized integer type: `byte` is `u8`, `char` is a
+ * Unicode scalar held in 32 bits (§5), and `usize`/`isize` are 64-bit here
+ * (aarch64 only). Returns 0 for anything else, including `i128`/`u128`. */
+static int int_type_bits(Token name, int *is_signed, int *bits) {
+  static const struct { const char *n; int sg, bits; } tab[] = {
+      {"i8", 1, 8},    {"i16", 1, 16},  {"i32", 1, 32},  {"i64", 1, 64},
+      {"isize", 1, 64},{"u8", 0, 8},    {"byte", 0, 8},  {"u16", 0, 16},
+      {"u32", 0, 32},  {"char", 0, 32}, {"u64", 0, 64},  {"usize", 0, 64},
+  };
+  for (size_t i = 0; i < sizeof tab / sizeof tab[0]; i++) {
+    if (!name_is(name, tab[i].n)) continue;
+    *is_signed = tab[i].sg;
+    *bits = tab[i].bits;
+    return 1;
+  }
+  return 0;
+}
+
+/* is `op` an operator an untyped constant expression may use? (The wrapping
+ * `+%`/`-%`/`*%` need a width, which an untyped constant does not have.) */
+static int is_const_op(TokenKind op) {
+  switch (op) {
+    case TOK_PLUS: case TOK_MINUS: case TOK_STAR: case TOK_SLASH: case TOK_PERCENT:
+    case TOK_AMP: case TOK_PIPE: case TOK_CARET: case TOK_SHL: case TOK_SHR:
+      return 1;
+    default: return 0;
+  }
+}
+static void num_binop(Num *r, TokenKind op, const Num *a, const Num *b) {
+  switch (op) {
+    case TOK_PLUS: num_add(r, a, b); return;
+    case TOK_MINUS: num_sub(r, a, b); return;
+    case TOK_STAR: num_mul(r, a, b); return;
+    case TOK_SLASH: num_quo(r, a, b); return;
+    case TOK_PERCENT: num_rem(r, a, b); return;
+    case TOK_AMP: num_bits(r, '&', a, b); return;
+    case TOK_PIPE: num_bits(r, '|', a, b); return;
+    case TOK_CARET: num_bits(r, '^', a, b); return;
+    case TOK_SHL: num_shl(r, a, b); return;
+    case TOK_SHR: num_shr(r, a, b); return;
+    default: num_none(r, NUM_NONE); return;
+  }
+}
+
+/* The exact value of a constant expression (§6): integer and float literals,
+ * a `const`, `-`/`~` and the arithmetic, bitwise and shift operators over
+ * them, and a conversion `T(c)` that keeps the value (which is why `comp 1 <<
+ * 10` folds too — `comp` is a flag on the expression). There is no width
+ * until the value meets a type, so `(1 << 100) >> 98` is 4. `r->st` is
+ * NUM_NONE for anything that is not a constant (a local, a call, a wrapping
+ * operator), and says what went wrong in one that is (a division by zero, a
+ * negative shift count, a value past the precision). */
+static void const_eval(Ctx *c, Node *n, Num *r, int depth) {
+  if (!n || depth > 32) { num_none(r, NUM_NONE); return; }
   switch (n->kind) {
-    case ND_INT: return cint_literal(n->tok);
+    case ND_INT: num_parse_int(r, n->tok.start, n->tok.len); return;
+    case ND_FLOAT: num_parse_float(r, n->tok.start, n->tok.len); return;
     case ND_UNARY:
-      if (n->nkids != 1 || n->tok.kind != TOK_MINUS) return cint_none();
-      return cint_neg(cint_eval(c, n->kids[0], depth + 1));
+      if (n->nkids != 1 || (n->tok.kind != TOK_MINUS && n->tok.kind != TOK_TILDE)) break;
+      const_eval(c, n->kids[0], r, depth + 1);
+      if (n->tok.kind == TOK_MINUS) num_neg(r, r);
+      else num_not(r, r);
+      if (r->st == NUM_NOTINT) num_none(r, NUM_NONE);
+      return;
     case ND_BINARY: {
-      if (n->nkids != 2) return cint_none();
-      CInt a = cint_eval(c, n->kids[0], depth + 1);
-      CInt b = cint_eval(c, n->kids[1], depth + 1);
-      switch (n->tok.kind) {
-        case TOK_PLUS: return cint_add(a, b);
-        case TOK_MINUS: return cint_add(a, cint_neg(b));
-        case TOK_STAR: return cint_mul(a, b);
-        case TOK_SLASH: return cint_div(a, b);
-        case TOK_PERCENT: return cint_rem(a, b);
-        default: return cint_bits(n->tok.kind, a, b); /* +% -% *% fold to none */
-      }
+      if (n->nkids != 2 || !is_const_op(n->tok.kind)) break;
+      const_eval(c, n->kids[0], r, depth + 1);
+      if (r->st == NUM_NONE) return;
+      Num b;
+      const_eval(c, n->kids[1], &b, depth + 1);
+      num_binop(r, n->tok.kind, r, &b);
+      if (r->st == NUM_NOTINT) num_none(r, NUM_NONE); /* `1.5 % 2`: the backends' */
+      return;
     }
     case ND_IDENT: {
-      /* a `const`, unless a binding of the same name shadows it */
+      /* a `const`, unless a binding of the same name shadows it; one declared
+       * a float (`const SCALE: f64 = 2`) is a float, so `SCALE / 4` is 0.5 */
       Node *v = const_value(c, n->tok);
-      return v ? cint_eval(c, v, depth + 1) : cint_none();
+      if (v) {
+        const_eval(c, v, r, depth + 1);
+        Sym *s = scope_lookup(c->scope, n->tok);
+        if (r->st == NUM_OK && s && !s->type.untyped && s->type.kind == T_FLOAT)
+          r->is_float = 1;
+        return;
+      }
+      break;
     }
     case ND_CALL: {
       /* `T(c)` on an integer constant: the conversion is checked (§6), so when
@@ -708,18 +678,17 @@ static CInt cint_eval(Ctx *c, Node *n, int depth) {
        * value — so `let x: u8 = u8(300)` is one error, not two. `wrapTruncate`
        * does not fold: its whole point is to change the value. */
       Node *callee = n->kids[0], *v = call_arg(n, 0);
-      int sg;
-      unsigned long long max, min_mag;
+      int sg, bits;
       if (callee->kind != ND_IDENT || !v || call_arg(n, 1) ||
-          !int_type_range(callee->tok, &sg, &max, &min_mag))
-        return cint_none();
-      CInt r = cint_eval(c, v, depth + 1);
-      if (!r.ok || r.over || (r.neg ? !(sg && r.mag <= min_mag) : r.mag > max))
-        return cint_none();
-      return r;
+          !int_type_bits(callee->tok, &sg, &bits))
+        break;
+      const_eval(c, v, r, depth + 1);
+      if (r->st == NUM_OK && !num_fits_int(r, sg, bits)) num_none(r, NUM_NONE);
+      return;
     }
-    default: return cint_none();
+    default: break;
   }
+  num_none(r, NUM_NONE);
 }
 
 /* is this a compile-time *float* constant? (`1.5`, `-1.5`, `1.5 * 2`, a
@@ -743,61 +712,216 @@ static int is_float_const(Ctx *c, Node *n, int depth) {
   }
 }
 
-/* the inclusive range of a sized integer type: `byte` is `u8`, `char` is a
- * Unicode scalar held in 32 bits (§5), and `usize`/`isize` are 64-bit here
- * (aarch64 only). Returns 0 for anything else, including `i128`/`u128`. */
-static int int_type_range(Token name, int *is_signed, unsigned long long *max,
-                          unsigned long long *min_mag) {
-  static const struct { const char *n; int sg, bits; } tab[] = {
-      {"i8", 1, 8},    {"i16", 1, 16},  {"i32", 1, 32},  {"i64", 1, 64},
-      {"isize", 1, 64},{"u8", 0, 8},    {"byte", 0, 8},  {"u16", 0, 16},
-      {"u32", 0, 32},  {"char", 0, 32}, {"u64", 0, 64},  {"usize", 0, 64},
-  };
-  for (size_t i = 0; i < sizeof tab / sizeof tab[0]; i++) {
-    if (!name_is(name, tab[i].n)) continue;
-    *is_signed = tab[i].sg;
-    if (tab[i].sg) {
-      *min_mag = 1ULL << (tab[i].bits - 1);
-      *max = *min_mag - 1;
-    } else {
-      *min_mag = 0;
-      *max = tab[i].bits == 64 ? ULLONG_MAX : (1ULL << tab[i].bits) - 1;
-    }
-    return 1;
+/* ---- writing a typed constant back as one literal ---------------------- */
+
+/* Once a constant has a type, sema has its exact value and every backend
+ * should read that and nothing else: computed again at run time, `1 << 63`
+ * and `4611686018427387904 * 2` overflow an i64 before they ever reach the
+ * `u64` they are for. So each constant that gets a type is written back as a
+ * literal — after every check has run, so no check reads a rewritten tree, and
+ * never under a copy sema makes for itself (a generic body re-checked for one
+ * binding), which it frees. */
+static int plain_literal(Node *n, NodeKind kind) {
+  if (n && n->kind == ND_UNARY && n->tok.kind == TOK_MINUS && n->nkids == 1) n = n->kids[0];
+  return n && n->kind == kind;
+}
+static void fold_later(Ctx *c, Node *n, NodeKind kind, int neg, char *text) {
+  SemaTables *t = c->t;
+  if (t->inst_depth > 0) { free(text); return; }
+  if (t->nfolds == t->capfolds) {
+    t->capfolds = t->capfolds ? t->capfolds * 2 : 32;
+    t->folds = realloc(t->folds, (size_t)t->capfolds * sizeof *t->folds);
   }
-  return 0;
+  Fold *f = &t->folds[t->nfolds++];
+  f->n = n;
+  f->at = first_tok(n);
+  f->kind = kind;
+  f->neg = neg;
+  f->text = text;
+}
+/* `n`, whose value is the whole number `v`, as an integer literal */
+static void fold_int(Ctx *c, Node *n, const Num *v) {
+  if (plain_literal(n, ND_INT) || c->t->inst_depth > 0) return;
+  fold_later(c, n, ND_INT, v->neg, num_int_text(v));
+}
+/* `n` as a float literal of the value `d` it has in its float type */
+static void fold_float(Ctx *c, Node *n, double d) {
+  if (plain_literal(n, ND_FLOAT) || c->t->inst_depth > 0) return;
+  char buf[48];
+  num_float_text(d < 0 ? -d : d, buf, sizeof buf);
+  fold_later(c, n, ND_FLOAT, d < 0, strdup(buf));
+}
+/* `n`, a comparison of two constants, as `true` or `false` */
+static void fold_bool(Ctx *c, Node *n, int v) {
+  fold_later(c, n, ND_BOOL, 0, strdup(v ? "true" : "false"));
+}
+
+/* ---- what a constant expression can get wrong -------------------------- */
+
+/* the node a constant expression's error starts at: the operator that divided
+ * by zero, the literal too wide to hold */
+static Node *const_origin(Ctx *c, Node *n, int st, int depth) {
+  if (!n || depth > 32) return n;
+  if (n->kind == ND_IDENT) {
+    Node *v = const_value(c, n->tok);
+    return v ? const_origin(c, v, st, depth + 1) : n;
+  }
+  if ((n->kind == ND_UNARY || n->kind == ND_BINARY || n->kind == ND_CALL) && n->nkids) {
+    for (int i = 0; i < n->nkids; i++) {
+      Node *k = n->kids[i]->kind == ND_ARG ? arg_value(n->kids[i]) : n->kids[i];
+      if (n->kind == ND_CALL && i == 0) continue;
+      Num v;
+      const_eval(c, k, &v, depth + 1);
+      if (v.st == st) return const_origin(c, k, st, depth + 1);
+    }
+  }
+  return n;
+}
+/* report a constant expression that has no value, once, where it goes wrong:
+ * E0066 for a division by zero, E0044 for a negative shift count or a value
+ * past the precision. Returns 1 when `v` was such an error. */
+static int const_error(Ctx *c, Node *expr, const Num *v) {
+  if (v->st == NUM_OK || v->st == NUM_NONE || v->st == NUM_NOTINT) return 0;
+  Node *o = const_origin(c, expr, v->st, 0);
+  SemaTables *t = c->t;
+  /* reported once per origin, and only for real: a quiet probe or a copy
+   * checked for a generic binding goes to a diagnostics list of its own */
+  if (c->d != t->main_d) return 1;
+  for (int i = 0; i < t->nreported; i++)
+    if (t->reported[i] == o) return 1;
+  if (t->nreported == t->capreported) {
+    t->capreported = t->capreported ? t->capreported * 2 : 16;
+    t->reported = realloc(t->reported, (size_t)t->capreported * sizeof *t->reported);
+  }
+  t->reported[t->nreported++] = o;
+  Token at = o->kind == ND_BINARY || o->kind == ND_UNARY ? o->tok : first_tok(o);
+  if (v->st == NUM_DIVZERO)
+    ERR(c, SEMA_E_CONST_DIVZERO, at, "division by zero in a constant expression");
+  else if (v->st == NUM_NEGSHIFT)
+    ERR(c, SEMA_E_INT_RANGE, at,
+        "a constant shift count must be 0 or more (§6); this one is negative");
+  else if (o->kind == ND_INT)
+    ERR(c, SEMA_E_INT_RANGE, at,
+        "this integer literal is wider than the %d bits an integer constant holds (§6)",
+        NUM_INT_BITS);
+  else if (o->kind == ND_FLOAT)
+    ERR(c, SEMA_E_INT_RANGE, at, "this float literal is too large for any float type (§6)");
+  else
+    ERR(c, SEMA_E_INT_RANGE, at,
+        "this constant expression needs more than the %d bits an integer constant "
+        "holds (§6)",
+        NUM_INT_BITS);
+  return 1;
+}
+
+/* ---- a constant meets a type ------------------------------------------- */
+
+static void int_range_text(int sg, int bits, char *out, size_t cap) {
+  Num lo, hi;
+  num_u64(&hi, bits == 64 ? (sg ? 9223372036854775807ULL : ~0ULL)
+                          : (sg ? (1ULL << (bits - 1)) - 1 : (1ULL << bits) - 1));
+  num_u64(&lo, sg ? (bits == 64 ? 9223372036854775808ULL : 1ULL << (bits - 1)) : 0);
+  char *l = num_int_text(&lo), *h = num_int_text(&hi);
+  snprintf(out, cap, "%s%s to %s", sg ? "-" : "", l, h);
+  free(l);
+  free(h);
 }
 
 /* `expr` sits where a value of the sized integer type `name` is required: an
  * integer constant the type cannot hold is a compile error, never a silent
- * truncation (`let u: u8 = 256` used to print 0). `slack` is 1 for the end of
- * a half-open `a..<b`, which may name one past the maximum. */
-static void check_int_fits_slack(Ctx *c, Node *expr, Token name, int slack) {
-  int sg;
-  unsigned long long max, min_mag;
-  if (!int_type_range(name, &sg, &max, &min_mag)) return;
-  /* the comparison may allow one past the maximum; the message never does */
-  unsigned long long limit = (slack && max != ULLONG_MAX) ? max + 1 : max;
-  CInt v = cint_eval(c, expr, 0);
-  if (!v.ok) return;
-  if (!v.over && (v.neg ? (sg && v.mag <= min_mag) : v.mag <= limit)) return;
-  char range[80];
-  if (sg) snprintf(range, sizeof range, "-%llu to %llu", min_mag, max);
-  else snprintf(range, sizeof range, "0 to %llu", max);
-  if (v.over) { /* wider than 64 bits: report the literal as written */
-    if (!v.src.len) return; /* no literal to point at: say nothing */
-    ERR(c, SEMA_E_INT_RANGE, v.src,
-        "the integer literal `%.*s` does not fit in `%.*s` (range %s)",
-        v.src.len, v.src.start, name.len, name.start, range);
-    return;
+ * truncation (`let u: u8 = 256` used to print 0); one it can hold is written
+ * back as that exact value. `slack` is 1 for the end of a half-open `a..<b`,
+ * which may name one past the maximum. `hint` is appended to the message (a
+ * default type says how to choose another). Returns 1 when it reported. */
+static int int_fits(Ctx *c, Node *expr, Token name, int slack, const char *hint) {
+  int sg, bits;
+  if (!int_type_bits(name, &sg, &bits)) return 0;
+  Num v;
+  const_eval(c, expr, &v, 0);
+  if (v.st != NUM_OK) return const_error(c, expr, &v);
+  if (v.is_float) return 0; /* E0045, where a float meets an integer type */
+  if (num_fits_int(&v, sg, bits)) {
+    fold_int(c, expr, &v);
+    return 0;
   }
-  ERR(c, SEMA_E_INT_RANGE, first_tok(expr),
-      "%s%llu does not fit in `%.*s` (range %s)", v.neg ? "-" : "", v.mag,
-      name.len, name.start, range);
+  if (slack && !v.neg) { /* one past the maximum */
+    Num one, below;
+    num_u64(&one, 1);
+    num_sub(&below, &v, &one);
+    if (num_fits_int(&below, sg, bits)) {
+      fold_int(c, expr, &v);
+      return 0;
+    }
+  }
+  char range[96], *txt = num_int_text(&v);
+  int_range_text(sg, bits, range, sizeof range);
+  Node *lit = plain_literal(expr, ND_INT) ? expr : NULL;
+  if (lit && lit->kind == ND_INT && !num_fits_int(&v, 0, 64)) /* report it as written */
+    ERR(c, SEMA_E_INT_RANGE, lit->tok,
+        "the integer literal `%.*s` does not fit in `%.*s` (range %s)%s", lit->tok.len,
+        lit->tok.start, name.len, name.start, range, hint);
+  else
+    ERR(c, SEMA_E_INT_RANGE, first_tok(expr), "%s%s does not fit in `%.*s` (range %s)%s",
+        v.neg ? "-" : "", txt, name.len, name.start, range, hint);
+  free(txt);
+  return 1;
+}
+static void check_int_fits_slack(Ctx *c, Node *expr, Token name, int slack) {
+  int_fits(c, expr, name, slack, "");
+}
+static void check_int_const_fits(Ctx *c, Node *expr, Token name) {
+  int_fits(c, expr, name, 0, "");
 }
 
-static void check_int_const_fits(Ctx *c, Node *expr, Token name) {
-  check_int_fits_slack(c, expr, name, 0);
+/* `expr` sits where an `f32` or `f64` is required: a constant is rounded to
+ * the nearest value of that type, and one past its largest finite value is a
+ * compile error, never an infinity (`let f: f32 = 1e39` printed `inf`). An
+ * integer constant may be a float (`let x: f64 = 1 << 70`). */
+static int float_fits(Ctx *c, Node *expr, Token name, const char *hint) {
+  int f32 = name_is(name, "f32");
+  if (!f32 && !name_is(name, "f64")) return 0;
+  Num v;
+  const_eval(c, expr, &v, 0);
+  if (v.st != NUM_OK) return const_error(c, expr, &v);
+  int over;
+  double d = f32 ? num_round(&v, 24, -126, 127, &over) : num_round(&v, 53, -1022, 1023, &over);
+  if (over) {
+    ERR(c, SEMA_E_INT_RANGE, first_tok(expr),
+        "this constant does not fit in `%.*s` (its largest finite value is %s)%s",
+        name.len, name.start, f32 ? "3.40282347e+38" : "1.7976931348623157e+308", hint);
+    return 1;
+  }
+  /* every backend reads a float literal as its nearest f64, and converts a
+   * small integer exactly; anything else is written back as the value */
+  if (plain_literal(expr, ND_INT) && num_fits_int(&v, 1, 25)) return 0;
+  if (plain_literal(expr, ND_FLOAT) &&
+      (!f32 || (double)(float)num_round(&v, 53, -1022, 1023, &over) == d))
+    return 0;
+  if (c->t->inst_depth == 0) {
+    char buf[48];
+    num_float_text(d < 0 ? -d : d, buf, sizeof buf);
+    fold_later(c, expr, ND_FLOAT, d < 0, strdup(buf));
+  }
+  return 0;
+}
+
+/* `expr` is an untyped constant with no type to take but its default (§3, §6:
+ * a `let`/`var`, a value printed or formatted, a type variable only constants
+ * decide): `i64` for an integer, `f64` for a float. One that does not fit is
+ * an error that says how to give it another type. */
+static int default_fits(Ctx *c, Node *expr, const char *hint) {
+  static const char i64s[] = "i64", f64s[] = "f64";
+  Num v;
+  const_eval(c, expr, &v, 0);
+  if (v.st != NUM_OK) return const_error(c, expr, &v);
+  Token name = first_tok(expr);
+  name.start = v.is_float ? f64s : i64s;
+  name.len = 3;
+  if (v.is_float) return float_fits(c, expr, name, "");
+  char h[160];
+  snprintf(h, sizeof h, ", an untyped constant's default type (§6)%s",
+           num_fits_int(&v, 0, 64) ? hint : "");
+  return int_fits(c, expr, name, 0, h);
 }
 
 static void err_float_at_int(Ctx *c, Token at, Token name) {
@@ -827,9 +951,14 @@ static void check_const_range(Ctx *c, Node *tnode, Node *expr) {
       return;
     }
     case ND_TYPE_NAME:
-      if (!is_int_name(tnode->tok) || expr->kind == ND_ARRAYLIT) return;
+      if (expr->kind == ND_ARRAYLIT) return;
       for (int i = 0; i < tnode->nkids; i++)
         if (tnode->kids[i]->kind == ND_TYPE_ARGS) return; /* `List<u8>`, … */
+      if (is_float_name(tnode->tok)) { /* `let f: f32 = 1e39` */
+        float_fits(c, expr, tnode->tok, "");
+        return;
+      }
+      if (!is_int_name(tnode->tok)) return;
       if (is_float_const(c, expr, 0)) {
         err_float_at_int(c, first_tok(expr), tnode->tok);
         return;
@@ -845,6 +974,11 @@ static void check_const_range(Ctx *c, Node *tnode, Node *expr) {
  * adapts to `x`'s type, so it has to fit in it. The right operand of a shift
  * is exempt — it is a bit count, not a value of the left-hand type. */
 static void check_untyped_operands(Ctx *c, Node *n, Type r, Type a, Type b) {
+  if (r.kind == T_FLOAT && !r.untyped && r.name.len && n->nkids == 2) {
+    if (a.untyped) float_fits(c, n->kids[0], r.name, "");
+    if (b.untyped) float_fits(c, n->kids[1], r.name, "");
+    return;
+  }
   if (r.kind != T_INT || r.untyped || !r.name.len || n->nkids != 2) return;
   if (a.untyped) check_int_const_fits(c, n->kids[0], r.name);
   if (b.untyped && n->tok.kind != TOK_SHL && n->tok.kind != TOK_SHR)
@@ -986,6 +1120,21 @@ static Type infer(Ctx *c, Node *n) {
         }
         if (t_numeric(a) || t_numeric(b))
           check_untyped_operands(c, n, unify_numeric(c, n, a, b), a, b);
+        /* two constants compare exactly, before either has a type (§6):
+         * `18446744073709551615 > 0` holds, though as an i64 it is -1 */
+        if (a.untyped && b.untyped && t_numeric(a) && t_numeric(b)) {
+          Num x, y;
+          const_eval(c, n->kids[0], &x, 0);
+          const_eval(c, n->kids[1], &y, 0);
+          if (!const_error(c, n->kids[0], &x) && !const_error(c, n->kids[1], &y) &&
+              x.st == NUM_OK && y.st == NUM_OK) {
+            int k = num_cmp(&x, &y);
+            TokenKind op2 = n->tok.kind;
+            fold_bool(c, n, op2 == TOK_EQEQ ? k == 0 : op2 == TOK_BANGEQ ? k != 0
+                            : op2 == TOK_LT ? k < 0 : op2 == TOK_LE ? k <= 0
+                            : op2 == TOK_GT ? k > 0 : k >= 0);
+          }
+        }
         return t_of(T_BOOL);
       }
       if (is_arith(op)) {
@@ -1054,7 +1203,11 @@ static Type infer(Ctx *c, Node *n) {
           if (nargs == 1) check_int_const_fits(c, call_arg(n, 0), callee->tok);
           return (Type){T_INT, 0, callee->tok};
         }
-        if (is_float_name(callee->tok)) return (Type){T_FLOAT, 0, callee->tok};
+        if (is_float_name(callee->tok)) {
+          /* `f32(1e39)` has no value either; `f64(1 << 70)` is exact */
+          if (nargs == 1) float_fits(c, call_arg(n, 0), callee->tok, "");
+          return (Type){T_FLOAT, 0, callee->tok};
+        }
         if (name_is(callee->tok, "bool")) return t_of(T_BOOL);
         /* a call through a binding of function type has its declared result:
          * `takes(f(n))` with `f: func(i64) -> i64` passed an i64 to an i32 */
@@ -2380,7 +2533,16 @@ static void check_generic_args(Ctx *c, Node *decl, Node *gens, Node *params[],
       conc = bound.name;
     else if (bound.kind == T_BOOL) conc.start = t_bool, conc.len = 4;
     else if (bound.kind == T_STRING) conc.start = t_string, conc.len = 6;
-    else if (bound.kind == T_UNKNOWN && lits) conc.start = flit ? lit_f64 : lit_i64, conc.len = 3;
+    else if (bound.kind == T_UNKNOWN && lits) {
+      conc.start = flit ? lit_f64 : lit_i64, conc.len = 3;
+      /* only constants decide: each takes the default type (§6) */
+      for (int j = 0; j < np; j++) {
+        Node *tn = decl_type_node(params[j]);
+        if (tn && tn->kind == ND_TYPE_NAME && !tn->nkids && tok_eq(tn->tok, gp->tok) &&
+            is_untyped_const(c, arg_value(args[j]), 0))
+          default_fits(c, arg_value(args[j]), "");
+      }
+    }
     if (!conc.len || ntb == 8) { all = 0; continue; }
     tb[ntb].tv = gp->tok;
     tb[ntb].concrete = conc;
@@ -3011,8 +3173,10 @@ static int tnode_same(Ctx *c, Node *a, Node *b, int depth) {
       if (a->nkids < 2 || b->nkids < 2) return 1;
       Node *la = a->kids[0], *lb = b->kids[0];
       if (la->kind == ND_INT && lb->kind == ND_INT) {
-        CInt x = cint_literal(la->tok), y = cint_literal(lb->tok);
-        if (x.ok && y.ok && x.mag != y.mag) return 0;
+        Num x, y;
+        num_parse_int(&x, la->tok.start, la->tok.len);
+        num_parse_int(&y, lb->tok.start, lb->tok.len);
+        if (x.st == NUM_OK && y.st == NUM_OK && num_cmp(&x, &y) != 0) return 0;
       }
       return tnode_same(c, a->kids[1], b->kids[1], depth + 1);
     }
@@ -4178,6 +4342,56 @@ static Type binding_type(Ctx *c, Node *n, Node *typenode, Node *init, Type ity) 
   return ity;
 }
 
+static void drop_later(Ctx *c, Node *decl) {
+  SemaTables *t = c->t;
+  if (t->inst_depth > 0) return;
+  if (t->ndrop == t->capdrop) {
+    t->capdrop = t->capdrop ? t->capdrop * 2 : 8;
+    t->drop = realloc(t->drop, (size_t)t->capdrop * sizeof *t->drop);
+  }
+  t->drop[t->ndrop++] = decl;
+}
+
+/* An unannotated binding of an untyped constant (§3, §6). A `let`/`var` takes
+ * the default type, which the value has to fit: `let big =
+ * 18446744073709551615` is no `i64`, and printed -1. A `const` has no type of
+ * its own; its value is written back for the backends' storage when 64 bits
+ * hold it, and a wider one gets no storage at all, every use of it being a
+ * literal by then (`const BIG = 1 << 100`, `BIG >> 98`). */
+static void check_untyped_binding(Ctx *c, Node *n, Node *typenode, Node *init, Type ity) {
+  if (typenode || !init) return;
+  if (n->flags & F_CONST) {
+    Num v;
+    const_eval(c, init, &v, 0);
+    if (v.st != NUM_OK) {
+      const_error(c, init, &v);
+      return;
+    }
+    if (v.is_float) {
+      int over;
+      double d = num_round(&v, 53, -1022, 1023, &over);
+      if (!over) fold_float(c, init, d);
+    } else if (num_fits_int(&v, 1, 64) || num_fits_int(&v, 0, 64)) {
+      fold_int(c, init, &v);
+    } else {
+      drop_later(c, n);
+    }
+    return;
+  }
+  if (ity.untyped && is_untyped_const(c, init, 0)) {
+    char hint[160];
+    snprintf(hint, sizeof hint, "; to hold it, give `%.*s` a type: `%s %.*s: u64 = …`",
+             n->tok.len, n->tok.start, (n->flags & F_VAR) ? "var" : "let", n->tok.len,
+             n->tok.start);
+    default_fits(c, init, hint);
+    return;
+  }
+  /* `let a = [1 << 63]`: each element takes the default type */
+  if (init->kind == ND_ARRAYLIT)
+    for (int i = 0; i < init->nkids; i++)
+      if (is_untyped_const(c, init->kids[i], 0)) default_fits(c, init->kids[i], "");
+}
+
 /* An initializer against the binding's annotation, `ity` being its type. */
 static void check_binding_init(Ctx *c, Node *n, Node *typenode, Node *init, Type ity) {
   if (!typenode || !init) return;
@@ -4209,6 +4423,37 @@ static void check_binding_init(Ctx *c, Node *n, Node *typenode, Node *init, Type
   }
   /* `let c: i16 = 300`, `let a: [3]u8 = [1, 2, 300]` */
   check_const_range(c, typenode, init);
+}
+
+/* `println(18446744073709551615)`, `format("{}", 1 << 63)`: a value printed
+ * or formatted has no declared type, so an untyped constant there takes its
+ * default one (§6) — and printed -1 or the i64 minimum, not the number. The
+ * builtins `print`/`println`/`eprint`/`eprintln`/`format`, and the console
+ * methods of the same names on a value sema has no struct for (`ctx.io`). */
+static void check_print_args(Ctx *c, Node *n) {
+  Node *callee = n->kids[0];
+  int fmt = 0;
+  if (callee->kind == ND_IDENT) {
+    if (is_local_name(c, callee->tok) || fn_lookup(c, callee->tok)) return;
+    fmt = name_is(callee->tok, "format");
+    if (!fmt && !name_is(callee->tok, "print") && !name_is(callee->tok, "println") &&
+        !name_is(callee->tok, "eprint") && !name_is(callee->tok, "eprintln"))
+      return;
+  } else if (callee->kind == ND_MEMBER && callee->nkids) {
+    if (!name_is(callee->tok, "print") && !name_is(callee->tok, "println") &&
+        !name_is(callee->tok, "eprint") && !name_is(callee->tok, "eprintln"))
+      return;
+    Node *targs = NULL;
+    if (member_owner(c, callee->kids[0], quiet_type(c, callee->kids[0]), &targs)) return;
+  } else {
+    return;
+  }
+  for (int i = 1, k = 0; i < n->nkids; i++) {
+    if (n->kids[i]->kind != ND_ARG) continue;
+    Node *v = arg_value(n->kids[i]);
+    if (k++ == 0 && fmt) continue; /* the format string */
+    if (v && is_untyped_const(c, v, 0)) default_fits(c, v, "; convert it: `u64(…)`");
+  }
 }
 
 static void check(Ctx *c, Node *n) {
@@ -4270,6 +4515,7 @@ static void check(Ctx *c, Node *n) {
       if (!typenode && init && (init->kind == ND_IF || init->kind == ND_SWITCH))
         ity = branches_type(c, init, 1);
       check_binding_init(c, n, typenode, init, ity);
+      check_untyped_binding(c, n, typenode, init, ity);
       define_full(c, n->tok, n->flags, SEMA_E_DUP, binding_type(c, n, typenode, init, ity),
                   typenode);
       if ((n->flags & F_CONST) && init) {
@@ -4303,8 +4549,17 @@ static void check(Ctx *c, Node *n) {
         check_mut_borrow(c, storage_tnode(c, n->kids[0]), n->kids[1]);
       /* `u = 300` / `u += 300` where `u: u8`. The right-hand side of `<<=` and
        * `>>=` is a bit count, not a value of the target's type. */
-      if (n->nkids > 1 && n->tok.kind != TOK_SHLEQ && n->tok.kind != TOK_SHREQ)
-        check_const_range(c, storage_tnode(c, n->kids[0]), n->kids[1]);
+      if (n->nkids > 1 && n->tok.kind != TOK_SHLEQ && n->tok.kind != TOK_SHREQ) {
+        Node *stn = storage_tnode(c, n->kids[0]);
+        /* `x = 1 << 63` with `var x = 0`: x is the i64 its constant made it */
+        if (!stn && n->kids[0]->kind == ND_IDENT) {
+          Sym *ts = scope_lookup(c->scope, n->kids[0]->tok);
+          if (ts && (ts->type.kind == T_INT || ts->type.kind == T_FLOAT) &&
+              !ts->type.untyped && ts->type.name.len)
+            stn = type_tnode(c, ts->type, n->kids[0]->tok);
+        }
+        check_const_range(c, stn, n->kids[1]);
+      }
       if (n->nkids >= 1 && n->kids[0]->kind == ND_IDENT) {
         Sym *s = scope_lookup(c->scope, n->kids[0]->tok);
         /* `x = if c { a } else { b }`: each branch against `x`'s type */
@@ -4366,6 +4621,7 @@ static void check(Ctx *c, Node *n) {
       check_call_args(c, n);
       check_mut_call(c, n);
       check_call_types(c, n); /* F29: each argument has its parameter's type */
+      check_print_args(c, n);
       /* a spliced-in default was checked where it is declared, in its own
        * module; read here it could only produce false errors (a private enum
        * named by a `pub` function's default, say) */
@@ -4421,6 +4677,10 @@ static void check(Ctx *c, Node *n) {
         } else if (r.untyped && is_untyped_const(c, iter->kids[0], 0) &&
                    is_untyped_const(c, iter->kids[1], 0)) {
           vt = default_type(r, pat->tok);
+          if (vt.kind == T_INT) {
+            check_int_fits_slack(c, iter->kids[0], vt.name, 0);
+            check_int_fits_slack(c, iter->kids[1], vt.name, iter->tok.kind == TOK_RANGE_HALF);
+          }
         } else if (!r.untyped) {
           vt = r;
         }
@@ -4823,7 +5083,9 @@ static void check_toplevel_binding(Ctx *c, Node *item) {
   Node *typenode, *init;
   split_vardecl(item, &typenode, &init);
   if (!init) return;
-  check_binding_init(c, item, typenode, init, infer(c, init));
+  Type ity = infer(c, init);
+  check_binding_init(c, item, typenode, init, ity);
+  check_untyped_binding(c, item, typenode, init, ity);
   check_mut_borrow(c, typenode, init);
 }
 
@@ -4884,6 +5146,61 @@ static void check_item_inner(Ctx *c, Node *item) {
   }
 }
 
+/* every untyped `const` declaration no backend can store, out of its block */
+static void drop_decls(SemaTables *t, Node *n, int depth) {
+  if (!n || depth > 200) return;
+  int w = 0;
+  for (int i = 0; i < n->nkids; i++) {
+    Node *k = n->kids[i];
+    int gone = 0;
+    for (int j = 0; j < t->ndrop && !gone; j++) gone = t->drop[j] == k;
+    if (gone) continue;
+    drop_decls(t, k, depth + 1);
+    n->kids[w++] = k;
+  }
+  n->nkids = w;
+}
+
+/* Write every constant that got a type back as its literal (§6): `1 << 63` at
+ * a `u64` becomes `9223372036854775808`, a negative value `-` over one. The
+ * literal keeps the place the expression had, for a backend's diagnostics. */
+static void apply_folds(SemaTables *t) {
+  for (int i = 0; i < t->nfolds; i++) {
+    Fold *f = &t->folds[i];
+    Node *n = f->n;
+    Token lit = f->at;
+    lit.start = f->text; /* owned by the tree from here on */
+    lit.len = (int)strlen(f->text);
+    n->nkids = 0;
+    n->flags &= ~F_COMP;
+    if (f->kind == ND_BOOL) {
+      lit.kind = f->text[0] == 't' ? TOK_KW_TRUE : TOK_KW_FALSE;
+      n->kind = ND_BOOL;
+      n->tok = lit;
+      continue;
+    }
+    lit.kind = f->kind == ND_INT ? TOK_INT : TOK_FLOAT;
+    if (!f->neg) {
+      n->kind = f->kind;
+      n->tok = lit;
+      continue;
+    }
+    Node *k = node_new(f->kind, lit);
+    k->file = n->file;
+    Token minus = f->at;
+    minus.kind = TOK_MINUS;
+    minus.start = "-";
+    minus.len = 1;
+    n->kind = ND_UNARY;
+    n->tok = minus;
+    node_add(n, k);
+  }
+  free(t->folds);
+  if (t->ndrop) drop_decls(t, t->root, 0);
+  free(t->drop);
+  free(t->reported);
+}
+
 int sema_analyze(const char *path, Node *root, Diagnostics *out) {
   Scope module;
   scope_init(&module, NULL);
@@ -4891,6 +5208,7 @@ int sema_analyze(const char *path, Node *root, Diagnostics *out) {
   tables.root = root;
   tables.module = &module;
   Ctx c = {.d = out, .scope = &module, .t = &tables};
+  tables.main_d = out;
   (void)path;
 
   c.cur_file = root->file;
@@ -4899,6 +5217,7 @@ int sema_analyze(const char *path, Node *root, Diagnostics *out) {
   for (int i = 0; i < root->nkids; i++) register_toplevel(&c, root->kids[i]);
   type_toplevel_bindings(&c, root);
   for (int i = 0; i < root->nkids; i++) check_item(&c, root->kids[i]);
+  apply_folds(&tables);
 
   scope_free(&module);
   for (int i = 0; i < tables.nmade; i++) node_free(tables.made[i]);

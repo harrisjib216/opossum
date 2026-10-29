@@ -33,7 +33,7 @@ $CC $CFLAGS -o build/test_parser src/token.c src/lexer.c src/ast.c src/parser.c 
 
 echo "== sema unit tests =="
 $CC $CFLAGS -o build/test_sema src/token.c src/lexer.c src/ast.c src/parser.c \
-    src/diag.c src/sema.c tests/test_sema.c
+    src/diag.c src/sema.c src/num.c tests/test_sema.c
 ./build/test_sema
 
 echo
@@ -1351,13 +1351,26 @@ fi
 # a `comp` fold must not launder an overflow past the trap: the C backend folded
 # `comp i64max + 1` to -9223372036854775808 and printed it, while opo native
 # (which does not fold) trapped — the two backends disagreed, and the C answer
-# was wrong. An overflowing, zero-divisor or out-of-range-shift fold is now
-# refused, so the expression is emitted and traps in both backends.
-num_trap "comp i64 max + 1 is not folded past the trap" 'integer overflow in `+` on i64' \
+# was wrong. A constant expression is now exact (F33), so each of these is a
+# compile error, located, in every backend: the value does not fit the i64 a
+# `let` gives it, or it divides by zero.
+const_compile_err() {  # $1 = label, $2 = expected diagnostic fragment, $3 = body
+  printf 'profile app\nfunc main(ctx: Context) {\n  %s\n}\n' "$3" > $SCRATCH/opo_cerr.opo
+  for nb in run native; do
+    if ./build/opo $nb $SCRATCH/opo_cerr.opo >$SCRATCH/cerr.txt 2>&1; then
+      printf "  FAIL  %s compiled in opo %s (printed: %s)\n" "$1" "$nb" "$(tr '\n' ' ' < $SCRATCH/cerr.txt)"; status=1
+    elif grep -qF "$2" $SCRATCH/cerr.txt; then
+      printf "  ok    %s is a compile error in opo %s\n" "$1" "$nb"
+    else
+      printf "  FAIL  %s in opo %s, without the expected diagnostic: %s\n" "$1" "$nb" "$(tr '\n' ' ' < $SCRATCH/cerr.txt)"; status=1
+    fi
+  done
+}
+const_compile_err "comp i64 max + 1" 'opo_cerr.opo:3:16: error[E0044]: 9223372036854775808 does not fit in `i64`' \
   'let x = comp 9223372036854775807 + 1  ctx.io.println(x)'
-num_trap "comp 10 / 0 is not folded past the trap" 'divide by zero in `/` on i64' \
+const_compile_err "comp 10 / 0" 'opo_cerr.opo:3:19: error[E0066]: division by zero in a constant expression' \
   'let x = comp 10 / 0  ctx.io.println(x)'
-num_trap "comp 1 << 64 is not folded past the trap" 'out of range for i64 (width 64)' \
+const_compile_err "comp 1 << 64" 'opo_cerr.opo:3:16: error[E0044]: 18446744073709551616 does not fit in `i64`' \
   'let x = comp 1 << 64  ctx.io.println(x)'
 # the folds that are values, not overflows, still fold — and `comp -i64min` used
 # to fold to -9223372036854775807 in the C backend (strtoll saturated)
@@ -4582,6 +4595,142 @@ if [ "$rgokc" = "$RGWANT" ] && [ "$rgokn" = "$RGWANT" ]; then
 else
   printf "  FAIL  boundary values: run='%s' native='%s' (want '%s')\n" "$rgokc" "$rgokn" "$RGWANT"; status=1
 fi
+
+echo
+echo "== F33: untyped constants are exact until they get a type (SYNTAX.md 6) =="
+# An untyped constant was an i64 from the start: `let big =
+# 18446744073709551615` printed -1, `format("{}", 9223372036854775808)` the
+# i64 minimum, and `u64(1 << 63)` and `let y: u64 = 4611686018427387904 * 2`
+# trapped as i64 overflows although the value fits. A constant expression is
+# now evaluated exactly (512 bits for an integer), checked against a type only
+# when it gets one, and written back to the backends as that one value.
+range_rejects "a let of a constant past i64" E0044 \
+  '18446744073709551615 does not fit in `i64` (range -9223372036854775808 to 9223372036854775807), an untyped constant'"'"'s default type (§6); to hold it, give `big` a type: `let big: u64 = …`' \
+  'func main() { let big = 18446744073709551615  println(big) }'
+range_rejects "format() of a constant past i64" E0044 \
+  '9223372036854775808 does not fit in `i64`' \
+  'func main() { println(format("{}", 9223372036854775808)) }'
+range_rejects "println() of a constant past i64" E0044 '18446744073709551615 does not fit in `i64`' \
+  'func main() { println(18446744073709551615) }'
+range_rejects "a var of 1 << 63" E0044 '9223372036854775808 does not fit in `i64`' \
+  'func main() { var v = 1 << 63  println(v) }'
+range_rejects "a const past i64, printed" E0044 '9223372036854775808 does not fit in `i64`' \
+  'const BIG = 1 << 63
+func main() { println(BIG) }'
+range_rejects "a generic call decided by a constant past i64" E0044 '18446744073709551615 does not fit in `i64`' \
+  'func id<T>(x: T) -> T { return x }
+func main() { println(id(18446744073709551615)) }'
+range_rejects "a constant past i64 assigned to an inferred i64" E0044 '9223372036854775808 does not fit in `i64`' \
+  'func main() { var x = 0  x = 1 << 63  println(x) }'
+range_rejects "a constant shift past the precision" E0044 \
+  'this constant expression needs more than the 512 bits an integer constant holds' \
+  'func main() { let x: u64 = (1 << 600) >> 590  println(x) }'
+range_rejects "a negative constant shift count" E0044 'a constant shift count must be 0 or more' \
+  'func main() { let x: u64 = 1 << -1  println(x) }'
+range_rejects "an f32 constant past its range" E0044 \
+  'this constant does not fit in `f32` (its largest finite value is 3.40282347e+38)' \
+  'func main() { let f: f32 = 1e39  println(f) }'
+range_rejects "a float constant past f64" E0044 'this constant does not fit in `f64`' \
+  'func main() { let g = 1e400  println(g) }'
+range_rejects "a constant product past f64" E0044 'this constant does not fit in `f64`' \
+  'func main() { let x: f64 = 1e300 * 1e10  println(x) }'
+# where it is reported: the literal, the operator, the start of the value
+printf 'func main() {\n  let a = 7\n  let big = 18446744073709551615\n  println(a)\n  let d = 10 / (5 - 5)\n}\n' \
+  > $SCRATCH/opo_const_at.opo
+set +e
+./build/opo check $SCRATCH/opo_const_at.opo > $SCRATCH/const_at.txt 2>&1
+set -e
+if grep -qF 'opo_const_at.opo:3:13: error[E0044]: 18446744073709551615 does not fit in `i64`' $SCRATCH/const_at.txt &&
+   grep -qF 'opo_const_at.opo:5:14: error[E0066]: division by zero in a constant expression' $SCRATCH/const_at.txt &&
+   [ "$(grep -c 'error\[' $SCRATCH/const_at.txt)" = "2" ]; then
+  printf "  ok    a constant's error is located: the literal (E0044) and the dividing operator (E0066)\n"
+else
+  printf "  FAIL  constant error locations: %s\n" "$(tr '\n' ' ' < $SCRATCH/const_at.txt)"; status=1
+fi
+# a literal too wide for the constant precision, where it is written
+printf 'func main() {\n  let x: u64 = 0x1%0130d\n  println(x)\n}\n' 0 > $SCRATCH/opo_const_wide.opo
+set +e
+./build/opo check $SCRATCH/opo_const_wide.opo > $SCRATCH/const_wide.txt 2>&1
+set -e
+if grep -qF 'opo_const_wide.opo:2:16: error[E0044]: this integer literal is wider than the 512 bits an integer constant holds' $SCRATCH/const_wide.txt; then
+  printf "  ok    a literal wider than the 512-bit precision is E0044 where it is written\n"
+else
+  printf "  FAIL  a 521-bit literal: %s\n" "$(tr '\n' ' ' < $SCRATCH/const_wide.txt)"; status=1
+fi
+
+# what now computes, exactly, in both backends: $1 = label, $2 = expected
+# output (one line per value), $3 = the program
+const_runs() {
+  printf '%s\n' "$3" > $SCRATCH/opo_const_run.opo
+  for nb in run native; do
+    set +e
+    cro=$(./build/opo $nb $SCRATCH/opo_const_run.opo 2>&1 | tr '\n' ' ')
+    set -e
+    if [ "$cro" = "$2" ]; then
+      printf "  ok    %s (opo %s)\n" "$1" "$nb"
+    else
+      printf "  FAIL  %s in opo %s printed: %s (want %s)\n" "$1" "$nb" "$cro" "$2"; status=1
+    fi
+  done
+}
+const_runs "u64(1 << 63) and a u64 = 4611686018427387904 * 2 are exact" \
+  "9223372036854775808 9223372036854775808 18446744073709551615 " \
+  'func main() {
+  let a = u64(1 << 63)
+  let y: u64 = 4611686018427387904 * 2
+  let m: u64 = (1 << 64) - 1
+  println(a)
+  println(y)
+  println(m)
+}'
+const_runs "a constant wider than 64 bits folds away: (1 << 100) >> 98" "4 4 1024 " \
+  'const HUGE = 1 << 100
+const SMALL = HUGE >> 98
+func main() {
+  const LH = 1 << 80
+  println(SMALL)
+  println(HUGE >> 98)
+  println(LH >> 70)
+}'
+const_runs "a const past i64 used as a u64, and -(1 << 63) as an i64" \
+  "18446744073709551615 -9223372036854775808 9223372036854775807 " \
+  'const MASK = 0xFFFF_FFFF_FFFF_FFFF
+func main() {
+  let u: u64 = MASK
+  let m: i64 = -(1 << 63)
+  var x = 0
+  x = (1 << 62) + ((1 << 62) - 1)
+  println(u)
+  println(m)
+  println(x)
+}'
+const_runs "two constants compare exactly, before either has a type" "true true false " \
+  'func main() {
+  println(18446744073709551615 > 0)
+  println(0.1 + 0.2 == 0.3)
+  println(1 << 64 == 0)
+}'
+const_runs "integer constant division truncates; bitwise ops on negative constants" \
+  "-3 -1 255 -6 -4 3.5 4 -4 " \
+  'func main() {
+  println(-7 / 2)
+  println(-7 % 3)
+  println(-1 & 255)
+  println(~5)
+  println(-7 >> 1)
+  println(7 / 2.0)
+  println((1 << 64) / (1 << 62))
+  println(-(1 << 64) >> 62)
+}'
+const_runs "an integer constant at an f64 is rounded once, exactly" \
+  "1.18059e+21 1.67772e+07 true " \
+  'func main() {
+  let i: f64 = 1 << 70
+  let f: f32 = 16777217
+  println(i)
+  println(f)
+  println(i == 1180591620717411303424.0)
+}'
 
 echo
 echo "== F26: unicode escapes in char and string literals (both backends) =="

@@ -54,7 +54,7 @@ enum {
   SEMA_E_FIELD_ORDER = 42,   /* positional value after a named field */
   SEMA_E_FIELD_DEFAULT = 43, /* field default is not a constant expression */
   /* integer literal ranges (F26) */
-  SEMA_E_INT_RANGE = 44,     /* an integer constant does not fit the type it is used at */
+  SEMA_E_INT_RANGE = 44,     /* a constant does not fit the type it is used at, or any (§6) */
   SEMA_E_FLOAT_AT_INT = 45,  /* a float literal (or, in wrapTruncate, any float) where an integer is required */
   /* default and named arguments (§7) */
   SEMA_E_NO_PARAM = 50,      /* a call names a parameter the function does not have */
@@ -66,6 +66,7 @@ enum {
   SEMA_E_NEVER_RETURNS = 55, /* a `-> never` function that returns or reaches its end */
   SEMA_E_BUILTIN_NAME = 56,  /* a top-level declaration named like a built-in type */
   SEMA_E_ERRSET_CASE = 57,   /* `E.bad` for a case of `error E { … }`: it is `error.bad` (§10) */
+  SEMA_E_CONST_DIVZERO = 66, /* a constant expression divides by zero (§6) */
   /* loop labels and `loop` as a value (§8) */
   SEMA_E_NO_LABEL = 60,      /* break/continue names no enclosing loop */
   SEMA_E_DUP_LABEL = 61,     /* a loop label shadows an enclosing loop's label */

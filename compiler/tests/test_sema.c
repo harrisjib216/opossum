@@ -541,6 +541,17 @@ int main(void) {
   expect("s.toInt() is an i64",
          T32 "func f(s: string) { t(s.toInt() catch 0) }", SEMA_E_ASSIGN_TYPE);
 
+  /* an untyped constant is exact until it gets a type (§6, F33) */
+  expect("a let of a constant past i64", "func f() { let big = 18446744073709551615 }",
+         SEMA_E_INT_RANGE);
+  expect("u64(1 << 63) is exact ok", "func f() { let a = u64(1 << 63)\n let y: u64 = 4611686018427387904 * 2 }", 0);
+  expect("a wide intermediate folds away ok", "func f() { let x: u8 = (1 << 100) >> 98 }", 0);
+  expect("a constant division by zero", "func f() { let x = 10 / (5 - 5) }",
+         SEMA_E_CONST_DIVZERO);
+  expect("an f32 constant past its range", "func f() { let x: f32 = 1e39 }", SEMA_E_INT_RANGE);
+  expect("a typed float const divides as a float ok",
+         "const S: f64 = 2\nfunc f() { let x: f64 = S / 4 }", 0);
+
   if (failures == 0) {
     printf("  all sema unit tests passed\n");
     return 0;
