@@ -70,7 +70,7 @@ static char *afmt(const char *fmt, ...) {
 /* Generator state                                                     */
 /* ------------------------------------------------------------------ */
 
-#define MAXLOCAL 128
+#define MAXLOCAL 1024 /* each fresh string has a slot of its own (ARC) */
 #define MAXSTR 256
 
 typedef struct {
@@ -158,6 +158,7 @@ typedef struct {
     int isval;   /* a `loop` in value position: `break v` stores to `off` */
     int off;     /* frame offset of the slot holding its value */
     int isf;     /* that value is an f64, so it travels in d0 */
+    int own;     /* ...a string the slot owns (ARC): `break v` hands one over */
   } loops[32];
   int nloops;
   int used_format;   /* format() used → emit the shared snprintf buffer */
@@ -203,7 +204,23 @@ typedef struct {
   const char *ret_label; /* epilogue label of the current function */
   int had_error;
   Node *root; /* the program root — for folding a `[N]T` length written as a const */
+  /* --- ARC for strings (§11a), hosted `profile app` only ---
+   * A string slot that owns its string holds +1 or NULL: every frame slot that
+   * owns one is zeroed on entry, a store into it releases what it held, and
+   * the epilogue releases them all. smode says what the consumer of the next
+   * gen_expr needs (see the C backend's): SM_OWN a reference of its own (a
+   * borrowed value is retained), SM_BORROW only the value (a fresh string is
+   * parked in its own slot), SM_RAW the bare value. */
+  int arc;
+  int smode;
+  int arm_sown;   /* the arm values being emitted belong to a string value */
+  int used_strrt; /* the string runtime routines are needed */
+  Buf sdata;      /* string literals with headers (__data) */
+  int lown[MAXLOCAL]; /* OWN_STR: the slot; OWN_OPTSTR: {has, val}; OWN_STRUCT:
+                       * its string fields */
 } Asm;
+enum { SM_OWN, SM_BORROW, SM_RAW };
+enum { OWN_NONE, OWN_STR, OWN_OPTSTR, OWN_STRUCT };
 
 static int name_is(Token t, const char *w) {
   size_t l = strlen(w);
@@ -290,6 +307,7 @@ static int decl_add(Asm *a, Node *decl, Token name, int slots, Token stype, int 
   a->loptt[a->nlocals] = NULL;
   a->ldecl[a->nlocals] = decl;
   a->larr[a->nlocals] = 0;
+  a->lown[a->nlocals] = OWN_NONE;
   return a->nlocals++;
 }
 /* the frame offset of local `li` (a slot no code reads when li < 0, after the
@@ -526,7 +544,9 @@ static int path_scope_enter(Asm *a, Node *root, Node *target) {
  * it, classed by its `break` value), or -1 */
 static int loop_slot_idx(Asm *a, Node *loopn) {
   for (int i = 0; i < a->nlocals; i++)
-    if (a->ldecl[i] == loopn && name_is_synthetic(a->names[i])) return i;
+    if (a->ldecl[i] == loopn && name_is_synthetic(a->names[i]) &&
+        !name_is(a->names[i], "strtmp#")) /* not the string slot ARC parks in */
+      return i;
   return -1;
 }
 
@@ -728,14 +748,30 @@ static long long array_decl_len(Asm *a, Node *t) {
 }
 
 /* emit a string literal into __cstring, return its label number */
+/* A string literal used as a value. Under ARC it is an immortal string: in
+ * __data, after a header like a heap string's (count, length, magic, and a
+ * flag that makes retain and release leave it alone), so the runtime can read
+ * the header of any string. (__cstring would let the linker split and merge
+ * the bytes around the zeros in the header.) */
+#define OPO_STR_MAGIC 0x0957A11EULL
 static int emit_string(Asm *a, Token t) {
   /* escapes decoded (\u{X} → UTF-8) by the shared lexer helper */
   int id = a->nstr++;
   int n;
   char *bytes = lex_string_bytes(t, &n);
-  bfmt(&a->cstr, "Lstr%d:\n\t.byte ", id);
-  for (int i = 0; i < n; i++) bfmt(&a->cstr, "%u, ", (unsigned char)bytes[i]);
-  bput(&a->cstr, "0\n");
+  Buf *b = a->arc ? &a->sdata : &a->cstr;
+  if (a->arc) {
+    unsigned char h[24] = {0};
+    for (int i = 0; i < 8; i++) h[8 + i] = (unsigned char)((unsigned long long)n >> (8 * i));
+    for (int i = 0; i < 4; i++) h[16 + i] = (unsigned char)(OPO_STR_MAGIC >> (8 * i));
+    h[20] = 1; /* immortal */
+    bput(b, "\t.p2align 3\n\t.byte ");
+    for (int i = 0; i < 24; i++) bfmt(b, i ? ", %u" : "%u", h[i]);
+    bput(b, "\n");
+  }
+  bfmt(b, "Lstr%d:\n\t.byte ", id);
+  for (int i = 0; i < n; i++) bfmt(b, "%u, ", (unsigned char)bytes[i]);
+  bput(b, "0\n");
   free(bytes);
   return id;
 }
@@ -1256,10 +1292,12 @@ static void load_struct_addr(Asm *a, Node *n) {
 }
 
 /* compare `subj` against a scalar `val`; leaves the flags set (cmp x0, x1) */
+static void gen_borrow(Asm *a, Node *n);
+static void nstr_arg(Asm *a, Node *v);
 static void gen_cmp(Asm *a, Node *subj, Node *val) {
-  gen_expr(a, subj);
+  gen_borrow(a, subj); /* only compared */
   push_x0(a);
-  gen_expr(a, val);
+  gen_borrow(a, val);
   bput(&a->text, "\tmov\tx1, x0\n\tldr\tx0, [sp], #16\n\tcmp\tx0, x1\n");
 }
 
@@ -1307,22 +1345,29 @@ static void emit_switch_trap(Asm *a, Node *sw) {
  * yields its last expression. Taking only the last expression skipped the
  * statements before it, so a local they declare was read uninitialized. */
 static void gen_stmt(Asm *a, Node *n);
+static void nstr_own(Asm *a, Node *e);
 static void gen_arm_value(Asm *a, Node *body) {
+  int sown = a->arm_sown; /* a string value's arm hands over a reference */
+  a->arm_sown = 0;
   int sv = a->nvis; /* a block arm is a scope */
   if (body->kind == ND_BLOCK)
     for (int i = 0; i + 1 < body->nkids; i++) gen_stmt(a, body->kids[i]);
-  gen_expr(a, block_value(body));
+  if (sown) nstr_own(a, block_value(body)); else gen_expr(a, block_value(body));
   a->nvis = sv;
+  a->arm_sown = sown;
 }
 
 /* an `if` branch in value position: a block runs its statements, in order,
  * then yields its last expression, in the class the whole `if` has */
 static void gen_branch_value(Asm *a, Node *body, Ty want) {
+  int sown = a->arm_sown; /* a string value's branch hands over a reference */
+  a->arm_sown = 0;
   int sv = a->nvis; /* a block branch is a scope */
   if (body->kind == ND_BLOCK)
     for (int i = 0; i + 1 < body->nkids; i++) gen_stmt(a, body->kids[i]);
-  gen_as(a, block_value(body), want);
+  if (sown) nstr_own(a, block_value(body)); else gen_as(a, block_value(body), want);
   a->nvis = sv;
+  a->arm_sown = sown;
 }
 /* An `if` value travels in one register, like a `loop` value: a branch that
  * yields a struct, slice, optional or tagged value is refused, not truncated. */
@@ -1868,7 +1913,7 @@ static void gen_format(Asm *a, Node *call) {
       bput(&a->text, "\tadrp\tx9, _opo_errnames@PAGE\n\tadd\tx9, x9, _opo_errnames@PAGEOFF\n");
       bput(&a->text, "\tldr\tx0, [x9, x0, lsl #3]\n"); /* name = table[code] */
       bfmt(&a->text, "\tstr\tx0, [sp, #%d]\n", i * 8);
-    } else { gen_expr(a, args[i]); bfmt(&a->text, "\tstr\tx0, [sp, #%d]\n", i * 8); }
+    } else { gen_borrow(a, args[i]); bfmt(&a->text, "\tstr\tx0, [sp, #%d]\n", i * 8); }
   }
   /* measure: n = snprintf(NULL, 0, fmt, ...); size = max(n, 0) + 1 */
   bput(&a->text, "\tmov\tx0, #0\n\tmov\tx1, #0\n");
@@ -1876,6 +1921,10 @@ static void gen_format(Asm *a, Node *call) {
   bput(&a->text, "\tbl\t_snprintf\n");
   bput(&a->text, "\tsxtw\tx0, w0\n\tcmp\tx0, #0\n\tcsel\tx0, x0, xzr, ge\n\tadd\tx0, x0, #1\n");
   bfmt(&a->text, "\tstr\tx0, [sp, #%d]\n", saved);
+  if (a->arc) { /* a heap string with a header (count 1) of size - 1 bytes */
+    a->used_strrt = 1;
+    bput(&a->text, "\tsub\tx0, x0, #1\n\tbl\t_opo_str_alloc\n");
+  } else
   bput(&a->text, "\tbl\t_malloc\n");
   bfmt(&a->text, "\tstr\tx0, [sp, #%d]\n", saved + 8);
   /* render: snprintf(buf, size, fmt, ...) */
@@ -2023,7 +2072,7 @@ static int gen_print(Asm *a, Node *call) {
   /* an unsigned value prints its full range (%llu), never as a negative */
   const NumK *pk = (arg && !is_str && !is_bool && !is_flt) ? num_of(a, arg) : NULL;
   int is_uns = pk && !pk->is_signed;
-  if (arg) gen_expr(a, arg); else { mov_imm(a, "x0", 0); is_str = 0; }
+  if (arg) gen_borrow(a, arg); else { mov_imm(a, "x0", 0); is_str = 0; }
   if (is_bool) { /* swap the 0/1 for its name, then print it as a string */
     a->used_bool = 1;
     bput(&a->text, "\tadrp\tx9, Ltrue@PAGE\n\tadd\tx9, x9, Ltrue@PAGEOFF\n");
@@ -2169,6 +2218,7 @@ static void gen_call_func(Asm *a, Node *call) {
       int ag = is_agg_type(a, expr_struct(a, v));
       int f = ag ? 0 : (pf && argn < 8 && argn < nfp) ? pf[argn] : (expr_type(a, v) == T_FLOAT);
       if (ag) load_struct_addr(a, v);
+      else if (!f && a->arc && is_str_expr(a, v)) nstr_arg(a, v); /* the callee borrows it */
       else gen_as(a, v, f ? T_FLOAT : T_INT);
       if (f) { push_d0(a); wreg[nw] = fi++; wf[nw++] = 1; }
       else { push_x0(a); wreg[nw] = ii++; wf[nw++] = 0; }
@@ -2180,6 +2230,13 @@ static void gen_call_func(Asm *a, Node *call) {
   if (!ext) emit_sret_x8(a, call);
   bfmt(&a->text, "\tbl\t_%.*s\n", callee->tok.len, callee->tok.start);
   if (ext) extern_result(a, ext);
+  if (ext && a->arc) { /* a string from C has no header: copy it into one of ours */
+    Node *er = find_kid(ext, ND_RET);
+    if (er && er->nkids && type_is_string(er->kids[0])) {
+      a->used_strrt = 1;
+      bput(&a->text, "\tbl\t_opo_str_from_c\n");
+    }
+  }
 }
 
 /* a method call: recv.method(args) — self address in x0, then args by class */
@@ -2211,6 +2268,7 @@ static void gen_method_call(Asm *a, Node *call) {
   }
   for (int i = 0; i < n; i++) {
     if (self[i]) { load_struct_addr(a, vals[i]); push_x0(a); }
+    else if (!isf[i] && a->arc && is_str_expr(a, vals[i])) { nstr_arg(a, vals[i]); push_x0(a); }
     else { gen_as(a, vals[i], isf[i] ? T_FLOAT : T_INT); if (isf[i]) push_d0(a); else push_x0(a); }
   }
   for (int i = n - 1; i >= 0; i--)
@@ -2273,7 +2331,101 @@ static void gen_struct_eq(Asm *a, Node *n, Token sa, Token sb) {
   bfmt(&a->text, "Lsq%d:\n\tadd\tsp, sp, #32\n", end);
 }
 
+/* ------------------------------------------------------------------ */
+/* ARC for strings (§11a) — see the C backend for the ownership rules.  */
+/* ------------------------------------------------------------------ */
+static void gen_expr_node(Asm *a, Node *n);
+static Token tmp_name(void) { return tok_lit("strtmp#"); }
+static int is_opt_expr(Asm *a, Node *n);
+static int func_returns_opt(Asm *a, Token name);
+static Node *extern_decl_of(Asm *a, Token name);
+/* a kind of expression that can be a string worth a look */
+static int nstr_candidate(NodeKind k) {
+  return k == ND_IDENT || k == ND_MEMBER || k == ND_INDEX || k == ND_CALL || k == ND_IF ||
+         k == ND_SWITCH || k == ND_LOOP || k == ND_TRY || k == ND_CATCH || k == ND_ORELSE;
+}
+/* a call to a function of this program that returns a string with a
+ * reference of its own (an @extern one's result is copied into a fresh one) */
+static int nstr_fresh_call(Asm *a, Node *call) {
+  if (call->kind != ND_CALL) return 0;
+  Node *c = call->kids[0];
+  if (c->kind == ND_IDENT) {
+    if (name_is(c->tok, "format") && local_idx(a, c->tok) < 0) return 1;
+    if (local_idx(a, c->tok) >= 0) return 0;
+    return func_returns_string(a, c->tok);
+  }
+  if (c->kind == ND_MEMBER) {
+    int isf = 0, iss = 0;
+    method_ret(a, expr_struct(a, c->kids[0]), c->tok, &isf, &iss);
+    return iss;
+  }
+  return 0;
+}
+/* does this string expression hand over a reference of its own? An if,
+ * switch, orelse or catch value of type string is emitted with each arm
+ * owned, so it does too. */
+static int nstr_fresh(Asm *a, Node *n) {
+  switch (n->kind) {
+    case ND_CALL: return nstr_fresh_call(a, n);
+    case ND_IF: case ND_SWITCH: case ND_ORELSE: return is_str_expr(a, n);
+    case ND_TRY: return nstr_fresh_call(a, n->kids[0]);
+    case ND_CATCH:
+      return n->kids[n->nkids - 1]->kind != ND_BLOCK && is_str_expr(a, n) &&
+             nstr_fresh_call(a, n->kids[0]);
+    default: return 0;
+  }
+}
+static void emit_retain(Asm *a) { a->used_strrt = 1; bput(&a->text, "\tbl\t_opo_str_retain\n"); }
+/* x0 (owned) goes into an owning slot, whose old string is released */
+static void store_owned(Asm *a, int off) {
+  a->used_strrt = 1;
+  bput(&a->text, "\tstr\tx0, [sp, #-16]!\n");
+  bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n", off);
+  bput(&a->text, "\tbl\t_opo_str_release\n\tldr\tx0, [sp], #16\n");
+  bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off);
+}
+/* a fresh string read only by its statement waits in its own slot until the
+ * same expression runs again, or the function returns */
+static void nstr_park(Asm *a, Node *n) {
+  int li = decl_find(a, n, tmp_name());
+  if (li >= 0) store_owned(a, a->offs[li]);
+}
 static void gen_expr(Asm *a, Node *n) {
+  int mode = a->smode;
+  a->smode = SM_OWN; /* sub-expressions start from the default */
+  if (mode != SM_RAW && a->arc && nstr_candidate(n->kind) && is_str_expr(a, n)) {
+    int fresh = nstr_fresh(a, n);
+    gen_expr_node(a, n);
+    if (mode == SM_OWN && !fresh) emit_retain(a);
+    else if (mode == SM_BORROW && fresh) nstr_park(a, n);
+    return;
+  }
+  gen_expr_node(a, n);
+}
+static void gen_raw(Asm *a, Node *n) { a->smode = SM_RAW; gen_expr(a, n); }
+static void gen_borrow(Asm *a, Node *n) { a->smode = SM_BORROW; gen_expr(a, n); }
+/* a string the consumer keeps (it knows the value is one) */
+static void nstr_own(Asm *a, Node *e) {
+  if (!a->arc) { gen_expr(a, e); return; }
+  int k = e->kind == ND_STRING || nstr_fresh(a, e);
+  gen_raw(a, e);
+  if (!k) emit_retain(a);
+}
+/* An argument to a function of this program, which borrows it. A field or an
+ * element is retained and parked for the statement: the callee could
+ * overwrite the place it was read from while it still uses the value. */
+static void nstr_arg(Asm *a, Node *v) {
+  if (!a->arc || !is_str_expr(a, v) || v->kind == ND_IDENT || v->kind == ND_STRING ||
+      nstr_fresh(a, v) || decl_find(a, v, tmp_name()) < 0) {
+    gen_borrow(a, v);
+    return;
+  }
+  gen_raw(a, v);
+  emit_retain(a);
+  nstr_park(a, v);
+}
+
+static void gen_expr_node(Asm *a, Node *n) {
   switch (n->kind) {
     case ND_INT: {
       uint64_t v;
@@ -2386,8 +2538,8 @@ static void gen_expr(Asm *a, Node *n) {
       /* string equality and ordering compare contents (strcmp: bytewise, so
        * UTF-8 orders by code point), never pointers */
       if (cmp_cond(n->tok.kind) && is_str_expr(a, n->kids[0]) && is_str_expr(a, n->kids[1])) {
-        gen_expr(a, n->kids[0]); push_x0(a);
-        gen_expr(a, n->kids[1]);
+        gen_borrow(a, n->kids[0]); push_x0(a);
+        gen_borrow(a, n->kids[1]);
         bput(&a->text, "\tmov\tx1, x0\n\tldr\tx0, [sp], #16\n\tbl\t_strcmp\n");
         /* strcmp returns a 32-bit int: shift its sign bit up to bit 63 (the
          * upper half of x0 is unspecified), then compare the whole word */
@@ -2453,7 +2605,7 @@ static void gen_expr(Asm *a, Node *n) {
           return;
         }
         if (is_str_expr(a, n->kids[0])) {
-          gen_expr(a, n->kids[0]);
+          gen_borrow(a, n->kids[0]);
           bput(&a->text, "\tbl\t_strlen\n");
           return;
         }
@@ -2485,8 +2637,11 @@ static void gen_expr(Asm *a, Node *n) {
     case ND_SWITCH: {
       Token st = expr_struct(a, n->kids[0]);
       TaggedI *t = st.len ? tagged_find(a, st) : NULL;
+      int keep = a->arm_sown;
+      a->arm_sown = a->arc && is_str_expr(a, n); /* see nstr_fresh */
       if (t) gen_tagged_switch(a, n, t);
       else gen_switch_expr(a, n);
+      a->arm_sown = keep;
       return;
     }
     case ND_IF: { /* `if c { a } else { b }` as a value (§8) */
@@ -2498,13 +2653,17 @@ static void gen_expr(Asm *a, Node *n) {
       }
       Ty want = expr_type(a, n);
       int e = a->label++, d = a->label++;
+      int keep = a->arm_sown;
+      a->arm_sown = 0;
       gen_expr(a, n->kids[0]);
+      a->arm_sown = a->arc && is_str_expr(a, n); /* see nstr_fresh */
       bfmt(&a->text, "\tcbz\tx0, Lelse%d\n", e);
       gen_branch_value(a, n->kids[1], want);
       bfmt(&a->text, "\tb\tLend%d\n", d);
       bfmt(&a->text, "Lelse%d:\n", e);
       gen_branch_value(a, els, want);
       bfmt(&a->text, "Lend%d:\n", d);
+      a->arm_sown = keep;
       return;
     }
     case ND_LOOP: { /* `loop { ... break v ... }` as a value (§8) */
@@ -2525,6 +2684,7 @@ static void gen_expr(Asm *a, Node *n) {
       int lf = a->lfloat[li];
       int fi = loop_open(a, n, off, lf);
       if (fi < 0) return;
+      a->loops[fi].own = a->lown[li] == OWN_STR;
       bfmt(&a->text, "Lcnt%d:\n", a->loops[fi].cont);
       gen_block(a, n->kids[0]);
       bfmt(&a->text, "\tb\tLcnt%d\n", a->loops[fi].cont);
@@ -2564,6 +2724,7 @@ static void gen_expr(Asm *a, Node *n) {
         vis_push(a, li);
       }
       if (handler->kind == ND_BLOCK) gen_block(a, handler); /* may `return` */
+      else if (a->arc && nstr_fresh(a, n)) nstr_own(a, handler); /* owned, as the call's is */
       else gen_as(a, handler, isf ? T_FLOAT : T_INT);        /* default value */
       a->nvis = sv;
       bfmt(&a->text, "\tb\tLcat%d\n", end);
@@ -2576,11 +2737,17 @@ static void gen_expr(Asm *a, Node *n) {
       int def = a->label++, end = a->label++;
       /* an f32?/f64? payload word holds a double's bits: the result is in d0 */
       int isf = expr_type(a, n) == T_FLOAT;
+      int sown = a->arc && is_str_expr(a, n); /* see nstr_fresh */
       gen_optional(a, n->kids[0]);       /* x0=has, x1=val */
       bfmt(&a->text, "\tcbz\tx0, Lor%d\n", def);
       bput(&a->text, isf ? "\tfmov\td0, x1\n" : "\tmov\tx0, x1\n"); /* result = payload */
+      /* an owned result: a call of ours handed its payload over; a local's
+       * payload is retained */
+      if (sown && n->kids[0]->kind != ND_CALL) emit_retain(a);
       bfmt(&a->text, "\tb\tLor%d\n", end);
       bfmt(&a->text, "Lor%d:\n", def);
+      if (sown) nstr_own(a, n->kids[1]);
+      else
       gen_as(a, n->kids[1], isf ? T_FLOAT : T_INT);
       bfmt(&a->text, "Lor%d:\n", end);
       return;
@@ -2592,6 +2759,20 @@ static void gen_expr(Asm *a, Node *n) {
       if (n->kids[0]->kind == ND_IDENT && name_is(n->kids[0]->tok, "format")) {
         gen_format(a, n);
         return;
+      }
+      /* strLive(): how many heap strings are alive (ARC introspection) */
+      if (n->kids[0]->kind == ND_IDENT && name_is(n->kids[0]->tok, "strLive") &&
+          call_argc(n) == 0 && local_idx(a, n->kids[0]->tok) < 0 &&
+          !extern_decl_of(a, n->kids[0]->tok)) {
+        int user = 0;
+        for (int i = 0; i < a->nfn; i++) if (tok_eq(a->fnames[i], n->kids[0]->tok)) user = 1;
+        if (!user) {
+          if (!a->arc) { mov_imm(a, "x0", 0); return; } /* nothing is counted */
+          a->used_strrt = 1;
+          bput(&a->text, "\tadrp\tx0, _opo_str_live@PAGE\n\tadd\tx0, x0, _opo_str_live@PAGEOFF\n"
+                         "\tldr\tx0, [x0]\n");
+          return;
+        }
       }
       /* wrapTruncate(T, x) (§6): keep the low bits of `x` and reinterpret them
        * in `T` — the one integer conversion that never traps. */
@@ -2687,6 +2868,38 @@ static void gen_block(Asm *a, Node *b) {
   a->nvis = sv;
 }
 
+/* A `string?` slot pair {has, val} at x29+off takes a new value: a present
+ * one with a reference of its own (an optional handed back by a function of
+ * ours already has one), then the old string is released. */
+static void gen_optstr_store(Asm *a, Node *rhs, int off) {
+  int fresh = rhs && rhs->kind == ND_CALL &&
+              ((rhs->kids[0]->kind == ND_IDENT && local_idx(a, rhs->kids[0]->tok) < 0 &&
+                func_returns_opt(a, rhs->kids[0]->tok)) ||
+               rhs->kids[0]->kind == ND_MEMBER);
+  if (!rhs || rhs->kind == ND_NULLLIT) {
+    bput(&a->text, "\tmov\tx0, #0\n\tmov\tx1, #0\n");
+  } else if (is_opt_expr(a, rhs)) {
+    gen_optional(a, rhs); /* has → x0, val → x1 */
+    if (!fresh) {
+      int sk = a->label++;
+      bfmt(&a->text, "\tcbz\tx0, Lown%d\n", sk);
+      bput(&a->text, "\tstp\tx0, x1, [sp, #-16]!\n\tmov\tx0, x1\n");
+      emit_retain(a);
+      bfmt(&a->text, "\tldp\tx0, x1, [sp], #16\nLown%d:\n", sk);
+    }
+  } else {
+    nstr_own(a, rhs);
+    bput(&a->text, "\tmov\tx1, x0\n\tmov\tx0, #1\n");
+  }
+  int sk = a->label++;
+  a->used_strrt = 1;
+  bput(&a->text, "\tstp\tx0, x1, [sp, #-16]!\n");
+  bfmt(&a->text, "\tldr\tx9, [x29, #%d]\n\tcbz\tx9, Lown%d\n", off, sk);
+  bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tbl\t_opo_str_release\nLown%d:\n", off + 8, sk);
+  bput(&a->text, "\tldp\tx0, x1, [sp], #16\n");
+  bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n\tstr\tx1, [x29, #%d]\n", off, off + 8);
+}
+
 /* store struct literal `lit` (of struct `s`) into the inline slots at x29+off.
  * Every value is evaluated before any slot is written, so `p = P{ x: p.y,
  * y: p.x }` reads the old fields; every slot the literal leaves unset — after
@@ -2708,9 +2921,16 @@ static void gen_struct_store(Asm *a, StructI *s, Node *lit, int off) {
       return;
     }
     if (s->ffloat[k]) { gen_as(a, val, T_FLOAT); emit_round_f32(a, type_nty(s->ftype[k])); push_d0(a); }
+    else if (s->fstr[k] && a->arc) { nstr_own(a, val); push_x0(a); } /* the struct owns it */
     else { gen_as(a, val, T_INT); emit_narrow(a, type_nty(s->ftype[k])); push_x0(a); }
     idx[nv++] = k;
   }
+  /* ARC: the local's string fields give up what they held (zeroed on entry) */
+  for (int k = 0; a->arc && k < s->nf; k++)
+    if (s->fstr[k]) {
+      a->used_strrt = 1;
+      bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tbl\t_opo_str_release\n", off + k * 8);
+    }
   for (int k = 0; k < s->nf; k++)
     if (!set[k]) bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", off + k * 8);
   while (nv > 0) { /* pop in reverse; a float's bits move through x0 unchanged */
@@ -2753,6 +2973,7 @@ static int loop_open(Asm *a, Node *n, int off, int isf) {
   a->loops[i].isval = off >= 0;
   a->loops[i].off = off;
   a->loops[i].isf = isf;
+  a->loops[i].own = 0;
   return i;
 }
 
@@ -2883,6 +3104,7 @@ static void gen_vardecl(Asm *a, Node *n, int li) {
   if (type_is_optional(dtype) || (init && init->kind == ND_NULLLIT) ||
       (li >= 0 && a->lopt[li])) {
     int off = loff(a, li);
+    if (li >= 0 && a->lown[li] == OWN_OPTSTR) { gen_optstr_store(a, init, off); return; }
     if (!init || init->kind == ND_NULLLIT) {
       bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", off);
     } else if (is_opt_expr(a, init)) {
@@ -2907,6 +3129,11 @@ static void gen_vardecl(Asm *a, Node *n, int li) {
   int off = loff(a, li);
   int vli = li;
   int isf = vli >= 0 && a->lfloat[vli];
+  if (li >= 0 && a->lown[li] == OWN_STR) { /* a string local owns its string */
+    if (init) nstr_own(a, init); else mov_imm(a, "x0", 0);
+    store_owned(a, off);
+    return;
+  }
   if (init) gen_as(a, init, isf ? T_FLOAT : T_INT);
   else if (isf) bput(&a->text, "\tfmov\td0, xzr\n");
   else mov_imm(a, "x0", 0);
@@ -2978,6 +3205,19 @@ static void gen_stmt(Asm *a, Node *n) {
         Token st = expr_struct(a, mem->kids[0]);
         StructI *s = st.len ? struct_find(a, st) : NULL;
         int fi = s ? field_index(s, mem->tok) : -1;
+        if (fi >= 0 && n->tok.kind == TOK_EQ && s->fstr[fi] && a->arc) {
+          /* a struct owns its string fields: the new one first, then the old
+           * one goes (struct storage here is a local's, or a pointer to one) */
+          nstr_own(a, n->kids[1]);
+          push_x0(a);
+          load_struct_addr(a, mem->kids[0]);
+          push_x0(a);
+          bfmt(&a->text, "\tldr\tx0, [x0, #%d]\n", fi * 8);
+          a->used_strrt = 1;
+          bput(&a->text, "\tbl\t_opo_str_release\n\tldr\tx1, [sp], #16\n\tldr\tx0, [sp], #16\n");
+          bfmt(&a->text, "\tstr\tx0, [x1, #%d]\n", fi * 8);
+          return;
+        }
         if (fi >= 0 && n->tok.kind == TOK_EQ) {
           int isf = s->ffloat[fi];
           gen_as(a, n->kids[1], isf ? T_FLOAT : T_INT);
@@ -3009,6 +3249,10 @@ static void gen_stmt(Asm *a, Node *n) {
         emit_array_copy(a, a->larr[li]);
         return;
       }
+      if (li >= 0 && a->lown[li] == OWN_OPTSTR && n->tok.kind == TOK_EQ) {
+        gen_optstr_store(a, n->kids[1], off);
+        return;
+      }
       if (li >= 0 && a->lopt[li] && n->tok.kind == TOK_EQ) {
         if (n->kids[1]->kind == ND_NULLLIT) {
           bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", off);
@@ -3034,6 +3278,11 @@ static void gen_stmt(Asm *a, Node *n) {
       }
       int isf = li >= 0 && a->lfloat[li];
       Token lnty = li >= 0 ? a->lnty[li] : (Token){0};
+      if (li >= 0 && a->lown[li] == OWN_STR && n->tok.kind == TOK_EQ) {
+        nstr_own(a, n->kids[1]); /* the new string first (it may be the old one) */
+        store_owned(a, off);
+        return;
+      }
       if (n->tok.kind == TOK_EQ) {
         gen_as(a, n->kids[1], isf ? T_FLOAT : T_INT);
         if (isf) emit_round_f32(a, lnty); else emit_narrow(a, lnty);
@@ -3061,7 +3310,7 @@ static void gen_stmt(Asm *a, Node *n) {
       return;
     }
     case ND_EXPRSTMT:
-      gen_expr(a, n->kids[0]);
+      gen_borrow(a, n->kids[0]); /* a value nobody keeps */
       return;
     case ND_DEFER:
     case ND_ERRDEFER:
@@ -3107,7 +3356,9 @@ static void gen_stmt(Asm *a, Node *n) {
           gen_as(a, n->kids[0], T_FLOAT);
           push_d0(a); emit_defers(a, 0); bput(&a->text, "\tldr\td0, [sp], #16\n");
         } else if (n->nkids > 0) {
-          gen_expr(a, n->kids[0]);
+          /* a returned string hands the caller a reference of its own */
+          if (a->arc && type_is_string(a->cur_ret_type)) nstr_own(a, n->kids[0]);
+          else gen_expr(a, n->kids[0]);
           emit_narrow(a, a->cur_ret_nty);
           push_x0(a); emit_defers(a, 0); bput(&a->text, "\tldr\tx0, [sp], #16\n");
           bput(&a->text, "\tmov\tx1, x0\n");
@@ -3121,9 +3372,23 @@ static void gen_stmt(Asm *a, Node *n) {
           bput(&a->text, "\tmov\tx0, #0\n");
         } else if (is_opt_expr(a, n->kids[0])) { /* already {has, val}: pass it on */
           gen_optional(a, n->kids[0]);
+          /* a `string?` result carries a reference of its own: a call of
+           * ours handed one over; a local's is retained */
+          if (a->arc && a->cur_ret_type->nkids && type_is_string(a->cur_ret_type->kids[0]) &&
+              n->kids[0]->kind != ND_CALL) {
+            int sk = a->label++;
+            bfmt(&a->text, "\tcbz\tx0, Lown%d\n", sk);
+            bput(&a->text, "\tstp\tx0, x1, [sp, #-16]!\n\tmov\tx0, x1\n");
+            emit_retain(a);
+            bfmt(&a->text, "\tldp\tx0, x1, [sp], #16\nLown%d:\n", sk);
+          }
           bput(&a->text, "\tstp\tx0, x1, [sp, #-16]!\n");
           emit_defers(a, 0);
           bput(&a->text, "\tldp\tx0, x1, [sp], #16\n");
+        } else if (a->arc && a->cur_ret_type->nkids && type_is_string(a->cur_ret_type->kids[0])) {
+          nstr_own(a, n->kids[0]);
+          push_x0(a); emit_defers(a, 0); bput(&a->text, "\tldr\tx0, [sp], #16\n");
+          bput(&a->text, "\tmov\tx1, x0\n\tmov\tx0, #1\n");
         } else {
           gen_opt_payload(a, n->kids[0], opt_payload_nty(a->cur_ret_type));
           push_x0(a); emit_defers(a, 0); bput(&a->text, "\tldr\tx0, [sp], #16\n");
@@ -3131,6 +3396,8 @@ static void gen_stmt(Asm *a, Node *n) {
         }
       } else if (n->nkids > 0) {
         emit_defers(a, 0); /* defers don't affect the (silent) value computation */
+        if (a->arc && type_is_string(a->cur_ret_type)) nstr_own(a, n->kids[0]);
+        else
         gen_as(a, n->kids[0], a->cur_ret_float ? T_FLOAT : T_INT);
         if (a->cur_ret_float) emit_round_f32(a, a->cur_ret_nty);
         else emit_narrow(a, a->cur_ret_nty);
@@ -3203,6 +3470,11 @@ static void gen_stmt(Asm *a, Node *n) {
         /* elem = ptr[index] */
         bfmt(&a->text, "\tldr\tx2, [x29, #%d]\n\tldr\tx3, [x29, #%d]\n", base + 16, base + 8);
         if (elemf) bfmt(&a->text, "\tldr\td0, [x2, x3, lsl #3]\n\tstr\td0, [x29, #%d]\n", base);
+        else if (lv >= 0 && a->lown[lv] == OWN_STR) { /* a reference of its own */
+          bput(&a->text, "\tldr\tx0, [x2, x3, lsl #3]\n");
+          emit_retain(a);
+          store_owned(a, base);
+        }
         else bfmt(&a->text, "\tldr\tx0, [x2, x3, lsl #3]\n\tstr\tx0, [x29, #%d]\n", base);
         vis_push(a, lv);
         gen_block(a, body);
@@ -3221,7 +3493,7 @@ static void gen_stmt(Asm *a, Node *n) {
         int base = loff(a, lv);
         int cur = local_off(a, str_cursor_name(n));
         int s = a->label++, e = a->loops[fi].brk;
-        gen_expr(a, iter); /* ptr → x0 */
+        gen_borrow(a, iter); /* ptr → x0 (a fresh one waits in its slot) */
         bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", cur);
         bfmt(&a->text, "Lfs%d:\n", s);
         bfmt(&a->text, "\tldr\tx2, [x29, #%d]\n\tldrb\tw0, [x2]\n", cur);
@@ -3272,6 +3544,14 @@ static void gen_stmt(Asm *a, Node *n) {
       int skip = a->label++, end = a->label++;
       gen_optional(a, subj);           /* x0=has, x1=val */
       bfmt(&a->text, "\tcbz\tx0, Lil%d\n", skip);
+      if (li >= 0 && a->lown[li] == OWN_STR) {
+        /* the binding takes a reference of its own (the optional's, when a
+         * function of ours handed one over) */
+        int fresh = subj->kind == ND_CALL;
+        bput(&a->text, "\tmov\tx0, x1\n");
+        if (!fresh) emit_retain(a);
+        store_owned(a, off);
+      } else
       bfmt(&a->text, "\tstr\tx1, [x29, #%d]\n", off);
       int sv = a->nvis;
       vis_push(a, li);
@@ -3296,9 +3576,14 @@ static void gen_stmt(Asm *a, Node *n) {
           return;
         }
         int bf = a->loops[ti].isf;
+        if (a->loops[ti].own) {
+          nstr_own(a, n->kids[0]);
+          store_owned(a, a->loops[ti].off);
+        } else {
         gen_as(a, n->kids[0], bf ? T_FLOAT : T_INT);
         bfmt(&a->text, "\tstr\t%s, [x29, #%d]\n", bf ? "d0" : "x0",
              a->loops[ti].off);
+        }
       }
       bfmt(&a->text, "\tb\tLbrk%d\n", a->loops[ti].brk);
       return;
@@ -3394,8 +3679,11 @@ static void collect_vardecl(Asm *a, Node *n) {
     a->loptn[li] = type ? opt_payload_nty(type) : opt_nty(a, init);
     a->loptt[li] = (type && type_is_optional(type) && type->nkids) ? type->kids[0]
                  : (!type && init) ? opt_payload_type(a, init) : NULL;
+    if (a->arc && type_is_string(a->loptt[li])) a->lown[li] = OWN_OPTSTR;
   } else if (s) {
     li = decl_add(a, n, n->tok, s->nf, s->name, 0);
+    for (int f = 0; li >= 0 && a->arc && f < s->nf; f++)
+      if (s->fstr[f]) a->lown[li] = OWN_STRUCT; /* owns its string fields */
   } else {
     li = decl_add(a, n, n->tok, 1, (Token){0}, 0);
     if (li < 0) return;
@@ -3412,6 +3700,7 @@ static void collect_vardecl(Asm *a, Node *n) {
     a->lnty[li] = nt;
     a->lstr[li] = type_is_string(type) || (!type && init && is_str_expr(a, init));
     a->lbool[li] = type_is_bool(type) || (!type && init && is_bool_expr(a, init));
+    if (a->arc && a->lstr[li]) a->lown[li] = OWN_STR; /* owns its string */
   }
   vis_push(a, li);
 }
@@ -3442,6 +3731,12 @@ static void collect_tagged_arm(Asm *a, TaggedI *t, Node *arm) {
 }
 static void collect_locals(Asm *a, Node *n) {
   if (!n) return;
+  /* ARC: a string expression gets a slot of its own to park a fresh value
+   * in (or a retained argument), released when it runs again or on return */
+  if (a->arc && n->kind != ND_IDENT && nstr_candidate(n->kind) && is_str_expr(a, n)) {
+    int li = decl_add(a, n, tmp_name(), 1, (Token){0}, 0);
+    if (li >= 0) a->lown[li] = OWN_STR;
+  }
   switch (n->kind) {
     case ND_VARDECL:
       collect_vardecl(a, n);
@@ -3463,6 +3758,7 @@ static void collect_locals(Asm *a, Node *n) {
         a->lnty[li] = e;
         a->lstr[li] = type_is_string(pt);
         a->lbool[li] = type_is_bool(pt);
+        if (a->arc && a->lstr[li]) a->lown[li] = OWN_STR; /* a retained payload */
       }
       vis_push(a, li);
       collect_locals(a, n->kids[1]);
@@ -3498,6 +3794,7 @@ static void collect_locals(Asm *a, Node *n) {
           a->lstr[li] = is_str_expr(a, bv);
           a->lbool[li] = is_bool_expr(a, bv);
           a->lnty[li] = num_ty(a, bv); /* `break big` on a u64 keeps it unsigned */
+          if (a->arc && a->lstr[li]) a->lown[li] = OWN_STR; /* `break v` hands it over */
           a->nvis = sv;
         }
         return;
@@ -3522,6 +3819,7 @@ static void collect_locals(Asm *a, Node *n) {
             a->lfloat[li] = ef;
             a->lstr[li] = es;
             a->lnty[li] = slice_elem_nty(a, iter); /* `for x in []u8` binds a u8 */
+            if (a->arc && es) a->lown[li] = OWN_STR; /* a retained element */
           }
         } else {
           li = decl_add(a, n, v, 1, (Token){0}, 0);
@@ -3798,6 +4096,18 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
   /* the prologue goes in front of the body once the body is written: the
    * bare-metal stack check needs to know how deep the body pushes */
   size_t body_at = a->text.n;
+  /* ARC: every slot that owns a string starts empty */
+  for (int li = 0; li < a->nlocals; li++) {
+    if (!a->lown[li]) continue;
+    if (a->lown[li] == OWN_STRUCT) {
+      StructI *ss = struct_find(a, a->lstruct[li]);
+      for (int f = 0; ss && f < ss->nf; f++)
+        if (ss->fstr[f]) bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", a->offs[li] + f * 8);
+    } else {
+      bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", a->offs[li]);
+      if (a->lown[li] == OWN_OPTSTR) bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", a->offs[li] + 8);
+    }
+  }
   if (a->cur_sret > 0) /* where a `[N]T` result goes */
     bfmt(&a->text, "\tstr\tx8, [x29, #%d]\n", loff(a, decl_find(a, fn, sret_name())));
   /* spill incoming register params — int-class from x0.., float-class from d0.. */
@@ -3850,6 +4160,32 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
    * handler after a call that never threw */
   if (a->cur_throws) bput(&a->text, "\tmov\tx0, #0\n");
 
+  /* ARC: every return comes through here, so this is where each owning slot
+   * gives up its string — keeping the result in x0/x1/d0 */
+  int own_rel = 0;
+  for (int li = 0; li < a->nlocals; li++) if (a->lown[li]) own_rel = 1;
+  if (own_rel) {
+    a->used_strrt = 1;
+    bfmt(&a->text, "%s:\n", retlbl);
+    bput(&a->text, "\tstp\tx0, x1, [sp, #-16]!\n\tstr\td0, [sp, #-16]!\n");
+    for (int li = 0; li < a->nlocals; li++) {
+      int off = a->offs[li];
+      if (a->lown[li] == OWN_STR) {
+        bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tbl\t_opo_str_release\n", off);
+      } else if (a->lown[li] == OWN_OPTSTR) {
+        int sk = a->label++;
+        bfmt(&a->text, "\tldr\tx9, [x29, #%d]\n\tcbz\tx9, Lown%d\n", off, sk);
+        bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tbl\t_opo_str_release\nLown%d:\n", off + 8, sk);
+      } else if (a->lown[li] == OWN_STRUCT) {
+        StructI *ss = struct_find(a, a->lstruct[li]);
+        for (int f = 0; ss && f < ss->nf; f++)
+          if (ss->fstr[f])
+            bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tbl\t_opo_str_release\n", off + f * 8);
+      }
+    }
+    bput(&a->text, "\tldr\td0, [sp], #16\n\tldp\tx0, x1, [sp], #16\n");
+  }
+
   /* every slot the body used must lie inside the frame the prologue reserved:
    * one allocated after the pre-scan would sit in the caller's frame */
   if (a->cursor > frame) {
@@ -3883,7 +4219,7 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
   }
 
   /* epilogue */
-  bfmt(&a->text, "%s:\n", retlbl);
+  if (!own_rel) bfmt(&a->text, "%s:\n", retlbl);
   if (is_main) bput(&a->text, "\tmov\tw0, #0\n"); /* exit code */
   bput(&a->text, "\tmov\tsp, x29\n");
   if (frame <= 504) {
@@ -4328,10 +4664,67 @@ static const char *k_bare_float_rt =
   "\tstrb\tw10, [x1]\n"
   "\tret\n";
 
+/* The string runtime (hosted, ARC on). A heap string is the 24-byte header
+ * {count, length, magic | flags << 32} followed by its bytes and a NUL, the
+ * same layout the C backend uses; a pointer to a string points at the bytes.
+ * Retain and release leave alone anything whose header word is not the magic
+ * with no flags (an immortal literal, or NULL). x0 is the string; release
+ * frees it when the count reaches 0, and _opo_str_live counts the live ones. */
+static void emit_str_runtime(Asm *a) {
+  char magic[160];
+  snprintf(magic, sizeof(magic), "\tmovz\tx11, #%llu\n\tmovk\tx11, #%llu, lsl #16\n",
+           OPO_STR_MAGIC & 0xffff, (OPO_STR_MAGIC >> 16) & 0xffff);
+  bput(&a->text, "\t.p2align 2\n\t.globl\t_opo_str_retain\n_opo_str_retain:\n"
+                 "\tcbz\tx0, Lopo_sret_out\n\tsub\tx9, x0, #24\n\tldr\tx10, [x9, #16]\n");
+  bput(&a->text, magic);
+  bput(&a->text, "\tcmp\tx10, x11\n\tb.ne\tLopo_sret_out\n"
+                 "\tldr\tx10, [x9]\n\tadd\tx10, x10, #1\n\tstr\tx10, [x9]\n"
+                 "Lopo_sret_out:\n\tret\n");
+  bput(&a->text, "\t.p2align 2\n\t.globl\t_opo_str_release\n_opo_str_release:\n"
+                 "\tcbz\tx0, Lopo_srel_out\n\tsub\tx9, x0, #24\n\tldr\tx10, [x9, #16]\n");
+  bput(&a->text, magic);
+  bput(&a->text, "\tcmp\tx10, x11\n\tb.ne\tLopo_srel_out\n"
+                 "\tldr\tx10, [x9]\n\tsub\tx10, x10, #1\n\tstr\tx10, [x9]\n"
+                 "\tcbnz\tx10, Lopo_srel_out\n"
+                 "\tstr\txzr, [x9, #16]\n" /* no longer a string: a stale release is a no-op */
+                 "\tadrp\tx10, _opo_str_live@PAGE\n\tadd\tx10, x10, _opo_str_live@PAGEOFF\n"
+                 "\tldr\tx11, [x10]\n\tsub\tx11, x11, #1\n\tstr\tx11, [x10]\n"
+                 "\tstp\tx29, x30, [sp, #-16]!\n\tmov\tx29, sp\n"
+                 "\tmov\tx0, x9\n\tbl\t_free\n"
+                 "\tldp\tx29, x30, [sp], #16\n"
+                 "Lopo_srel_out:\n\tret\n");
+  /* x0 = n → a fresh string of n bytes (the caller writes them and the NUL) */
+  bput(&a->text, "\t.p2align 2\n\t.globl\t_opo_str_alloc\n_opo_str_alloc:\n"
+                 "\tstp\tx29, x30, [sp, #-32]!\n\tmov\tx29, sp\n"
+                 "\tstr\tx0, [sp, #16]\n\tadd\tx0, x0, #25\n\tbl\t_malloc\n"
+                 "\tldr\tx1, [sp, #16]\n\tmov\tx2, #1\n\tstr\tx2, [x0]\n\tstr\tx1, [x0, #8]\n");
+  bput(&a->text, magic);
+  bput(&a->text, "\tstr\tx11, [x0, #16]\n"
+                 "\tadrp\tx3, _opo_str_live@PAGE\n\tadd\tx3, x3, _opo_str_live@PAGEOFF\n"
+                 "\tldr\tx4, [x3]\n\tadd\tx4, x4, #1\n\tstr\tx4, [x3]\n"
+                 "\tadd\tx0, x0, #24\n"
+                 "\tldp\tx29, x30, [sp], #32\n\tret\n");
+  /* x0 = a C string (or NULL) → a fresh copy of it */
+  bput(&a->text, "\t.p2align 2\n\t.globl\t_opo_str_from_c\n_opo_str_from_c:\n"
+                 "\tcbz\tx0, Lopo_sfc_out\n"
+                 "\tstp\tx29, x30, [sp, #-32]!\n\tmov\tx29, sp\n"
+                 "\tstr\tx0, [sp, #16]\n\tbl\t_strlen\n\tstr\tx0, [sp, #24]\n"
+                 "\tbl\t_opo_str_alloc\n"
+                 "\tldr\tx1, [sp, #16]\n\tldr\tx2, [sp, #24]\n\tadd\tx2, x2, #1\n"
+                 "\tstr\tx0, [sp, #16]\n\tbl\t_memcpy\n\tldr\tx0, [sp, #16]\n"
+                 "\tldp\tx29, x30, [sp], #32\n"
+                 "Lopo_sfc_out:\n\tret\n");
+}
+
 char *codegen_asm(Node *root, Diagnostics *out) {
   Asm *a = calloc(1, sizeof(Asm));
   a->d = out;
   a->root = root;
+  /* ARC (§11a) for strings: hosted `profile app` (the default). Bare metal
+   * has no heap, so every string there is a literal. */
+  a->arc = !g_freestanding;
+  for (int i = 0; i < root->nkids; i++)
+    if (root->kids[i]->kind == ND_PROFILE) a->arc = a->arc && name_is(root->kids[i]->tok, "app");
 
   /* expand generics into concrete specializations before codegen (same as C) */
   monomorphize(root);
@@ -4424,6 +4817,7 @@ char *codegen_asm(Node *root, Diagnostics *out) {
   if (g_freestanding && a->used_bare_int) bput(&a->text, k_bare_int_rt);
   if (g_freestanding && a->used_bare_float) bput(&a->text, k_bare_float_rt);
 
+  if (a->used_strrt) emit_str_runtime(a);
   /* rodata: printf format strings + collected string literals */
   Buf out_buf = {0};
   bput(&out_buf, a->text.s ? a->text.s : "");
@@ -4448,6 +4842,11 @@ char *codegen_asm(Node *root, Diagnostics *out) {
       bfmt(&out_buf, "Lerrname%d:\n\t.asciz \"%.*s\"\n", i + 1, a->errs[i].len, a->errs[i].start);
   }
   if (a->cstr.s) bput(&out_buf, a->cstr.s);
+  if (a->sdata.n || a->used_strrt) { /* immortal literals, and the live count */
+    bput(&out_buf, "\t.section __DATA,__data\n");
+    if (a->sdata.s) bput(&out_buf, a->sdata.s);
+    if (a->used_strrt) bput(&out_buf, "\t.p2align 3\n_opo_str_live:\n\t.space 8\n");
+  }
   if (a->used_errname) {
     bput(&out_buf, "\t.section __DATA,__data\n\t.p2align 3\n_opo_errnames:\n");
     bput(&out_buf, "\t.quad Lerrname0\n");
@@ -4462,6 +4861,7 @@ char *codegen_asm(Node *root, Diagnostics *out) {
   for (int i = 0; i < a->ndefer; i++) free(a->defer_vis[i]);
   free(a->text.s);
   free(a->cstr.s);
+  free(a->sdata.s);
   free(a);
   if (had) { free(out_buf.s); return NULL; }
   return out_buf.s;

@@ -789,7 +789,8 @@ static void directive(Asm *a, const char *s, int *sect, int emit) {
     return;
   }
   if (dir_is(s, ".asciz") || dir_is(s, ".byte")) {
-    if (*sect != 2) { failr(a, s, "string data outside __cstring"); return; }
+    /* __data holds bytes too: a string literal's header precedes its bytes */
+    if (*sect != 2 && *sect != 3) { failr(a, s, "string data outside __cstring or __data"); return; }
     long n = dir_is(s, ".asciz") ? asciz_bytes(s + 6, emit ? b : NULL) : byte_list(s + 5, emit ? b : NULL);
     if (n < 0) { failr(a, s, "malformed string or byte data"); return; }
     if (!emit) b->n += (size_t)n;

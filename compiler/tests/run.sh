@@ -10159,6 +10159,149 @@ else
 fi
 
 echo
+echo "== ARC: strings are reference-counted (native) =="
+# The same rules natively. A string slot that owns its string holds +1 or
+# NULL: owning slots are zeroed on entry, a store releases what the slot held,
+# and the epilogue every return goes through releases them all; a fresh
+# string only read by its statement waits in a slot of its own. Literals sit
+# in __data behind an immortal header (our encoder now takes bytes there).
+cat > $SCRATCH/opo_narc.opo <<'PROG'
+profile app
+error Bad { neg }
+struct Person {
+  name: string
+  age: i64
+  func label(self: Person) -> string { return format("{}#{}", self.name, self.age) }
+  func rename(self: *Person, s: string) { self.name = s }
+}
+func pick(i: i64) -> string {
+  if i % 2 == 0 { return "even" }
+  return format("odd {}", i)
+}
+func relay(s: string) -> string { return s }
+func maybe(i: i64) -> string? {
+  if i % 3 == 0 { return null }
+  return format("m{}", i)
+}
+func check(i: i64) throws -> string {
+  if i % 5 == 0 { throw error.neg }
+  return format("ok{}", i)
+}
+func tryIt(i: i64) throws -> i64 {
+  let s = try check(i)
+  return s.len
+}
+func structWork(i: i64) -> i64 {
+  var p = Person{ name: format("p{}", i), age: i }
+  p.name = format("renamed {}", i)
+  p.rename(format("r{}", i))
+  p.rename(p.name)
+  let l = p.label()
+  var q = Person{ name: "lit", age: 1 }
+  q = Person{ name: format("q{}", i), age: 2 }
+  return l.len + q.name.len + relay(p.name).len
+}
+func optWork(i: i64) -> i64 {
+  var o: string? = maybe(i)
+  if let v = o { return v.len }
+  o = format("again {}", i)
+  let w = o orelse "none"
+  o = null
+  let z = maybe(i + 1) orelse format("dflt {}", i)
+  return w.len + z.len
+}
+func valueWork(i: i64) -> i64 {
+  let a = if i % 2 == 0 { format("a{}", i) } else { "b" }
+  let k = i % 3
+  let b = switch k {
+    0 => format("zero {}", i)
+    1 => "one"
+    else => relay(format("other {}", i))
+  }
+  let c = check(i) catch "bad"
+  var j = 0
+  let d = loop {
+    j += 1
+    if j > 2 { break format("loop {}", j) }
+  }
+  var words: [3]string = ["x", "yy", "zzz"]
+  var t = 0
+  for w in words { t += w.len }
+  return a.len + b.len + c.len + d.len + t
+}
+func early(i: i64) -> i64 {
+  let s = format("early {}", i)
+  var n = 0
+  while n < 10 {
+    let t = format("{}-{}", s, n)
+    if n == 3 { return t.len }
+    n += 1
+  }
+  return 0
+}
+func work(ctx: Context) -> string {
+  var i = 0
+  var acc = 0
+  var keep = "start"
+  while i < 20000 {
+    let s = format("{} {}", i, "x")
+    var t = s
+    t = format("{}!", t)
+    acc += t.len + pick(i).len
+    acc += structWork(i) + optWork(i) + valueWork(i) + early(i)
+    acc += tryIt(i) catch 7
+    if i % 1000 == 0 { keep = format("kept {}", i) }
+    if i % 5000 == 0 { ctx.io.println(format("{}", i)) }
+    i += 1
+  }
+  return format("acc {} {}", acc, keep)
+}
+func main(ctx: Context) {
+  let start = strLive()
+  let r = work(ctx)
+  let live = strLive() - start
+  ctx.io.println(r)
+  ctx.io.println(format("live {}", live))
+}
+PROG
+narcexp="0|5000|10000|15000|acc 1839568 kept 19000|live 1|"
+for b in native obj run; do
+  bl=C; [ "$b" = native ] && bl=native; [ "$b" = obj ] && bl="opo obj"
+  no=$(OPO_TMP_PREFIX=$SCRATCH/narc_$b ./build/opo $b $SCRATCH/opo_narc.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$no" = "$narcexp" ]; then
+    printf "  ok    %s: locals, structs, optionals, if/switch/loop/catch values and early returns free their strings\n" "$bl"
+  else
+    printf "  FAIL  %s string ARC: %s (want %s)\n" "$bl" "$no" "$narcexp"; status=1
+  fi
+done
+# no use-after-free natively: Guard Malloc unmaps freed memory, so touching a
+# released string faults
+if [ -s $SCRATCH/narc_native.s ] && [ -f /usr/lib/libgmalloc.dylib ] && \
+   clang -o $SCRATCH/narc_gm $SCRATCH/narc_native.s >/dev/null 2>&1; then
+  gmo=$(DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib $SCRATCH/narc_gm 2>/dev/null | tr '\n' '|' || true)
+  if [ "$gmo" = "$narcexp" ]; then
+    printf "  ok    native: the same program runs clean under Guard Malloc (no use-after-free)\n"
+  else
+    printf "  FAIL  native string ARC under Guard Malloc: %s\n" "$gmo"; status=1
+  fi
+else
+  printf "  --    skipped the Guard Malloc run (no libgmalloc here)\n"
+fi
+if OPO_TMP_PREFIX=$SCRATCH/narcrss ./build/opo native $SCRATCH/opo_arcrss.opo >/dev/null 2>&1 && \
+   clang -o $SCRATCH/narcrss $SCRATCH/narcrss.s >/dev/null 2>&1 && \
+   [ "$(uname)" = Darwin ] && [ -x /usr/bin/time ]; then
+  /usr/bin/time -l $SCRATCH/narcrss > $SCRATCH/narcrss.out 2> $SCRATCH/narcrss.err || true
+  rssn=$(grep "maximum resident set size" $SCRATCH/narcrss.err | awk '{print $1}')
+  if [ "$(cat $SCRATCH/narcrss.out)" = "188888890 format call 9999999" ] && [ -n "$rssn" ] && [ "$rssn" -lt 33554432 ]; then
+    printf "  ok    native: 10M format() calls peak at %s KB of RSS (under 32 MB; 323 MB when nothing was freed)\n" "$((rssn / 1024))"
+  else
+    printf "  FAIL  native: 10M format() calls: output '%s', max RSS %s bytes (want under 33554432)\n" "$(cat $SCRATCH/narcrss.out)" "$rssn"; status=1
+  fi
+else
+  printf "  --    skipped the native RSS bound (needs macOS /usr/bin/time -l)\n"
+fi
+
+echo
 echo "== §7: named and default arguments bind by name and fill in (both backends) =="
 # A named argument was bound by position and its name never read, so
 # `f(1, c: 5, b: 2)` printed 152 in both backends and `g(1, zz: 5, qq: 2)` on a
