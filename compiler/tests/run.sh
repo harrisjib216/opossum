@@ -1182,18 +1182,81 @@ num_trap "i8 min / -1" 'integer overflow in `/` on i8' \
   'let m: i8 = -128  let n: i8 = -1  ctx.io.println(m / n)'
 num_trap "i64 min / -1" 'integer overflow in `/` on i64' \
   'let m: i64 = -9223372036854775808  let n: i64 = -1  ctx.io.println(m / n)'
+# a shift count may have any integer type (§6), so these count with an i64,
+# as they did before a count had to have the left operand's type
 num_trap "u8 << 8 (count at the width)" 'out of range for u8 (width 8)' \
-  'let a: u8 = 200  let n: u8 = 8  ctx.io.println(a << n)'
+  'let a: u8 = 200  let n = 8  ctx.io.println(a << n)'
 num_trap "u8 >> 8 (count at the width)" 'out of range for u8 (width 8)' \
-  'let a: u8 = 200  let n: u8 = 8  ctx.io.println(a >> n)'
+  'let a: u8 = 200  let n = 8  ctx.io.println(a >> n)'
 num_trap "i16 << 70 (count past the width)" 'out of range for i16 (width 16)' \
-  'let a: i16 = 3  let n: i16 = 70  ctx.io.println(a << n)'
+  'let a: i16 = 3  let n = 70  ctx.io.println(a << n)'
 num_trap "i64 >> 64 (count at the width)" 'out of range for i64 (width 64)' \
   'let a: i64 = -8  let n = 64  ctx.io.println(a >> n)'
-num_trap "i32 << -1 (negative count)" 'out of range for i32 (width 32)' \
-  'let a: i32 = 1  let n: i32 = 0 - 1  ctx.io.println(a << n)'
+num_trap "u32 << -1 (negative count)" 'out of range for u32 (width 32)' \
+  'let a: u32 = 1  let n = 0 - 1  ctx.io.println(a << n)'
 num_trap "x <<= 32 on a local" 'out of range for u32 (width 32)' \
-  'var a: u32 = 1  let n: u32 = 32  a <<= n  ctx.io.println(a)'
+  'var a: u32 = 1  let n = 32  a <<= n  ctx.io.println(a)'
+num_trap "u8 >> an i8 count of -3" 'out of range for u8 (width 8)' \
+  'let a: u8 = 1  let n: i8 = -3  ctx.io.println(a >> n)'
+num_trap "u8 << a u64 count of 2^32 + 8 (not read short)" 'out of range for u8 (width 8)' \
+  'let a: u8 = 1  let n: u64 = 4294967304  ctx.io.println(a << n)'
+num_trap "1 << n at a u8 shifts a u8" 'out of range for u8 (width 8)' \
+  'let n = 9  let y: u8 = 1 << n  ctx.io.println(y)'
+# the C message says which count it was; it read a negative one as unsigned
+printf 'func main() {\n  let a: i32 = 1\n  let n = 0 - 1\n  println(a << n)\n}\n' > $SCRATCH/opo_negcount.opo
+set +e; ./build/opo run $SCRATCH/opo_negcount.opo > $SCRATCH/negcount.txt 2>&1; set -e
+if grep -qF 'shift count -1 out of range for i32 (width 32) at ' $SCRATCH/negcount.txt &&
+   grep -qF 'opo_negcount.opo:4:13' $SCRATCH/negcount.txt; then
+  printf "  ok    C: a negative i64 count of an i32 shift traps as -1, located\n"
+else
+  printf "  FAIL  C negative shift count: %s\n" "$(tr '\n' ' ' < $SCRATCH/negcount.txt)"; status=1
+fi
+# what a count of another type computes, in both backends
+cat > $SCRATCH/opo_shiftmix.opo <<'SMEOF'
+func main() {
+  let a: u8 = 1
+  let n: i64 = 7
+  let b: u64 = 1
+  let k: u8 = 63
+  let c: i32 = -256
+  let m: u16 = 4
+  var d: u32 = 1
+  let s: i8 = 31
+  d <<= s
+  let x = 1 << k
+  let y: u8 = 1 << n
+  let z: u64 = 3 << k
+  println(format("{} {} {} {}", a << n, b << k, c >> m, d))
+  println(format("{} {} {} {}", x, y, z, a << 3))
+}
+SMEOF
+smwant="128 9223372036854775808 -16 2147483648|-9223372036854775808 128 9223372036854775808 8|"
+for nb in run native; do
+  set +e; smgot=$(./build/opo $nb $SCRATCH/opo_shiftmix.opo 2>&1 | tr '\n' '|'); set -e
+  if [ "$smgot" = "$smwant" ]; then
+    printf "  ok    a shift count of any integer type; the result has the shifted type (opo %s)\n" "$nb"
+  else
+    printf "  FAIL  mixed shift counts in opo %s printed: %s (want %s)\n" "$nb" "$smgot" "$smwant"; status=1
+  fi
+done
+# what a shift may not be: a float shifted or counting, a negative constant count
+shift_rejects() {  # $1 = label, $2 = expected diagnostic fragment, $3 = body
+  printf 'func main() {\n  %s\n}\n' "$3" > $SCRATCH/opo_shbad.opo
+  set +e; ./build/opo check $SCRATCH/opo_shbad.opo > $SCRATCH/shbad.txt 2>&1; rc=$?; set -e
+  if [ "$rc" -ne 0 ] && grep -qF "$2" $SCRATCH/shbad.txt; then
+    printf "  ok    %s is refused (%s)\n" "$1" "$2"
+  else
+    printf "  FAIL  %s: %s\n" "$1" "$(tr '\n' ' ' < $SCRATCH/shbad.txt)"; status=1
+  fi
+}
+shift_rejects "a float shifted" 'opo_shbad.opo:2:35: error[E0011]: only an integer can be shifted' \
+  'let f = 1.5  let n = 2  println(f << n)'
+shift_rejects "a float count" 'opo_shbad.opo:2:44: error[E0011]: a shift count is an integer, of any integer type' \
+  'let a: u8 = 1  let f = 2.5  println(a << f)'
+shift_rejects "a negative constant count" 'opo_shbad.opo:2:31: error[E0044]: a constant shift count must be 0 or more' \
+  'let a: u8 = 1  println(a << -1)'
+shift_rejects "a constant that does not fit the type of its shift" 'opo_shbad.opo:2:31: error[E0044]: 300 does not fit in `u8`' \
+  'let n: i64 = 2  let w: u8 = 300 << n  println(w)'
 # i8 -128 % -1 is 0, not an overflow, and a divisor of 1 or 3 still divides
 cat > $SCRATCH/opo_ntrap_ok.opo <<'NTOEOF'
 profile app

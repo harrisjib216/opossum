@@ -725,6 +725,12 @@ static int plain_literal(Node *n, NodeKind kind) {
   if (n && n->kind == ND_UNARY && n->tok.kind == TOK_MINUS && n->nkids == 1) n = n->kids[0];
   return n && n->kind == kind;
 }
+static char *tok_text(Token t) {
+  char *s = malloc((size_t)t.len + 1);
+  memcpy(s, t.start, (size_t)t.len);
+  s[t.len] = '\0';
+  return s;
+}
 static void fold_later(Ctx *c, Node *n, NodeKind kind, int neg, char *text) {
   SemaTables *t = c->t;
   if (t->inst_depth > 0) { free(text); return; }
@@ -931,6 +937,8 @@ static void err_float_at_int(Ctx *c, Token at, Token name) {
       name.len, name.start);
 }
 
+static void type_shift_lefts(Ctx *c, Node *e, Token name, int depth); /* fwd */
+
 /* `expr` is used where the declared type `tnode` is required. Checks what sema
  * can fold: an integer constant the type cannot hold, and a float constant
  * where an integer is wanted. Recurses through `T?` and into array/slice
@@ -964,6 +972,7 @@ static void check_const_range(Ctx *c, Node *tnode, Node *expr) {
         return;
       }
       check_int_const_fits(c, expr, tnode->tok);
+      type_shift_lefts(c, expr, tnode->tok, 0); /* `let x: u8 = 1 << n` */
       return;
     default:
       return; /* pointers, function types, `T.U`, … */
@@ -980,9 +989,89 @@ static void check_untyped_operands(Ctx *c, Node *n, Type r, Type a, Type b) {
     return;
   }
   if (r.kind != T_INT || r.untyped || !r.name.len || n->nkids != 2) return;
-  if (a.untyped) check_int_const_fits(c, n->kids[0], r.name);
-  if (b.untyped && n->tok.kind != TOK_SHL && n->tok.kind != TOK_SHR)
+  if (a.untyped) {
+    check_int_const_fits(c, n->kids[0], r.name);
+    type_shift_lefts(c, n->kids[0], r.name, 0);
+  }
+  if (b.untyped && n->tok.kind != TOK_SHL && n->tok.kind != TOK_SHR) {
     check_int_const_fits(c, n->kids[1], r.name);
+    type_shift_lefts(c, n->kids[1], r.name, 0);
+  }
+}
+
+static int is_untyped_const(Ctx *c, Node *n, int depth); /* fwd */
+static Type quiet_type(Ctx *c, Node *e);                  /* fwd */
+
+/* `1 << n` with a count that is not a constant: the shift has the type of
+ * what is shifted, and an untyped constant there takes the type the shift is
+ * used as (§6, as in Go), so `let x: u8 = 1 << n` shifts a `u8` — and a count
+ * of 8 or more traps, as for any `u8`. The constant is written back as that
+ * conversion, `u8(1) << n`, which both backends already type. Applied to an
+ * expression `e` of untyped integer type used where `name` is required. */
+static void type_shift_lefts(Ctx *c, Node *e, Token name, int depth) {
+  if (!e || depth > 32) return;
+  if (e->kind == ND_UNARY && e->nkids == 1 &&
+      (e->tok.kind == TOK_MINUS || e->tok.kind == TOK_TILDE)) {
+    type_shift_lefts(c, e->kids[0], name, depth + 1);
+    return;
+  }
+  if (e->kind != ND_BINARY || e->nkids != 2 || !is_arith(e->tok.kind)) return;
+  Num v;
+  const_eval(c, e, &v, 0);
+  if (v.st != NUM_NONE) return; /* a constant: checked whole, where it lands */
+  if (e->tok.kind == TOK_SHL || e->tok.kind == TOK_SHR) {
+    Node *l = e->kids[0];
+    if (is_untyped_const(c, l, 0) && !is_float_const(c, l, 0) &&
+        !int_fits(c, l, name, 0, "") && c->t->inst_depth == 0)
+      fold_later(c, l, ND_CALL, 0, tok_text(name));
+    return;
+  }
+  for (int i = 0; i < 2; i++)
+    if (quiet_type(c, e->kids[i]).untyped) type_shift_lefts(c, e->kids[i], name, depth + 1);
+}
+
+/* `a << n` / `a >> n` (§6): the count may be any integer type, signed or
+ * unsigned, and the result has the type of what is shifted. A negative count
+ * traps at run time, as one at or past the width does; one that is a
+ * constant must be 0 or more. Constants on both sides are a constant shift,
+ * evaluated exactly. */
+static Type shift_type(Ctx *c, Node *n, Type a, Type b) {
+  if (a.kind == T_UNKNOWN) return a;
+  if (!t_numeric(a) || (b.kind != T_UNKNOWN && !t_numeric(b))) {
+    ERR(c, SEMA_E_NUM_MIX, n->tok, "operator needs numeric operands");
+    return t_of(T_UNKNOWN);
+  }
+  Num av, cv;
+  const_eval(c, n->kids[0], &av, 0);
+  const_eval(c, n->kids[1], &cv, 0);
+  if (b.kind == T_FLOAT && !(cv.st == NUM_OK && num_is_int(&cv))) {
+    ERR(c, SEMA_E_NUM_MIX, first_tok(n->kids[1]),
+        "a shift count is an integer, of any integer type (§6)");
+    return t_of(T_UNKNOWN);
+  }
+  if (a.kind == T_FLOAT) {
+    if (!(a.untyped && av.st == NUM_OK && num_is_int(&av))) {
+      ERR(c, SEMA_E_NUM_MIX, first_tok(n->kids[0]), "only an integer can be shifted (§6)");
+      return t_of(T_UNKNOWN);
+    }
+    a = (Type){T_INT, 1, {0}}; /* `4.0 << 1` is the integer constant 8 */
+  }
+  if (av.st == NUM_NONE && cv.st != NUM_NONE) { /* `x << 3`: a constant count */
+    if (const_error(c, n->kids[1], &cv)) return a;
+    if (cv.neg) {
+      ERR(c, SEMA_E_INT_RANGE, first_tok(n->kids[1]),
+          "a constant shift count must be 0 or more (§6); this one is negative");
+      return a;
+    }
+    if (!num_fits_int(&cv, 0, 64)) {
+      ERR(c, SEMA_E_INT_RANGE, first_tok(n->kids[1]),
+          "this shift count is past the width of every integer type");
+      return a;
+    }
+    fold_int(c, n->kids[1], &cv);
+  }
+  if (!a.untyped) return a;
+  return (Type){T_INT, 1, {0}};
 }
 
 /* the value of the `i`th ND_ARG of a call, or NULL */
@@ -1137,6 +1226,7 @@ static Type infer(Ctx *c, Node *n) {
         }
         return t_of(T_BOOL);
       }
+      if (op == TOK_SHL || op == TOK_SHR) return shift_type(c, n, a, b);
       if (is_arith(op)) {
         Type r = unify_numeric(c, n, a, b);
         check_untyped_operands(c, n, r, a, b);
@@ -4335,9 +4425,17 @@ static void split_vardecl(Node *n, Node **typenode, Node **init) {
  * type, as both backends do: `let n = 5000000000` is an `i64`, and `takes(n)`
  * for `takes(x: i32)` is an error rather than a truncation. A `const` stays an
  * untyped constant; each use of it is range-checked where it lands. */
+/* `1 << n`: a shift of an untyped constant by a count that is not one */
+static int is_untyped_shift(Ctx *c, Node *n) {
+  return n && n->kind == ND_BINARY && n->nkids == 2 &&
+         (n->tok.kind == TOK_SHL || n->tok.kind == TOK_SHR) &&
+         is_untyped_const(c, n->kids[0], 0) && !is_untyped_const(c, n->kids[1], 0);
+}
+
 static Type binding_type(Ctx *c, Node *n, Node *typenode, Node *init, Type ity) {
   if (typenode) return type_of_typenode(typenode);
-  if (init && !(n->flags & F_CONST) && ity.untyped && is_untyped_const(c, init, 0))
+  if (init && !(n->flags & F_CONST) && ity.untyped &&
+      (is_untyped_const(c, init, 0) || is_untyped_shift(c, init)))
     return default_type(ity, n->tok);
   return ity;
 }
@@ -4384,6 +4482,15 @@ static void check_untyped_binding(Ctx *c, Node *n, Node *typenode, Node *init, T
              n->tok.len, n->tok.start, (n->flags & F_VAR) ? "var" : "let", n->tok.len,
              n->tok.start);
     default_fits(c, init, hint);
+    return;
+  }
+  /* `let x = 1 << n`: x is an i64, so the 1 is one */
+  if (ity.untyped && is_untyped_shift(c, init)) {
+    static const char i64s[] = "i64";
+    Token name = n->tok;
+    name.start = i64s;
+    name.len = 3;
+    int_fits(c, init->kids[0], name, 0, "");
     return;
   }
   /* `let a = [1 << 63]`: each element takes the default type */
@@ -5171,6 +5278,24 @@ static void apply_folds(SemaTables *t) {
     Token lit = f->at;
     lit.start = f->text; /* owned by the tree from here on */
     lit.len = (int)strlen(f->text);
+    if (f->kind == ND_CALL) { /* `1` → `u8(1)`: the type a shift's constant takes */
+      Node *k = node_new(n->kind, n->tok);
+      k->flags = n->flags;
+      k->label = n->label;
+      k->file = n->file;
+      for (int j = 0; j < n->nkids; j++) node_add(k, n->kids[j]);
+      lit.kind = TOK_IDENT;
+      Node *callee = node_new(ND_IDENT, lit), *arg = node_new(ND_ARG, f->at);
+      callee->file = arg->file = n->file;
+      node_add(arg, k);
+      n->nkids = 0;
+      n->kind = ND_CALL;
+      n->flags = F_ARGSFILLED; /* a conversion: nothing to bind */
+      n->tok = f->at;
+      node_add(n, callee);
+      node_add(n, arg);
+      continue;
+    }
     n->nkids = 0;
     n->flags &= ~F_COMP;
     if (f->kind == ND_BOOL) {

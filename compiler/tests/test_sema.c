@@ -552,6 +552,14 @@ int main(void) {
   expect("a typed float const divides as a float ok",
          "const S: f64 = 2\nfunc f() { let x: f64 = S / 4 }", 0);
 
+  /* a shift count may have any integer type; the result is the left's (§6) */
+  expect("a u8 shifted by an i64 count ok",
+         "func f(a: u8, n: i64) -> u8 { return a << n }", 0);
+  expect("a shift has the left's type", "func f(a: u8, n: i64) -> i64 { return a << n }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("a float shifted", "func f(x: f64, n: i64) { let y = x << n }", SEMA_E_NUM_MIX);
+  expect("a negative constant count", "func f(a: u8) { let y = a << -1 }", SEMA_E_INT_RANGE);
+
   if (failures == 0) {
     printf("  all sema unit tests passed\n");
     return 0;

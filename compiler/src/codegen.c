@@ -3202,14 +3202,28 @@ static void emit_sized_binop(Gen *g, TokenKind op, const NumInfo *k, Node *l,
       emit_trap_args(g, k, at, op == TOK_SLASH && k->is_signed);
       bemit(&g->out, ")");
       return;
-    case TOK_SHL: case TOK_SHR:
+    case TOK_SHL: case TOK_SHR: {
+      /* the count may have any integer type (§6); a signed one is checked for
+       * a negative value before it is read as a count */
+      const NumInfo *ck = num_of(g, r);
+      /* an untyped integer is an i64 (`let n = 0 - 1`); a literal is never
+       * negative here, sema having refused a negative constant count */
+      int signed_count = ck ? !ck->is_float && ck->is_signed
+                            : r->kind != ND_INT && infer(g, r) == TY_INT;
       bemit(&g->out, op == TOK_SHL ? "opo_shl(" : k->is_signed ? "opo_sar(" : "opo_shr(");
       emit_cast_operand(g, op == TOK_SHL ? "uint64_t" : ct, l, lraw);
       bemit(&g->out, ", ");
-      emit_cast_operand(g, "uint64_t", r, NULL);
+      if (signed_count) {
+        bemit(&g->out, "opo_shn(");
+        emit_cast_operand(g, "int64_t", r, NULL);
+        emit_trap_args(g, k, at, 1);
+      } else {
+        emit_cast_operand(g, "uint64_t", r, NULL);
+      }
       emit_trap_args(g, k, at, 1);
       bemit(&g->out, ")");
       return;
+    }
     case TOK_PLUS: case TOK_MINUS: case TOK_STAR: {
       /* + - * trap when the answer leaves the type (SYNTAX.md 6) */
       static const char *sh[] = {"opo_sadd(", "opo_ssub(", "opo_smul("};
@@ -6871,6 +6885,12 @@ static const char *RUNTIME =
     "  fprintf(stderr, \"opossum: shift count %llu out of range for %s (width %d) at %s\\n\",\n"
     "          n, ty, bits, at);\n"
     "  abort(); }\n"
+    /* a count of a signed type: a negative one traps as one past the width
+     * does, and says which it was (SYNTAX.md 6) */
+    "static uint64_t opo_shn(int64_t n, int bits, const char *ty, const char *at){\n"
+    "  if (n < 0) { fprintf(stderr, \"opossum: shift count %lld out of range for %s (width %d) at %s\\n\",\n"
+    "                       (long long)n, ty, bits, at); abort(); }\n"
+    "  return (uint64_t)n; }\n"
     /* --- sized integer operators: 64-bit helpers with no undefined cases --- */
     "static int opo_sfits(int64_t v, int bits){\n"
     "  return bits >= 64 || (v >= -(((int64_t)1) << (bits - 1)) &&\n"
