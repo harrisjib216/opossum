@@ -1636,10 +1636,10 @@ else
 fi
 # NATIVE aarch64 self-hosted backend (no C emitted): opossum → aarch64 asm → binary
 shcgarm=$(./build/opo test selfhost/codegen_arm.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shcgarm" = "52" ]; then
-  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (52)\n"
+if [ "$shcgarm" = "53" ]; then
+  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (53)\n"
 else
-  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/52 passed\n" "$shcgarm"; status=1
+  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/53 passed\n" "$shcgarm"; status=1
 fi
 if command -v clang >/dev/null 2>&1; then
   cat > $SCRATCH/opo_arm_prog.opo <<'PROG'
@@ -2412,6 +2412,82 @@ elif [ ! -s $SCRATCH/opo_shbfp.elf ]; then
   printf "  FAIL  the C-free toolchain did not link the float program\n"; status=1
 else
   printf "  --    skipped the C-free float boot (no QEMU)\n"
+fi
+# F44 under --free: printing anything but a string was E9001 ("printing a
+# `i32` without libc"). The image now carries the bootstrap's decimal and %g
+# routines (emitBarePrintRuntime), so the text is what opo run prints. No
+# exponent literals here: the self-hosted lexer does not read them.
+cat > $SCRATCH/opo_shbpr.opo <<'SHBPREOF'
+profile core
+enum Color { red, green, blue }
+func big(x: i64) -> bool { return x > 100 }
+func main() {
+  println("before")
+  println(42)
+  println(true)
+  println(1.5)
+  let n: i8 = -128
+  println(n)
+  let h: u64 = 9223372036854775807
+  let w: u64 = h + h + 1
+  println(w)
+  let lo: i64 = -9223372036854775807 - 1
+  println(lo)
+  println(big(7))
+  println(Color.blue)
+  let s: f32 = 0.1
+  println(s)
+  println(0.00001)
+  println(123456789.0)
+  println(0.0 - 0.0000025)
+  println(1234565.0)
+  print(7)
+  print(" ")
+  print(false)
+  print(" ")
+  println(2.0 / 3.0)
+  eprint(5)
+  eprintln(true)
+  println("after")
+}
+SHBPREOF
+cat > $SCRATCH/opo_shbpr.want <<'SHBPRWANT'
+before
+42
+true
+1.5
+-128
+18446744073709551615
+-9223372036854775808
+false
+2
+0.1
+1e-05
+1.23457e+08
+-2.5e-06
+1.23456e+06
+7 false 0.666667
+5true
+after
+SHBPRWANT
+rm -f $SCRATCH/opo_shbpr.elf
+./build/opo run selfhost/codegen_arm.opo --free $SCRATCH/opo_shbpr.opo > $SCRATCH/opo_shbpr.s 2>/dev/null || true
+./build/opo run selfhost/elf.opo $SCRATCH/opo_shbpr.s $SCRATCH/opo_shbpr.elf >/dev/null 2>&1 || true
+if command -v qemu-system-aarch64 >/dev/null 2>&1 && [ -s $SCRATCH/opo_shbpr.elf ]; then
+  qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel $SCRATCH/opo_shbpr.elf >$SCRATCH/opo_shbpr_q.txt 2>&1 &
+  shbprpid=$!
+  sleep 3
+  kill "$shbprpid" >/dev/null 2>&1; wait "$shbprpid" 2>/dev/null
+  grep -v '^qemu-system-aarch64: ' $SCRATCH/opo_shbpr_q.txt > $SCRATCH/opo_shbpr_got.txt || true
+  if cmp -s $SCRATCH/opo_shbpr.want $SCRATCH/opo_shbpr_got.txt; then
+    printf "  ok    C-free: println of an int, u64, i8, bool, enum, f32 and f64 prints what opo run does\n"
+  else
+    printf "  FAIL  C-free print of non-strings on QEMU printed: %s\n" "$(tr '\n' '|' < $SCRATCH/opo_shbpr_got.txt)"; status=1
+  fi
+elif [ ! -s $SCRATCH/opo_shbpr.elf ]; then
+  printf "  FAIL  the C-free toolchain refused or did not link the number-printing program\n"; status=1
+else
+  printf "  --    skipped the C-free number-printing boot (no QEMU)\n"
 fi
 # VBAR_EL1 is 0 out of reset and --free's _start never set it, so a CPU
 # exception jumped to address 0 and the image hung without a word. The vector

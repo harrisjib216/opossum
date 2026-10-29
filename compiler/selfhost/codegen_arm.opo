@@ -694,6 +694,19 @@ struct Arm {
   }
   // is this print builtin the stderr form?
   func isErrPrint(self: *Arm, pk: string) -> bool { return pk == "eprint" || pk == "eprintln" }
+  // what `--free` can print over the UART: a string, a bool by name, a number
+  // as printf formats it, and an enum with no payloads as its ordinal (as
+  // the C backend prints it; it refuses an enum that has payloads)
+  func barePrintable(self: *Arm, t: string) -> bool {
+    if t == "string" || t == "bool" || self.isPrimType(t) { return true }
+    if !self.isEnumName(t) { return false }
+    var k = 0
+    while k < self.evEnum.len {
+      if self.evEnum[k] == t && self.evArity[k] > 0 { return false }
+      k = k + 1
+    }
+    return true
+  }
   func printArg(self: *Arm, p: *Parser, i: i32) -> i32 {
     if p.nodes[i].text != "" { return p.kid(i, 0) }
     return p.kid(i, 1)
@@ -1256,11 +1269,24 @@ struct Arm {
       }
       let pk = self.printKind(p, i)
       if pk != "" && self.freestanding {
-        // bare metal: write the string straight to the PL011 data register
+        // bare metal: write the value straight to the PL011 data register, as
+        // the C backend's printf would format it (emitBarePrintRuntime)
         let farg = self.printArg(p, i)
+        let fat = self.exprType(p, farg)
         self.genExpr(p, farg, io)
-        io.println("\tbl\t_opo_uart_puts")
-        if pk == "println" {
+        if fat == "string" {
+          io.println("\tbl\t_opo_uart_puts")
+        } else if fat == "bool" {
+          io.println("\tbl\tLopo_uart_putb")
+        } else if self.isFloat(fat) {
+          io.println("\tfmov\td0, x0")                // a float travels as its bits
+          io.println("\tbl\tLopo_uart_putg")
+        } else if self.isUnsignedType(fat) {
+          io.println("\tbl\tLopo_uart_putu")
+        } else {
+          io.println("\tbl\tLopo_uart_puti")          // signed, or a plain enum's ordinal
+        }
+        if pk == "println" || pk == "eprintln" {      // one UART: stderr is stdout here
           io.println("\tmovz\tx1, #0x0900, lsl #16")
           io.println("\tmovz\tw2, #10")
           io.println("\tstrb\tw2, [x1]")
@@ -3323,8 +3349,8 @@ struct Arm {
       let parg = self.printArg(p, i)
       self.vExpr(p, parg)
       let pat = self.exprType(p, parg)
-      if self.freestanding && pat != "string" {
-        self.bad(p, i, format("printing a `{}` without libc (`profile core` writes strings to the UART)", pat))
+      if self.freestanding && !self.barePrintable(pat) {
+        self.bad(p, i, format("printing a `{}` without libc (`--free` prints strings, bools, numbers and plain enums)", pat))
       }
       if !self.freestanding && self.isErrPrint(pk) &&
          pat != "string" && pat != "bool" && pat != "error" {
@@ -3929,6 +3955,7 @@ struct Arm {
       io.println("Lopo_stack_msg:\t.asciz \"opossum: stack overflow (the bare-metal stack ran into the image)\\n\"")
       io.println("\t.text")
       self.emitExceptionVectors(io)
+      self.emitBarePrintRuntime(io)
     }
     if runner && !self.freestanding { self.genTestMain(p, root, io) }
     // C entry: stash argc/argv (capabilities), then call user main(ctx) or run()
@@ -4107,6 +4134,337 @@ struct Arm {
   func excPuts(self: *Arm, lbl: string, io: Console) {
     self.excAdr(lbl, io)
     io.println("\tbl\t_opo_uart_puts")
+  }
+  // Bare metal: print an integer, a bool or a float over the UART with the same
+  // text as the C backend's printf (%lld, %llu, %g). There is no libc, so these
+  // are leaf routines that write each byte to the PL011 data register and touch
+  // no stack (the prologue's stack check does not count them). They are the
+  // bootstrap's k_bare_int_rt / k_bare_float_rt in src/aarch64.c, instruction
+  // for instruction; see there for how %g is rounded. Every divide is sdiv,
+  // which is all assembler.opo encodes: a u64 of 2^63 or more prints x0 / 10,
+  // computed as (x0 >> 1) / 5, and then its last digit.
+  // Clobbers x0-x15, x30 and d0-d7, d16-d23, as any call may.
+  func emitBarePrintRuntime(self: *Arm, io: Console) {
+    io.println("\t.section __TEXT,__cstring,cstring_literals")
+    io.println("Lopo_btrue:\t.asciz \"true\"")
+    io.println("Lopo_bfalse:\t.asciz \"false\"")
+    io.println("\t.text")
+    io.println("\t.p2align 2")
+    io.println("Lopo_uart_putb:")                 // x0 = 0/1: "false"/"true"
+    io.println("\tcbz\tx0, Lopo_putb_false")
+    self.excAdr("Lopo_btrue", io)
+    io.println("\tb\t_opo_uart_puts")
+    io.println("Lopo_putb_false:")
+    self.excAdr("Lopo_bfalse", io)
+    io.println("\tb\t_opo_uart_puts")
+    io.println("Lopo_uart_puti:")                  // x0 as a signed integer (%lld)
+    io.println("\tcmp\tx0, #0")
+    io.println("\tb.ge\tLopo_uart_putu")
+    io.println("\tmovz\tx1, #0x0900, lsl #16")
+    io.println("\tmov\tx2, #45")
+    io.println("\tstrb\tw2, [x1]")
+    io.println("\tneg\tx0, x0")                    // i64 MIN stays 2^63, which putu reads unsigned
+    io.println("Lopo_uart_putu:")                  // x0 as an unsigned integer (%llu)
+    io.println("\tmovz\tx1, #0x0900, lsl #16")
+    io.println("\tmov\tx3, #10")
+    io.println("\tmov\tx6, #0")                    // 1: the last digit, in x5, is held back
+    io.println("\tcmp\tx0, #0")
+    io.println("\tb.ge\tLopo_putu_top")
+    io.println("\tmov\tx2, #1")
+    io.println("\tlsr\tx2, x0, x2")
+    io.println("\tmov\tx4, #5")
+    io.println("\tsdiv\tx2, x2, x4")               // x0 / 10, now below 2^63
+    io.println("\tmsub\tx5, x2, x3, x0")
+    io.println("\tmov\tx0, x2")
+    io.println("\tmov\tx6, #1")
+    io.println("Lopo_putu_top:")
+    io.println("\tmov\tx2, #1")                    // the place value of the first digit
+    io.println("Lopo_putu_up:")
+    io.println("\tsdiv\tx4, x0, x2")
+    io.println("\tcmp\tx4, #10")
+    io.println("\tb.lt\tLopo_putu_down")
+    io.println("\tmul\tx2, x2, x3")
+    io.println("\tb\tLopo_putu_up")
+    io.println("Lopo_putu_down:")
+    io.println("\tsdiv\tx4, x0, x2")
+    io.println("\tmsub\tx0, x4, x2, x0")
+    io.println("\tadd\tx4, x4, #48")
+    io.println("\tstrb\tw4, [x1]")
+    io.println("\tsdiv\tx2, x2, x3")
+    io.println("\tcbnz\tx2, Lopo_putu_down")
+    io.println("\tcbz\tx6, Lopo_putu_ret")
+    io.println("\tadd\tx5, x5, #48")
+    io.println("\tstrb\tw5, [x1]")
+    io.println("Lopo_putu_ret:")
+    io.println("\tret")
+    io.println("Lopo_uart_putg:")
+    io.println("\tmov\tx15, x30")
+    io.println("\tmovz\tx1, #0x0900, lsl #16")
+    io.println("\tfmov\tx2, d0")
+    io.println("\tmov\tx4, #52")
+    io.println("\tlsr\tx3, x2, x4")
+    io.println("\tand\tx3, x3, #2047")             // the biased exponent
+    io.println("\tmov\tx4, #63")
+    io.println("\tlsr\tx14, x2, x4")               // the sign
+    io.println("\tcmp\tx3, #2047")
+    io.println("\tb.ne\tLopo_g_finite")
+    io.println("\tmov\tx4, #12")
+    io.println("\tlsl\tx4, x2, x4")
+    io.println("\tcbz\tx4, Lopo_g_inf")
+    io.println("\tmov\tx4, #110")
+    io.println("\tstrb\tw4, [x1]")
+    io.println("\tmov\tx4, #97")
+    io.println("\tstrb\tw4, [x1]")
+    io.println("\tmov\tx4, #110")
+    io.println("\tstrb\tw4, [x1]")
+    io.println("\tb\tLopo_g_done")
+    io.println("Lopo_g_inf:")
+    io.println("\tcbz\tx14, Lopo_g_inf_pos")
+    io.println("\tmov\tx4, #45")
+    io.println("\tstrb\tw4, [x1]")
+    io.println("Lopo_g_inf_pos:")
+    io.println("\tmov\tx4, #105")
+    io.println("\tstrb\tw4, [x1]")
+    io.println("\tmov\tx4, #110")
+    io.println("\tstrb\tw4, [x1]")
+    io.println("\tmov\tx4, #102")
+    io.println("\tstrb\tw4, [x1]")
+    io.println("\tb\tLopo_g_done")
+    io.println("Lopo_g_finite:")
+    io.println("\tcbz\tx14, Lopo_g_pos")
+    io.println("\tmov\tx4, #45")
+    io.println("\tstrb\tw4, [x1]")
+    io.println("\tfneg\td0, d0")
+    io.println("Lopo_g_pos:")
+    io.println("\tmov\tx4, #1")
+    io.println("\tlsl\tx4, x2, x4")
+    io.println("\tcbnz\tx4, Lopo_g_nonzero")
+    io.println("\tmov\tx4, #48")
+    io.println("\tstrb\tw4, [x1]")
+    io.println("\tb\tLopo_g_done")
+    io.println("Lopo_g_nonzero:")
+    io.println("\tsub\tx3, x3, #1023")             // the binary exponent (a subnormal reads -1023)
+    io.println("\tmovz\tx4, #0x3441")
+    io.println("\tmovk\tx4, #1, lsl #16")          // 78913 / 2^18 is about log10(2)
+    io.println("\tmul\tx5, x3, x4")
+    io.println("\tmov\tx4, #18")
+    io.println("\tasr\tx5, x5, x4")                // x5: a guess at the decimal exponent X
+    io.println("\tmov\tx12, #0")                   // 1 once the guess has moved up
+    io.println("\tmovz\tx4, #0x40f8, lsl #48")
+    io.println("\tmovk\tx4, #0x6a00, lsl #32")
+    io.println("\tfmov\td4, x4")                   // 1e5
+    io.println("\tmovz\tx4, #0x412e, lsl #48")
+    io.println("\tmovk\tx4, #0x8480, lsl #32")
+    io.println("\tfmov\td5, x4")                   // 1e6
+    io.println("\tmovz\tx4, #0x4024, lsl #48")
+    io.println("\tfmov\td6, x4")                   // 10
+    io.println("\tmovz\tx4, #0x4480, lsl #48")
+    io.println("\tmovk\tx4, #0xf0cf, lsl #32")
+    io.println("\tmovk\tx4, #0x064d, lsl #16")
+    io.println("\tmovk\tx4, #0xd592")
+    io.println("\tfmov\td7, x4")                   // 1e22
+    io.println("Lopo_g_scale:")                    // y = x * 10^k, k = 5 - X
+    io.println("\tmov\tx6, #5")
+    io.println("\tsub\tx6, x6, x5")
+    io.println("\tfmov\td2, d0")
+    io.println("\tmov\tx13, #0")                   // 0: y = d2 * d1, 1: y = d2 / d1
+    io.println("\tcmp\tx6, #0")
+    io.println("\tb.ge\tLopo_g_big")
+    io.println("\tneg\tx6, x6")
+    io.println("\tmov\tx13, #1")
+    io.println("Lopo_g_big:")                      // a power past 1e22 is inexact: step by 1e22
+    io.println("\tcmp\tx6, #22")
+    io.println("\tb.le\tLopo_g_pow")
+    io.println("\tsub\tx6, x6, #22")
+    io.println("\tcbnz\tx13, Lopo_g_big_div")
+    io.println("\tfmul\td2, d2, d7")
+    io.println("\tb\tLopo_g_big")
+    io.println("Lopo_g_big_div:")
+    io.println("\tfdiv\td2, d2, d7")
+    io.println("\tb\tLopo_g_big")
+    io.println("Lopo_g_pow:")
+    io.println("\tmovz\tx4, #0x3ff0, lsl #48")
+    io.println("\tfmov\td1, x4")                   // d1 = 10^x6, exact
+    io.println("Lopo_g_pow_loop:")
+    io.println("\tcbz\tx6, Lopo_g_pow_done")
+    io.println("\tfmul\td1, d1, d6")
+    io.println("\tsub\tx6, x6, #1")
+    io.println("\tb\tLopo_g_pow_loop")
+    io.println("Lopo_g_pow_done:")
+    io.println("\tcbnz\tx13, Lopo_g_div")
+    io.println("\tfmul\td3, d2, d1")
+    io.println("\tb\tLopo_g_scaled")
+    io.println("Lopo_g_div:")
+    io.println("\tfdiv\td3, d2, d1")
+    io.println("Lopo_g_scaled:")                   // want 1e5 <= y < 1e6; once up, never back down
+    io.println("\tfcmp\td3, d5")
+    io.println("\tb.ge\tLopo_g_up")
+    io.println("\tcbnz\tx12, Lopo_g_round")
+    io.println("\tfcmp\td3, d4")
+    io.println("\tb.ge\tLopo_g_round")
+    io.println("\tsub\tx5, x5, #1")
+    io.println("\tb\tLopo_g_scale")
+    io.println("Lopo_g_up:")
+    io.println("\tadd\tx5, x5, #1")
+    io.println("\tmov\tx12, #1")
+    io.println("\tb\tLopo_g_scale")
+    io.println("Lopo_g_round:")
+    io.println("\tfcvtzs\tx7, d3")                 // x7 = floor(y)
+    io.println("\tscvtf\td4, x7")
+    io.println("\tfsub\td4, d3, d4")               // y's fraction, exactly
+    io.println("\tmovz\tx4, #0x3fe0, lsl #48")
+    io.println("\tfmov\td5, x4")                   // 0.5
+    io.println("\tfcmp\td4, d5")
+    io.println("\tb.lt\tLopo_g_rounded")
+    io.println("\tb.gt\tLopo_g_roundup")
+    // y ends in .5 exactly: a * b = p + err, exactly (Dekker)
+    io.println("\tfmov\td16, d2")                  // a = x when y = x * b
+    io.println("\tcbz\tx13, Lopo_g_tp")
+    io.println("\tfmov\td16, d3")                  // a = y when y = x / b
+    io.println("Lopo_g_tp:")
+    io.println("\tmovz\tx4, #0x41a0, lsl #48")
+    io.println("\tmovk\tx4, #0x0200, lsl #16")
+    io.println("\tfmov\td21, x4")                  // 2^27 + 1 splits a double in two halves
+    io.println("\tfmul\td22, d21, d16")
+    io.println("\tfsub\td17, d22, d16")
+    io.println("\tfsub\td17, d22, d17")            // a's high half
+    io.println("\tfsub\td18, d16, d17")            // a's low half
+    io.println("\tfmul\td22, d21, d1")
+    io.println("\tfsub\td19, d22, d1")
+    io.println("\tfsub\td19, d22, d19")            // b's high half
+    io.println("\tfsub\td20, d1, d19")             // b's low half
+    io.println("\tfmul\td22, d16, d1")             // p
+    io.println("\tfmul\td23, d17, d19")
+    io.println("\tfsub\td23, d23, d22")
+    io.println("\tfmul\td21, d17, d20")
+    io.println("\tfadd\td23, d23, d21")
+    io.println("\tfmul\td21, d18, d19")
+    io.println("\tfadd\td23, d23, d21")
+    io.println("\tfmul\td21, d18, d20")
+    io.println("\tfadd\td23, d23, d21")            // err
+    io.println("\tcbnz\tx13, Lopo_g_tp_div")
+    io.println("\tfmov\td22, d23")                 // x * b = y + err: compare err with 0
+    io.println("\tmov\tx4, #0")
+    io.println("\tfmov\td23, x4")
+    io.println("\tb\tLopo_g_tp_cmp")
+    io.println("Lopo_g_tp_div:")
+    io.println("\tfsub\td22, d2, d22")             // x - b*y = (x - p) - err; x - p is exact
+    io.println("Lopo_g_tp_cmp:")
+    io.println("\tfcmp\td22, d23")
+    io.println("\tb.gt\tLopo_g_roundup")
+    io.println("\tb.lt\tLopo_g_rounded")
+    io.println("\tand\tx4, x7, #1")                // a true tie goes to the even digit
+    io.println("\tcbz\tx4, Lopo_g_rounded")
+    io.println("Lopo_g_roundup:")
+    io.println("\tadd\tx7, x7, #1")
+    io.println("Lopo_g_rounded:")
+    io.println("\tmovz\tx4, #0x4240")
+    io.println("\tmovk\tx4, #0xf, lsl #16")        // 999999.5 and up round to 1000000
+    io.println("\tcmp\tx7, x4")
+    io.println("\tb.ne\tLopo_g_digits")
+    io.println("\tmovz\tx7, #0x86a0")
+    io.println("\tmovk\tx7, #1, lsl #16")
+    io.println("\tadd\tx5, x5, #1")
+    io.println("Lopo_g_digits:")                   // x7: six digits; x8: how many before the zeros
+    io.println("\tmov\tx11, #10")
+    io.println("\tmov\tx8, #6")
+    io.println("\tmov\tx9, x7")
+    io.println("Lopo_g_tz:")
+    io.println("\tsdiv\tx10, x9, x11")
+    io.println("\tmsub\tx4, x10, x11, x9")
+    io.println("\tcbnz\tx4, Lopo_g_tz_done")
+    io.println("\tmov\tx9, x10")
+    io.println("\tsub\tx8, x8, #1")
+    io.println("\tb\tLopo_g_tz")
+    io.println("Lopo_g_tz_done:")
+    io.println("\tmovz\tx9, #0x86a0")
+    io.println("\tmovk\tx9, #1, lsl #16")          // x9: the place value of x7's next digit
+    io.println("\tadd\tx4, x5, #4")
+    io.println("\tcmp\tx4, #0")
+    io.println("\tb.lt\tLopo_g_exp")               // X < -4
+    io.println("\tcmp\tx5, #6")
+    io.println("\tb.ge\tLopo_g_exp")               // X >= 6
+    io.println("\tcmp\tx5, #0")
+    io.println("\tb.lt\tLopo_g_small")
+    io.println("\tadd\tx6, x5, #1")                // digits before the point
+    io.println("\tmov\tx3, #0")
+    io.println("Lopo_g_int:")
+    io.println("\tbl\tLopo_g_digit")
+    io.println("\tadd\tx3, x3, #1")
+    io.println("\tcmp\tx3, x6")
+    io.println("\tb.lt\tLopo_g_int")
+    io.println("\tcmp\tx8, x6")
+    io.println("\tb.le\tLopo_g_done")
+    io.println("\tmov\tx4, #46")
+    io.println("\tstrb\tw4, [x1]")
+    io.println("Lopo_g_frac:")
+    io.println("\tbl\tLopo_g_digit")
+    io.println("\tadd\tx3, x3, #1")
+    io.println("\tcmp\tx3, x8")
+    io.println("\tb.lt\tLopo_g_frac")
+    io.println("\tb\tLopo_g_done")
+    io.println("Lopo_g_small:")                    // -4 <= X < 0: 0.000ddd
+    io.println("\tmov\tx4, #48")
+    io.println("\tstrb\tw4, [x1]")
+    io.println("\tmov\tx4, #46")
+    io.println("\tstrb\tw4, [x1]")
+    io.println("\tneg\tx6, x5")
+    io.println("\tsub\tx6, x6, #1")
+    io.println("Lopo_g_small_zero:")
+    io.println("\tcbz\tx6, Lopo_g_small_digits")
+    io.println("\tmov\tx4, #48")
+    io.println("\tstrb\tw4, [x1]")
+    io.println("\tsub\tx6, x6, #1")
+    io.println("\tb\tLopo_g_small_zero")
+    io.println("Lopo_g_small_digits:")
+    io.println("\tmov\tx3, #0")
+    io.println("Lopo_g_small_loop:")
+    io.println("\tbl\tLopo_g_digit")
+    io.println("\tadd\tx3, x3, #1")
+    io.println("\tcmp\tx3, x8")
+    io.println("\tb.lt\tLopo_g_small_loop")
+    io.println("\tb\tLopo_g_done")
+    io.println("Lopo_g_exp:")                      // d.ddddde+XX
+    io.println("\tbl\tLopo_g_digit")
+    io.println("\tcmp\tx8, #1")
+    io.println("\tb.le\tLopo_g_exp_e")
+    io.println("\tmov\tx4, #46")
+    io.println("\tstrb\tw4, [x1]")
+    io.println("\tmov\tx3, #1")
+    io.println("Lopo_g_exp_frac:")
+    io.println("\tbl\tLopo_g_digit")
+    io.println("\tadd\tx3, x3, #1")
+    io.println("\tcmp\tx3, x8")
+    io.println("\tb.lt\tLopo_g_exp_frac")
+    io.println("Lopo_g_exp_e:")
+    io.println("\tmov\tx4, #101")
+    io.println("\tstrb\tw4, [x1]")
+    io.println("\tmov\tx4, #43")                   // '+'
+    io.println("\tcmp\tx5, #0")
+    io.println("\tb.ge\tLopo_g_exp_sign")
+    io.println("\tmov\tx4, #45")                   // '-'
+    io.println("\tneg\tx5, x5")
+    io.println("Lopo_g_exp_sign:")
+    io.println("\tstrb\tw4, [x1]")
+    io.println("\tmov\tx7, x5")
+    io.println("\tmov\tx9, #10")                   // at least two exponent digits
+    io.println("\tcmp\tx5, #100")
+    io.println("\tb.lt\tLopo_g_exp_digits")
+    io.println("\tmov\tx9, #100")
+    io.println("\tbl\tLopo_g_digit")
+    io.println("Lopo_g_exp_digits:")
+    io.println("\tbl\tLopo_g_digit")
+    io.println("\tbl\tLopo_g_digit")
+    io.println("Lopo_g_done:")
+    io.println("\tmov\tx30, x15")
+    io.println("\tret")
+    io.println("Lopo_g_digit:")                    // print x7's digit at place x9, then x9 /= 10
+    io.println("\tsdiv\tx10, x7, x9")
+    io.println("\tmsub\tx7, x10, x9, x7")
+    io.println("\tsdiv\tx9, x9, x11")
+    io.println("\tadd\tx10, x10, #48")
+    io.println("\tstrb\tw10, [x1]")
+    io.println("\tret")
   }
 
   // ARC surface, native-bounded: Box = {rc, val} on the heap; a live counter for
@@ -4851,6 +5209,30 @@ test "--free is the bare-metal target; `profile core` alone is hosted" {
   assert(!io2.out.contains(".globl\t_start"))
   assert(!io2.out.contains("_opo_stack_bottom"))           // hosted has a guard page
   assert(!io2.out.contains("Lopo_vectors"))                // and the OS's vectors
+}
+
+test "--free prints a number, a bool or a float as printf would, not as a string" {
+  // every value went to _opo_uart_puts, so println(42) read 42 as a pointer
+  let src = "enum C { a, b }\nenum S { c(i64), d }\nfunc main() {\n let u: u64 = 7\n let s = S.d\n println(42)\n println(true)\n println(1.5)\n println(u)\n println(C.b)\n eprintln(\"e\")\n println(s)\n}"
+  var p = newParser(src)
+  let root = p.program()
+  let errs = checkProgram(&p, root, true, false)
+  assert(errs.len == 1)                                    // only the enum with payloads
+  assert(errs[0].contains("printing a `S` without libc"))
+  var p2 = newParser(src)
+  let root2 = p2.program()
+  var a = newArm()
+  a.freestanding = true
+  var io = FakeConsole{}
+  a.genProgram(&p2, root2, io)
+  assert(io.out.contains("\tbl\tLopo_uart_puti\n"))
+  assert(io.out.contains("\tbl\tLopo_uart_putb\n"))
+  assert(io.out.contains("\tfmov\td0, x0\n\tbl\tLopo_uart_putg\n"))
+  assert(io.out.contains("\tbl\tLopo_uart_putu\n"))
+  assert(io.out.contains("Lopo_uart_puti:\n"))             // the routines are in the image
+  assert(io.out.contains("Lopo_uart_putg:\n"))
+  // eprintln ends its line too: there is one UART
+  assert(io.out.contains("_opo_uart_puts\n\tmovz\tx1, #0x0900, lsl #16\n\tmovz\tw2, #10\n"))
 }
 
 test "arena.alloc(T, n) is a zero-filled n-element slice" {
