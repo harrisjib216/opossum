@@ -1,4 +1,5 @@
 #include "codegen.h"
+#include "comptime.h"
 #include "lexer.h"
 #include "mono.h"
 #include "num.h"
@@ -2643,296 +2644,8 @@ static void gen_member(Gen *g, Node *n) {
 }
 
 /* --- comptime: fold constant int/bool expressions at compile time --- */
-typedef struct { int ok; long long v; } CTVal;
-/* parse an integer-literal token (underscores allowed; 0x/0o/0b). Read
- * unsigned, like the native backend's int_value(): strtoll saturates at
- * INT64_MAX, so 9223372036854775808 (the operand of the i64 minimum) folded to
- * one less than the value the program wrote. */
-static int ct_int(Token t, long long *out) {
-  uint64_t v;
-  if (!num_lit_u64(t.start, t.len, &v)) return 0; /* wider than 64 bits */
-  *out = (long long)v;
-  return 1;
-}
-/* `target.arch` — the one target field the minimal model knows about */
-static int is_target_arch(Node *n) {
-  return n->kind == ND_MEMBER && name_is(n->tok, "arch") &&
-         n->kids[0]->kind == ND_IDENT && name_is(n->kids[0]->tok, "target");
-}
-
-/* comptime interpreter: folds integer/bool constant expressions, including
- * references to top-level `const`s and calls to pure integer functions
- * (recursion, if/while/let/assign). A shared step budget bounds evaluation so a
- * runaway comptime computation fails the fold instead of hanging the compiler. */
-typedef struct { Token name; long long val; } CTBind;
-typedef struct { CTBind b[64]; int n; } CTEnv;
-
-static int ctenv_get(CTEnv *e, Token t, long long *out) {
-  if (!e) return 0;
-  for (int i = e->n - 1; i >= 0; i--) /* last binding wins (shadowing) */
-    if (tok_eq(e->b[i].name, t)) { *out = e->b[i].val; return 1; }
-  return 0;
-}
-static void ctenv_set(CTEnv *e, Token t, long long v) {
-  for (int i = e->n - 1; i >= 0; i--)
-    if (tok_eq(e->b[i].name, t)) { e->b[i].val = v; return; }
-  if (e->n < 64) { e->b[e->n].name = t; e->b[e->n].val = v; e->n++; }
-}
-
-/* the init expression of a top-level `const NAME = …`, or NULL */
-static Node *ct_find_const(Node *root, Token name) {
-  for (int i = 0; i < root->nkids; i++) {
-    Node *it = root->kids[i];
-    if (it->kind != ND_VARDECL || !tok_eq(it->tok, name)) continue;
-    for (int j = 0; j < it->nkids; j++) {
-      NodeKind k = it->kids[j]->kind;
-      if (k != ND_TYPE_NAME && k != ND_TYPE_OPTIONAL && k != ND_TYPE_PTR)
-        return it->kids[j]; /* the initializer */
-    }
-  }
-  return NULL;
-}
-static Node *ct_find_func(Node *root, Token name) {
-  for (int i = 0; i < root->nkids; i++)
-    if (root->kids[i]->kind == ND_FUNC && tok_eq(root->kids[i]->tok, name))
-      return root->kids[i];
-  return NULL;
-}
-
-static CTVal ct_expr(Node *root, Node *n, CTEnv *env, int *budget);
-static int ct_call(Node *root, Node *fn, long long *args, int nargs, int *budget, long long *out);
-
-/* execute a statement/block; returns 1 if it hit a `return` (value in *ret),
- * 0 on normal completion, -1 on an un-foldable construct or budget/overflow. */
-static int ct_exec(Node *root, Node *n, CTEnv *env, int *budget, long long *ret) {
-  if (!n) return 0;
-  if ((*budget)-- <= 0) return -1;
-  switch (n->kind) {
-    case ND_BLOCK:
-      for (int i = 0; i < n->nkids; i++) {
-        int s = ct_exec(root, n->kids[i], env, budget, ret);
-        if (s != 0) return s;
-      }
-      return 0;
-    case ND_RETURN: {
-      if (n->nkids == 0) return -1; /* bare return in an int fn — give up */
-      CTVal v = ct_expr(root, n->kids[0], env, budget);
-      if (!v.ok) return -1;
-      *ret = v.v;
-      return 1;
-    }
-    case ND_VARDECL: {
-      Node *init = NULL;
-      for (int j = 0; j < n->nkids; j++) {
-        NodeKind k = n->kids[j]->kind;
-        if (k != ND_TYPE_NAME && k != ND_TYPE_OPTIONAL && k != ND_TYPE_PTR) init = n->kids[j];
-      }
-      if (!init) return -1;
-      CTVal v = ct_expr(root, init, env, budget);
-      if (!v.ok) return -1;
-      ctenv_set(env, n->tok, v.v);
-      return 0;
-    }
-    case ND_ASSIGN: {
-      if (n->nkids < 2 || n->kids[0]->kind != ND_IDENT) return -1;
-      CTVal r = ct_expr(root, n->kids[1], env, budget);
-      if (!r.ok) return -1;
-      long long cur = 0;
-      TokenKind op = n->tok.kind;
-      if (op != TOK_EQ && !ctenv_get(env, n->kids[0]->tok, &cur)) return -1;
-      long long nv = r.v;
-      switch (op) {
-        case TOK_EQ: nv = r.v; break;
-        case TOK_PLUSEQ: nv = cur + r.v; break;
-        case TOK_MINUSEQ: nv = cur - r.v; break;
-        case TOK_STAREQ: nv = cur * r.v; break;
-        case TOK_SLASHEQ: if (!r.v) return -1; nv = cur / r.v; break;
-        case TOK_PERCENTEQ: if (!r.v) return -1; nv = cur % r.v; break;
-        default: return -1;
-      }
-      ctenv_set(env, n->kids[0]->tok, nv);
-      return 0;
-    }
-    case ND_IF: {
-      CTVal c = ct_expr(root, n->kids[0], env, budget);
-      if (!c.ok) return -1;
-      if (c.v) return ct_exec(root, n->kids[1], env, budget, ret);
-      if (n->nkids >= 3) return ct_exec(root, n->kids[2], env, budget, ret); /* else */
-      return 0;
-    }
-    case ND_WHILE: {
-      for (;;) {
-        if ((*budget)-- <= 0) return -1;
-        CTVal c = ct_expr(root, n->kids[0], env, budget);
-        if (!c.ok) return -1;
-        if (!c.v) return 0;
-        int s = ct_exec(root, n->kids[1], env, budget, ret);
-        if (s != 0) return s;
-      }
-    }
-    default:
-      return -1; /* an un-foldable statement kind */
-  }
-}
-
-/* bind args to params in a fresh scope and run the function body */
-static int ct_call(Node *root, Node *fn, long long *args, int nargs, int *budget, long long *out) {
-  if ((*budget)-- <= 0) return 0;
-  CTEnv env = {0};
-  Node *params = NULL, *body = NULL;
-  for (int i = 0; i < fn->nkids; i++) {
-    if (fn->kids[i]->kind == ND_PARAMS) params = fn->kids[i];
-    else if (fn->kids[i]->kind == ND_BLOCK) body = fn->kids[i];
-  }
-  if (!body) return 0;
-  int np = params ? params->nkids : 0;
-  if (nargs != np) return 0; /* only exact-arity pure calls fold */
-  for (int i = 0; i < np; i++) ctenv_set(&env, params->kids[i]->tok, args[i]);
-  long long ret = 0;
-  int s = ct_exec(root, body, &env, budget, &ret);
-  if (s != 1) return 0; /* must have returned a value */
-  *out = ret;
-  return 1;
-}
-
-static CTVal ct_expr(Node *root, Node *n, CTEnv *env, int *budget) {
-  CTVal bad = {0, 0};
-  if (!n || (*budget)-- <= 0) return bad;
-  switch (n->kind) {
-    case ND_INT: {
-      long long v;
-      return ct_int(n->tok, &v) ? (CTVal){1, v} : bad;
-    }
-    case ND_CHAR: return (CTVal){1, (long long)lex_char_value(n->tok)};
-    case ND_BOOL: return (CTVal){1, name_is(n->tok, "true") ? 1 : 0};
-    case ND_IDENT: {
-      long long v;
-      if (ctenv_get(env, n->tok, &v)) return (CTVal){1, v};
-      Node *cinit = ct_find_const(root, n->tok); /* a top-level const */
-      if (cinit) return ct_expr(root, cinit, NULL, budget);
-      return bad;
-    }
-    case ND_CALL: {
-      Node *callee = n->kids[0];
-      if (callee->kind != ND_IDENT) return bad;
-      /* reflection intrinsic foldable to an int: fieldCount(T) */
-      if (name_is(callee->tok, "fieldCount")) {
-        Node *a = NULL;
-        for (int i = 1; i < n->nkids; i++)
-          if (n->kids[i]->kind == ND_ARG) { a = n->kids[i]->nkids ? n->kids[i]->kids[0] : n->kids[i]; break; }
-        if (a && a->kind == ND_IDENT)
-          for (int i = 0; i < root->nkids; i++) {
-            Node *it = root->kids[i];
-            if (it->kind != ND_STRUCT || !tok_eq(it->tok, a->tok)) continue;
-            int nf = 0;
-            for (int j = 0; j < it->nkids; j++) if (it->kids[j]->kind == ND_FIELD) nf++;
-            return (CTVal){1, nf};
-          }
-        return bad;
-      }
-      Node *fn = ct_find_func(root, callee->tok);
-      if (!fn) return bad;
-      long long args[16]; int na = 0;
-      for (int i = 1; i < n->nkids && na < 16; i++) {
-        if (n->kids[i]->kind != ND_ARG) continue;
-        CTVal a = ct_expr(root, n->kids[i]->nkids ? n->kids[i]->kids[0] : n->kids[i], env, budget);
-        if (!a.ok) return bad;
-        args[na++] = a.v;
-      }
-      long long out;
-      if (ct_call(root, fn, args, na, budget, &out)) return (CTVal){1, out};
-      return bad;
-    }
-    case ND_UNARY: {
-      CTVal a = ct_expr(root, n->kids[0], env, budget);
-      if (!a.ok) return bad;
-      if (n->tok.kind == TOK_MINUS) {
-        /* `-<literal>` is a value (the i64 minimum is spelled that way); any
-         * other negation that leaves i64 is not folded, so the expression is
-         * emitted and the runtime trap reports it (SYNTAX.md 6) */
-        if (n->kids[0]->kind == ND_INT) return (CTVal){1, (long long)(0ULL - (uint64_t)a.v)};
-        long long r;
-        if (__builtin_sub_overflow(0LL, a.v, &r)) return bad;
-        return (CTVal){1, r};
-      }
-      if (n->tok.kind == TOK_BANG) return (CTVal){1, !a.v};
-      if (n->tok.kind == TOK_TILDE) return (CTVal){1, ~a.v};
-      return bad;
-    }
-    case ND_BINARY: {
-      /* target model: `target.arch == .aarch64` (we target aarch64) */
-      if (n->tok.kind == TOK_EQEQ || n->tok.kind == TOK_BANGEQ) {
-        Node *a = n->kids[0], *b = n->kids[1];
-        int a_is_arch = is_target_arch(a), b_is_arch = is_target_arch(b);
-        Node *lit = a_is_arch ? b : b_is_arch ? a : NULL;
-        if (lit && lit->kind == ND_IDENT) {
-          int eq = name_is(lit->tok, "aarch64"); /* our sole target */
-          return (CTVal){1, n->tok.kind == TOK_EQEQ ? eq : !eq};
-        }
-      }
-      CTVal a = ct_expr(root, n->kids[0], env, budget), b = ct_expr(root, n->kids[1], env, budget);
-      if (!a.ok || !b.ok) return bad;
-      switch (n->tok.kind) {
-        /* an overflowing fold is not a value: leave it unfolded so the emitted
-         * code runs and traps, which is what the same expression does at run
-         * time in either backend (SYNTAX.md 6). The `%` forms fold wrapping. */
-        case TOK_PLUS: { long long r;
-          if (__builtin_add_overflow(a.v, b.v, &r)) return bad;
-          return (CTVal){1, r}; }
-        case TOK_MINUS: { long long r;
-          if (__builtin_sub_overflow(a.v, b.v, &r)) return bad;
-          return (CTVal){1, r}; }
-        case TOK_STAR: { long long r;
-          if (__builtin_mul_overflow(a.v, b.v, &r)) return bad;
-          return (CTVal){1, r}; }
-        case TOK_PLUSPCT: return (CTVal){1, (long long)((uint64_t)a.v + (uint64_t)b.v)};
-        case TOK_MINUSPCT: return (CTVal){1, (long long)((uint64_t)a.v - (uint64_t)b.v)};
-        case TOK_STARPCT: return (CTVal){1, (long long)((uint64_t)a.v * (uint64_t)b.v)};
-        /* a zero divisor, and MIN / -1, trap rather than fold */
-        case TOK_SLASH:
-          if (b.v == 0) return bad;
-          if (b.v == -1) { long long r;
-            if (__builtin_sub_overflow(0LL, a.v, &r)) return bad;
-            return (CTVal){1, r}; }
-          return (CTVal){1, a.v / b.v};
-        case TOK_PERCENT:
-          if (b.v == 0) return bad;
-          return (CTVal){1, b.v == -1 ? 0 : a.v % b.v};
-        case TOK_EQEQ: return (CTVal){1, a.v == b.v};
-        case TOK_BANGEQ: return (CTVal){1, a.v != b.v};
-        case TOK_LT: return (CTVal){1, a.v < b.v};
-        case TOK_LE: return (CTVal){1, a.v <= b.v};
-        case TOK_GT: return (CTVal){1, a.v > b.v};
-        case TOK_GE: return (CTVal){1, a.v >= b.v};
-        case TOK_AMPAMP: return (CTVal){1, a.v && b.v};
-        case TOK_PIPEPIPE: return (CTVal){1, a.v || b.v};
-        case TOK_AMP: return (CTVal){1, a.v & b.v};
-        case TOK_PIPE: return (CTVal){1, a.v | b.v};
-        case TOK_CARET: return (CTVal){1, a.v ^ b.v};
-        /* a count at or past 64 has no answer in an i64: not folded, so the
-         * runtime shift-count trap reports it */
-        case TOK_SHL:
-          return (b.v >= 0 && b.v < 64) ? (CTVal){1, (long long)((uint64_t)a.v << b.v)} : bad;
-        case TOK_SHR:
-          return (b.v >= 0 && b.v < 64) ? (CTVal){1, a.v >> b.v} : bad;
-        default: return bad;
-      }
-    }
-    default: return bad;
-  }
-}
-
-/* entry point: fold `n` against the program `root` (const/func lookup).
- * A `comp { … }` block runs as a statement sequence and folds to its return. */
-static CTVal cteval(Node *root, Node *n) {
-  int budget = 2000000; /* generous cap; bounds runaway comptime */
-  if (n && n->kind == ND_BLOCK) {
-    CTEnv env = {0};
-    long long ret = 0;
-    return ct_exec(root, n, &env, &budget, &ret) == 1 ? (CTVal){1, ret} : (CTVal){0, 0};
-  }
-  return ct_expr(root, n, NULL, &budget);
-}
+/* the interpreter lives in comptime.c, where sema reads it too (§6, F42) */
+static CTVal cteval(Node *root, Node *n) { return comptime_eval(root, n); }
 
 /* The constant length of a `[N]T` type; 0 when `t` is not a fixed-size array,
  * or its length does not fold to a positive constant. A C array member's size
@@ -4834,6 +4547,14 @@ static void gen_stmt(Gen *g, Node *n) {
         var_set_slice_t(g, n->tok, elem, type);
         /* `let xs = [1, 2, 3]` holds an array value, `[3]T` */
         if (!type && init && init->kind == ND_ARRAYLIT) var_mark_array(g, n->tok, init->nkids);
+        return;
+      }
+      /* a `comp { … }` with no value: it overflowed, divided by zero, or ran
+       * something the interpreter does not (its compound assignments used to
+       * wrap silently instead) */
+      if (init && init->kind == ND_BLOCK && (init->flags & F_COMP) && !cteval(g->root, init).ok) {
+        unsupported(g, init->tok, "a `comp` block with no value at compile time (an "
+                                  "overflow, a zero divisor, or code the interpreter does not run)");
         return;
       }
       /* a comp-folded initializer (`let x = comp {…}` / `comp expr`) → int local */
@@ -7383,7 +7104,7 @@ char *codegen_c(Node *root, Diagnostics *out) {
      * a reference to another object's value cannot be one. An integer that only
      * names other consts is folded below; everything else is reported. */
     int foldable = init && !const_init_ok(g, init, 0);
-    CTVal folded = foldable ? cteval(g->root, init) : (CTVal){0, 0};
+    CTVal folded = foldable ? cteval(g->root, init) : (CTVal){0, 0, 0};
     if (foldable && !folded.ok) {
       unsupported(g, it->tok,
                   "a top-level initializer that is not a compile-time constant");

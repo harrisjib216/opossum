@@ -33,7 +33,7 @@ $CC $CFLAGS -o build/test_parser src/token.c src/lexer.c src/ast.c src/parser.c 
 
 echo "== sema unit tests =="
 $CC $CFLAGS -o build/test_sema src/token.c src/lexer.c src/ast.c src/parser.c \
-    src/diag.c src/sema.c src/num.c tests/test_sema.c
+    src/diag.c src/sema.c src/num.c src/comptime.c tests/test_sema.c
 ./build/test_sema
 
 echo
@@ -4794,6 +4794,41 @@ const_runs "an integer constant at an f64 is rounded once, exactly" \
   println(f)
   println(i == 1180591620717411303424.0)
 }'
+
+echo
+echo "== F42: a comp block's value is a constant, checked where it lands (§6, §13) =="
+# `let x: u8 = comp { return 300 }` passed sema and C printed 44 (a clang
+# warning was the only sign); natively every comp block was E9001. The block's
+# value is now an untyped constant: range-checked against the type it gets,
+# an i64 in a plain `let`, and written back as a literal both backends emit.
+const_compile_err "a comp block's 300 at a u8" 'opo_cerr.opo:3:20: error[E0044]: 300 does not fit in `u8` (range 0 to 255)' \
+  'let x: u8 = comp { return 300 }  ctx.io.println(x)'
+const_compile_err "a comp loop's 435 at a u8" 'opo_cerr.opo:3:20: error[E0044]: 435 does not fit in `u8`' \
+  'let x: u8 = comp { var t = 0  var i = 0  while i < 30 { t += i  i += 1 }  return t }  ctx.io.println(x)'
+range_rejects "a comp block in a let is an i64" E0012 'parameter `x` of `takes` is `i32`, but this value is `i64`' \
+  'func takes(x: i32) -> i32 { return x }
+func main() { let z = comp { return 5 }  println(takes(z)) }'
+const_runs "comp blocks that fit, a loop, and a bool" "200 435 true 7 " \
+  'func main() {
+  let y: u8 = comp { return 200 }
+  let z = comp { var t = 0  var i = 0  while i < 30 { t += i  i += 1 }  return t }
+  let b = comp { return 1 < 2 }
+  println(y)
+  println(z)
+  println(b)
+  println(comp { return 3 + 4 })
+}'
+# its compound assignments wrapped: C folded `x += 1` past the i64 maximum to
+# the minimum and printed it. Now the block has no value, and C says so where
+# it is (native refuses every comp block it cannot fold).
+printf 'func main() {\n  let w = comp { var x = 9223372036854775807  x += 1  return x }\n  println(w)\n}\n' \
+  > $SCRATCH/opo_compovf.opo
+set +e; ./build/opo run $SCRATCH/opo_compovf.opo > $SCRATCH/compovf.txt 2>&1; rc=$?; set -e
+if [ "$rc" -ne 0 ] && grep -qF 'opo_compovf.opo:2:16: error[E9001]: code generation does not support a `comp` block with no value at compile time' $SCRATCH/compovf.txt; then
+  printf "  ok    C: a comp block whose x += 1 overflows has no value (E9001), not a wrapped one\n"
+else
+  printf "  FAIL  C comp overflow: %s\n" "$(tr '\n' ' ' < $SCRATCH/compovf.txt)"; status=1
+fi
 
 echo
 echo "== F26: unicode escapes in char and string literals (both backends) =="

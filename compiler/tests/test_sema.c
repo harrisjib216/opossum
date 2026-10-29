@@ -560,6 +560,11 @@ int main(void) {
   expect("a float shifted", "func f(x: f64, n: i64) { let y = x << n }", SEMA_E_NUM_MIX);
   expect("a negative constant count", "func f(a: u8) { let y = a << -1 }", SEMA_E_INT_RANGE);
 
+  /* a comp block's value is a constant, checked where it lands (F42) */
+  expect("a comp block's 300 at a u8", "func f() { let x: u8 = comp { return 300 } }",
+         SEMA_E_INT_RANGE);
+  expect("a comp block's 200 at a u8 ok", "func f() { let x: u8 = comp { return 200 } }", 0);
+
   if (failures == 0) {
     printf("  all sema unit tests passed\n");
     return 0;

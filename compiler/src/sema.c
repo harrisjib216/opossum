@@ -1,4 +1,5 @@
 #include "sema.h"
+#include "comptime.h"
 #include "num.h"
 
 #include <limits.h>
@@ -636,8 +637,23 @@ static void num_binop(Num *r, TokenKind op, const Num *a, const Num *b) {
  * NUM_NONE for anything that is not a constant (a local, a call, a wrapping
  * operator), and says what went wrong in one that is (a division by zero, a
  * negative shift count, a value past the precision). */
-static void const_eval(Ctx *c, Node *n, Num *r, int depth) {
-  if (!n || depth > 32) { num_none(r, NUM_NONE); return; }
+static void const_eval(Ctx *c, Node *n, Num *r, int depth);
+
+/* A `comp { … }` block: what the compile-time interpreter makes of it is an
+ * untyped constant like any other, checked against the type it gets (F42:
+ * `let x: u8 = comp { return 300 }` printed 44). A bool, or no value at all,
+ * is not one. (A `comp` call has its function's result type.) */
+static void comptime_num(Ctx *c, Node *n, Num *r) {
+  CTVal v = comptime_eval(c->t->root, n);
+  if (!v.ok || v.is_bool) {
+    num_none(r, NUM_NONE);
+    return;
+  }
+  num_u64(r, v.v < 0 ? 0 - (uint64_t)v.v : (uint64_t)v.v);
+  r->neg = v.v < 0;
+}
+
+static void const_eval_plain(Ctx *c, Node *n, Num *r, int depth) {
   switch (n->kind) {
     case ND_INT: num_parse_int(r, n->tok.start, n->tok.len); return;
     case ND_FLOAT: num_parse_float(r, n->tok.start, n->tok.len); return;
@@ -689,6 +705,11 @@ static void const_eval(Ctx *c, Node *n, Num *r, int depth) {
     default: break;
   }
   num_none(r, NUM_NONE);
+}
+static void const_eval(Ctx *c, Node *n, Num *r, int depth) {
+  if (!n || depth > 32) { num_none(r, NUM_NONE); return; }
+  if (n->kind == ND_BLOCK && (n->flags & F_COMP)) comptime_num(c, n, r);
+  else const_eval_plain(c, n, r, depth);
 }
 
 /* is this a compile-time *float* constant? (`1.5`, `-1.5`, `1.5 * 2`, a
@@ -1112,6 +1133,10 @@ static Type check_wrap_truncate(Ctx *c, Node *n, int nargs, Type vt) {
  * loop variable) is a type sema does not know, not a literal's. */
 static int is_untyped_const(Ctx *c, Node *n, int depth) {
   if (!n || depth > 32) return 0;
+  if (n->kind == ND_BLOCK && (n->flags & F_COMP)) { /* `comp { return 5 }` */
+    CTVal v = comptime_eval(c->t->root, n);
+    return v.ok && !v.is_bool;
+  }
   switch (n->kind) {
     case ND_INT:
     case ND_FLOAT:
@@ -1397,6 +1422,14 @@ static Type infer(Ctx *c, Node *n) {
     case ND_IF:     /* `if c { a } else { b }` in value position */
     case ND_SWITCH: /* a `switch` expression */
       return branches_type(c, n, 0);
+    case ND_BLOCK: { /* `comp { … }`: an untyped constant, or a bool (§13) */
+      if (!(n->flags & F_COMP)) return t_of(T_UNKNOWN);
+      CTVal v = comptime_eval(c->t->root, n);
+      if (!v.ok) return t_of(T_UNKNOWN);
+      if (!v.is_bool) return (Type){T_INT, 1, {0}};
+      fold_bool(c, n, (int)v.v); /* C printed a `comp` bool as 1 */
+      return t_of(T_BOOL);
+    }
     default:
       return t_of(T_UNKNOWN);
   }
