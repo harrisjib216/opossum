@@ -12456,6 +12456,34 @@ len_rejects "a .len appended to a List<i32>" E0012 13:13 '  var ys = List<i32>{}
   ys.append(s.len)'
 
 echo
+echo "== an enumerate() index is an i64 (F40) =="
+# The index of `for (i, v) in a.enumerate()` was untyped, so over a `[200]i64`
+# `takes8(i)` printed -57 for 199 (C; native refuses the loop). It counts as a
+# length does: an `i64`.
+enum_idx_rejects() {  # $1 = label, $2 = code, $3 = line:col, $4 = lines of the loop body
+  printf 'profile app\nfunc takes8(x: i8) -> i8 { return x }\nfunc main(ctx: Context) {\n  var a: [200]i64\n  let words: []string = ["a", "b"]\n  for (i, v) in a.enumerate() {\n    if i + 1 == a.len { ctx.io.println(i8(i - 199) + takes8(i8(v)) + i8(words.len)) }\n%s\n  }\n}\n' "$4" > $SCRATCH/opo_eix.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_eix.opo >$SCRATCH/eix.txt 2>&1; ec=$?
+  ./build/opo run $SCRATCH/opo_eix.opo >$SCRATCH/eix_r.txt 2>&1; er=$?
+  ./build/opo native $SCRATCH/opo_eix.opo >$SCRATCH/eix_n.txt 2>&1; en=$?
+  set -e
+  if [ "$ec" -eq 0 ] || [ "$er" -eq 0 ] || [ "$en" -eq 0 ]; then
+    printf "  FAIL  %s was accepted (check %s, run %s, native %s)\n" "$1" "$ec" "$er" "$en"; status=1
+  elif grep -q "opo_eix.opo:$3: error\[$2\]" $SCRATCH/eix.txt && grep -q ': 1 error(s)' $SCRATCH/eix.txt &&
+       grep -q "opo_eix.opo:$3: error\[$2\]" $SCRATCH/eix_r.txt &&
+       grep -q "opo_eix.opo:$3: error\[$2\]" $SCRATCH/eix_n.txt; then
+    printf "  ok    %s is error[%s] at %s, in both backends\n" "$1" "$2" "$3"
+  else
+    printf "  FAIL  %s: expected only error[%s] at %s, got: %s\n" "$1" "$2" "$3" "$(tr '\n' ' ' < $SCRATCH/eix.txt)"; status=1
+  fi
+}
+enum_idx_rejects "an array's enumerate index handed to an i8" E0012 8:27 '    ctx.io.println(takes8(i))'
+enum_idx_rejects "a let: i32 of an enumerate index" E0012 8:9 '    let k: i32 = i'
+enum_idx_rejects "an enumerate index compared with an i32" E0011 9:10 '    let n: i32 = 5
+    if i == n { ctx.io.println(n) }'
+enum_idx_rejects "a slice's enumerate index handed to an i8" E0012 8:61 '    for (j, w) in words.enumerate() { ctx.io.println(takes8(j)) }'
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

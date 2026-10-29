@@ -4852,15 +4852,20 @@ static void check(Ctx *c, Node *n) {
         }
       }
       if (pat->kind == ND_FORPAT) {
-        /* `for (i, x) in xs.enumerate()`: `x` is an element of `xs` */
+        /* `for (i, x) in xs.enumerate()`: `x` is an element of `xs`, and `i`
+         * counts as a length does, an `i64` (F40); untyped, it adapted to an
+         * `i8` parameter and printed -57 for 199 */
         Node *en = NULL;
-        if (pat->nkids == 2 && iter->kind == ND_CALL && iter->nkids &&
-            iter->kids[0]->kind == ND_MEMBER && name_is(iter->kids[0]->tok, "enumerate") &&
-            iter->kids[0]->nkids)
-          en = elem_tnode(c, value_tnode(c, iter->kids[0]->kids[0], 0));
+        int isenum = pat->nkids == 2 && iter->kind == ND_CALL && iter->nkids &&
+                     iter->kids[0]->kind == ND_MEMBER &&
+                     name_is(iter->kids[0]->tok, "enumerate") && iter->kids[0]->nkids;
+        if (isenum) en = elem_tnode(c, value_tnode(c, iter->kids[0]->kids[0], 0));
         for (int i = 0; i < pat->nkids; i++) {
           if (i == 1 && en)
             define_full(c, pat->kids[i]->tok, F_LET, SEMA_E_DUP, tn_type(c, en), en);
+          else if (i == 0 && isenum)
+            define_typed(c, pat->kids[i]->tok, F_LET, SEMA_E_DUP,
+                         named_type(T_INT, "i64", pat->kids[i]->tok));
           else
             define(c, pat->kids[i]->tok, F_LET, SEMA_E_DUP);
         }

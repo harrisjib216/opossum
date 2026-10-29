@@ -577,6 +577,15 @@ int main(void) {
   expect("a struct's own len field ok",
          "struct S { len: i8 }\nfunc t(x: i8) {}\nfunc f(s: S) { t(s.len) }", 0);
 
+  /* an enumerate() index is an i64 (F40) */
+  expect("an enumerate index handed to an i8",
+         "func t(x: i8) {}\nfunc f(a: [4]i64) { for (i, v) in a.enumerate() { t(i) } }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("an enumerate index against a .len ok",
+         "func f(a: []i64) -> i64 { var n = 0\n"
+         " for (i, v) in a.enumerate() { if i + 1 < a.len { n = n + i } }\n return n }",
+         0);
+
   if (failures == 0) {
     printf("  all sema unit tests passed\n");
     return 0;

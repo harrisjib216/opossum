@@ -16,9 +16,9 @@ func parseTodos(contents: string) -> List<Todo> {
   for (i, line) in contents.split("\n").enumerate() {
     let trimmed = line.trim()
     if trimmed.startsWith("TODO:") {
-      todos.append(Todo{ line: i + 1, text: trimmed.dropPrefix("TODO:").trim() })
+      todos.append(Todo{ line: usize(i + 1), text: trimmed.dropPrefix("TODO:").trim() })
     } else if trimmed.startsWith("DONE:") {
-      todos.append(Todo{ line: i + 1, text: trimmed.dropPrefix("DONE:").trim(), done: true })
+      todos.append(Todo{ line: usize(i + 1), text: trimmed.dropPrefix("DONE:").trim(), done: true })
     }
   }
   return todos
