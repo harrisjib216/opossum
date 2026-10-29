@@ -288,6 +288,17 @@ func half(x: i32) -> i32 { return x / 2 }
 half(b)                // ❌ compile error: b is i64, the parameter is i32
 half(i32(b))           // ✅ checked narrowing
 ```
+A compound assignment `t op= v` is `t = t op v`, so `t` and `v` have one type; a constant
+adapts to `t`. The count of `<<=` and `>>=` is a shift count, which may have any integer type
+(above). A conversion `T(x)` and unary `-` and `~` take a number, and an index takes an
+integer (§11d): a bool, a string, an optional, a struct or an enum value there is a compile
+error.
+```opossum
+var t: i32 = 0
+t += b                 // ❌ compile error: i32 += i64
+t += i32(b)            // ✅
+let one = i64(true)    // ❌ compile error: T(x) converts a number
+```
 There is **no operator overloading** for user types in v1 (it's a common source of magic). We
 may add a narrow, well-defined form later for numeric/vector/matrix types the graphics stack
 will want.
@@ -466,6 +477,16 @@ enum Reg: u32 {
 }
 let c = Color.red
 ```
+An enum value is its enum's type, not a number: no arithmetic, no comparing with numbers, no
+`T(x)`, and it cannot be handed where a number is declared. Values of one enum compare with
+each other, and `format("{}", c)` prints the backing integer.
+```opossum
+c == Color.blue        // ✅
+Color.red < c          // ✅
+c == 0                 // ❌ compile error: an enum value is not a number
+c + 1                  // ❌ compile error
+i64(c)                 // ❌ compile error: there is no enum → integer conversion
+```
 
 ### enum with payloads (tagged union — Swift-style associated values)
 ```opossum
@@ -601,6 +622,16 @@ func loadConfig(fs: FileSystem, path: string) throws -> Config {
   return parse(text)
 }
 ```
+A string literal is not on the heap and is never freed. `arcLive()` is the number of heap
+boxes alive and `strLive()` the number of heap strings alive, so a test can show that nothing
+leaked:
+```opossum
+func greet(n: i64) { println(format("hi {}", n)) }
+
+let before = strLive()
+greet(1)
+assert(strLive() == before)   // the format() result was freed when greet returned
+```
 Break reference **cycles** with `weak` (the one rule to learn):
 ```opossum
 struct Node {
@@ -646,9 +677,15 @@ p.field               // auto-derefs (Go-style)
 
 let arr: [4]i32 = [1, 2, 3, 4]   // fixed array, length in the type (value type, inline)
 let sl:  []i32 = arr[1..<3]      // slice = ptr + len  → [2, 3]
-sl.len                            // length
+sl.len                            // length: an i64
 sl[0]                             // indexing (bounds-checked in debug)
 ```
+A length is an `i64`, as Go's `len` is an `int`: `.len` of a string, an array, a slice, a
+`List`, a `Map` or a `Channel`. So is a position the language hands back: the index `i` of
+`for (i, v) in xs.enumerate()`, and what `s.indexOf(…)` and `s.lastIndexOf(…)` return (an
+`i64?`). A constant adapts to a length; any other integer type needs a conversion,
+`i32(sl.len)`. An index may be any integer type; a float, a bool or an enum value is a compile
+error.
 
 ---
 
@@ -1122,8 +1159,10 @@ test "counts TODO lines" {
 - Module/package layout (`mod.opo` vs. a manifest file).
 - Whether/how to allow narrow operator overloading for numeric/vector/matrix types.
 - Whether `<<` that shifts set bits out of the type traps, like other integer overflow. §6 does
-  not say; the compiler traps only on a shift count ≥ the width.
+  not say; the compiler traps only on a shift count that is negative or ≥ the width.
 - Whether structs with optional or fixed-array fields get structural `==`.
+- Whether an enum declared with an integer type (`enum Reg: u32`) converts to that type,
+  `u32(Reg.status)`. Today there is no enum → integer conversion (§9), so it is a compile error.
 
 ---
 

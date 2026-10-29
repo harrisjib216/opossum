@@ -5,7 +5,7 @@ language in practice. `compiler/tests/run.sh` parses, checks and `opo fmt`-round
 one of them, and runs most of them.
 
 The last three columns say what each compiler does with the file, measured on 2026-10-28
-against `21be81f`, after the Tier 0 lanes (see `../docs/ROADMAP.md`):
+against `cc2cf5c`, after the round-2 lanes (see `../docs/ROADMAP.md`):
 - **C**: `opo run` (or `opo test` for a test-only file), the C backend and the reference.
 - **native**: `opo native`, our own aarch64 code generator.
 - **self-hosted**: `compiler/selfhost/codegen_arm.opo`, the compiler written in opossum, run

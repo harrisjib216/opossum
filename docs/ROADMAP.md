@@ -1,11 +1,11 @@
 # opossum — remaining work, as a dependency graph
 
 Measured against the tree, not aspirational. Re-audited on **2026-10-28** against `main` at
-`21be81f` (988 checks), after the ten Tier 0 lanes: the entries they touched were measured
+`cc2cf5c` (1106 checks), after the four round-2 lanes: the entries they touched were measured
 again, by probe program under each backend named or from the lanes' verified results, and the
-rest stand from the audit earlier that day (`83adc1c` to `d98d69b`, 712 checks). "Covered" means
-`compiler/tests/run.sh` has a check for it. The probes are short; each entry quotes enough of
-one to rebuild it.
+rest stand from the audits earlier that day (`83adc1c` to `d98d69b`, 712 checks; `21be81f`,
+988 checks). "Covered" means `compiler/tests/run.sh` has a check for it. The probes are short;
+each entry quotes enough of one to rebuild it.
 
 **Backends**, as the entries use the words:
 - **C**: `opo run` / `build` / `test`. Lowers to C and compiles it with clang. The
@@ -37,55 +37,43 @@ Each of these makes a program that `opo check` calls "ok" print the wrong thing.
 check in `run.sh`. Several are in both backends, so the usual C-vs-native diff cannot see them:
 a check has to assert the right answer.
 
-F29–F32 and F34–F38 were fixed by the Tier 0 lanes (see Done). F39–F45 are what those lanes
-found and did not fix; F39–F42 are the leftovers of F29, values sema still does not type or
-range-check.
+F29–F32 and F34–F38 were fixed by the Tier 0 lanes, and F33 and F39–F45 by the round-2 lanes
+(see Done). F46–F48 are what the round-2 lanes found and did not fix; F49 and F50 turned up
+while this audit checked their work.
 
-### F33. Untyped integer literals above the i64 range
-`let big = 18446744073709551615` prints `-1` and `big > 0` is `false`, although a `let` of an
-untyped constant is now an `i64` (§3, e1fc92f), which this value does not fit.
-`format("{}", 9223372036854775808)` prints i64 MIN. Both backends; with a `u64` annotation it
-is right. Relatedly, untyped `1 << 63` is i64 MIN, so `u64(1 << 63)` traps although the value
-fits, and `let y: u64 = 4611686018427387904 * 2` traps as an i64 overflow. Needs a spec answer
-as much as a fix (see Open spec decisions).
-The rest of the untyped-constant hole is closed: a `let`/`var` of an untyped constant is an
-`i64` or `f64`, and a `const` stays untyped and is range-checked where it is used, so
-`let n = 5000000000` handed to an `i32` parameter is E0012 instead of printing `705032704`.
-See also F42 (a `comp` block's value) and F43 (long literals).
+### F46. `switch` on a string compares pointers
+An arm compares the subject's address with its literal's, not their bytes. With
+`func pick(s: string) -> string { return switch s { "a" => "matched"  else => "missed" } }`,
+`pick(format("{}", "a"))` prints `missed` in C and natively, though `format("{}", "a") == "a"`
+is `true`. Natively `pick("a")` misses too; C matches it. A statement `switch` over a string
+misses the same way in C and is E9001 natively; the self-hosted backend refuses a string
+pattern (E9001).
 
-### F39. `.len` has no type
-§11d's length is a `usize`, but sema leaves `.len` untyped, so it adapts to whatever type it is
-handed. `func takes8(x: i8) -> i8`, `var a: [200]i64`, then `takes8(a.len)` prints `-56` in
-both backends.
+### F47. Native runs `defer` before it evaluates the `return` value
+`var x: i64 = 1`, `defer { x = 5 }`, `return x` returns `5` under `opo native` and `opo obj`,
+and `1` in C and the self-hosted backend. `return x + 0` also gives `5`.
 
-### F40. The `enumerate()` index has no type
-The same hole for the index of `for (i, v) in a.enumerate()`; the element `v` is typed. Over a
-`[200]i64`, `takes8(i)` on the last element prints `-57` in C (native refuses the loop).
+### F48. Hosted `%g` keeps trailing zeros on an exact tie
+A float prints as `%g`. macOS's `printf` keeps the zeros when rounding to six digits is an
+exact tie: `println(1000005.0)` prints `1.00000e+06` under `opo run`, `opo native` and the
+self-hosted backend, which all call `printf` (a C program calling `printf("%g", 1000005.0)`
+prints the same). `opo elf` and `--free` carry their own `%g` routine and print `1e+06`, which
+is what `%g` means. `1000015.0` prints `1.00002e+06` everywhere. The oracle is the one that is
+wrong here, so a check comparing bare metal with `opo run` fails on the right answer.
 
-### F41. Enum values pass as integers
-`enum Color { red, green, blue }` and `func takes(x: i64) -> i64 { return x * 10 }`:
-`takes(Color.blue)` passes `opo check` and prints `20` in both backends.
+### F49. An array bound without a type is not typed
+`let xs = [200, 300]` leaves `xs` without a type in sema, so its elements, its indexes and its
+`.len` are not checked. With `func takes8(x: i8) -> i8`, `takes8(xs[0])` prints `-56`; with
+`let ys = [10, 20, 30]`, `ys[Color.blue]` prints `30` and `ys[true]` prints `20`. All pass
+`opo check` and print the same in both backends. So do typed elements (`[n, 20, 30]` with
+`n: i64`), strings, floats and a sub-slice of such an array. With a type,
+`let xs: [2]i64 = [200, 300]`, `takes8(xs[0])` is E0012: F39–F41's checks need the array's
+type.
 
-### F42. A `comp { }` block's value is not range-checked
-`let x: u8 = comp { return 300 }` passes `opo check` and C prints `44`; the only sign is a
-clang warning about the generated C. Native refuses the `comp` block (E9001). The same
-constant written directly, `let x: u8 = 300`, is E0044.
-
-### F43. Very long numeric literals are read short
-`0x` followed by 90 zeros and `ff` prints `0`, and `1.` followed by 90 zeros and `e5` prints
-`1`, in both backends with no diagnostic, though both values fit their default types.
-
-### F44. `opo elf` prints an empty line for a value that is not a string
-On bare metal, `println(42)`, `println(true)` and `println(1.5)` each print an empty line over
-the UART: the value is treated as a string pointer. Booted under QEMU, a program printing
-`"before"`, those three and `"after"` shows `before`, three empty lines, `after`. The
-self-hosted `--free` path refuses the same three lines with E9001.
-
-### F45. The self-hosted backend reads an optional holding 0 as null
-Its null is the 0 sentinel, so `let k: i64? = 0` then `k orelse 5` gives `5`, and `k == null`
-holds (`codegen_arm.opo` + clang; C prints `0` and `present`). A float or bool optional's
-presence test is already E9001 there for the same reason (7e7f653, fe68efb); an integer one
-is not.
+### F50. A compound assignment on strings passes sema
+`s = s + "b"` is E0011, but `var s = "a"` then `s += "b"` (or `s -= "b"`) passes `opo check`.
+C fails in clang (invalid operands); native adds the two pointers and `println(s)` prints
+garbage bytes, exit 0.
 
 ### Silent cases inside other entries
 Each is described under its own heading below.
@@ -100,7 +88,7 @@ Each is described under its own heading below.
 - **F20**: native has no bounds checks at all; C does not check string indexing or slicing.
 - **F21**: natively, a `bool` read from an array element prints `1`/`0`.
 - **F23/F28**: the self-hosted backend has no semantic layer and still compiles about two dozen
-  probe shapes into wrong programs, F45 among them.
+  probe shapes into wrong programs.
 - **Tier 3**: `ctx.<anything>` passes sema, and C prints `(null)` for `ctx.bogus`.
 
 ---
@@ -109,11 +97,14 @@ Each is described under its own heading below.
 
 ### F1. Slices & arrays — C done, native partial
 C implements §11d except string bounds (F20). A fixed array is a value in C and natively
-(F30): a `let`/`var`, an assignment and a `[N]T` parameter copy the elements, and a returned
-`[N]T` is a heap copy that is never freed yet. Native: scalar, sized, string and bool
-elements, sub-slices, `.len`, write-through, `[]T` parameters, returned slices, and `[N]T`
-locals of the declared length (4d4633e). Still E9001 natively: array fields, top-level arrays,
-indexing or slicing a string, and arrays or slices of structs. Self-hosted: arrays lower onto
+(F30): a `let`/`var`, an assignment and a `[N]T` parameter copy the elements. A returned
+`[N]T` goes into storage the caller provides, as C's sret does, so nothing is allocated
+(4ecc0af); `opo elf` builds and boots a function returning one. A result that could outlive
+the frame as a view still gets a heap copy. Native: scalar, sized, string and bool elements,
+sub-slices, `.len`, write-through, `[]T` parameters, returned slices, and `[N]T` locals of the
+declared length (4d4633e). Still E9001 natively: array fields, top-level arrays, indexing or
+slicing a string, arrays or slices of structs, and returning an array literal
+(`return [k, k * 2, k * 3]`; returning a local works). Self-hosted: arrays lower onto
 the List runtime, so they are heap-backed and a sub-slice copies: a write through it is lost.
 A copy of an array is E9001 there rather than an alias. Reads, `[N]T`, for-in and `.len`
 match.
@@ -130,19 +121,21 @@ so they fail at link time with no diagnostic. Self-hosted: `*p` on a scalar poin
 field writes through a `*Struct` parameter work.
 Blocks: F4, F13, the kernel.
 
-### F3. Numeric correctness — done, apart from F33 and F39–F43
-Both backends, all covered: sized and unsigned integers keep their width; a constant must fit
-its type (E0044); mixed-type arithmetic and comparison are E0011; a value handed to a declared
-type must have it (E0012, F29); `+ - *` and unary `-` trap on overflow and `+% -% *%` wrap; a
-zero divisor, `MIN / -1` and a shift count ≥ the width trap; `T(x)` is checked (`value does
-not fit in T at file:line:col`) for integer and float sources, NaN and inf included;
-`wrapTruncate(T, x)` keeps the low bits; `i128`, `u128` and `f16` are refused rather than
-guessed.
-Still open: F33 (untyped literals past i64), F39–F43 (values sema does not type or
-range-check, and long literals), arbitrary widths `u3`/`u10`/`u52` (E9001 in C, unchecked
-natively), and `<<` shifting set bits out (`u8` `200 << 1` → `144`), which §6 does not
-decide. A shift count must have the left operand's type (`a << n` with `a: u8`, `n: i64` is
-E0011); whether any integer type should do is an open spec question.
+### F3. Numeric correctness — done, apart from F49
+Both backends, all covered: sized and unsigned integers keep their width; an untyped constant
+is exact until it gets a type and must fit that type (E0044, F33), and a literal of any length
+reads as written (F43); mixed-type arithmetic and comparison are E0011, and so is a compound
+assignment whose operands differ; a value handed to a declared type must have it (E0012, F29);
+a length, an `enumerate()` index and `indexOf` are `i64` (F39, F40); an enum value is not a
+number (F41); `T(x)`, unary `-`/`~` and an index take numbers only; `+ - *` and unary `-` trap
+on overflow and `+% -% *%` wrap; a zero divisor, `MIN / -1` and a shift count that is
+negative or ≥ the width trap, and the count may have any integer type; `T(x)` is checked
+(`value does not fit in T at file:line:col`) for integer and float sources, NaN and inf
+included; `wrapTruncate(T, x)` keeps the low bits; `i128`, `u128` and `f16` are refused rather
+than guessed.
+Still open: F49 (an array bound without a type is not checked), arbitrary widths
+`u3`/`u10`/`u52` (E9001 in C, unchecked natively), and `<<` shifting set bits out (`u8`
+`200 << 1` → `144`), which §6 does not decide.
 
 ### F4. Attributes & `packed struct` — open, and silent about it
 `@naked`, `@interrupt`, `@export`, `@align`, `@section`, `@noreturn` and `@inline` parse and
@@ -169,9 +162,10 @@ literals, call results and nested generic calls (`examples/generics.opo`), and 3
 a generic argument's own type arguments. Not inferred, each passing `opo check` and then
 failing in clang or ld without an opossum diagnostic: a type variable only in the return type
 (`func make<T>() -> T`); an argument that is a field access, a method-call result, an array
-element or a conversion; a `[]T` or `Box<T>` parameter; a struct argument. Native also refuses
-anything that touches `List`. Self-hosted: every generic function is E9001 (it has no
-monomorphization).
+element or a conversion; a `[]T` or `Box<T>` parameter; a struct argument; an enum argument
+(`id(Color.blue)` for `func id<T>(x: T) -> T` calls an undeclared `id` in C and fails to link
+natively). Native also refuses anything that touches `List`. Self-hosted: every generic
+function is E9001 (it has no monomorphization).
 
 ### F8. `Map<K, V>` — C string→string only, native none
 C: `Map<string,string>` with `put`, `get … orelse` and `len`. Any other key or value type is a
@@ -183,7 +177,8 @@ generic map.
 C compares field by field, recursing into nested structs, for local, literal and call-result
 operands. Native handles flat structs and refuses nested fields and non-local operands with
 E9001. Both refuse (E0014) a struct with an optional or fixed-array field, though those are
-comparable in principle. Self-hosted: matches C on flat structs.
+comparable in principle. `==` on two values of an enum with payloads passes `opo check`, emits
+invalid C, and is E9001 natively. Self-hosted: matches C on flat structs.
 
 ### F10. Dynamic dispatch — open
 A protocol-typed parameter is monomorphized per caller and works in both backends. `[]Shape`
@@ -236,13 +231,18 @@ C backend, unless marked:
 - A conversion in a top-level initializer, `const A: u8 = u8(200)`: E9001. A call to a user
   function there is fine.
 - A user function named after a libc function (`putc`, `labs`, `div`) collides in clang.
+- `eprint`/`eprintln` of a value that is not a string (`eprintln(42)`): invalid C, an
+  undeclared `opo_eprintln_int`. `ctx.io.eprintln(42)` works, and native prints both.
+- A literal passed to a `T?` method parameter (`s.f(5)` for `func f(self, x: i64?)`):
+  invalid C; E9001 natively.
 - `var l = xs` where `xs: List<P>`: invalid C.
 - **Native only**, all E9001 or a link error: `List` and `Map`; reading a top-level `var` or
   `const`; an `if` expression whose branches yield a struct, slice, optional or tagged value
   (scalar ones work, c36c4d8); an optional passed as an argument or stored in a struct field;
   lambdas; string methods such as `trim` and `split`; writes through `self` in a `*T` method;
   returning a struct; channels. `extend` methods are never emitted, so calling one fails to
-  link.
+  link. `assert` is not recognised either: `assert(1 == 1)` passes `opo check` and fails to
+  link (`_assert` undefined).
 
 ---
 
@@ -254,10 +254,14 @@ read, lseek, close), so hosted programs link through `assembler.opo` + `elf.opo`
 and no libc. This is what finishes C-independence, and it doubles as a hosted Linux/aarch64
 target.
 - **Bare metal is already clang-free at the last step.** `codegen_arm --free` → `elf.opo`
-  boots `hello`, `colors` and `kernel/hello_bare` under QEMU with output identical to
-  `opo run`. Of the other 28 examples, 26 are refused with E9001 before any assembly, 18 of
-  them on `format()` or on printing a value that is not a string, which have no bare-metal
-  runtime yet; `lib/safe_math.opo` and `lib/refined.opo` stop in `elf.opo` on `_malloc`.
+  boots `hello`, `fib`, `colors` and `kernel/hello_bare` under QEMU with output identical to
+  `opo run`. Of the other 27 examples, 24 are refused with E9001 before any assembly, 16 of
+  them on `format()`, which has no bare-metal runtime yet; `rect`, `lib/safe_math.opo` and
+  `lib/refined.opo` stop in `elf.opo` on `_malloc`.
+- Both bare-metal paths print integers, bools, floats and plain enums over the UART with
+  their own decimal and `%g` routines (8a6612a, 6ff94f3), the same text `opo run` prints
+  except on F48's ties. `elf.opo` refuses a float literal outside the range it converts
+  exactly (`.double 2.5e-300`), exit 1.
 - Both bare-metal paths (`opo elf` and `--free`) turn the FP/SIMD unit on before `main`, and a
   CPU exception prints `opossum: CPU exception: <class> (EC 0x.., ESR_EL1 0x...) at pc 0x...`
   over the UART and halts. A stack overflow traps the same way (F36).
@@ -302,7 +306,7 @@ still reports "all 1 tests passed".
 Check in a prebuilt stage1 so a cold clone never invokes a C compiler.
 
 ### F19. Delete `compiler/src/*.c` *(needs F18 and full parity)*
-22,917 lines of C, plus 547 of headers (at `21be81f`). Blocked because the C backend is still
+26,121 lines of C, plus 668 of headers (at `cc2cf5c`). Blocked because the C backend is still
 the **test oracle**: every self-hosted check asserts equality against `opo run`. The
 self-hosted path has to stand alone first.
 
@@ -324,7 +328,6 @@ compile to wrong programs that exit 0 (each checked against `opo run`):
   check on literals (`let d: u8 = 256` → `256`), u64 printed and compared as signed,
   `10 / 0` → `0`, `10 % 0` → `10`, `1 << 64` → `1`;
 - `'\u{1F600}'` → `117`; field defaults ignored (`0`);
-- an integer optional holding 0 reads as null (F45);
 - no mutability or visibility rules: a `self: *T` method mutates a `let`, and importing a
   non-`pub` function works;
 - struct assignment aliases (`var b = a; b.x = 99` changes `a`), and so do struct returns,
@@ -338,16 +341,18 @@ references, and no ARC release. Wiring a type checker into the self-hosted path 
 first group at once.
 Refused with E9001 rather than miscompiled: a name shadowing one in scope, or reusing a
 sibling's name at another type, since a name still gets one frame slot per function (F32); a
-copy of an array; a `loop` in value position; a float or bool optional's presence test; and
-a frame over 4 KB. A `\u{…}` escape in a string reaches the assembly as written: clang
-rejects it, and `assembler.opo` now refuses it too (it assembled the letters `u{1F600}`).
+copy of an array; a `loop` in value position; a frame over 4 KB; and, since optionals got a
+presence flag (F45), a scalar `T?` struct field, a `List<T?>`, `?.m()` and a presence test
+on a value that is not an optional. A `\u{…}` escape in a string reaches the assembly as
+written: clang rejects it, and `assembler.opo` now refuses it too (it assembled the letters
+`u{1F600}`).
 Also open: whole-module `import a.b` and `as` are E9001; generic functions are E9001; trap
-exits are 134 or 101 where C exits 1; some E9001s name the wrong cause (a capturing lambda
-reports "the name `k`", and after a labeled loop, which it refuses, the parser loses its
-place: `loops.opo` gets 27 lines, most reporting tokens such as `(` and `format` as
-redeclared names).
+exits are 134 or 101 where C exits 1; the parser reports a literal's column at the next
+token; some E9001s name the wrong cause (a capturing lambda reports "the name `k`", and after
+a labeled loop, which it refuses, the parser loses its place: `loops.opo` gets 27 lines, most
+reporting tokens such as `(` and `format` as redeclared names).
 
-**`codegen.opo` is a toy.** The self-hosted C backend (497 lines) erases every type to
+**`codegen.opo` is a toy.** The self-hosted C backend (499 lines) erases every type to
 `long long`, never refuses anything, and its output fails to compile for 29 of the 30
 examples. Grow it into a real backend or delete it; today it only exercises the front end.
 
@@ -369,9 +374,9 @@ relocations, or about linking, which is still clang.
 ## Tier 3 — toolchain and diagnostics (not on the critical path)
 
 - **`opo check` is not a guarantee.** A `union`, the F7 gaps, `[]Shape`, `for k in m`, an
-  unknown struct field (`p.zz`) and `ctx.<anything>` all pass it and then fail in clang, in ld,
-  or not at all. Each should become a sema error or an E9001. (A missing return is now E0007,
-  F34.)
+  unknown struct field (`p.zz`), `ctx.<anything>` and `orelse` on a value that is not an
+  optional (`a orelse 3` with `a: i64`) all pass it and then fail in clang, in ld, or not at
+  all. Each should become a sema error or an E9001. (A missing return is now E0007, F34.)
 - **Crashes are mute.** When the compiled program segfaults, `opo run` and `opo native` print
   nothing (not even "segmentation fault") and exit 1, and unflushed earlier output is lost.
 - **Trap locations.** C bounds and `requires` traps name the generated
@@ -382,10 +387,18 @@ relocations, or about linking, which is still clang.
   reporting zero tests.
 - **Finding `std`**: it is searched for upward from the importing file, so a program outside
   the repo gets a clang or ld "undeclared `clampI`" instead of "module not found".
-- **Memory**: strings are never freed. 2M iterations of `trim` + `split` grow linearly to
-  260–290 MB, about 130 bytes per iteration. Two known leaks follow from fixes: every
-  `format()` result is its own heap string (F38), and a returned `[N]T` is a heap copy (F30).
-  Neither is freed until strings and arrays are reference-counted.
+- **Memory**: strings are reference-counted in C and natively under `profile app` (dfe5709,
+  cc2cf5c). A heap string has a 24-byte header (count, length, magic and flags) before its
+  bytes, a literal is immortal, and C's counts are atomic. 10M `format()` calls peak under
+  2 MB of RSS, where they grew to 323 MB, and the leak tests run clean under AddressSanitizer
+  (C) and Guard Malloc (native). A returned `[N]T` no longer touches the heap (F1). Still
+  leaking, never dangling: a List that escapes (passed to a function, declared in a loop, held
+  in a struct field); the elements of string arrays and slices; enum payloads; unbound struct
+  temporaries; locals in `if`/`switch` value blocks; `if let` over a call; channel values
+  never received; `go` arguments. 2M iterations of `trim` alone peak under 2 MB; add `split`,
+  whose List is declared in the loop, and they reach 323 MB. `profile core` has no ARC, by
+  design; the self-hosted backend frees no string and no box; bare metal still refuses
+  `format()`.
 - **Absent**: `--diagnostics=json`, fix-its (the `Diagnostic` struct has nowhere to put one),
   `opo query`, `opo fuzz` (F17).
 - No optimizer (codegen is a stack machine with no register allocation), no DWARF, no
@@ -406,6 +419,40 @@ with 16 (those, plus inline asm, `loop` and `if let`). The self-hosted compiler 
 
 ## Done since the 2026-09-16 audit
 
+### The round-2 lanes (2026-10-28, up to `cc2cf5c`)
+
+19 commits from four lanes (backends, consts, types, arc), 988 → 1106 checks. F33 and
+F39–F45, the Tier 0 entries the first run left, are fixed.
+- **F33, exact constants:** an untyped constant (literals, `const`s, and the arithmetic,
+  bitwise and shift operators over them) is evaluated exactly, an integer to 512 bits and a
+  float as an exact fraction (`src/num.c`), and checked only against the type it gets
+  (E0044); with none it is an `i64` or `f64`. `let big = 18446744073709551615` is E0044 with a
+  hint to annotate `u64`; `u64(1 << 63)` and `let y: u64 = 4611686018427387904 * 2` are right.
+  A constant division by zero is E0066 (new).
+- **Shift counts:** a count may have any integer type, as in Go, and a negative one traps
+  (14d4ffc). §6 and §20 state both rules.
+- **F42:** a `comp { }` block's value is an untyped constant, range-checked where it lands
+  (E0044). The compile-time interpreter moved to `src/comptime.c` so sema can run it, and
+  native now emits comp blocks, which were all E9001.
+- **F43:** a numeric literal of any length reads as written, in both backends. The
+  self-hosted lexer reads exponents (`2.5e-300` printed `2.5`), and `codegen_arm.opo` refuses
+  a literal wider than 64 bits (E9001).
+- **F39, F40:** the length of a string, array, slice, List, Map or Channel and an
+  `enumerate()` index are `i64`, as Go's `len` is an `int`; `indexOf`/`lastIndexOf` return
+  `i64?`. The self-hosted compiler compares with `i32(xs.len)`.
+- **F41:** an enum value is its enum's type: handed where a number is declared it is E0012,
+  computed with or compared with a number E0011, and `i64(Color.blue)` is E0012.
+- **Operands:** an index is an integer (E0012, a float literal E0045); `T(x)` converts a
+  number (E0012); a compound assignment's operands have one type (E0011); unary `-` and `~`
+  need a number (E0011).
+- **F44:** `opo elf` prints integers, bools, floats and enums over the UART with its own
+  decimal and `%g` routines. `--free` does the same, and now boots `fib` (F13).
+- **F45:** a self-hosted optional has a presence flag of its own: `let k: i64? = 0` holds 0,
+  and `f64?`, `f32?` and `bool?` work instead of being refused.
+- **What F30 and F38 left:** a returned `[N]T` goes into the caller's storage, a hidden
+  `__opo_sret` pointer in C and x8 natively, so it allocates nothing and builds under
+  `opo elf`. Strings are reference-counted in C and natively (Tier 3, Memory).
+
 ### The Tier 0 lanes (2026-10-28, up to `21be81f`)
 
 48 commits, 712 → 988 checks. Every entry of the earlier Tier 0 but F33 is fixed.
@@ -417,7 +464,7 @@ with 16 (those, plus inline asm, `loop` and `if let`). The self-hosted compiler 
   elements, loop variables, unwraps, call results and string method results, and the element
   or pointee of a slice, array, optional or pointer. Left open: F39–F42.
 - **F30:** a fixed array is a value in C and natively: lets, assignments, parameters and
-  returns copy it (a returned one is a heap copy, never freed yet). The self-hosted backend
+  returns copy it (a returned one was a heap copy until round 2). The self-hosted backend
   refuses an array copy.
 - **F31:** an enum case's payload labels bind like named arguments (E0050–E0052, E0013).
 - **F32:** a name resolves to the innermost declaration in scope, in C and natively; C refuses
@@ -435,7 +482,7 @@ with 16 (those, plus inline asm, `loop` and `if let`). The self-hosted compiler 
   `--free` check reserves a fixed 1 KB for a body's temporaries, and the hosted probe is
   tested only by walking the emitted assembly.
 - **F37:** a top-level name that a built-in type has is E0056.
-- **F38:** every `format()` result is its own heap string, never freed yet; on bare metal
+- **F38:** every `format()` result is its own heap string (freed since round 2); on bare metal
   (`opo elf`, `--free`) `format()` is E9001. The self-hosted compiler's E9001s on
   `kernel/uart.opo`, which it kept as `format()` results, are now located and distinct.
 - **Expressions:** `if`-expression and `catch`-handler blocks run every statement and yield
@@ -501,11 +548,11 @@ Blocking real work:
   are settled and implemented.
 
 Raised by the 2026-10-28 audits:
-- What type an untyped integer constant takes when it does not fit `i64` (F33).
 - Whether `<<` that shifts set bits out traps, like other integer overflow (F3).
 - Whether structs with optional or fixed-array fields get structural `==` (F9).
-- Whether a shift count may be any integer type, as in Go. Today it must have the left
-  operand's type, so `a << n` with `a: u8` and `n: i64` is E0011 (F3).
+- Whether an enum declared with an integer type (`enum Reg: u32`) converts to that type with
+  `u32(Reg.status)`. §9 defines no enum → integer conversion, so today `i64(Color.blue)` is
+  E0012 and §9's own `Reg` values cannot be used as register offsets.
 
 Not blocking: the grapheme API, how far to push contract proving, the `format`
 mini-language, capability granularity, operator overloading.
@@ -515,11 +562,11 @@ mini-language, capability granularity, operator overloading.
 ## Working rules for any agent picking this up
 
 1. One feature per change. Land it green before starting the next.
-2. `sh compiler/build.sh` then `sh compiler/tests/run.sh`: **988 checks** as of
-   `21be81f`. Never commit red. Measure the baseline yourself before starting; this number
+2. `sh compiler/build.sh` then `sh compiler/tests/run.sh`: **1106 checks** as of
+   `cc2cf5c`. Never commit red. Measure the baseline yourself before starting; this number
    moves every session and a stale one wastes a whole run. Count passes with
    `grep -c '^  ok'`; a bare `FAIL` also matches check names that mention one.
-   The full suite takes about **5 minutes** (5:08 on 2026-10-28). Run it in the FOREGROUND
+   The full suite takes about **6.5 minutes** (6:23 at `cc2cf5c`). Run it in the FOREGROUND
    and wait.
    Do not background it and poll its output file: two agents have been killed for "no
    progress" doing exactly that, and neither failure was a real defect.
@@ -533,6 +580,7 @@ mini-language, capability granularity, operator overloading.
 6. Concurrent compiles and suite runs are safe (F24), but never build or test a working tree
    another agent is editing: use your own `git worktree`. The stash stack is shared between
    worktrees, so never use a bare `git stash` / `git stash pop` in one.
-7. New error codes: take the next free number in `src/sema.h` on current `main`; at
-   `21be81f` the last is E0057. On 2026-09-23 a lane and `main` both claimed E0046.
+7. New error codes: take a free number in `src/sema.h` on current `main`. At `cc2cf5c` the
+   highest in use is E0066; E0018–E0039, E0049, E0058, E0059 and E0065 are unused, and any of
+   them is free too. On 2026-09-23 a lane and `main` both claimed E0046.
 8. Commit messages: no `Co-Authored-By` line.
