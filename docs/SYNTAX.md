@@ -237,6 +237,36 @@ means "optional pointer" `(*Node)?`. For "pointer to optional," write `*(Node?)`
 
 Integer overflow **traps** in debug, wraps only with the explicit `+%`/`-%`/`*%` operators.
 
+**Constants are exact.** A numeric literal, a `const` bound to one, and any arithmetic,
+bitwise or shift expression built only from them is an *untyped constant*. The compiler
+evaluates it exactly, with no width: an integer to at least 512 bits, a float as an exact
+fraction. A constant expression that needs more than that, divides by zero, or shifts by a
+negative count is a compile error. Integer `/` truncates toward zero and `%` takes the sign
+of the dividend; `>>` of a negative constant rounds down, and `&` `|` `^` `~` act on the
+two's complement. The value a `comp { … }` block returns (§13) is an untyped constant too.
+
+A constant takes a type only where it is used: a typed binding, field, argument or
+element, a `return`, a conversion `T(c)`, or an operand of a typed value. It must fit that
+type — an integer exactly, a float once rounded to it — or it is a compile error. Where
+nothing gives it a type (a `let`/`var` without one, a value printed or formatted), it takes
+the default type: `i64` for an integer, `f64` for a float (§3). Two constants compare
+exactly.
+```opossum
+const BIG = 1 << 100            // ✅ an untyped constant may be any size…
+let a: u8 = BIG >> 95           // ✅ …until it gets a type: 32
+let b = u64(1 << 63)            // ✅ 9223372036854775808
+let c: u64 = 4611686018427387904 * 2   // ✅ exact, then checked against u64
+let d = 18446744073709551615    // ❌ does not fit i64, the default — `let d: u64 = …`
+let e = 10 / 0                  // ❌ division by zero in a constant
+let f: f32 = 1e39               // ❌ past the largest f32
+```
+
+**Shifts.** `a << n` and `a >> n` have the type of `a`; the count `n` may have any integer
+type, signed or unsigned. A count that is negative, or at least the width of that type,
+traps; a constant count must be 0 or more. `>>` is arithmetic for a signed type and logical
+for an unsigned one. When `a` is an untyped constant and `n` is not, `a` takes the type the
+shift is used as, or `i64`: `let m: u8 = 1 << n` shifts a `u8`.
+
 **No implicit numeric coercion.** Mixing types is always an explicit conversion — there is no
 silent widening, narrowing, or signedness change (the classic source of subtle bugs).
 ```opossum
@@ -1072,6 +1102,8 @@ test "counts TODO lines" {
 - Conditions → **strict `bool`**, no truthiness.
 - **Value types by default**; heap is opt-in.
 - **No implicit numeric coercion**; explicit `T(x)` conversions; no operator overloading (v1).
+- **Untyped constants** are exact and take a type only where used, `i64`/`f64` by default;
+  a shift count may have any integer type (§6, as in Go).
 - **Composition only** — no implementation inheritance; protocols for polymorphism, with
   static (`<T: P>`) vs dynamic (`[]P`) dispatch made explicit.
 - **Capabilities, not ambient authority** — I/O requires a passed capability; `Context` bundle.
@@ -1089,13 +1121,9 @@ test "counts TODO lines" {
 - Capability granularity & the exact `Context`/`std` API surface.
 - Module/package layout (`mod.opo` vs. a manifest file).
 - Whether/how to allow narrow operator overloading for numeric/vector/matrix types.
-- What type an untyped integer constant takes when it does not fit `i64`
-  (`18446744073709551615`, `1 << 63`).
 - Whether `<<` that shifts set bits out of the type traps, like other integer overflow. §6 does
   not say; the compiler traps only on a shift count ≥ the width.
 - Whether structs with optional or fixed-array fields get structural `==`.
-- Whether a shift count may be any integer type, as in Go. Today it must have the left
-  operand's type: `a << n` with `a: u8` and `n: i64` needs `a << u8(n)`.
 
 ---
 
