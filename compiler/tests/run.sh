@@ -12628,6 +12628,34 @@ cas_rejects "u8 += i64" 12:5 '  var b: u8 = 1
   b += n'
 
 echo
+echo "== unary - and ~ need a number =="
+# `-true` passed sema and printed `true` in C and -1 natively; `-s` of a string,
+# `-o` of an optional and `-p` of a struct reached clang as invalid C. The
+# operand of `-` or `~` is a number (§6), E0011 otherwise (F41 refused `-c` of
+# an enum value already).
+neg_rejects() {  # $1 = label, $2 = line:col, $3 = a line of main
+  printf 'profile app\nstruct P { x: i64 }\nfunc main(ctx: Context) {\n  let b = true\n  let s = "ab"\n  let o: i64? = 3\n  let p = P{ x: 1 }\n  let n: i64 = 5\n  ctx.io.println(-n + ~n + -(o orelse 0) + -p.x)\n%s\n}\n' "$3" > $SCRATCH/opo_neg.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_neg.opo >$SCRATCH/neg.txt 2>&1; gc=$?
+  ./build/opo run $SCRATCH/opo_neg.opo >$SCRATCH/neg_r.txt 2>&1; gr=$?
+  ./build/opo native $SCRATCH/opo_neg.opo >$SCRATCH/neg_n.txt 2>&1; gn=$?
+  set -e
+  if [ "$gc" -eq 0 ] || [ "$gr" -eq 0 ] || [ "$gn" -eq 0 ]; then
+    printf "  FAIL  %s was accepted (check %s, run %s, native %s)\n" "$1" "$gc" "$gr" "$gn"; status=1
+  elif grep -q "opo_neg.opo:$2: error\[E0011\]" $SCRATCH/neg.txt && grep -q ': 1 error(s)' $SCRATCH/neg.txt &&
+       grep -q "opo_neg.opo:$2: error\[E0011\]" $SCRATCH/neg_r.txt &&
+       grep -q "opo_neg.opo:$2: error\[E0011\]" $SCRATCH/neg_n.txt; then
+    printf "  ok    %s is error[E0011] at %s, in both backends\n" "$1" "$2"
+  else
+    printf "  FAIL  %s: expected only error[E0011] at %s, got: %s\n" "$1" "$2" "$(tr '\n' ' ' < $SCRATCH/neg.txt)"; status=1
+  fi
+}
+neg_rejects "-b of a bool" 10:18 '  ctx.io.println(-b)'
+neg_rejects "~s of a string" 10:18 '  ctx.io.println(~s)'
+neg_rejects "-o of an optional" 10:18 '  ctx.io.println(-o)'
+neg_rejects "-p of a struct" 10:18 '  ctx.io.println(-p)'
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

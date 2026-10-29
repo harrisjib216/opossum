@@ -614,6 +614,8 @@ int main(void) {
   expect("i32 += i64", "func f(n: i64) { var t: i32 = 0\n t += n }", SEMA_E_NUM_MIX);
   expect("i32 += a constant, and <<= by an i64, ok",
          "func f(n: i64) { var t: i32 = 0\n t += 1\n t <<= n }", 0);
+  expect("-b of a bool", "func f(b: bool) { let c = -b }", SEMA_E_NUM_MIX);
+  expect("-n and ~n of an i64 ok", "func f(n: i64) -> i64 { return -n + ~n }", 0);
 #undef COLOR
 
   expect("an enumerate index against a .len ok",

@@ -1361,7 +1361,10 @@ static Type infer(Ctx *c, Node *n) {
         return t_of(T_BOOL);
       }
       if (n->tok.kind == TOK_MINUS || n->tok.kind == TOK_TILDE) {
-        if (enum_of_type(c, x)) { /* `-Color.blue` negated its backing integer */
+        /* `-Color.blue` negated its backing integer, and `-true` was `true`
+         * in C and -1 natively */
+        if (x.kind == T_BOOL || x.kind == T_STRING || x.kind == T_OPT ||
+            (x.kind == T_NAMED && nominal_decl(c, x.name))) {
           ERR(c, SEMA_E_NUM_MIX, n->tok, "operator needs numeric operands");
           return t_of(T_UNKNOWN);
         }
