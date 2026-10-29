@@ -611,6 +611,9 @@ int main(void) {
   expect("i64(true)", "func f() -> i64 { return i64(true) }", SEMA_E_ASSIGN_TYPE);
   expect("i64 of a string", "func f(s: string) -> i64 { return i64(s) }", SEMA_E_ASSIGN_TYPE);
   expect("i64 of a u8 ok", "func f(b: u8) -> i64 { return i64(b) }", 0);
+  expect("i32 += i64", "func f(n: i64) { var t: i32 = 0\n t += n }", SEMA_E_NUM_MIX);
+  expect("i32 += a constant, and <<= by an i64, ok",
+         "func f(n: i64) { var t: i32 = 0\n t += 1\n t <<= n }", 0);
 #undef COLOR
 
   expect("an enumerate index against a .len ok",

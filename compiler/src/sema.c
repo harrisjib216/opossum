@@ -4842,6 +4842,15 @@ static void check(Ctx *c, Node *n) {
       check_kids(c, n); /* effect checks on lvalue + rhs */
       Type rhs = n->nkids > 1 ? infer(c, n->kids[1]) : t_of(T_UNKNOWN);
       if (n->nkids >= 1) check_assign_target(c, n->kids[0]);
+      /* `t += n` is `t = t + n`, so its operands have one type: with `t: i32`
+       * and `n: i64`, `t += n` stored a truncated sum. The count of `<<=` and
+       * `>>=` is a bit count, not a value of the target's type. */
+      if (n->nkids > 1 && n->tok.kind != TOK_EQ && n->tok.kind != TOK_SHLEQ &&
+          n->tok.kind != TOK_SHREQ) {
+        Type lt = quiet_type(c, n->kids[0]);
+        if ((t_numeric(lt) && t_numeric(rhs)) || enum_of_type(c, lt) || enum_of_type(c, rhs))
+          unify_numeric(c, n, lt, rhs);
+      }
       /* `p = &x` where the target is a mutable `*T` place */
       if (n->nkids > 1 && n->tok.kind == TOK_EQ)
         check_mut_borrow(c, storage_tnode(c, n->kids[0]), n->kids[1]);

@@ -8554,7 +8554,7 @@ pub func fill(n: i32) -> i32 {
   for v in xs { if v == 0 { zeroes += 1 } }
   for i in 0..<n { xs[i] = i * i }
   var total = 0
-  for v in xs { total += v }
+  for v in xs { total += i64(v) }
   return i32(total * 100 + zeroes * 10 + xs.len)
 }
 func main(ctx: Context) {
@@ -12594,6 +12594,38 @@ conv_rejects "i64 of a string" 9:22 '  ctx.io.println(i64(s) > 0)'
 conv_rejects "f64(true)" 9:22 '  ctx.io.println(f64(true))'
 conv_rejects "u8 of a struct" 9:21 '  ctx.io.println(u8(p))'
 conv_rejects "i64 of an optional" 9:22 '  ctx.io.println(i64(o))'
+
+echo
+echo "== a compound assignment's operands have one type =="
+# `t += n` with `t: i32` and `n: i64 = 5000000000` stored 705032706 in both
+# backends: `=` was checked against the target's type, and `+=` was not checked
+# at all. `t op= v` is `t = t op v`, so its operands have one type (§6), E0011
+# otherwise. (A shift's count is a bit count, so `<<=` and `>>=` are not.)
+cas_rejects() {  # $1 = label, $2 = line:col, $3 = lines of main
+  printf 'profile app\nenum Color { red, green, blue }\nfunc main(ctx: Context) {\n  var t: i32 = 1\n  var f: f32 = 1.0\n  let n: i64 = 5000000000\n  let d: f64 = 2.0\n  t += 1\n  f *= 2.0\n  ctx.io.println(format("{} {}", t, f))\n%s\n  ctx.io.println(format("{} {}", t, f))\n}\n' "$3" > $SCRATCH/opo_cas.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_cas.opo >$SCRATCH/cas.txt 2>&1; ac=$?
+  ./build/opo run $SCRATCH/opo_cas.opo >$SCRATCH/cas_r.txt 2>&1; ar=$?
+  ./build/opo native $SCRATCH/opo_cas.opo >$SCRATCH/cas_n.txt 2>&1; an=$?
+  set -e
+  if [ "$ac" -eq 0 ] || [ "$ar" -eq 0 ] || [ "$an" -eq 0 ]; then
+    printf "  FAIL  %s was accepted (check %s, run %s, native %s)\n" "$1" "$ac" "$ar" "$an"; status=1
+  elif grep -q "opo_cas.opo:$2: error\[E0011\]" $SCRATCH/cas.txt && grep -q ': 1 error(s)' $SCRATCH/cas.txt &&
+       grep -q "opo_cas.opo:$2: error\[E0011\]" $SCRATCH/cas_r.txt &&
+       grep -q "opo_cas.opo:$2: error\[E0011\]" $SCRATCH/cas_n.txt; then
+    printf "  ok    %s is error[E0011] at %s, in both backends\n" "$1" "$2"
+  else
+    printf "  FAIL  %s: expected only error[E0011] at %s, got: %s\n" "$1" "$2" "$(tr '\n' ' ' < $SCRATCH/cas.txt)"; status=1
+  fi
+}
+cas_rejects "i32 += i64" 11:5 '  t += n'
+cas_rejects "f32 *= f64" 11:5 '  f *= d'
+cas_rejects "i64 += an enum case" 12:5 '  var m: i64 = 0
+  m += Color.red'
+cas_rejects "u8 |= i32" 12:5 '  var u: u8 = 1
+  u |= t'
+cas_rejects "u8 += i64" 12:5 '  var b: u8 = 1
+  b += n'
 
 echo
 if [ "$status" -eq 0 ]; then
