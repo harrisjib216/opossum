@@ -109,6 +109,7 @@ typedef struct {
   int mret_opt[256];   /* method returns an optional T? (has in x0, val in x1) */
   Token mret_optn[256]; /* ...and T's sized numeric type ({0} if none) */
   Node *mret_optt[256]; /* ...and T's type node (NULL if none) */
+  Node *mret_type[256]; /* the declared return type node (NULL if none) */
   int mnp[256];              /* param count (incl. self) */
   unsigned char mpf[256][8]; /* per-param: 1 if float */
   int nm;
@@ -139,6 +140,8 @@ typedef struct {
   Token cur_ret_nty; /* ...its sized numeric return type ({0} if none) */
   int cur_ret_opt;   /* ...returns an optional (has in x0, val in x1) */
   Node *cur_ret_type; /* ...its declared return type node (NULL if none) */
+  long long cur_sret; /* ...N when it returns `[N]T` into the caller's storage */
+  Node *cur_fn;       /* ...and its declaration */
   int cur_throws;    /* ...is a throwing fn (returns err in x0, value in x1) */
   Node *defers[64];  /* deferred statements registered in the current function */
   int defer_err[64]; /* 1 if the corresponding entry is an errdefer */
@@ -631,6 +634,7 @@ static void record_struct(Asm *a, Node *st) {
       s->mret_optn[s->nm] = ret ? opt_payload_nty(ret->kids[0]) : (Token){0};
       s->mret_optt[s->nm] = (ret && type_is_optional(ret->kids[0]) && ret->kids[0]->nkids)
                                 ? ret->kids[0]->kids[0] : NULL;
+      s->mret_type[s->nm] = ret ? ret->kids[0] : NULL;
       Node *ps = find_kid(m, ND_PARAMS);
       int np = ps ? ps->nkids : 0;
       s->mnp[s->nm] = np;
@@ -802,6 +806,7 @@ static Node *func_ret_type(Asm *a, Node *call) {
  * parameter, an array literal, a call returning `[N]T` — or 0 for a slice (a
  * view) and anything else. An array is a value type (§5): a copy of one
  * copies its elements, where a copy of a slice shares them. */
+static long long call_sret_len(Asm *a, Node *call);
 static long long array_value_len(Asm *a, Node *e) {
   if (!e) return 0;
   if (e->kind == ND_IDENT) {
@@ -809,8 +814,35 @@ static long long array_value_len(Asm *a, Node *e) {
     return i >= 0 && a->lslice[i] ? a->larr[i] : 0;
   }
   if (e->kind == ND_ARRAYLIT) return e->nkids;
-  if (e->kind == ND_CALL) return array_decl_len(a, func_ret_type(a, e));
+  if (e->kind == ND_CALL) return call_sret_len(a, e);
   return 0;
+}
+/* A `[N]T` result is written into storage the caller provides, its address
+ * passed in x8 (the AAPCS64 indirect result register): each call site owns N
+ * frame slots, reserved by collect_locals under the synthetic name below, so
+ * returning an array allocates nothing. A view of a local array would point
+ * into the frame being popped; the heap copy it used to be was never freed. */
+static Token sret_name(void) { return tok_lit("sret#"); }
+static void gen_method_call(Asm *a, Node *call);
+static Node *method_ret_type(Asm *a, Node *call) {
+  if (call->kind != ND_CALL || call->kids[0]->kind != ND_MEMBER) return NULL;
+  StructI *s = struct_find(a, expr_struct(a, call->kids[0]->kids[0]));
+  if (!s) return NULL;
+  for (int i = 0; i < s->nm; i++)
+    if (tok_eq(s->methods[i], call->kids[0]->tok)) return s->mret_type[i];
+  return NULL;
+}
+/* N when `call` returns `[N]T` through x8, else 0 */
+static long long call_sret_len(Asm *a, Node *call) {
+  if (!call || call->kind != ND_CALL) return 0;
+  Node *rt = call->kids[0]->kind == ND_IDENT ? func_ret_type(a, call) : method_ret_type(a, call);
+  return rt && rt->kind == ND_TYPE_ARRAY ? array_decl_len(a, rt) : 0;
+}
+/* point x8 at the call site's result storage (just before the `bl`) */
+static void emit_sret_x8(Asm *a, Node *call) {
+  if (!call_sret_len(a, call)) return;
+  int li = decl_find(a, call, sret_name());
+  bfmt(&a->text, "\tadd\tx8, x29, #%d\n", loff(a, li));
 }
 /* is `n` a slice-valued expression? a slice local/param, an array literal, or
  * string.split(...) — and its element class via elemf, elems out-params */
@@ -828,8 +860,9 @@ static int is_slice_expr(Asm *a, Node *n, int *elemf, int *elems) {
     return is_slice_expr(a, n->kids[0], elemf, elems);
   if (n->kind == ND_CALL && n->kids[0]->kind == ND_MEMBER &&
       name_is(n->kids[0]->tok, "split")) { if (elems) *elems = 1; return 1; }
-  /* a call to a function returning `[]T` / `[N]T`: {ptr,len} in x0/x1 */
-  Node *rt = n->kind == ND_CALL ? func_ret_type(a, n) : NULL;
+  /* a call to a function or method returning `[]T` / `[N]T`: {ptr,len} in x0/x1 */
+  Node *rt = n->kind != ND_CALL ? NULL
+           : n->kids[0]->kind == ND_IDENT ? func_ret_type(a, n) : method_ret_type(a, n);
   if (type_is_slice(rt)) {
     Node *et = slice_elem_type(rt);
     if (elemf) *elemf = type_is_float(et);
@@ -1902,6 +1935,10 @@ static void gen_slice(Asm *a, Node *n) {
     gen_call_func(a, n); /* the callee returns ptr in x0, len in x1 */
     return;
   }
+  if (n->kind == ND_CALL && type_is_slice(method_ret_type(a, n))) {
+    gen_method_call(a, n);
+    return;
+  }
   unsupported(a, n->tok, "this slice expression");
 }
 
@@ -2140,6 +2177,7 @@ static void gen_call_func(Asm *a, Node *call) {
   }
   for (int i = nw - 1; i >= 0; i--)
     bfmt(&a->text, "\tldr\t%c%d, [sp], #16\n", wf[i] ? 'd' : 'x', wreg[i]);
+  if (!ext) emit_sret_x8(a, call);
   bfmt(&a->text, "\tbl\t_%.*s\n", callee->tok.len, callee->tok.start);
   if (ext) extern_result(a, ext);
 }
@@ -2177,6 +2215,7 @@ static void gen_method_call(Asm *a, Node *call) {
   }
   for (int i = n - 1; i >= 0; i--)
     bfmt(&a->text, "\tldr\t%c%d, [sp], #16\n", isf[i] ? 'd' : 'x', reg[i]);
+  emit_sret_x8(a, call);
   bfmt(&a->text, "\tbl\t_%.*s_%.*s\n", st.len, st.start, callee->tok.len, callee->tok.start);
 }
 
@@ -3053,20 +3092,12 @@ static void gen_stmt(Asm *a, Node *n) {
         }
         emit_defers(a, 0);
         gen_slice(a, n->kids[0]);
-        long long rn = array_decl_len(a, a->cur_ret_type);
-        if (rn > 0 && g_freestanding) {
-          unsupported(a, n->tok, "returning an array without a heap (freestanding)");
-          return;
-        }
-        if (rn > 0) {
-          bput(&a->text, "\tstr\tx0, [sp, #-16]!\n\tstr\tx1, [sp, #-16]!\n");
-          mov_imm(a, "x0", rn * 8);
-          bput(&a->text, "\tbl\t_malloc\n\tmov\tx3, x0\n");
-          bput(&a->text, "\tldr\tx1, [sp], #16\n\tldr\tx0, [sp], #16\n");
-          bput(&a->text, "\tstr\tx3, [sp, #-16]!\n");
-          emit_array_copy(a, rn);
-          bput(&a->text, "\tldr\tx0, [sp], #16\n");
-          mov_imm(a, "x1", rn);
+        if (a->cur_sret > 0) { /* into the caller's storage, saved from x8 */
+          int sl = loff(a, decl_find(a, a->cur_fn, sret_name()));
+          bfmt(&a->text, "\tldr\tx3, [x29, #%d]\n", sl);
+          emit_array_copy(a, a->cur_sret);
+          bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n", sl);
+          mov_imm(a, "x1", a->cur_sret);
         }
         bfmt(&a->text, "\tb\t%s\n", a->ret_label);
         return;
@@ -3501,6 +3532,11 @@ static void collect_locals(Asm *a, Node *n) {
         return;
       }
       break;
+    case ND_CALL: { /* a call returning `[N]T` writes it into N slots of ours */
+      long long rn = call_sret_len(a, n);
+      if (rn > 0) decl_add(a, n, sret_name(), (int)rn, (Token){0}, 0);
+      break;
+    }
     case ND_SWITCH: { /* each arm is a scope; a tagged one binds its payload */
       Token st = expr_struct(a, n->kids[0]);
       TaggedI *t = st.len ? tagged_find(a, st) : NULL;
@@ -3698,6 +3734,10 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
   a->cur_ret_opt = ret && type_is_optional(ret->kids[0]);
   a->cur_ret_type = ret ? ret->kids[0] : NULL;
   a->cur_throws = (fn->flags & F_THROWS) != 0;
+  a->cur_fn = fn;
+  a->cur_sret = (ret && ret->kids[0]->kind == ND_TYPE_ARRAY && !a->cur_throws)
+                    ? array_decl_len(a, ret->kids[0]) : 0;
+  if (a->cur_sret > 0) decl_add(a, fn, sret_name(), 1, (Token){0}, 0); /* x8, saved */
 
   Node *params = find_kid(fn, ND_PARAMS);
   int nparams = params ? params->nkids : 0;
@@ -3758,6 +3798,8 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
   /* the prologue goes in front of the body once the body is written: the
    * bare-metal stack check needs to know how deep the body pushes */
   size_t body_at = a->text.n;
+  if (a->cur_sret > 0) /* where a `[N]T` result goes */
+    bfmt(&a->text, "\tstr\tx8, [x29, #%d]\n", loff(a, decl_find(a, fn, sret_name())));
   /* spill incoming register params — int-class from x0.., float-class from d0.. */
   {
     int ii = 0, fi = 0;

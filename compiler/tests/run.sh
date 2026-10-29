@@ -9753,6 +9753,130 @@ if command -v clang >/dev/null 2>&1; then
 fi
 
 echo
+echo "== a returned [N]T goes into the caller's storage: no heap (all backends) =="
+# A function returning `[N]T` copied its result to the heap and never freed
+# it (F30). It now writes into storage the caller provides — a hidden result
+# pointer in C, x8 natively (the AAPCS64 indirect result register) — so a
+# returned array allocates nothing, and works on bare metal, which has no heap.
+cat > $SCRATCH/opo_sret.opo <<'PROG'
+profile app
+struct Grid {
+  k: i64
+  func row(self: Grid, m: i64) -> [3]i64 {
+    var r: [3]i64 = [self.k * m, self.k * m + 1, self.k * m + 2]
+    return r
+  }
+}
+func make(seed: i64) -> [3]i64 {
+  var a: [3]i64 = [seed, seed + 1, seed + 2]
+  return a
+}
+func again(seed: i64) -> [3]i64 {
+  let t = make(seed * 2)
+  return t
+}
+func echo(xs: [3]i64) -> [3]i64 { return xs }
+func viewSum(xs: []i64) -> i64 {
+  var s = 0
+  for x in xs { s = s + x }
+  return s
+}
+func main(ctx: Context) {
+  let m = make(10)
+  ctx.io.println(m[0] + m[2] * 100 + m.len * 10000)
+  ctx.io.println(viewSum(make(1)))
+  var t = 0
+  for x in make(100) { t = t + x }
+  ctx.io.println(t)
+  let a2 = again(3)
+  ctx.io.println(a2[0] * 100 + a2[2])
+  let e = echo(m)
+  ctx.io.println(e[0] * 100 + viewSum(echo(make(2))))
+  var mm: [3]i64 = [0, 0, 0]
+  mm = make(7)
+  ctx.io.println(mm[0] * 100 + mm[2])
+  let g = Grid{ k: 5 }
+  let rw = g.row(10)
+  ctx.io.println(rw[0] * 100 + rw[2])
+  ctx.io.println(viewSum(g.row(1)))
+  var i = 0
+  var acc = 0
+  while i < 1000000 {
+    let q = make(i)
+    acc = acc + q[2]
+    i = i + 1
+  }
+  ctx.io.println(acc)
+}
+PROG
+sretexp="31210|6|303|608|1009|709|5052|18|500001500000|"
+for b in run native obj; do
+  bl=C; [ "$b" = native ] && bl=native; [ "$b" = obj ] && bl="opo obj"
+  so=$(OPO_TMP_PREFIX=$SCRATCH/sret_$b ./build/opo $b $SCRATCH/opo_sret.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$so" = "$sretexp" ]; then
+    printf "  ok    %s: a returned [N]T from a function, a method, a nested call and a loop of 1M calls\n" "$bl"
+  else
+    printf "  FAIL  %s returned arrays through caller storage: %s (want %s)\n" "$bl" "$so" "$sretexp"; status=1
+  fi
+done
+# nothing on the heap: C calls opo_arr_dup nowhere (its one mention is the
+# runtime's definition), and the native program links no malloc at all
+sdup=$(grep -c 'opo_arr_dup(' $SCRATCH/sret_run.c || true)
+smal=$(grep -c '_malloc' $SCRATCH/sret_native.s || true)
+if [ "$sdup" = "1" ] && [ "$smal" = "0" ] && grep -q '__opo_sret' $SCRATCH/sret_run.c; then
+  printf "  ok    C passes a result pointer and copies nothing to the heap; native calls no malloc\n"
+else
+  printf "  FAIL  returned arrays still reach the heap: %s opo_arr_dup in C, %s malloc natively\n" "$sdup" "$smal"; status=1
+fi
+# an array struct field set from a returned array, and arrays of strings and
+# structs, in C
+cat > $SCRATCH/opo_sret_c.opo <<'PROG'
+profile app
+struct Pt { x: i64, y: i64 }
+struct Cells { cells: [3]i64 }
+func make(seed: i64) -> [3]i64 {
+  var a: [3]i64 = [seed, seed + 1, seed + 2]
+  return a
+}
+func mk(v: i64) -> Cells { return Cells{ cells: make(v) } }
+func names(a: string) -> [2]string { return [a, "z"] }
+func pts() -> [2]Pt { return [Pt{ x: 1, y: 2 }, Pt{ x: 3, y: 4 }] }
+func main(ctx: Context) {
+  let c = mk(4)
+  ctx.io.println(format("{} {}", c.cells[0], c.cells[2]))
+  let ns = names("q")
+  ctx.io.println(format("{} {}", ns[0], ns[1]))
+  let ps = pts()
+  ctx.io.println(format("{} {} {}", ps[0].x, ps[1].y, make(5)[1]))
+}
+PROG
+sco=$(./build/opo run $SCRATCH/opo_sret_c.opo 2>&1 | tr '\n' '|' || true)
+if [ "$sco" = "4 6|q z|1 4 6|" ]; then
+  printf "  ok    C: an array field from a returned array, and returned arrays of strings and structs\n"
+else
+  printf "  FAIL  C returned arrays of other shapes: %s (want 4 6|q z|1 4 6|)\n" "$sco"; status=1
+fi
+# bare metal has no heap, so a returned array was E9001 there; it needs none now
+printf 'profile core\nfunc make(s: i64) -> [3]i64 {\n  var a: [3]i64 = [s, s + 1, s + 2]\n  return a\n}\nfunc main() {\n  let m = make(4)\n  if m[2] == 6 { println("six") } else { println("bad") }\n}\n' > $SCRATCH/opo_sret_bare.opo
+if ./build/opo elf $SCRATCH/opo_sret_bare.opo -o $SCRATCH/opo_sret_bare.elf >/dev/null 2>&1 && [ -s $SCRATCH/opo_sret_bare.elf ]; then
+  if command -v qemu-system-aarch64 >/dev/null 2>&1; then
+    qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel $SCRATCH/opo_sret_bare.elf >$SCRATCH/opo_sret_bare_q.txt 2>&1 &
+    sbpid=$!
+    sleep 3
+    kill "$sbpid" >/dev/null 2>&1; wait "$sbpid" 2>/dev/null
+    if grep -q "^six" $SCRATCH/opo_sret_bare_q.txt; then
+      printf "  ok    opo elf: a returned array needs no heap and boots on QEMU\n"
+    else
+      printf "  FAIL  opo elf returned array on QEMU printed: %s\n" "$(tr '\n' ' ' < $SCRATCH/opo_sret_bare_q.txt)"; status=1
+    fi
+  else
+    printf "  ok    opo elf: a returned array needs no heap (built; no QEMU to boot it)\n"
+  fi
+else
+  printf "  FAIL  opo elf refused a function returning an array\n"; status=1
+fi
+
+echo
 echo "== §7: named and default arguments bind by name and fill in (both backends) =="
 # A named argument was bound by position and its name never read, so
 # `f(1, c: 5, b: 2)` printed 152 in both backends and `g(1, zz: 5, qq: 2)` on a

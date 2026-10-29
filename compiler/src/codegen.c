@@ -37,6 +37,14 @@ static void bemit(Buf *b, const char *s) {
   b->n += l;
   b->s[b->n] = '\0';
 }
+/* splice `l` bytes into the buffer at offset `at` (text after it moves up) */
+static void buf_insert(Buf *b, size_t at, const char *s, size_t l) {
+  if (!l) return;
+  buf_reserve(b, l);
+  memmove(b->s + at + l, b->s + at, b->n - at + 1);
+  memcpy(b->s + at, s, l);
+  b->n += l;
+}
 /* Words C reserves that opossum does not: `default`, `int`, `static`, the
  * fixed-width typedefs the runtime uses, ... A field or local named after one
  * emitted `long long default;`, which clang rejects. An identifier that
@@ -233,6 +241,7 @@ typedef struct {
   int cur_throw_kind; /* 0 = non-throwing, 1 = throws void, 2 = throws value */
   Token cur_res_name; /* success type name of the current throwing function */
   Node *cur_ret_type; /* return type node of the current function (NULL if void) */
+  long long cur_sret; /* N when it returns `[N]T` through `__opo_sret` */
   Node *defers[64];   /* deferred statements registered in the current function */
   int defer_err[64];  /* 1 if the corresponding entry is an errdefer */
   int defer_nvars[64]; /* how many bindings were in scope where it was written */
@@ -281,6 +290,15 @@ typedef struct {
   } loops[32];
   int nloops;
   int nsel;             /* select poll loops open here — plain `break` can't cross one */
+  /* Declarations hoisted to the top of the C function being emitted: storage
+   * a call site needs for the whole activation (a returned `[N]T`). They are
+   * collected in `hoist` and spliced in at `hoist_at` when the body is done. */
+  Buf hoist;
+  size_t hoist_at;
+  int hoist_on;
+  Node *arr_ctx;        /* a call returning `[N]T` whose consumer copies or only
+                         * reads the result before the function returns: it may
+                         * use frame storage instead of a heap copy */
 } Gen;
 
 static Token mk_tok(const char *lit); /* an identifier token for a literal name */
@@ -1054,6 +1072,71 @@ static void emit_elem_ctype(Gen *g, Token elem) {
   bemit(&g->out, "long long"); /* unknown/generic element — best effort */
 }
 
+/* --- declarations hoisted to the top of the C function being emitted ----- */
+static void hoist_begin(Gen *g) {
+  g->hoist_at = g->out.n;
+  g->hoist.n = 0;
+  g->hoist_on = 1;
+}
+static void hoist_end(Gen *g) {
+  if (g->hoist_on && g->hoist.n) buf_insert(&g->out, g->hoist_at, g->hoist.s, g->hoist.n);
+  g->hoist.n = 0;
+  g->hoist_on = 0;
+}
+
+static long long array_type_len(Gen *g, Node *t);
+static int gconst_find(Gen *g, Token name);
+/* A `[N]T` result comes back through storage the caller provides: a hidden
+ * first parameter `T *__opo_sret`, like the C ABI's sret, so returning an
+ * array allocates nothing. N, or 0 when the result is not such an array; a
+ * throwing function keeps the heap copy, and an @extern one is C's own. */
+static long long sret_len(Gen *g, Node *ret_type, int throws) {
+  if (throws || !ret_type || ret_type->kind != ND_TYPE_ARRAY) return 0;
+  Node *et = seq_elem_type(ret_type);
+  if (!et || et->kind != ND_TYPE_NAME) return 0;
+  return array_type_len(g, ret_type);
+}
+static long long fn_sret_len(Gen *g, Node *fn) {
+  if (!fn || codegen_is_extern_decl(fn)) return 0;
+  Node *ret = find_kid(fn, ND_RET);
+  return sret_len(g, ret ? ret->kids[0] : NULL, (fn->flags & F_THROWS) != 0);
+}
+/* the storage a call returning `[N]T` writes its result into: an array of
+ * its own per call site, declared at the top of the calling function so it
+ * lives as long as the activation; where nothing can be hoisted, a compound
+ * literal that lives as long as the enclosing block */
+static void emit_sret_arg(Gen *g, Node *ret_type, long long n) {
+  Node *et = seq_elem_type(ret_type);
+  char nb[64];
+  if (!g->hoist_on) {
+    bemit(&g->out, "(");
+    emit_elem_ctype(g, et->tok);
+    snprintf(nb, sizeof(nb), "[%lld]){0}", n);
+    bemit(&g->out, nb);
+    return;
+  }
+  char name[32];
+  snprintf(name, sizeof(name), "__rs%d", g->tmp++);
+  Buf keep = g->out;
+  g->out = g->hoist;
+  emit_elem_ctype(g, et->tok);
+  snprintf(nb, sizeof(nb), " %s[%lld];\n", name, n);
+  bemit(&g->out, nb);
+  g->hoist = g->out;
+  g->out = keep;
+  bemit(&g->out, name);
+}
+/* An expression whose consumer copies a `[N]T` result, or reads it only
+ * while this function runs (an argument, an index, a `for`), so a call
+ * returning one may hand back a view of frame storage. Anything else gets a
+ * heap copy, as before, since the view could outlive the frame. */
+static void gen_expr(Gen *g, Node *n);
+static void gen_arr_use(Gen *g, Node *e) {
+  g->arr_ctx = e;
+  gen_expr(g, e);
+  g->arr_ctx = NULL;
+}
+
 /* a synthetic identifier token for a known type name (static lifetime) */
 static Token mk_tok(const char *lit) {
   Token t = (Token){0};
@@ -1096,6 +1179,7 @@ static Node *call_lambda(Node *call) {
 }
 
 /* the element type token of a slice/array expression (len 0 if not a slice) */
+static Node *call_ret_type_node(Gen *g, Node *n);
 static Token slice_elem_of(Gen *g, Node *n) {
   if (n->kind == ND_IDENT) {
     Binding *b = var_find(g, n->tok);
@@ -1126,6 +1210,12 @@ static Token slice_elem_of(Gen *g, Node *n) {
     FuncInfo *fi = func_info(g, n->kids[0]->tok);
     Node *ret = fi && fi->decl ? find_kid(fi->decl, ND_RET) : NULL;
     Node *et = ret && ret->nkids ? seq_elem_type(ret->kids[0]) : NULL;
+    if (et && et->kind == ND_TYPE_NAME) return et->tok;
+  }
+  /* ...or a method returning one */
+  if (n->kind == ND_CALL && n->kids[0]->kind == ND_MEMBER) {
+    Node *rt = call_ret_type_node(g, n);
+    Node *et = rt && (rt->kind == ND_TYPE_SLICE || rt->kind == ND_TYPE_ARRAY) ? seq_elem_type(rt) : NULL;
     if (et && et->kind == ND_TYPE_NAME) return et->tok;
   }
   return (Token){0};
@@ -1773,10 +1863,34 @@ static void gen_structlit(Gen *g, Node *n) {
     }
     if (name_is(head, "Map")) { bemit(&g->out, "opo_map_new()"); return; }
   }
+  StructInfo *si = struct_find(g, n->kids[0]->tok);
+  /* An inline `[N]T` field set from another array value (`cells: make(v)`,
+   * `cells: xs`) cannot be a C initializer: the literal is built in a
+   * temporary and the elements are copied in after it. */
+  int late = 0;
+  char lt[32] = "";
+  for (int i = 1, pos = 0; i < n->nkids; i++) {
+    Node *f = n->kids[i];
+    FieldInfo *fd = NULL;
+    for (int k = 0; si && k < si->nfields && !fd; k++)
+      if (f->kind == ND_FIELDINIT ? tok_eq(si->fields[k].name, f->tok) : k == pos) fd = &si->fields[k];
+    if (f->kind != ND_FIELDINIT) pos++;
+    Node *val = f->kind == ND_FIELDINIT ? f->kids[0] : f;
+    if (fd && array_type_len(g, fd->type) && val->kind != ND_ARRAYLIT &&
+        slice_elem_of(g, val).len)
+      late = 1;
+  }
+  if (late) {
+    snprintf(lt, sizeof(lt), "__sl%d", g->tmp++);
+    bemit(&g->out, "({ ");
+    bemit_tok(&g->out, n->kids[0]->tok);
+    bemit(&g->out, " ");
+    bemit(&g->out, lt);
+    bemit(&g->out, " = ");
+  }
   bemit(&g->out, "(");
   bemit_tok(&g->out, n->kids[0]->tok); /* the type name */
   bemit(&g->out, "){");
-  StructInfo *si = struct_find(g, n->kids[0]->tok);
   int printed = 0, pos = 0;
   for (int i = 1; i < n->nkids; i++) {
     Node *f = n->kids[i];
@@ -1809,6 +1923,10 @@ static void gen_structlit(Gen *g, Node *n) {
     }
     /* an inline array field takes an initializer list, not an OpoSlice */
     long long falen = array_type_len(g, ft);
+    if (falen && late && val->kind != ND_ARRAYLIT && slice_elem_of(g, val).len) {
+      bemit(&g->out, "{0}"); /* copied in below */
+      continue;
+    }
     if (falen) {
       if (val->kind != ND_ARRAYLIT) {
         unsupported(g, f->tok, "this value for a fixed-size array field");
@@ -1836,6 +1954,27 @@ static void gen_structlit(Gen *g, Node *n) {
       gen_expr(g, val);
   }
   bemit(&g->out, "}");
+  if (!late) return;
+  bemit(&g->out, "; ");
+  for (int i = 1, fpos = 0; i < n->nkids; i++) {
+    Node *f = n->kids[i];
+    FieldInfo *fd = NULL;
+    for (int k = 0; si && k < si->nfields && !fd; k++)
+      if (f->kind == ND_FIELDINIT ? tok_eq(si->fields[k].name, f->tok) : k == fpos) fd = &si->fields[k];
+    if (f->kind != ND_FIELDINIT) fpos++;
+    Node *val = f->kind == ND_FIELDINIT ? f->kids[0] : f;
+    long long falen = fd ? array_type_len(g, fd->type) : 0;
+    if (!falen || val->kind == ND_ARRAYLIT || !slice_elem_of(g, val).len) continue;
+    char nb[256];
+    bemit(&g->out, "{ OpoSlice __v = ");
+    gen_arr_use(g, val);
+    snprintf(nb, sizeof(nb),
+             "; memcpy(%s.%.*s, __v.ptr, sizeof %s.%.*s[0] * (__v.len < %lld ? __v.len : %lld)); } ",
+             lt, fd->name.len, fd->name.start, lt, fd->name.len, fd->name.start, falen, falen);
+    bemit(&g->out, nb);
+  }
+  bemit(&g->out, lt);
+  bemit(&g->out, "; })");
 }
 
 /* number of ND_ARG children of a call */
@@ -1874,6 +2013,9 @@ static int call_arity_ok(Gen *g, Node *call, Token name, int want) {
 
 static void gen_call(Gen *g, Node *n) {
   Node *callee = n->kids[0];
+  /* may a `[N]T` result stay in frame storage? (see gen_arr_use) */
+  int arr_frame = g->arr_ctx == n;
+  g->arr_ctx = NULL;
 
   /* format(...) builtin */
   if (callee->kind == ND_IDENT && name_is(callee->tok, "format")) {
@@ -2461,12 +2603,16 @@ static void gen_call(Gen *g, Node *n) {
         return;
       Binding *rb = (recv->kind == ND_IDENT) ? var_find(g, recv->tok) : NULL;
       int recv_ptr = rb ? rb->is_ptr : (recv->kind == ND_SELF ? g->self_ptr : 0);
+      long long srn = sret_len(g, m->ret_type, m->throws);
+      if (srn && !arr_frame) bemit(&g->out, "opo_arr_dup(");
       bemit_tok(&g->out, s->name);
       bemit(&g->out, "_");
       bemit_tok(&g->out, m->name);
       bemit(&g->out, "(");
       int printed = 0;
+      if (srn) { emit_sret_arg(g, m->ret_type, srn); printed = 1; }
       if (m->has_self && !associated) {
+        if (printed) bemit(&g->out, ", ");
         if (m->self_ptr) {
           if (!recv_ptr) bemit(&g->out, "&");
           gen_expr(g, recv);
@@ -2479,9 +2625,14 @@ static void gen_call(Gen *g, Node *n) {
       for (int i = 1; i < n->nkids; i++) {
         if (n->kids[i]->kind != ND_ARG) continue;
         if (printed++) bemit(&g->out, ", ");
-        gen_expr(g, arg_value(n->kids[i]));
+        gen_arr_use(g, arg_value(n->kids[i]));
       }
       bemit(&g->out, ")");
+      if (srn && !arr_frame) {
+        bemit(&g->out, ", sizeof(");
+        emit_elem_ctype(g, seq_elem_type(m->ret_type)->tok);
+        bemit(&g->out, "))");
+      }
       return;
     }
     unsupported(g, n->tok, "this method call");
@@ -2516,9 +2667,12 @@ static void gen_call(Gen *g, Node *n) {
     if (params && !var_find(g, callee->tok) &&
         !call_arity_ok(g, n, callee->tok, params->nkids))
       return;
+    long long srn = (fi && !var_find(g, callee->tok)) ? fn_sret_len(g, fi->decl) : 0;
+    if (srn && !arr_frame) bemit(&g->out, "opo_arr_dup(");
     bemit_tok(&g->out, callee->tok);
     bemit(&g->out, "(");
     int printed = 0, pi = 0;
+    if (srn) { emit_sret_arg(g, fi->res_type, srn); printed = 1; }
     for (int i = 1; i < n->nkids; i++) {
       if (n->kids[i]->kind != ND_ARG) continue;
       if (printed++) bemit(&g->out, ", ");
@@ -2533,12 +2687,17 @@ static void gen_call(Gen *g, Node *n) {
         if (arg->kind == ND_ARRAYLIT && pt && (pt->kind == ND_TYPE_SLICE || pt->kind == ND_TYPE_ARRAY) &&
             pt->nkids > 0 && pt->kids[0]->kind == ND_TYPE_NAME)
           g->lit_elem = pt->kids[0]->tok;
-        gen_expr(g, arg);
+        gen_arr_use(g, arg);
         g->lit_elem = (Token){0};
       }
       pi++;
     }
     bemit(&g->out, ")");
+    if (srn && !arr_frame) {
+      bemit(&g->out, ", sizeof(");
+      emit_elem_ctype(g, seq_elem_type(fi->res_type)->tok);
+      bemit(&g->out, "))");
+    }
     return;
   }
   unsupported(g, n->tok, "this call form");
@@ -2634,7 +2793,7 @@ static void gen_member(Gen *g, Node *n) {
    * the braces would otherwise split it */
   if (alen) bemit(&g->out, "((OpoSlice){ (void*)");
   if (deref) { bemit(&g->out, "(*"); gen_expr(g, base); bemit(&g->out, ")"); }
-  else gen_expr(g, base);
+  else gen_arr_use(g, base); /* `make().len` only reads the result */
   bemit(&g->out, ".");
   bemit_tok(&g->out, n->tok);
   if (alen) {
@@ -2676,6 +2835,8 @@ static long long array_value_len(Gen *g, Node *e) {
     Node *ret = fi && fi->decl ? find_kid(fi->decl, ND_RET) : NULL;
     return ret && ret->nkids ? array_type_len(g, ret->kids[0]) : 0;
   }
+  if (e->kind == ND_CALL && e->kids[0]->kind == ND_MEMBER)
+    return array_type_len(g, call_ret_type_node(g, e));
   return 0;
 }
 /* mark the binding just made for `name` as holding an `[N]T` value */
@@ -2985,6 +3146,13 @@ static void gen_expr(Gen *g, Node *n) {
         bemit_tok(&g->out, n->tok);
         return;
       }
+      /* a function returning `[N]T` takes a hidden storage parameter, so a
+       * pointer to it does not have the type its declaration spells */
+      if (!var_find(g, n->tok) && !gconst_find(g, n->tok) && func_info(g, n->tok) &&
+          fn_sret_len(g, func_info(g, n->tok)->decl)) {
+        unsupported(g, n->tok, "a function that returns an array, used as a value");
+        return;
+      }
       bemit_tok(&g->out, n->tok);
       return;
     case ND_INT: case ND_FLOAT: {
@@ -3287,6 +3455,19 @@ static void gen_expr(Gen *g, Node *n) {
       /* slice[i] -> OPO_AT(elem, slice, i) */
       Token elem = slice_elem_of(g, base);
       if (!elem.len) { unsupported(g, n->tok, "indexing this value"); return; }
+      /* OPO_AT reads its slice twice: a call is evaluated once, first */
+      if (base->kind == ND_CALL) {
+        char ix[32];
+        snprintf(ix, sizeof(ix), "__ix%d", g->tmp++);
+        bemit(&g->out, "({ OpoSlice "); bemit(&g->out, ix); bemit(&g->out, " = ");
+        gen_arr_use(g, base);
+        bemit(&g->out, "; OPO_AT(");
+        emit_elem_ctype(g, elem);
+        bemit(&g->out, ", "); bemit(&g->out, ix); bemit(&g->out, ", ");
+        gen_expr(g, idx);
+        bemit(&g->out, "); })");
+        return;
+      }
       bemit(&g->out, "OPO_AT(");
       emit_elem_ctype(g, elem);
       bemit(&g->out, ", ");
@@ -4128,9 +4309,20 @@ static Node *shadow_temp(Gen *g, Node *init) {
 static void gen_ret_value(Gen *g, Node *e) {
   Node *rt = g->cur_ret_type;
   Node *et = rt && rt->kind == ND_TYPE_ARRAY ? seq_elem_type(rt) : NULL;
+  if (et && et->kind == ND_TYPE_NAME && g->cur_sret) {
+    /* copied into the caller's storage: nothing is allocated */
+    char nb[48];
+    bemit(&g->out, "opo_arr_into(__opo_sret, ");
+    gen_arr_use(g, e);
+    bemit(&g->out, ", sizeof(");
+    emit_elem_ctype(g, et->tok);
+    snprintf(nb, sizeof(nb), "), %lld)", g->cur_sret);
+    bemit(&g->out, nb);
+    return;
+  }
   if (et && et->kind == ND_TYPE_NAME) {
     bemit(&g->out, "opo_arr_dup(");
-    gen_expr(g, e);
+    gen_arr_use(g, e);
     bemit(&g->out, ", sizeof(");
     emit_elem_ctype(g, et->tok);
     bemit(&g->out, "))");
@@ -4522,7 +4714,7 @@ static void gen_stmt(Gen *g, Node *n) {
           bemit(&g->out, "OpoSlice ");
           bemit(&g->out, sv);
           bemit(&g->out, " = ");
-          gen_expr(g, init);
+          gen_arr_use(g, init);
           bemit(&g->out, ";\n");
           emit_elem_ctype(g, elem);
           snprintf(nb, sizeof(nb), " %s[%lld] = {0};\n", st, clen);
@@ -4673,7 +4865,7 @@ static void gen_stmt(Gen *g, Node *n) {
         bemit(&g->out, "{ OpoSlice "); bemit(&g->out, d); bemit(&g->out, " = ");
         gen_expr(g, n->kids[0]);
         bemit(&g->out, "; OpoSlice "); bemit(&g->out, sv); bemit(&g->out, " = ");
-        gen_expr(g, n->kids[1]);
+        gen_arr_use(g, n->kids[1]);
         bemit(&g->out, ";\nmemmove("); bemit(&g->out, d); bemit(&g->out, ".ptr, ");
         bemit(&g->out, sv); bemit(&g->out, ".ptr, sizeof(");
         emit_elem_ctype(g, elem);
@@ -4922,7 +5114,7 @@ static void gen_for(Gen *g, Node *n, int fi) {
       bemit(&g->out, "{\nOpoSlice ");
       bemit(&g->out, sv);
       bemit(&g->out, " = ");
-      gen_expr(g, recv);
+      gen_arr_use(g, recv);
       bemit(&g->out, ";\nfor (size_t ");
       bemit(&g->out, iv);
       bemit(&g->out, " = 0; ");
@@ -5038,7 +5230,7 @@ static void gen_for(Gen *g, Node *n, int fi) {
       bemit(&g->out, "{\nOpoSlice ");
       bemit(&g->out, sv);
       bemit(&g->out, " = ");
-      gen_expr(g, iter);
+      gen_arr_use(g, iter);
       bemit(&g->out, ";\nfor (size_t ");
       bemit(&g->out, iv);
       bemit(&g->out, " = 0; ");
@@ -5565,6 +5757,11 @@ static void gen_func_sig(Gen *g, Node *fn) {
   bemit(&g->out, "(");
   Node *params = find_kid(fn, ND_PARAMS);
   int printed = 0;
+  if (fn_sret_len(g, fn)) { /* `[N]T` comes back through the caller's storage */
+    emit_elem_ctype(g, seq_elem_type(ret->kids[0])->tok);
+    bemit(&g->out, " *__opo_sret");
+    printed = 1;
+  }
   if (params)
     for (int i = 0; i < params->nkids; i++) {
       Node *p = params->kids[i];
@@ -5625,6 +5822,11 @@ static void gen_method_sig(Gen *g, Token sname, Node *fn) {
   bemit(&g->out, "(");
   Node *params = find_kid(fn, ND_PARAMS);
   int printed = 0;
+  if (fn_sret_len(g, fn)) { /* `[N]T` comes back through the caller's storage */
+    emit_elem_ctype(g, seq_elem_type(ret->kids[0])->tok);
+    bemit(&g->out, " *__opo_sret");
+    printed = 1;
+  }
   if (params)
     for (int i = 0; i < params->nkids; i++) {
       Node *p = params->kids[i];
@@ -5665,6 +5867,7 @@ static void seed_body(Gen *g, Node *fn, Token sname, int self_is_ptr) {
                         ? ret->kids[0]->tok
                         : (Token){0};
   g->cur_ret_type = ret ? ret->kids[0] : NULL;
+  g->cur_sret = fn_sret_len(g, fn);
   g->ndefer = 0;
   g->nloops = 0;
   g->nsel = 0;
@@ -5974,9 +6177,12 @@ static void gen_lambda_defs(Gen *g) {
         bemit_tok(&g->out, params->kids[p]->tok);
       }
     else if (!ncap) bemit(&g->out, "void");
-    bemit(&g->out, ") { return ");
+    bemit(&g->out, ") { ");
+    hoist_begin(g);
+    bemit(&g->out, "return ");
     gen_expr(g, bodyexpr);
     bemit(&g->out, "; }\n");
+    hoist_end(g);
     g->cur_caps = NULL;
     g->cur_ncap = 0;
   }
@@ -5988,6 +6194,7 @@ static void gen_body(Gen *g, Node *fn) {
   Node *body = find_kid(fn, ND_BLOCK);
   collect_free_colls(g, body, body); /* non-escaping collections to auto-free */
   bemit(&g->out, " {\n");
+  hoist_begin(g);
   emit_requires(g, fn);
   /* the body is a scope inside the parameters' (C puts both in one, so a
    * `let x` shadowing parameter `x` was a redefinition) */
@@ -6001,6 +6208,7 @@ static void gen_body(Gen *g, Node *fn) {
   bemit(&g->out, "}\n");
   if (g->cur_throw_kind == 1) bemit(&g->out, "return 0;\n"); /* throws-void: ok */
   bemit(&g->out, "}\n\n");
+  hoist_end(g);
 }
 
 /* collect the distinct free functions spawned with `go` anywhere in the tree */
@@ -6042,8 +6250,16 @@ static void gen_go_thunks(Gen *g, Node *root) {
     bemit(&g->out, "(void *p){ __goargs_");
     bemit_tok(&g->out, names[k]);
     bemit(&g->out, " *a=p; ");
+    long long srn = fn_sret_len(g, fn); /* a discarded `[N]T` result still needs storage */
+    if (srn) {
+      char nb[48];
+      emit_elem_ctype(g, seq_elem_type(find_kid(fn, ND_RET)->kids[0])->tok);
+      snprintf(nb, sizeof(nb), " __rs[%lld]; ", srn);
+      bemit(&g->out, nb);
+    }
     bemit_tok(&g->out, names[k]);
     bemit(&g->out, "(");
+    if (srn) bemit(&g->out, np ? "__rs, " : "__rs");
     for (int i = 0; i < np; i++) {
       if (i) bemit(&g->out, ", ");
       char f[8]; snprintf(f, sizeof(f), "a->f%d", i);
@@ -6060,6 +6276,7 @@ static void gen_free_func(Gen *g, Node *fn) {
     g->in_main = 1;
     bemit(&g->out, "int main(int argc, char **argv) {\n");
     bemit(&g->out, "  opo_argc = argc; opo_argv = argv; (void)argc; (void)argv;\n");
+    hoist_begin(g);
     /* main's capability params become unused zero locals so they can be passed on */
     Node *params = find_kid(fn, ND_PARAMS);
     if (params)
@@ -6081,6 +6298,7 @@ static void gen_free_func(Gen *g, Node *fn) {
     emit_box_releases(g, NULL);
     emit_coll_frees(g);
     bemit(&g->out, "}\nreturn 0;\n}\n\n");
+    hoist_end(g);
     return;
   }
   seed_body(g, fn, (Token){0}, 0);
@@ -6099,6 +6317,7 @@ static void gen_test_func(Gen *g, Node *t, int idx) {
   g->cur_throw_kind = 1; /* propagate errors as a nonzero int */
   g->cur_res_name = (Token){0};
   g->cur_ret_type = NULL;
+  g->cur_sret = 0;
   g->ndefer = 0;
   g->nloops = 0;
   g->nsel = 0;
@@ -6111,6 +6330,7 @@ static void gen_test_func(Gen *g, Node *t, int idx) {
   char sig[64];
   snprintf(sig, sizeof(sig), "static int opo_test_%d(void) {\n", idx);
   bemit(&g->out, sig);
+  hoist_begin(g);
   Node *body = find_kid(t, ND_BLOCK);
   collect_free_colls(g, body, body);
   if (body)
@@ -6119,6 +6339,7 @@ static void gen_test_func(Gen *g, Node *t, int idx) {
   emit_box_releases(g, NULL);
   emit_coll_frees(g);
   bemit(&g->out, "return 0;\n}\n\n");
+  hoist_end(g);
 }
 
 /* `typedef struct Rect Rect;` — declared for every struct and tagged union
@@ -6573,6 +6794,13 @@ static const char *RUNTIME =
     "  void *p = malloc(s.len * esz ? s.len * esz : 1);\n"
     "  if (!p){ fputs(\"opossum: out of memory copying an array\\n\", stderr); abort(); }\n"
     "  memcpy(p, s.ptr, s.len * esz); return (OpoSlice){ p, s.len }; }\n"
+    /* ...but a `[N]T` result normally goes into storage the caller provides
+       (a hidden first parameter), so returning one allocates nothing */
+    "static OpoSlice opo_arr_into(void *dst, OpoSlice s, size_t esz, size_t n){\n"
+    "  size_t k = s.len < n ? s.len : n;\n"
+    "  if (k && dst != s.ptr) memmove(dst, s.ptr, k * esz);\n"
+    "  if (k < n) memset((char *)dst + k * esz, 0, (n - k) * esz);\n"
+    "  return (OpoSlice){ dst, n }; }\n"
     "#define OPO_AT(T, s, i) (((T*)(s).ptr)[opo_idx_chk((long long)(i), (long long)(s).len, __FILE__, __LINE__)])\n\n"
     /* every format() result is its own heap string of exactly the length it
        needs: a result held across later calls keeps its text, and nothing is
