@@ -1520,11 +1520,11 @@ struct Arm {
         // a bool must become its name BEFORE it is pushed: pushing first left
         // printf reading the raw 0/1 as a char* ("(null)", or a crash on 1)
         if at == "bool" { io.println("\tbl\t_opo_boolstr") }
+        if self.isFloat(at) { io.println("\tbl\t_opo_gstr") }  // its %g text (F48)
         io.println("\tsub\tsp, sp, #16")         // variadic arg on the stack (darwin)
         io.println("\tstr\tx0, [sp]")
         var fl = "Lfmt_dn"
-        if at == "string" || at == "bool" { if pk == "println" { fl = "Lfmt_sn" } else { fl = "Lfmt_s" } }
-        else if self.isFloat(at) { if pk == "println" { fl = "Lfmt_gn" } else { fl = "Lfmt_g" } }
+        if at == "string" || at == "bool" || self.isFloat(at) { if pk == "println" { fl = "Lfmt_sn" } else { fl = "Lfmt_s" } }
         else { if pk == "println" { fl = "Lfmt_dn" } else { fl = "Lfmt_d" } }
         io.println(format("\tadrp\tx0, {}@PAGE", fl))
         io.println(format("\tadd\tx0, x0, {}@PAGEOFF", fl))
@@ -2086,8 +2086,7 @@ struct Arm {
       if lit[j] == '{' && j + 1 < lit.len && lit[j + 1] == '}' {
         var at = ""
         if ai < n { at = self.exprType(p, p.kid(i, ai + 1)) }
-        if at == "string" || at == "error" || at == "bool" { io.print("%s") }
-        else if self.isFloat(at) { io.print("%g") }
+        if at == "string" || at == "error" || at == "bool" || self.isFloat(at) { io.print("%s") }
         else { io.print("%lld") }
         ai = ai + 1
         j = j + 2
@@ -2109,6 +2108,7 @@ struct Arm {
       let aty = self.exprType(p, p.kid(i, a + 1))
       if aty == "error" { io.println("\tbl\t_opo_errname") }
       if aty == "bool" { io.println("\tbl\t_opo_boolstr") }
+      if self.isFloat(aty) { io.println("\tbl\t_opo_gstr") }
       io.println(format("\tmov\tx{}, x0", 19 + a))
       a = a + 1
     }
@@ -2624,6 +2624,77 @@ struct Arm {
     io.println("\tstr\tx1, [x2]")
     io.println("\tmov\tx0, #0")
     io.println("\tldp\tx29, x30, [sp], #48")
+    io.println("\tret")
+  }
+  // (x0 = a double's bits) -> its %g text. macOS printf keeps the zeros when
+  // rounding to six digits is an exact tie (1000005.0 printed 1.00000e+06,
+  // not 1e+06), so snprintf's digits are kept and the fraction's trailing
+  // zeros, and a bare point, are dropped: the bootstrap's _opo_g (F48). The
+  // text lives in one of 8 static buffers, taken in turn, so the floats of
+  // one format() (6 at most) never share one.
+  func emitGRuntime(self: *Arm, io: Console) {
+    io.println("\t.section __DATA,__data")
+    io.println("\t.p2align 3")
+    io.println("_opo_gring:\t.space 264")        // the next slot, then 8 x 32 bytes
+    io.println("\t.text")
+    io.println("\t.p2align 2")
+    io.println("_opo_gstr:")
+    io.println("\tstp\tx29, x30, [sp, #-32]!")
+    io.println("\tmov\tx29, sp")
+    io.println("\tstr\tx19, [x29, #16]")
+    io.println("\tadrp\tx9, _opo_gring@PAGE")
+    io.println("\tadd\tx9, x9, _opo_gring@PAGEOFF")
+    io.println("\tldr\tx10, [x9]")
+    io.println("\tadd\tx11, x10, #1")
+    io.println("\tcmp\tx11, #8")
+    io.println("\tcsel\tx11, x11, xzr, lt")
+    io.println("\tstr\tx11, [x9]")
+    io.println("\tlsl\tx10, x10, #5")
+    io.println("\tadd\tx9, x9, #8")
+    io.println("\tadd\tx19, x9, x10")           // this call's buffer
+    io.println("\tsub\tsp, sp, #16")
+    io.println("\tstr\tx0, [sp]")               // the double, as its bits (darwin varargs)
+    io.println("\tmov\tx0, x19")
+    io.println("\tmov\tx1, #32")
+    io.println("\tadrp\tx2, Lfmt_g@PAGE")
+    io.println("\tadd\tx2, x2, Lfmt_g@PAGEOFF")
+    io.println("\tbl\t_snprintf")
+    io.println("\tadd\tsp, sp, #16")
+    io.println("\tmov\tx1, x19")                // find the mantissa's end: 'e' or NUL
+    io.println("\tmov\tx3, #0")                 // ...and whether it has a point
+    io.println("Lopo_gs_scan:")
+    io.println("\tldrb\tw2, [x1]")
+    io.println("\tcbz\tw2, Lopo_gs_end")
+    io.println("\tcmp\tx2, #101")
+    io.println("\tb.eq\tLopo_gs_end")
+    io.println("\tcmp\tx2, #46")
+    io.println("\tb.ne\tLopo_gs_next")
+    io.println("\tmov\tx3, #1")
+    io.println("Lopo_gs_next:")
+    io.println("\tadd\tx1, x1, #1")
+    io.println("\tb\tLopo_gs_scan")
+    io.println("Lopo_gs_end:")
+    io.println("\tcbz\tx3, Lopo_gs_done")
+    io.println("\tmov\tx4, x1")                 // back over the zeros
+    io.println("Lopo_gs_zero:")
+    io.println("\tsub\tx5, x4, #1")
+    io.println("\tldrb\tw2, [x5]")
+    io.println("\tcmp\tx2, #48")
+    io.println("\tb.ne\tLopo_gs_point")
+    io.println("\tmov\tx4, x5")
+    io.println("\tb\tLopo_gs_zero")
+    io.println("Lopo_gs_point:")
+    io.println("\tcmp\tx2, #46")                // and a point left bare
+    io.println("\tb.ne\tLopo_gs_move")
+    io.println("\tmov\tx4, x5")
+    io.println("Lopo_gs_move:")                   // the exponent (or NUL) moves down
+    io.println("\tldrb\tw2, [x1], #1")
+    io.println("\tstrb\tw2, [x4], #1")
+    io.println("\tcbnz\tw2, Lopo_gs_move")
+    io.println("Lopo_gs_done:")
+    io.println("\tmov\tx0, x19")
+    io.println("\tldr\tx19, [x29, #16]")
+    io.println("\tldp\tx29, x30, [sp], #32")
     io.println("\tret")
   }
   func emitStderrRuntime(self: *Arm, io: Console) {
@@ -4420,6 +4491,7 @@ struct Arm {
     if !self.freestanding {                     // all of this rests on libc
       self.emitListRuntime(io)                  // List runtime helpers (malloc-based)
       self.emitCapRuntime(io)                   // argv/file capabilities
+      self.emitGRuntime(io)                     // a float's %g text
       self.emitArcRuntime(io)                   // Box/ARC (thin refcount, leak-based)
     } else {
       // the bottom of the stack: the first byte past the image. elf.opo lays
@@ -5786,8 +5858,9 @@ test "floats: .double constants, FP arithmetic, and int-literal promotion" {
 test "a float prints and formats as %g" {
   var io = FakeConsole{}
   emitAsm("func main(ctx: Context) { let x = 1.5\n ctx.io.println(x)\n ctx.io.println(format(\"v={}\", x)) }", io)
-  assert(io.out.contains("Lfmt_gn:"))          // println of a float
-  assert(io.out.contains(".asciz \"v=%g\""))   // and inside format()
+  assert(io.out.contains("bl\t_opo_gstr"))     // println of a float: its %g text (F48)
+  assert(io.out.contains(".asciz \"v=%s\""))   // and inside format()
+  assert(io.out.contains("_opo_gstr:"))
 }
 
 test "numeric literals: separators, octal and binary reach the assembler as values" {

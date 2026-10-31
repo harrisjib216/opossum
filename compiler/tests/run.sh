@@ -2349,6 +2349,30 @@ PROG
   else
     printf "  FAIL  self-hosted aarch64 floats: got '%s' want '%s'\n" "$flout" "$flwant"; status=1
   fi
+  # F48: the self-hosted backend called printf("%g") too, and macOS keeps the
+  # zeros on an exact tie (1000005.0 printed 1.00000e+06). Its floats now go
+  # through _opo_gstr, which drops them: the text is what %g means.
+  cat > $SCRATCH/opo_arm_g48.opo <<'PROG'
+profile app
+func main(ctx: Context) {
+  println(1000005.0)
+  print(2500005.0)
+  println("")
+  let x = 0.0 - 1000005.0
+  ctx.io.println(format("[{}] [{}] [{}] {} [{}] [{}]", x, 1000105.0, 0.5, 7, 9999995.0, 1e-5))
+  ctx.io.println(format("{} {}", 123456.5, 1000015.0))
+}
+PROG
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_g48.opo > $SCRATCH/opo_arm_g48.s 2>/dev/null || true
+  clang $SCRATCH/opo_arm_g48.s -o $SCRATCH/opo_arm_g48bin 2>/dev/null || true
+  g48sh=$($SCRATCH/opo_arm_g48bin 2>&1 | tr '\n' '|')
+  g48c=$(./build/opo run $SCRATCH/opo_arm_g48.opo 2>&1 | tr '\n' '|')
+  if [ "$g48sh" = "1e+06|2.5e+06|[-1e+06] [1.0001e+06] [0.5] 7 [1e+07] [1e-05]|123456 1.00002e+06|" ] && \
+     [ "$g48sh" = "$g48c" ]; then
+    printf "  ok    self-hosted aarch64 prints an exact tie as %%g means (1000005.0 is 1e+06)\n"
+  else
+    printf "  FAIL  self-hosted %%g on ties: got '%s', C '%s'\n" "$g48sh" "$g48c"; status=1
+  fi
   # break / continue
   cat > $SCRATCH/opo_arm_bc.opo <<'PROG'
 profile app
