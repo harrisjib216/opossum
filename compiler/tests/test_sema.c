@@ -786,6 +786,14 @@ int main(void) {
          0);
 #undef CMPS
 
+  /* an array type's length is a constant */
+  expect("a var as an array length", "func f() { var w = 3\n var a: [w]i64 }", SEMA_E_ARRAY_LEN);
+  expect("a top-level var as a field's array length",
+         "var width: i64 = 3\nstruct G { cells: [width]i64 }", SEMA_E_ARRAY_LEN);
+  expect("constant lengths ok",
+         "const N = 4\nfunc f() { const M = 2\n var a: [N]i64\n var b: [M * 2]i64\n var c: [3]i64 }",
+         0);
+
   if (failures == 0) {
     printf("  all sema unit tests passed\n");
     return 0;

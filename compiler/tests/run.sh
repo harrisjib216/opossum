@@ -6804,7 +6804,6 @@ afield_rejects() {  # $1 = label, $2 = fields, $3 = literal body, $4 = expr
 }
 afield_rejects "more values than an array field holds" '  cells: [3]i64 = [1, 2, 3, 4]' '' 'g.cells[0]'
 afield_rejects "a non-array value for an array field" '  cells: [3]i64' ' cells: 5' 'g.cells[0]'
-afield_rejects "an array field with a non-constant length" '  cells: [n]i64' '' 'g.cells[0]'
 afield_rejects "an array-of-arrays field" '  cells: [2][2]i64' '' 'g.tag'
 fdef_native_loud "a fixed-size array field" "$afexp" $SCRATCH/opo_afield.opo
 # a `[]T` field is a view: an array literal there pointed at storage that died
@@ -14859,6 +14858,51 @@ if [ "$cmpok" = "true" ]; then
   printf "  ok    elements, a struct's == and a .len still compare: true\n"
 else
   printf "  FAIL  comparisons gave '%s', want true\n" "$cmpok"; status=1
+fi
+
+echo
+echo "== an array type's length is a constant =="
+# `var w = 3` then `var a: [w]i64` passed sema: C trapped on `a[2]` (length 0)
+# and natively it was E9001; a field `cells: [width]i64` with a top-level
+# `var width` was an empty array in C, and `g.cells[0]` printed 0. The length
+# of a `[N]T` is known at compile time (§5): a `let` or `var` there is E0071.
+# (The array-field checks above used an undeclared `[n]i64` for this.) A
+# constant length is written back as its value: `[M * 2]i64` with a local
+# `const M` was an empty array in C (it trapped) and E9001 natively.
+alen_rejects() {  # $1 = label, $2 = line:col, $3 = top-level lines, $4 = lines of main
+  printf 'profile app\n%s\nfunc main(ctx: Context) {\n%s\n}\n' "$3" "$4" > $SCRATCH/opo_alen.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_alen.opo >$SCRATCH/alen.txt 2>&1; lc=$?
+  ./build/opo run $SCRATCH/opo_alen.opo >$SCRATCH/alen_r.txt 2>&1; lr=$?
+  ./build/opo native $SCRATCH/opo_alen.opo >$SCRATCH/alen_n.txt 2>&1; ln=$?
+  set -e
+  if [ "$lc" -eq 0 ] || [ "$lr" -eq 0 ] || [ "$ln" -eq 0 ]; then
+    printf "  FAIL  %s was accepted (check %s, run %s, native %s)\n" "$1" "$lc" "$lr" "$ln"; status=1
+  elif grep -q "opo_alen.opo:$2: error\[E0071\]" $SCRATCH/alen.txt && grep -q ': 1 error(s)' $SCRATCH/alen.txt &&
+       grep -q "opo_alen.opo:$2: error\[E0071\]" $SCRATCH/alen_r.txt &&
+       grep -q "opo_alen.opo:$2: error\[E0071\]" $SCRATCH/alen_n.txt; then
+    printf "  ok    %s is error[E0071] at %s, in both backends\n" "$1" "$2"
+  else
+    printf "  FAIL  %s: expected only error[E0071] at %s, got: %s\n" "$1" "$2" "$(tr '\n' ' ' < $SCRATCH/alen.txt)"; status=1
+  fi
+}
+alen_rejects "var a: [w]i64 with var w" 5:11 'const N = 3' '  var w = 3
+  var a: [w]i64
+  a[2] = 5
+  ctx.io.println(a[2] + w + N)'
+alen_rejects "a field [width]i64 with a top-level var width" 4:11 'var width: i64 = 3
+struct Grid {
+  cells: [width]i64
+  tag: i64 = 1
+}' '  let g = Grid{}
+  ctx.io.println(format("{} {}", g.tag, g.cells[0]))'
+printf 'profile app\nconst N = 3\nfunc main(ctx: Context) {\n  const M = 2\n  var a: [N]i64\n  var b: [M * 2]i64\n  a[2] = 5\n  b[3] = 1\n  ctx.io.println(a[2] + a.len + b.len + b[3])\n}\n' > $SCRATCH/opo_alenok.opo
+alenr=$(./build/opo run $SCRATCH/opo_alenok.opo 2>&1) || true
+alenn=$(./build/opo native $SCRATCH/opo_alenok.opo 2>&1) || true
+if [ "$alenr" = "13" ] && [ "$alenn" = "13" ]; then
+  printf "  ok    constant lengths (a const, a local const times 2) still size arrays: 13 in both backends\n"
+else
+  printf "  FAIL  constant lengths gave '%s' (C) and '%s' (native), want 13\n" "$alenr" "$alenn"; status=1
 fi
 
 echo

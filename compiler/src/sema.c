@@ -5654,6 +5654,27 @@ static void check(Ctx *c, Node *n) {
     case ND_TYPE_ARRAY:
       check_type_visible(c, n, 0);
       if (n->nkids > 0) check(c, n->kids[0]); /* the length expression */
+      /* `var a: [w]i64` with `var w = 3`: the length of a `[N]T` is known at
+       * compile time (§5). C made a field of one empty and trapped on a
+       * local's first element; natively it was E9001. (A parameter may be a
+       * `comp` one, and what sema cannot evaluate it leaves to the backends.) */
+      if (n->nkids > 1) {
+        /* a constant one is written back as its value: the backends read a
+         * literal or a top-level `const`, and `[M * 2]i64` with a local
+         * `const M` was an empty array in C and E9001 natively */
+        Num v;
+        const_eval(c, n->kids[0], &v, 0);
+        if (v.st == NUM_OK && !v.is_float && !v.neg && num_fits_int(&v, 1, 64))
+          fold_int(c, n->kids[0], &v);
+      }
+      if (n->nkids > 1 && n->kids[0]->kind == ND_IDENT) {
+        Sym *ls = scope_lookup(c->scope, n->kids[0]->tok);
+        if (ls && !(ls->flags & (F_CONST | S_PARAM)) && !const_value(c, n->kids[0]->tok) &&
+            (ls->flags & (F_LET | F_VAR)))
+          ERR(c, SEMA_E_ARRAY_LEN, n->kids[0]->tok,
+              "the length of an array type is a constant (§5), but `%.*s` is a `%s`",
+              n->kids[0]->tok.len, n->kids[0]->tok.start, (ls->flags & F_VAR) ? "var" : "let");
+      }
       return;
 
     default:
