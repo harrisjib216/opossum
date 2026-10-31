@@ -5648,6 +5648,10 @@ static void gen_stmt_node(Gen *g, Node *n) {
       /* discard: `_ = expr` evaluates the rhs for effect and drops the value */
       if (n->tok.kind == TOK_EQ && n->kids[0]->kind == ND_IDENT &&
           name_is(n->kids[0]->tok, "_")) {
+        /* `_ = f() catch {}` is the statement `f() catch {}`: a handler with
+         * no value is fine when nothing reads one (it was E9001) */
+        if (n->kids[1]->kind == ND_CATCH) { gen_catch(g, n->kids[1], NULL); return; }
+        if (n->kids[1]->kind == ND_TRY) { gen_try(g, n->kids[1], NULL); return; }
         bemit(&g->out, "(void)(");
         gen_borrow(g, n->kids[1]);
         bemit(&g->out, ");\n");

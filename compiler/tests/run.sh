@@ -726,6 +726,41 @@ else
 fi
 
 echo
+echo "== _ = f() catch {} discards (C) =="
+# A discarded call whose handler yields nothing — what a fuzz target writes,
+# `_ = parse(text) catch {}` (examples/lib/ini.opo) — was E9001 ("a catch
+# handler block that ends without a value"); nothing reads the value, so it
+# is the statement `parse(text) catch {}`. `_ = try f()` likewise.
+cat > $SCRATCH/opo_disc.opo <<'PROG'
+profile app
+error E { Bad }
+var seen: i64 = 0
+func parse(n: i64) throws -> i64 {
+  seen = seen + 1
+  if n < 0 { throw error.Bad }
+  return n * 2
+}
+func both() throws {
+  _ = try parse(3)
+  _ = try parse(0 - 1)
+  seen = seen + 100
+}
+func main(ctx: Context) {
+  _ = parse(1) catch {}
+  _ = parse(0 - 1) catch {}
+  _ = parse(0 - 1) catch (e) { ctx.io.println(format("caught {}", e)) }
+  both() catch {}
+  ctx.io.println(format("seen {}", seen))
+}
+PROG
+dgot=$(./build/opo run $SCRATCH/opo_disc.opo 2>&1 | tr '\n' ' ')
+if [ "$dgot" = "caught Bad seen 5 " ]; then
+  printf "  ok    _ = f() catch {} and _ = try f() run for effect: %s\n" "$dgot"
+else
+  printf "  FAIL  discarded catch/try printed: %s\n" "$dgot"; status=1
+fi
+
+echo
 echo "== native aarch64 backend (opo native) =="
 nhello=$(./build/opo native ../examples/hello.opo 2>/dev/null)
 if [ "$nhello" = "hello from opossum 🐀" ]; then
