@@ -5506,13 +5506,28 @@ struct Arm {
     io.println("\tstr\txzr, [x29, #16]")            // failure count
     var k = 0
     while k < nt {
-      io.println("\tadrp\tx9, _opo_err@PAGE")       // no error pending on entry
+      // each test runs in a child process of its own, as `opo test` runs it:
+      // a trap in one (its message on stderr) fails that test, where it used
+      // to abort the whole run with the later tests never run or named
+      io.println("\tmov\tx0, #0")
+      io.println("\tbl\t_fflush")                  // nothing buffered prints twice
+      io.println("\tbl\t_fork")
+      io.println(format("\tcbnz\tx0, Ltpar{}", k))
+      io.println("\tadrp\tx9, _opo_err@PAGE")       // the child: no error pending
       io.println("\tadd\tx9, x9, _opo_err@PAGEOFF")
       io.println("\tstr\txzr, [x9]")
       io.println(format("\tbl\t_opo_test{}", k))
       io.println("\tadrp\tx9, _opo_err@PAGE")
       io.println("\tadd\tx9, x9, _opo_err@PAGEOFF")
       io.println("\tldr\tx9, [x9]")
+      io.println("\tcmp\tx9, #0")
+      io.println("\tcset\tx0, ne")                 // a pending error fails it
+      io.println("\tbl\t_exit")
+      io.println(format("Ltpar{}:", k))
+      io.println("\tadd\tx1, x29, #24")            // the parent: its status
+      io.println("\tmov\tx2, #0")
+      io.println("\tbl\t_waitpid")
+      io.println("\tldr\tw9, [x29, #24]")
       io.println(format("\tcbnz\tx9, Ltbad{}", k))
       io.println("\tsub\tsp, sp, #16")
       io.println(format("\tadrp\tx0, Ltname{}@PAGE", k))

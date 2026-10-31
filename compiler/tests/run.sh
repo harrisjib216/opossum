@@ -16567,6 +16567,44 @@ else
   printf "  FAIL  no-test run: rc %s '%s'\n" "$ntrc" "$ntout"; status=1
 fi
 
+# each test runs in a child process of its own (as `opo test` runs it): a
+# trap fails that test, with its message, and the later tests still run. A
+# trap used to abort the whole run, the failing test never named.
+cat > $SCRATCH/f28_tfork.opo <<'PROG'
+profile app
+error E { Bad }
+func boom() throws -> i64 { throw error.Bad }
+test "first passes" {
+  println("in first")
+  assert(1 == 1)
+}
+test "second traps" {
+  var xs = [1, 2]
+  var k = 5
+  println(xs[k])
+}
+test "third throws" {
+  let v = try boom()
+}
+test "fourth passes" {
+  assert(2 == 2)
+}
+PROG
+set +e
+./build/opo run selfhost/codegen_arm.opo --test $SCRATCH/f28_tfork.opo > $SCRATCH/f28_tfork.s 2>/dev/null
+clang $SCRATCH/f28_tfork.s -o $SCRATCH/f28_tfork.bin 2>/dev/null
+$SCRATCH/f28_tfork.bin > $SCRATCH/f28_tfork.out 2> $SCRATCH/f28_tfork.eout
+tfrc=$?
+set -e
+tfo=$(tr '\n' '|' < $SCRATCH/f28_tfork.out)
+tfe=$(tr '\n' '|' < $SCRATCH/f28_tfork.eout)
+if [ "$tfrc" = "1" ] && [ "$tfo" = "in first|ok   first passes|ok   fourth passes|" ] && \
+   [ "$tfe" = "opossum: index 5 out of bounds for length 2 at $SCRATCH/f28_tfork.opo:11:13|FAIL second traps|FAIL third throws|2 test(s) failed|" ]; then
+  printf "  ok    a self-hosted test that traps fails alone, named, and the rest still run\n"
+else
+  printf "  FAIL  forked tests: rc %s out '%s' err '%s'\n" "$tfrc" "$tfo" "$tfe"; status=1
+fi
+
 echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
