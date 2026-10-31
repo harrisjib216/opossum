@@ -5864,6 +5864,7 @@ struct Arm {
       // __data out last, and this is the last thing in it (see prologue())
       io.println("\t.section __DATA,__data")
       io.println("\t.p2align 3")
+      io.println("Lopo_g_bn:\t.space 640")          // %g's exact rounding (Lopo_gx)
       io.println("_opo_stack_bottom:")
     }
   }
@@ -6179,6 +6180,26 @@ struct Arm {
     io.println("\tfsub\td4, d3, d4")               // y's fraction, exactly
     io.println("\tmovz\tx4, #0x3fe0, lsl #48")
     io.println("\tfmov\td5, x4")                   // 0.5
+    // past 1e22 the scale took inexact steps, so y may be off in its last
+    // bits: a y within 2^-20 of n + 1/2 is decided exactly by Lopo_gx (the
+    // bootstrap's fix, 84ed857: 9.999995e299 printed 1e+300)
+    io.println("\tmov\tx4, #5")
+    io.println("\tsub\tx4, x4, x5")              // s = 5 - X: did the scale take steps?
+    io.println("\tcmp\tx4, #22")
+    io.println("\tb.gt\tLopo_gx_near")
+    io.println("\tadd\tx4, x4, #22")
+    io.println("\tcmp\tx4, #0")
+    io.println("\tb.ge\tLopo_g_half")
+    io.println("Lopo_gx_near:")
+    io.println("\tfsub\td6, d4, d5")
+    io.println("\tmovz\tx4, #0x3eb0, lsl #48")
+    io.println("\tfmov\td16, x4")                // 2^-20
+    io.println("\tfneg\td17, d16")
+    io.println("\tfcmp\td6, d16")
+    io.println("\tb.ge\tLopo_g_half")
+    io.println("\tfcmp\td6, d17")
+    io.println("\tb.gt\tLopo_gx")
+    io.println("Lopo_g_half:")
     io.println("\tfcmp\td4, d5")
     io.println("\tb.lt\tLopo_g_rounded")
     io.println("\tb.gt\tLopo_g_roundup")
@@ -6329,6 +6350,118 @@ struct Arm {
     io.println("\tsdiv\tx9, x9, x11")
     io.println("\tadd\tx10, x10, #48")
     io.println("\tstrb\tw10, [x1]")
+    io.println("\tret")
+    // round y exactly: with x = m * 2^q, compare m * 10^s * 2^(q+1) with
+    // 2n + 1, each power on whichever side keeps both integers, in 40-limb
+    // (32 bits each) numbers at Lopo_g_bn (A, then B 320 bytes on)
+    io.println("Lopo_gx:")
+    io.println("\tadrp\tx8, Lopo_g_bn@PAGE")
+    io.println("\tadd\tx8, x8, Lopo_g_bn@PAGEOFF")
+    io.println("\tmov\tx4, #0")
+    io.println("\tmov\tx0, #0")
+    io.println("Lopo_gx_clear:")
+    io.println("\tlsl\tx13, x4, #3")
+    io.println("\tadd\tx13, x8, x13")
+    io.println("\tstr\tx0, [x13]")
+    io.println("\tadd\tx4, x4, #1")
+    io.println("\tcmp\tx4, #80")
+    io.println("\tb.lt\tLopo_gx_clear")
+    io.println("\tmov\tx4, #52")
+    io.println("\tlsr\tx3, x2, x4")
+    io.println("\tand\tx3, x3, #2047")           // the biased exponent
+    io.println("\tmov\tx4, #12")
+    io.println("\tlsl\tx0, x2, x4")
+    io.println("\tlsr\tx0, x0, x4")              // the 52 fraction bits
+    io.println("\tcbz\tx3, Lopo_gx_sub")
+    io.println("\tmov\tx4, #1")
+    io.println("\tmov\tx6, #52")
+    io.println("\tlsl\tx4, x4, x6")
+    io.println("\torr\tx0, x0, x4")              // m, with its implicit bit
+    io.println("\tsub\tx12, x3, #1074")          // t = q + 1, q = e - 1075
+    io.println("\tb\tLopo_gx_m")
+    io.println("Lopo_gx_sub:")
+    io.println("\tmov\tx12, #0")
+    io.println("\tsub\tx12, x12, #1073")         // a subnormal: q = -1074
+    io.println("Lopo_gx_m:")
+    io.println("\tmov\tx4, #32")
+    io.println("\tlsr\tx6, x0, x4")
+    io.println("\tstr\tx6, [x8, #8]")
+    io.println("\tlsl\tx0, x0, x4")
+    io.println("\tlsr\tx0, x0, x4")
+    io.println("\tstr\tx0, [x8]")                // A = m
+    io.println("\tadd\tx0, x7, x7")
+    io.println("\tadd\tx0, x0, #1")
+    io.println("\tstr\tx0, [x8, #320]")          // B = 2n + 1
+    io.println("\tmov\tx6, #5")
+    io.println("\tsub\tx6, x6, x5")              // A *= 10^s, or B *= 10^-s
+    io.println("\tmov\tx9, x8")
+    io.println("\tcmp\tx6, #0")
+    io.println("\tb.ge\tLopo_gx_p10")
+    io.println("\tneg\tx6, x6")
+    io.println("\tadd\tx9, x8, #320")
+    io.println("Lopo_gx_p10:")                     // by 10^9 at a time, then by 10
+    io.println("\tmov\tx0, x6")
+    io.println("\tmov\tx4, #9")
+    io.println("\tsdiv\tx6, x0, x4")
+    io.println("\tmsub\tx2, x6, x4, x0")
+    io.println("\tmovz\tx10, #0xca00")
+    io.println("\tmovk\tx10, #0x3b9a, lsl #16")
+    io.println("\tbl\tLopo_gx_muln")
+    io.println("\tmov\tx6, x2")
+    io.println("\tmov\tx10, #10")
+    io.println("\tbl\tLopo_gx_muln")
+    io.println("\tmov\tx6, x12")                 // A *= 2^t, or B *= 2^-t
+    io.println("\tmov\tx9, x8")
+    io.println("\tcmp\tx6, #0")
+    io.println("\tb.ge\tLopo_gx_p2")
+    io.println("\tneg\tx6, x6")
+    io.println("\tadd\tx9, x8, #320")
+    io.println("Lopo_gx_p2:")                      // by 2^31 at a time, then by 2
+    io.println("\tmov\tx0, x6")
+    io.println("\tmov\tx4, #31")
+    io.println("\tsdiv\tx6, x0, x4")
+    io.println("\tmsub\tx2, x6, x4, x0")
+    io.println("\tmovz\tx10, #0x8000, lsl #16")
+    io.println("\tbl\tLopo_gx_muln")
+    io.println("\tmov\tx6, x2")
+    io.println("\tmov\tx10, #2")
+    io.println("\tbl\tLopo_gx_muln")
+    io.println("\tmov\tx4, #39")                 // compare, from the top limb down
+    io.println("Lopo_gx_cmp:")
+    io.println("\tlsl\tx13, x4, #3")
+    io.println("\tadd\tx13, x8, x13")
+    io.println("\tldr\tx0, [x13]")
+    io.println("\tldr\tx6, [x13, #320]")
+    io.println("\tcmp\tx0, x6")
+    io.println("\tb.hi\tLopo_g_roundup")
+    io.println("\tb.lo\tLopo_g_rounded")
+    io.println("\tsub\tx4, x4, #1")
+    io.println("\tcmp\tx4, #0")
+    io.println("\tb.ge\tLopo_gx_cmp")
+    io.println("\tand\tx4, x7, #1")              // exactly n + 1/2: to the even digit
+    io.println("\tcbz\tx4, Lopo_g_rounded")
+    io.println("\tb\tLopo_g_roundup")
+    io.println("Lopo_gx_muln:")                    // the number at x9 *= x10 (< 2^32), x6 times; keeps x2
+    io.println("\tcbz\tx6, Lopo_gx_muln_ret")
+    io.println("\tmov\tx11, #0")                 // carry
+    io.println("\tmov\tx4, #0")
+    io.println("\tmov\tx3, #32")
+    io.println("Lopo_gx_limb:")
+    io.println("\tlsl\tx13, x4, #3")
+    io.println("\tadd\tx13, x9, x13")
+    io.println("\tldr\tx0, [x13]")
+    io.println("\tmul\tx0, x0, x10")
+    io.println("\tadd\tx0, x0, x11")
+    io.println("\tlsr\tx11, x0, x3")
+    io.println("\tlsl\tx0, x0, x3")
+    io.println("\tlsr\tx0, x0, x3")
+    io.println("\tstr\tx0, [x13]")
+    io.println("\tadd\tx4, x4, #1")
+    io.println("\tcmp\tx4, #40")
+    io.println("\tb.lt\tLopo_gx_limb")
+    io.println("\tsub\tx6, x6, #1")
+    io.println("\tb\tLopo_gx_muln")
+    io.println("Lopo_gx_muln_ret:")
     io.println("\tret")
   }
 

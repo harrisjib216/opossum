@@ -16471,6 +16471,55 @@ printf 'profile app\nfunc main(ctx: Context) {\n  let s = "hello"\n  var n: i64 
 sh_runs sok '2 ell 111|'
 sh_same sok
 
+# bare metal (--free): a %g whose scaled value lies within 2^-20 of a
+# rounding tie is decided exactly, as the bootstrap's Lopo_gx decides it
+# (84ed857): the self-hosted copy of the old routine printed these three
+# computed values with their sixth digit one off
+cat > $SCRATCH/f28_gx.opo <<'PROG'
+profile core
+func scale(m: f64, e: i64) -> f64 {
+  var v = m
+  var k: i64 = 0
+  if e >= 0 {
+    while k < e {
+      v = v * 10.0
+      k = k + 1
+    }
+  } else {
+    while k < 0 - e {
+      v = v / 10.0
+      k = k + 1
+    }
+  }
+  return v
+}
+func main() {
+  println(scale(2.044345, -105))
+  println(scale(2.440905, -153))
+  println(scale(5.687865, 243))
+  println(scale(9.999995, 299))
+}
+PROG
+./build/opo run selfhost/codegen_arm.opo --free $SCRATCH/f28_gx.opo > $SCRATCH/f28_gx.s 2>/dev/null || true
+./build/opo run selfhost/elf.opo $SCRATCH/f28_gx.s $SCRATCH/f28_gx.elf >/dev/null 2>&1 || true
+if [ ! -s $SCRATCH/f28_gx.elf ]; then
+  printf "  FAIL  the self-hosted near-tie program did not build for bare metal\n"; status=1
+elif command -v qemu-system-aarch64 >/dev/null 2>&1; then
+  qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel $SCRATCH/f28_gx.elf >$SCRATCH/f28_gx_q.txt 2>&1 &
+  gxpid=$!
+  sleep 3
+  kill "$gxpid" >/dev/null 2>&1; wait "$gxpid" 2>/dev/null
+  gxgot=$(grep -v '^qemu-system-aarch64: ' $SCRATCH/f28_gx_q.txt | tr -d '\r' | tr '\n' '|')
+  gxwant=$(./build/opo run $SCRATCH/f28_gx.opo 2>&1 | tr '\n' '|')
+  if [ "$gxgot" = "2.04434e-105|2.4409e-153|5.68786e+243|9.99999e+299|" ] && [ "$gxgot" = "$gxwant" ]; then
+    printf "  ok    self-hosted bare metal rounds %%g near-ties exactly: %s\n" "$gxgot"
+  else
+    printf "  FAIL  self-hosted bare-metal near-ties printed '%s' (opo run '%s')\n" "$gxgot" "$gxwant"; status=1
+  fi
+else
+  printf "  skip  QEMU not installed — self-hosted bare-metal near-ties not booted\n"
+fi
+
 echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
