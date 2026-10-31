@@ -164,6 +164,7 @@ typedef struct {
   int used_format;   /* format() used → emit the shared snprintf buffer */
   int used_bool;     /* a bool was rendered by name outside format() */
   int used_bare_int;   /* bare metal printed an integer → emit the decimal routines */
+  int used_strcmp;     /* strings were compared → bare metal needs its own strcmp */
   int used_bare_float; /* bare metal printed a float → emit the %g routine */
   Token errs[64];    /* error variant names; code = index + 1 */
   int nerr;
@@ -1437,6 +1438,7 @@ static void sw_subj_cmp(Asm *a, int off, int cls, Node *val) {
     /* a string pattern matches by contents, as `==` does (F46): comparing
      * the addresses missed every subject that was not that very literal.
      * strcmp's int result goes up to bit 63 first (see `==`). */
+    a->used_strcmp = 1;
     bput(&a->text, "\tbl\t_strcmp\n\tmov\tx1, #32\n\tlsl\tx0, x0, x1\n\tcmp\tx0, #0\n");
   } else {
     bput(&a->text, "\tcmp\tx0, x1\n");
@@ -2442,7 +2444,7 @@ static void gen_struct_eq(Asm *a, Node *n, Token sa, Token sb) {
       bfmt(&a->text, "\tldr\tx0, [x3, #%d]\n", i * 8);
       bput(&a->text, "\tldr\tx3, [sp]\n");
       bfmt(&a->text, "\tldr\tx1, [x3, #%d]\n", i * 8);
-      if (s->fstr[i]) bput(&a->text, "\tbl\t_strcmp\n\tcmp\tx0, #0\n");
+      if (s->fstr[i]) { a->used_strcmp = 1; bput(&a->text, "\tbl\t_strcmp\n\tcmp\tx0, #0\n"); }
       else bput(&a->text, "\tcmp\tx0, x1\n");
       bfmt(&a->text, "\tb.ne\tLsq%d\n", fal);
     }
@@ -2662,6 +2664,7 @@ static void gen_expr_node(Asm *a, Node *n) {
       if (cmp_cond(n->tok.kind) && is_str_expr(a, n->kids[0]) && is_str_expr(a, n->kids[1])) {
         gen_borrow(a, n->kids[0]); push_x0(a);
         gen_borrow(a, n->kids[1]);
+        a->used_strcmp = 1;
         bput(&a->text, "\tmov\tx1, x0\n\tldr\tx0, [sp], #16\n\tbl\t_strcmp\n");
         /* strcmp returns a 32-bit int: shift its sign bit up to bit 63 (the
          * upper half of x0 is unspecified), then compare the whole word */
@@ -4970,6 +4973,20 @@ char *codegen_asm(Node *root, Diagnostics *out) {
       gen_function(a, root->kids[i], (Token){0});
   /* bare metal: the decimal and %g printers, if anything printed a number */
   if (g_freestanding && a->used_bare_int) bput(&a->text, k_bare_int_rt);
+  /* bare metal has no libc: string `==`, ordering and a string switch call
+   * this strcmp (bytewise, the difference of the first unequal bytes) */
+  if (g_freestanding && a->used_strcmp)
+    bput(&a->text,
+         "\t.globl\t_strcmp\n_strcmp:\n"
+         "Lopo_strcmp:\n"
+         "\tldrb\tw2, [x0], #1\n"
+         "\tldrb\tw3, [x1], #1\n"
+         "\tcmp\tx2, x3\n"
+         "\tb.ne\tLopo_strcmp_end\n"
+         "\tcbz\tx2, Lopo_strcmp_end\n"
+         "\tb\tLopo_strcmp\n"
+         "Lopo_strcmp_end:\n"
+         "\tsub\tx0, x2, x3\n\tret\n");
   if (g_freestanding && a->used_bare_float) bput(&a->text, k_bare_float_rt);
 
   if (a->used_strrt) emit_str_runtime(a);

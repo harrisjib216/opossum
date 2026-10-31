@@ -12671,6 +12671,53 @@ for b in run native obj; do
     printf "  FAIL  %s string switch: %s (want matched|matched|bc|missed|missed|2|1|3|four|an x|other yy|an x|)\n" "$b" "$sso"; status=1
   fi
 done
+# bare metal has no libc: a string switch, == and < called a strcmp that was
+# not there, so opo elf failed at its last step ("undefined symbol
+# '_strcmp'"). The image carries its own strcmp now.
+cat > $SCRATCH/opo_bstr.opo <<'PROG'
+profile core
+func name(n: i64) -> string {
+  var r = "other"
+  switch n {
+    1 => { r = "one" }
+    2, 3 => { r = "two-three" }
+    else => {}
+  }
+  return r
+}
+func main() {
+  println(name(1))
+  println(name(3))
+  let s = name(2)
+  let m = switch s {
+    "two-three" => "matched"
+    else => "missed"
+  }
+  println(m)
+  println(s == "two-three")
+  println(s == "two")
+  println(s < "zz")
+  println("b" < "a")
+}
+PROG
+if ./build/opo elf $SCRATCH/opo_bstr.opo -o $SCRATCH/opo_bstr.elf >/dev/null 2>&1; then
+  if command -v qemu-system-aarch64 >/dev/null 2>&1; then
+    qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel $SCRATCH/opo_bstr.elf >$SCRATCH/opo_bstr_q.txt 2>&1 &
+    bstrpid=$!
+    sleep 3
+    kill "$bstrpid" >/dev/null 2>&1; wait "$bstrpid" 2>/dev/null
+    bstro=$(grep -v '^qemu-system-aarch64: ' $SCRATCH/opo_bstr_q.txt | tr '\n' '|' || true)
+    if [ "$bstro" = "one|two-three|matched|true|false|true|false|" ]; then
+      printf "  ok    opo elf: a string switch, == and < compare contents on bare metal (its own strcmp)\n"
+    else
+      printf "  FAIL  bare-metal string compare on QEMU printed: %s\n" "$bstro"; status=1
+    fi
+  else
+    printf "  skip  QEMU not installed — bare-metal string compare not booted\n"
+  fi
+else
+  printf "  FAIL  opo elf rejected the string-compare program: %s\n" "$(./build/opo elf $SCRATCH/opo_bstr.opo -o $SCRATCH/opo_bstr.elf 2>&1 | tr '\n' ' ')"; status=1
+fi
 
 echo
 echo "== a tagged arm of several patterns (C, native, obj) =="
