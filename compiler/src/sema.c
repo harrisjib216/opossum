@@ -5099,6 +5099,45 @@ static void check_print_args(Ctx *c, Node *n) {
   }
 }
 
+/* `u3`, `i10`: an integer of any width (§5), `i128` among them */
+static int is_width_int_name(Token t) {
+  if (t.len < 2 || (t.start[0] != 'u' && t.start[0] != 'i')) return 0;
+  for (int i = 1; i < t.len; i++)
+    if (t.start[i] < '0' || t.start[i] > '9') return 0;
+  return 1;
+}
+
+/* The free functions the backends provide themselves: printing and
+ * `format`, `assert`, `wrapTruncate`, §15's builtins, and the runtime's
+ * counters the leak tests read. (`T(x)` converts.) */
+static int is_builtin_fn(Token t) {
+  static const char *const b[] = {
+      "print",     "println",   "eprint",     "eprintln",   "format",     "assert",
+      "wrapTruncate", "sizeOf", "alignOf",    "typeInfo",   "typeName",   "fieldCount",
+      "bitCast",   "ptrFromInt", "intFromPtr", "volatileLoad", "volatileStore", "fence",
+      "arcLive",   "strLive",   "collLive",   "rcOf",       "weakAlive"};
+  for (size_t i = 0; i < sizeof b / sizeof b[0]; i++)
+    if (name_is(t, b[i])) return 1;
+  return is_int_name(t) || is_width_int_name(t) || is_float_name(t) || name_is(t, "f16") ||
+         name_is(t, "bool");
+}
+
+/* `foo123(1)`: a call to a name nothing declares — no function, no binding,
+ * no import, no builtin. It passed sema; clang then reported it with no
+ * location, and natively it was a link error. A payload pattern (`circle(r)`
+ * in a switch arm) names an enum case, not a function. */
+static void check_callee_declared(Ctx *c, Node *n) {
+  Node *callee = n->nkids ? n->kids[0] : NULL;
+  if (!callee || callee->kind != ND_IDENT || scope_lookup(c->scope, callee->tok) ||
+      is_builtin_fn(callee->tok))
+    return;
+  for (int i = 0; i < c->t->nenums; i++)
+    if (enum_has_variant(&c->t->enums[i], callee->tok)) return;
+  ERR(c, SEMA_E_UNKNOWN_FN, callee->tok,
+      "`%.*s` is not declared: no function, binding, import or built-in has this name",
+      callee->tok.len, callee->tok.start);
+}
+
 static void check(Ctx *c, Node *n) {
   if (!n) return;
   switch (n->kind) {
@@ -5276,6 +5315,7 @@ static void check(Ctx *c, Node *n) {
       return;
     }
     case ND_CALL:
+      check_callee_declared(c, n);
       /* bind arguments to parameters first (§7): everything after it — the
        * mutation rules, the constant-range rules, the backends — then works on
        * a call whose arguments are plain and positional */

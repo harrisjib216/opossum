@@ -14811,6 +14811,21 @@ done
 [ "$mattr_ok" = 1 ] && printf "  ok    @export on a method is E9001 at 4:4, in both backends, not ignored\n"
 
 echo
+echo "== a call names something declared =="
+# `let x = foo123(1)`, a call to a name nothing declares, passed sema: clang then
+# reported it with no location, and natively it was a link error. It is E0070.
+printf 'profile app\nfunc main(ctx: Context) {\n  let x = foo123(1)\n  ctx.io.println(x)\n}\n' > $SCRATCH/opo_ufn.opo
+ufn_ok=1
+for drv in check run native; do
+  set +e; ./build/opo $drv $SCRATCH/opo_ufn.opo > $SCRATCH/ufn.txt 2>&1; urc=$?; set -e
+  if [ "$urc" -eq 0 ] || ! grep -q 'opo_ufn.opo:3:11: error\[E0070\]: .foo123. is not declared' $SCRATCH/ufn.txt ||
+     ! grep -q ': 1 error(s)' $SCRATCH/ufn.txt; then
+    printf "  FAIL  opo %s of a call to foo123: rc %s: %s\n" "$drv" "$urc" "$(tr '\n' ' ' < $SCRATCH/ufn.txt)"; status=1; ufn_ok=0
+  fi
+done
+[ "$ufn_ok" = 1 ] && printf "  ok    a call to an undeclared foo123 is error[E0070] at 3:11, in check, run and native\n"
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

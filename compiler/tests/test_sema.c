@@ -125,8 +125,10 @@ int main(void) {
   expect("throw without throws", "func f() { throw error.X }", SEMA_E_THROW);
   expect("throw with throws ok", "func f() throws { throw error.X }", 0);
   expect("try without throws", "func f() { let x = try g() }", SEMA_E_TRY);
-  expect("try with throws ok", "func f() throws { let x = try g() }", 0);
-  expect("try inside test ok", "test \"t\" { let x = try g() }", 0);
+  expect("try with throws ok",
+         "func g() throws -> i64 { return 1 }\nfunc f() throws { let x = try g() }", 0);
+  expect("try inside test ok",
+         "func g() throws -> i64 { return 1 }\ntest \"t\" { let x = try g() }", 0);
 
   /* return-value correctness */
   expect("value from void", "func f() { return 1 }", SEMA_E_RET_VALUE);
@@ -247,7 +249,7 @@ int main(void) {
          "func f(s: string) -> i32 { return switch s { \"a\" => 1 } }",
          SEMA_E_NONEXHAUSTIVE);
   expect("int switch statement without else ok",
-         "func f(n: i64) { switch n { 1 => g()  2 => h() } }", 0);
+         "func g() {}\nfunc h() {}\nfunc f(n: i64) { switch n { 1 => g()  2 => h() } }", 0);
   expect("int switch expression with else ok",
          "func f(n: i64) -> i32 { return switch n { 1 => 1  else => 2 } }", 0);
   expect("bool switch expression with true and false ok",
@@ -255,7 +257,7 @@ int main(void) {
   expect("enum sema cannot see stays quiet (backend traps instead)",
          "func f(a: Arch) -> i32 { return switch a { Arch.arm => 1 } }", 0);
   expect("bare names no enum declares stay quiet",
-         "func f() -> i32 { return switch g() { alpha => 1  beta => 2 } }", 0);
+         "func f(g: func() -> Thing) -> i32 { return switch g() { alpha => 1  beta => 2 } }", 0);
   expect("error-value switch expression without else",
          "func f() -> i32 { return switch g() { error.A => 1 } }",
          SEMA_E_NONEXHAUSTIVE);
@@ -755,6 +757,15 @@ int main(void) {
   expect("zero-filling a struct of this module ok",
          "struct S { v: i64 }\nstruct H { s: S }\nfunc f() { var s: S\n let t = S{}\n var h: H\n"
          " let k = H{}\n var a: [2]S }",
+         0);
+
+  /* a call names something declared */
+  expect("a call to nothing declared", "func f() { let x = foo123(1) }", SEMA_E_UNKNOWN_FN);
+  expect("functions, lambdas, parameters, builtins and payload patterns ok",
+         "enum Shape { circle(f64), dot }\nfunc g(x: i64) -> i64 { return x }\n"
+         "func f(h: func(i64) -> i64, s: Shape) -> f64 { let l = (x: i64) => x\n"
+         " println(g(1) + h(2) + l(3) + i64(4.0) + sizeOf(i64))\n assert(true)\n"
+         " return switch s { circle(r) => r  dot => 0.0 } }",
          0);
 
   if (failures == 0) {
