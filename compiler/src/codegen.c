@@ -257,6 +257,9 @@ struct Gen {
   int defer_nvars[64]; /* how many bindings were in scope where it was written */
   int ndefer;
   int in_main;        /* emitting main()'s body */
+  /* appended to the name a signature declares: the body of a function with
+   * `ensures` clauses is `<name>__ens`, under its checking wrapper (§17) */
+  const char *sig_suffix;
   int tmp;            /* counter for generated temporaries */
   int profile_app;    /* 1 if `profile app` → ARC is on (§11a) */
   Token boxes[64];    /* refcounted heap-box locals in the current function */
@@ -3286,9 +3289,6 @@ static void emit_cast_operand(Gen *g, const char *ct, Node *x, const char *raw) 
   emit_operand(g, x, raw);
   bemit(&g->out, ")");
 }
-/* the source location a runtime trap reports, as a C string literal — the
- * opossum file:line:col, not the generated C, so the message names the code the
- * programmer wrote */
 /* `, <bits>, "<type>", "<file:line:col>")` — the trailing arguments every
  * trapping helper takes */
 static void emit_trap_args(Gen *g, const NumInfo *k, Token at, int with_bits) {
@@ -6739,6 +6739,7 @@ static void gen_func_sig(Gen *g, Node *fn) {
   }
   bemit(&g->out, " ");
   bemit_tok(&g->out, fn->tok);
+  if (g->sig_suffix) bemit(&g->out, g->sig_suffix);
   bemit(&g->out, "(");
   Node *params = find_kid(fn, ND_PARAMS);
   int printed = 0;
@@ -6804,6 +6805,7 @@ static void gen_method_sig(Gen *g, Token sname, Node *fn) {
   bemit_tok(&g->out, sname);
   bemit(&g->out, "_");
   bemit_tok(&g->out, fn->tok);
+  if (g->sig_suffix) bemit(&g->out, g->sig_suffix);
   bemit(&g->out, "(");
   Node *params = find_kid(fn, ND_PARAMS);
   int printed = 0;
@@ -6926,16 +6928,29 @@ static void seed_body(Gen *g, Node *fn, Token sname, int self_is_ptr) {
   }
 }
 
-/* `requires` preconditions become entry assertions. `ensures` clauses (which
- * refer to `result`) are left to the future — asserting the precondition is the
- * meaningful runtime half of a contract. */
-static void emit_requires(Gen *g, Node *fn) {
-  for (int i = 0; i < fn->nkids; i++) {
-    if (fn->kids[i]->kind != ND_REQUIRES) continue;
-    bemit(&g->out, "opo_assert(");
-    gen_expr(g, fn->kids[i]->kids[0]);
-    bemit(&g->out, ");\n");
+/* one `requires`/`ensures` clause (§17): its condition, or a trap naming the
+ * clause's kind and its place in the .opo source. A temporary string the
+ * condition makes ends with it, as a statement's do. */
+static void emit_contract_check(Gen *g, Node *clause) {
+  int pm = g->npend;
+  bemit(&g->out, "if (!(");
+  gen_expr(g, clause->kids[0]);
+  bemit(&g->out, clause->kind == ND_REQUIRES ? ")) opo_fail_at(\"requires failed\", "
+                                              : ")) opo_fail_at(\"ensures failed\", ");
+  emit_trap_loc(g, clause->tok);
+  bemit(&g->out, ");\n");
+  for (int i = g->npend - 1; i >= pm; i--) {
+    char b[48];
+    snprintf(b, sizeof(b), "opo_str_tmp_end(&__st[%d]);\n", g->pend[i]);
+    bemit(&g->out, b);
   }
+  g->npend = pm;
+}
+
+/* `requires` preconditions are checked on entry, before the body runs */
+static void emit_requires(Gen *g, Node *fn) {
+  for (int i = 0; i < fn->nkids; i++)
+    if (fn->kids[i]->kind == ND_REQUIRES) emit_contract_check(g, fn->kids[i]);
 }
 
 /* the hoisted C name for a lambda node, or NULL if not registered */
@@ -7198,6 +7213,104 @@ static void gen_body(Gen *g, Node *fn) {
   fn_end(g);
 }
 
+static int has_ensures(Node *fn) {
+  for (int i = 0; i < fn->nkids; i++)
+    if (fn->kids[i]->kind == ND_ENSURES) return 1;
+  return 0;
+}
+
+/* A function with `ensures` clauses (§17) becomes two C functions: its body,
+ * named with `__ens` appended, and under the real name a wrapper that calls
+ * the body and checks each clause on what it returned, bound to `result`.
+ * Every return path goes back through the wrapper, so each is checked, after
+ * the return value is computed and after the body's defers have run: a
+ * clause sees what the caller will see. A `throws` function's clauses are
+ * checked only when it returns normally; an error return promises nothing.
+ * `requires` stays at the top of the body. */
+static void gen_ensured(Gen *g, Node *fn, Token sname, int self_ptr) {
+  Node *ret = find_kid(fn, ND_RET);
+  Node *rt = ret && ret->nkids ? ret->kids[0] : NULL;
+  int throws = (fn->flags & F_THROWS) != 0;
+  Node *params = find_kid(fn, ND_PARAMS);
+  int np = params ? params->nkids : 0;
+  if (fn_sret_len(g, fn)) {
+    unsupported(g, fn->tok, "`ensures` on a function returning a fixed-size array");
+    return;
+  }
+  if (throws && rt && rt->kind != ND_TYPE_NAME) {
+    unsupported(g, fn->tok, "`ensures` on a throwing function with this return type");
+    return;
+  }
+  for (int i = 0; i < np; i++)
+    if (name_is(params->kids[i]->tok, "result")) {
+      unsupported(g, params->kids[i]->tok,
+                  "a parameter named `result` in a function with `ensures` (`result` "
+                  "is the value it returns there)");
+      return;
+    }
+
+  seed_body(g, fn, sname, self_ptr);
+  g->sig_suffix = "__ens";
+  bemit(&g->out, "static ");
+  if (sname.len) gen_method_sig(g, sname, fn); else gen_func_sig(g, fn);
+  g->sig_suffix = NULL;
+  gen_body(g, fn);
+
+  /* the wrapper sees the parameters, and `result` as one more of the return
+   * type: seeded through a copy of the function whose parameter list has it */
+  Node rp = {0}, rps = {0}, wf = {0};
+  Node **pk = malloc(sizeof(Node *) * (size_t)(np + 1));
+  for (int i = 0; i < np; i++) pk[i] = params->kids[i];
+  Node *rpk[1] = {rt};
+  rp.kind = ND_PARAM;
+  rp.tok = mk_tok("result");
+  rp.kids = rpk;
+  rp.nkids = rt ? 1 : 0;
+  pk[np] = &rp;
+  rps.kind = ND_PARAMS;
+  rps.kids = pk;
+  rps.nkids = np + (rt ? 1 : 0);
+  Node *wk[2] = {&rps, ret};
+  wf.kind = ND_FUNC;
+  wf.tok = fn->tok;
+  wf.flags = fn->flags;
+  wf.kids = wk;
+  wf.nkids = ret ? 2 : 1;
+  seed_body(g, &wf, sname, self_ptr);
+  if (sname.len) gen_method_sig(g, sname, fn); else gen_func_sig(g, fn);
+  bemit(&g->out, " {\n");
+  fn_begin(g, 1);
+  if (throws && rt) {
+    bemit(&g->out, "Res_"); bemit_tok(&g->out, rt->tok); bemit(&g->out, " __opo_r = ");
+  } else if (throws) {
+    bemit(&g->out, "int __opo_r = ");
+  } else if (rt) {
+    emit_ctype(g, rt); bemit(&g->out, " result = ");
+  }
+  if (sname.len) { bemit_tok(&g->out, sname); bemit(&g->out, "_"); }
+  bemit_tok(&g->out, fn->tok);
+  bemit(&g->out, "__ens(");
+  for (int i = 0; i < np; i++) {
+    if (i) bemit(&g->out, ", ");
+    bemit_tok(&g->out, params->kids[i]->tok);
+  }
+  bemit(&g->out, ");\n");
+  if (throws) {
+    bemit(&g->out, rt ? "if (__opo_r.err == 0) {\n" : "if (__opo_r == 0) {\n");
+    if (rt) {
+      emit_ctype(g, rt);
+      bemit(&g->out, " result = __opo_r.value; (void)result;\n");
+    }
+  }
+  for (int i = 0; i < fn->nkids; i++)
+    if (fn->kids[i]->kind == ND_ENSURES) emit_contract_check(g, fn->kids[i]);
+  if (throws) bemit(&g->out, "}\nreturn __opo_r;\n");
+  else if (rt) bemit(&g->out, "return result;\n");
+  fn_end(g);
+  bemit(&g->out, "}\n\n");
+  free(pk);
+}
+
 /* collect the distinct free functions spawned with `go` anywhere in the tree */
 static void collect_go(Node *n, Token *names, int *nn) {
   if (!n) return;
@@ -7276,6 +7389,8 @@ static void gen_free_func(Gen *g, Node *fn) {
         bemit_tok(&g->out, p->tok);
         bemit(&g->out, ";\n");
       }
+    if (has_ensures(fn)) unsupported(g, fn->tok, "`ensures` on `main`");
+    emit_requires(g, fn);
     Node *body = find_kid(fn, ND_BLOCK);
     collect_free_colls(g, body, body);
     bemit(&g->out, "{\n"); /* the body's own scope, inside the parameters' */
@@ -7289,6 +7404,7 @@ static void gen_free_func(Gen *g, Node *fn) {
     fn_end(g);
     return;
   }
+  if (has_ensures(fn)) { gen_ensured(g, fn, (Token){0}, 0); return; }
   seed_body(g, fn, (Token){0}, 0);
   gen_func_sig(g, fn);
   gen_body(g, fn);
@@ -8010,6 +8126,11 @@ static const char *RUNTIME =
     "  abort();\n}\n"
     "#define opo_assert(c) do { if (!(c)) opo_fail(\"assertion failed\", __FILE__, __LINE__); } while (0)\n"
     "#define opo_unreachable() opo_fail(\"reached unreachable code\", __FILE__, __LINE__)\n"
+    /* the same, naming the opossum file:line:col the trap is for (a
+       `requires` or `ensures` clause) */
+    "static _Noreturn void opo_fail_at(const char *what, const char *at){\n"
+    "  fprintf(stderr, \"opossum: %s at %s\\n\", what, at);\n"
+    "  abort();\n}\n"
     /* --- bounds checks: an out-of-range index is a bug, so trap rather than
        hand back memory outside the backing store (SYNTAX.md 11d). `at` is the
        opossum file:line:col of the `[`. --- */
@@ -8608,6 +8729,7 @@ char *codegen_c(Node *root, Diagnostics *out) {
         Node *pt = param_type(params->kids[0]);
         self_ptr = (pt && pt->kind == ND_TYPE_PTR);
       }
+      if (has_ensures(m)) { gen_ensured(g, m, it->tok, self_ptr); continue; }
       seed_body(g, m, it->tok, self_ptr);
       gen_method_sig(g, it->tok, m);
       gen_body(g, m);
