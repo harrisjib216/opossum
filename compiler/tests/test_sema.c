@@ -740,6 +740,17 @@ int main(void) {
          "(q.v orelse 3) + (s.indexOf(\"c\") orelse 0) }",
          0);
 
+  /* an attribute is one §15 gives */
+  expect("@bogus on a function", "@bogus\nfunc f() {}", SEMA_E_ATTR);
+  expect("@bogus on a struct", "@bogus struct S { n: i64 }", SEMA_E_ATTR);
+  expect("@bogus on a method", "struct S {\n n: i64\n @bogus func f(self) {}\n}", SEMA_E_ATTR);
+  expect("@bogus on a binding", "@bogus var g: i64 = 1", SEMA_E_ATTR);
+  expect("the attributes of §15 ok",
+         "@inline\nfunc f() {}\n@noreturn func g() -> never { while true {} }\n"
+         "@extern func h(n: i64) -> i64\n@section(\".boot\") func e() {}\n"
+         "struct S {\n n: i64\n @inline func get(self) -> i64 { return self.n }\n}",
+         0);
+
   if (failures == 0) {
     printf("  all sema unit tests passed\n");
     return 0;

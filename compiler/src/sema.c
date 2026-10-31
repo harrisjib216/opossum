@@ -5702,9 +5702,30 @@ static void check_toplevel_binding(Ctx *c, Node *item) {
 }
 
 /* check member initializers/defaults without (re)defining module names */
+/* Each `@attr` on a declaration is one §15 gives: `@bogus func f()` passed,
+ * and was dropped without a word. (One the backends do not implement is
+ * theirs to refuse.) */
+static void check_attrs(Ctx *c, Node *decl) {
+  static const char *const known[] = {"naked",    "interrupt", "export", "align",
+                                      "inline",   "noreturn",  "extern", "section"};
+  for (int i = 0; i < decl->nkids; i++) {
+    Node *a = decl->kids[i];
+    if (a->kind != ND_ATTR) continue;
+    int ok = 0;
+    for (size_t k = 0; k < sizeof known / sizeof known[0] && !ok; k++)
+      ok = name_is(a->tok, known[k]);
+    if (!ok)
+      ERR(c, SEMA_E_ATTR, a->tok,
+          "unknown attribute `@%.*s` (§15: the attributes are `@naked`, `@interrupt`, "
+          "`@export`, `@align`, `@inline`, `@noreturn`, `@extern` and `@section`)",
+          a->tok.len, a->tok.start);
+  }
+}
+
 static void check_type_members(Ctx *c, Node *type) {
   for (int i = 0; i < type->nkids; i++) {
     Node *m = type->kids[i];
+    if (m->kind == ND_FUNC) check_attrs(c, m);
     /* a protocol's methods are requirements, with no body of their own */
     if (m->kind == ND_FUNC && type->kind != ND_PROTOCOL) check_fn_body(c, m, 1);
     if (m->kind == ND_FUNC) check_func(c, m);
@@ -5737,6 +5758,7 @@ static void check_item(Ctx *c, Node *item) {
 }
 
 static void check_item_inner(Ctx *c, Node *item) {
+  check_attrs(c, item);
   switch (item->kind) {
     case ND_FUNC:
       check_fn_body(c, item, 0);

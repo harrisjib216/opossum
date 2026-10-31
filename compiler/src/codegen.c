@@ -507,6 +507,24 @@ int codegen_reject_attrs(Node *root, Diagnostics *out, const char *who, int expo
                : "");
       bad++;
     }
+    /* a method's attributes (the parser keeps them now): `@inline` is a hint
+     * and `@noreturn` on a `never` method says what sema checks; no backend
+     * lowers any other on a method (`@export("k")` was ignored) */
+    if (it->kind != ND_STRUCT && it->kind != ND_EXTEND) continue;
+    for (int m = 0; m < it->nkids; m++) {
+      Node *fn = it->kids[m];
+      if (fn->kind != ND_FUNC) continue;
+      for (int k = 0; k < fn->nkids; k++) {
+        Node *a = fn->kids[k];
+        if (a->kind != ND_ATTR || attr_is(a, "inline") ||
+            (attr_is(a, "noreturn") && returns_never(fn)))
+          continue;
+        diag_add(out, DIAG_ERROR, CODEGEN_E_UNSUPPORTED, a->tok,
+                 "%s does not support the `@%.*s` attribute on a method yet", who, a->tok.len,
+                 a->tok.start);
+        bad++;
+      }
+    }
   }
   return bad;
 }

@@ -83,6 +83,7 @@ enum {
   /* capabilities (§12) */
   SEMA_E_CTX_MEMBER = 67,     /* `ctx.x` names no member of the built-in `Context` */
   SEMA_E_ORELSE = 68,         /* `a orelse d` where `a` is no optional (§10) */
+  SEMA_E_ATTR = 69,           /* `@x` names no attribute (§15) */
 };
 
 #endif /* OPO_SEMA_H */

@@ -14692,6 +14692,55 @@ else
 fi
 
 echo
+echo "== an attribute is one of §15's =="
+# `@bogus func f()` passed sema and was dropped without a word (on a method the
+# parser dropped every attribute). §15's attributes are @naked @interrupt @export
+# @align @inline @noreturn @extern @section; any other is E0069.
+attr_rejects() {  # $1 = label, $2 = line:col, $3 = top-level lines
+  printf 'profile app\nstruct S {\n  n: i64\n  @inline func get(self) -> i64 { return self.n }\n}\n@inline\nfunc two() -> i64 { return 2 }\n%s\nfunc main(ctx: Context) {\n  let s = S{ n: 4 }\n  ctx.io.println(s.get() + two())\n}\n' "$3" > $SCRATCH/opo_attr.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_attr.opo >$SCRATCH/attr.txt 2>&1; ac=$?
+  ./build/opo run $SCRATCH/opo_attr.opo >$SCRATCH/attr_r.txt 2>&1; ar=$?
+  ./build/opo native $SCRATCH/opo_attr.opo >$SCRATCH/attr_n.txt 2>&1; an=$?
+  set -e
+  if [ "$ac" -eq 0 ] || [ "$ar" -eq 0 ] || [ "$an" -eq 0 ]; then
+    printf "  FAIL  %s was accepted (check %s, run %s, native %s)\n" "$1" "$ac" "$ar" "$an"; status=1
+  elif grep -q "opo_attr.opo:$2: error\[E0069\]" $SCRATCH/attr.txt && grep -q ': 1 error(s)' $SCRATCH/attr.txt &&
+       grep -q "opo_attr.opo:$2: error\[E0069\]" $SCRATCH/attr_r.txt &&
+       grep -q "opo_attr.opo:$2: error\[E0069\]" $SCRATCH/attr_n.txt; then
+    printf "  ok    %s is error[E0069] at %s, in both backends\n" "$1" "$2"
+  else
+    printf "  FAIL  %s: expected only error[E0069] at %s, got: %s\n" "$1" "$2" "$(tr '\n' ' ' < $SCRATCH/attr.txt)"; status=1
+  fi
+}
+attr_rejects "@bogus on a function" 8:2 '@bogus
+func f() {}'
+attr_rejects "@bogus on a struct" 8:2 '@bogus struct T { n: i64 }'
+attr_rejects "@bogus on a method" 10:4 'struct T {
+  n: i64
+  @bogus func f(self) {}
+}'
+attr_rejects "@bogus on a top-level binding" 8:2 '@bogus var g: i64 = 1'
+attrok=$(printf 'profile app\nstruct S {\n  n: i64\n  @inline func get(self) -> i64 { return self.n }\n}\n@inline\nfunc two() -> i64 { return 2 }\nfunc main(ctx: Context) {\n  let s = S{ n: 4 }\n  ctx.io.println(s.get() + two())\n}\n' > $SCRATCH/opo_attrok.opo; ./build/opo run $SCRATCH/opo_attrok.opo 2>&1) || true
+if [ "$attrok" = "6" ]; then
+  printf "  ok    @inline on a function and on a method still compiles: 6\n"
+else
+  printf "  FAIL  @inline gave '%s', want 6\n" "$attrok"; status=1
+fi
+# a method's attributes reached no backend: the parser dropped them, so
+# `@export("k")` on a method was ignored everywhere. Kept now, an unknown one is
+# E0069 as above, and one no backend lowers on a method is E9001 in both.
+printf 'profile app\nstruct S {\n  n: i64\n  @export("k") func m(self) -> i64 { return self.n }\n}\nfunc main(ctx: Context) {\n  let s = S{ n: 4 }\n  ctx.io.println(s.m())\n}\n' > $SCRATCH/opo_mattr.opo
+mattr_ok=1
+for drv in run native; do
+  set +e; ./build/opo $drv $SCRATCH/opo_mattr.opo > $SCRATCH/mattr.txt 2>&1; mrc=$?; set -e
+  if [ "$mrc" -eq 0 ] || ! grep -q 'opo_mattr.opo:4:4: error\[E9001\]: .* the `@export` attribute on a method' $SCRATCH/mattr.txt; then
+    printf "  FAIL  opo %s of @export on a method: rc %s: %s\n" "$drv" "$mrc" "$(tr '\n' ' ' < $SCRATCH/mattr.txt)"; status=1; mattr_ok=0
+  fi
+done
+[ "$mattr_ok" = 1 ] && printf "  ok    @export on a method is E9001 at 4:4, in both backends, not ignored\n"
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else
