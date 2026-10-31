@@ -4020,7 +4020,8 @@ static void gen_expr_node(Gen *g, Node *n) {
     }
     case ND_INDEX: {
       Node *base = n->kids[0], *idx = n->kids[1];
-      /* string[lo..<hi] -> substring */
+      /* string[lo..<hi] -> substring; a range outside the string traps as an
+       * array's does (it was clamped: "abc"[1..<40] answered "bc") */
       if (idx->kind == ND_RANGE && is_string(g, base)) {
         bemit(&g->out, "opo_str_slice(");
         gen_borrow(g, base);
@@ -4029,16 +4030,19 @@ static void gen_expr_node(Gen *g, Node *n) {
         bemit(&g->out, ", ");
         if (idx->tok.kind == TOK_RANGE_CLOSED) { bemit(&g->out, "("); gen_expr(g, idx->kids[1]); bemit(&g->out, ")+1"); }
         else gen_expr(g, idx->kids[1]);
+        bemit(&g->out, ", "); emit_trap_loc(g, n->tok);
         bemit(&g->out, ")");
         return;
       }
-      /* string[i] -> the byte at i as an integer (0..255) */
+      /* string[i] -> the byte at i as an integer (0..255), checked against
+       * the string's length (it read past the end: "abc"[10]) */
       if (idx->kind != ND_RANGE && is_string(g, base)) {
-        bemit(&g->out, "((unsigned char)(");
+        bemit(&g->out, "opo_str_at(");
         gen_borrow(g, base);
-        bemit(&g->out, ")[");
+        bemit(&g->out, ", ");
         gen_expr(g, idx);
-        bemit(&g->out, "])");
+        bemit(&g->out, ", "); emit_trap_loc(g, n->tok);
+        bemit(&g->out, ")");
         return;
       }
       /* slice/array[lo..<hi] -> a sub-slice sharing the same backing store */
@@ -8005,9 +8009,18 @@ static const char *RUNTIME =
     "static bool opo_str_contains(const char *s, const char *p){ return strstr(s,p)!=NULL; }\n"
     "static const char *opo_str_drop_prefix(const char *s, const char *p){\n"
     "  size_t n = strlen(p); if (opo_str_starts(s,p)) s += n; return opo_str_dup_n(s, strlen(s)); }\n"
-    "static const char *opo_str_slice(const char *s, long long lo, long long hi){\n"
-    "  if (lo<0) lo=0; long long L=(long long)strlen(s); if (hi>L) hi=L;\n"
-    "  if (hi<lo) hi=lo; return opo_str_dup_n(s+lo, (size_t)(hi-lo)); }\n"
+    /* a string's byte count for a bounds check: its header's, which every
+       literal and every runtime-made string carries, so `s[i]` in a loop
+       costs no strlen; a string from outside (no header) is measured */
+    "static long long opo_str_blen(const char *s){\n"
+    "  if (!s) return 0;\n"
+    "  const OpoStrHdr *h = (const OpoStrHdr *)(const void *)s - 1;\n"
+    "  return h->magic == OPO_STR_MAGIC ? (long long)h->len : (long long)strlen(s); }\n"
+    "static unsigned char opo_str_at(const char *s, long long i, const char *at){\n"
+    "  return (unsigned char)s[opo_idx_chk(i, opo_str_blen(s), at)]; }\n"
+    "static const char *opo_str_slice(const char *s, long long lo, long long hi, const char *at){\n"
+    "  opo_slice_chk(lo, hi, opo_str_blen(s), at);\n"
+    "  return opo_str_dup_n(s+lo, (size_t)(hi-lo)); }\n"
     "typedef struct { bool has; long long val; } Opt_isize;\n"
     "typedef struct { bool has; size_t val; } Opt_usize;\n"
     "typedef struct { bool has; const char* val; } Opt_string;\n"
@@ -8104,7 +8117,8 @@ static const char *RUNTIME =
     "  if (f.fake){ Opt_string o=opo_map_get(f.files,path); if(!o.has){r.err=1;return r;} r.value=opo_str_retain(o.val); return r; }\n"
     "  FILE *fp=fopen(path,\"rb\"); if(!fp){r.err=1;return r;}\n"
     "  fseek(fp,0,SEEK_END); long n=ftell(fp); fseek(fp,0,SEEK_SET);\n"
-    "  char *b=opo_str_alloc(n<0?0:(size_t)n); size_t rd=fread(b,1,n,fp); b[rd]=0; fclose(fp); r.value=b; return r; }\n"
+    "  char *b=opo_str_alloc(n<0?0:(size_t)n); size_t rd=fread(b,1,n,fp); b[rd]=0;\n"
+    "  ((OpoStrHdr *)(void *)b - 1)->len = (long)rd; fclose(fp); r.value=b; return r; }\n"
     /* write a List of byte values (0-255) to a file — how a compiler emits a binary */
     "static long long opo_fs_write(OpoFS f, const char *path, OpoList b){ (void)f;\n"
     "  FILE *fp=fopen(path,\"wb\"); if(!fp) return 0;\n"

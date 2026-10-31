@@ -3627,6 +3627,36 @@ bounds_traps "a List index past its length" 'var ns = List<i64>{}  ns.append(7) 
   'index 3 out of bounds for length 1' 56
 bounds_traps "a negative repeat count" 'let s = "ab"  ctx.io.println(s.repeat(arr.len - 4))' \
   'repeat count -1 is out of range' 34
+# Strings are checked too: "abc"[10] read past the end, and "abc"[1..<40]
+# was clamped to "bc". A heap string (format) is bounded by its header's
+# length, a literal by its own.
+bounds_traps "a string index past the end" 'let s = "abc"  let i = arr.len + 7  ctx.io.println(s[i])' \
+  'index 10 out of bounds for length 3' 55
+bounds_traps "a heap string index past the end" 'let s = format("{}{}", arr[0], arr[1])  ctx.io.println(s[arr.len + 1])' \
+  'index 4 out of bounds for length 4' 59
+bounds_traps "a negative string index" 'let s = "abc"  ctx.io.println(s[arr.len - 4])' \
+  'index -1 out of bounds for length 3' 34
+bounds_traps "a string slice past the end" 'let s = "abc"  ctx.io.println(s[1..<arr.len + 37])' \
+  'slice [1..40] out of bounds for length 3' 34
+bounds_traps "a closed string slice past the end" 'let s = format("{}", arr[0])  ctx.io.println(s[0..=arr.len])' \
+  'slice [0..4] out of bounds for length 2' 49
+bounds_traps "an inverted string slice" 'let s = "abc"  ctx.io.println(s[arr.len - 1..<1])' \
+  'slice [2..1] out of bounds for length 3' 34
+cat > $SCRATCH/opo_strb_ok.opo <<'SBEOF'
+profile app
+func main(ctx: Context) {
+  let s = "abc"
+  let t = format("{}{}", s, "de")
+  let n = s.len
+  ctx.io.println(format("{} {} {} {} {} {}", s[0], t[4], s[0..<n], t[1..=4], s[n..<n].len, t[0..<0].len))
+}
+SBEOF
+sbok=$(./build/opo run $SCRATCH/opo_strb_ok.opo 2>&1)
+if [ "$sbok" = "97 101 abc bcde 0 0" ]; then
+  printf "  ok    in-bounds string indexing and slicing, up to the end and empty, still work\n"
+else
+  printf "  FAIL  in-bounds string indexing/slicing printed: %s\n" "$sbok"; status=1
+fi
 # A trap inside an imported module names the module's file, not the
 # importer's file with the module's line:col (both backends).
 mkdir -p $SCRATCH/btl/lib
