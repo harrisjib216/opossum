@@ -23,7 +23,7 @@ void diag_register_source(const char *path, const char *src) {
 }
 
 /* the file a token's text lives in, or NULL for a synthesized token */
-static const char *file_of(const char *p) {
+const char *diag_file_of(const char *p) {
   if (!p) return NULL;
   for (int i = 0; i < g_nsources; i++)
     if (p >= g_sources[i].start && p <= g_sources[i].end) return g_sources[i].path;
@@ -47,7 +47,7 @@ void diag_add(Diagnostics *d, DiagSeverity sev, int code, Token at,
   dg->code = code;
   dg->line = at.line;
   dg->col = at.col;
-  dg->file = file_of(at.start);
+  dg->file = diag_file_of(at.start);
 
   va_list ap;
   va_start(ap, fmt);

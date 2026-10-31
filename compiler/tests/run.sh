@@ -3601,22 +3601,59 @@ if [ "$nb" = "$cb" ]; then
 else
   printf "  FAIL  in-bounds backends disagree: C=%s native=%s\n" "$cb" "$nb"; status=1
 fi
-# each of these must TRAP (non-zero exit), not return usable memory
-bounds_traps() {   # $1 = label, $2 = body line
+# each of these must TRAP (non-zero exit), not return usable memory, and say
+# where: the opossum file:line:col of the `[`, never the generated C file
+bounds_traps() {   # $1 = label, $2 = body line (line 4), $3 = the trap's text before " at ", $4 = its column
   printf 'profile app\nfunc main(ctx: Context) {\n  let arr: [3]i64 = [10, 20, 30]\n  %s\n}\n' "$2" \
     > $SCRATCH/opo_bounds_bad.opo
+  bwant="opossum: $3 at $SCRATCH/opo_bounds_bad.opo:4:$4"
   if ./build/opo run $SCRATCH/opo_bounds_bad.opo >$SCRATCH/bo.txt 2>&1; then
     printf "  FAIL  %s did NOT trap (printed: %s)\n" "$1" "$(tr '\n' ' ' < $SCRATCH/bo.txt)"; status=1
-  elif grep -q "out of bounds" $SCRATCH/bo.txt; then
-    printf "  ok    %s traps with a bounds diagnostic\n" "$1"
+  elif grep -qxF "$bwant" $SCRATCH/bo.txt; then
+    printf "  ok    %s traps, naming the .opo line:col\n" "$1"
   else
-    printf "  FAIL  %s failed without a bounds diagnostic: %s\n" "$1" "$(tr '\n' ' ' < $SCRATCH/bo.txt)"; status=1
+    printf "  FAIL  %s: wanted '%s', got: %s\n" "$1" "$bwant" "$(tr '\n' ' ' < $SCRATCH/bo.txt)"; status=1
   fi
 }
-bounds_traps "arr[1..<99] sub-slice past the end" 'let b = arr[1..<99]  ctx.io.println(format("{}", b.len))'
-bounds_traps "arr[0..=5] closed range past the end" 'let b = arr[0..=5]  ctx.io.println(format("{}", b.len))'
-bounds_traps "arr[5] element index past the end" 'ctx.io.println(format("{}", arr[5]))'
-bounds_traps "arr[-1] negative element index" 'let i = 0 - 1  ctx.io.println(format("{}", arr[i]))'
+bounds_traps "arr[1..<99] sub-slice past the end" 'let b = arr[1..<99]  ctx.io.println(format("{}", b.len))' \
+  'slice [1..99] out of bounds for length 3' 14
+bounds_traps "arr[0..=5] closed range past the end" 'let b = arr[0..=5]  ctx.io.println(format("{}", b.len))' \
+  'slice [0..6] out of bounds for length 3' 14
+bounds_traps "arr[5] element index past the end" 'ctx.io.println(format("{}", arr[5]))' \
+  'index 5 out of bounds for length 3' 34
+bounds_traps "arr[-1] negative element index" 'let i = 0 - 1  ctx.io.println(format("{}", arr[i]))' \
+  'index -1 out of bounds for length 3' 49
+bounds_traps "a List index past its length" 'var ns = List<i64>{}  ns.append(7)  ctx.io.println(ns[arr.len])' \
+  'index 3 out of bounds for length 1' 56
+bounds_traps "a negative repeat count" 'let s = "ab"  ctx.io.println(s.repeat(arr.len - 4))' \
+  'repeat count -1 is out of range' 34
+# A trap inside an imported module names the module's file, not the
+# importer's file with the module's line:col (both backends).
+mkdir -p $SCRATCH/btl/lib
+cat > $SCRATCH/btl/lib/tmod.opo <<'BTLEOF'
+pub func pick(xs: []i64, i: i64) -> i64 {
+  return xs[i]
+}
+pub func add8(a: i8, b: i8) -> i8 {
+  return a + b
+}
+BTLEOF
+printf 'profile app\nimport lib.tmod\nfunc main(ctx: Context) {\n  let arr: [3]i64 = [10, 20, 30]\n  println(pick(arr, 3))\n}\n' > $SCRATCH/btl/idx.opo
+printf 'profile app\nimport lib.tmod\nfunc main(ctx: Context) {\n  println(add8(100, 28))\n}\n' > $SCRATCH/btl/ovf.opo
+btl_check() {   # $1 = label, $2 = backend, $3 = program, $4 = wanted line
+  set +e
+  ./build/opo $2 $3 >$SCRATCH/btl.txt 2>&1
+  btlrc=$?
+  set -e
+  if [ "$btlrc" != 0 ] && grep -qxF "$4" $SCRATCH/btl.txt; then
+    printf "  ok    %s: a trap in an imported module names the module (%s)\n" "$1" "$2"
+  else
+    printf "  FAIL  %s (%s): exit %s, wanted '%s', got: %s\n" "$1" "$2" "$btlrc" "$4" "$(tr '\n' ' ' < $SCRATCH/btl.txt)"; status=1
+  fi
+}
+btl_check "bounds" run $SCRATCH/btl/idx.opo "opossum: index 3 out of bounds for length 3 at $SCRATCH/btl/lib/tmod.opo:2:12"
+btl_check "overflow" run $SCRATCH/btl/ovf.opo "opossum: integer overflow in \`+\` on i8 at $SCRATCH/btl/lib/tmod.opo:5:12"
+btl_check "overflow" native $SCRATCH/btl/ovf.opo "opossum: integer overflow in \`+\` on i8 at $SCRATCH/btl/lib/tmod.opo:5:12"
 
 echo
 echo "== bool rendering (native matches the C backend) =="

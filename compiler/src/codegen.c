@@ -405,6 +405,23 @@ static void gen_str_lit_tok(Gen *g, Token t) {
   free(bytes);
 }
 
+/* `"<file>:<line>:<col>"`, a C string literal naming the opossum source a
+ * trap fired in. A token inside an imported module names that module's file,
+ * not the program's (diag_file_of). Every runtime trap takes its location this
+ * way: overflow, conversion, bounds, `repeat`. */
+static void emit_trap_loc(Gen *g, Token at) {
+  const char *p = diag_file_of(at.start);
+  if (!p) p = (g->d && g->d->path) ? g->d->path : "<input>";
+  bemit(&g->out, "\"");
+  for (; *p; p++) {
+    char s[2] = {*p, 0};
+    if (*p == '"' || *p == '\\') bemit(&g->out, "\\");
+    bemit(&g->out, s);
+  }
+  char b[32];
+  snprintf(b, sizeof(b), ":%d:%d\"", at.line, at.col);
+  bemit(&g->out, b);
+}
 static void unsupported(Gen *g, Token at, const char *what) {
   diag_add(g->d, DIAG_ERROR, CODEGEN_E_UNSUPPORTED, at,
            "code generation does not support %s yet", what);
@@ -2415,7 +2432,7 @@ static void gen_call(Gen *g, Node *n) {
           if (name_is(callee->tok, "repeat")) bemit(&g->out, ")");
         }
         /* a trap names where it fired, like the bounds checks */
-        if (name_is(callee->tok, "repeat")) bemit(&g->out, ", __FILE__, __LINE__");
+        if (name_is(callee->tok, "repeat")) { bemit(&g->out, ", "); emit_trap_loc(g, callee->tok); }
         bemit(&g->out, ")");
         return;
       }
@@ -2616,7 +2633,8 @@ static void gen_call(Gen *g, Node *n) {
       emit_elem_ctype(g, src); bemit(&g->out, " ");
       bemit_tok(&g->out, params->kids[0]->tok);
       bemit(&g->out, " = OPO_AT("); emit_elem_ctype(g, src); bemit(&g->out, ", ");
-      bemit(&g->out, s); bemit(&g->out, ", "); bemit(&g->out, i); bemit(&g->out, "); ");
+      bemit(&g->out, s); bemit(&g->out, ", "); bemit(&g->out, i); bemit(&g->out, ", ");
+      emit_trap_loc(g, n->tok); bemit(&g->out, "); ");
       Token esn = (struct_find(g, src) || tagged_find(g, src)) ? src : (Token){0};
       var_set_n(g, params->kids[0]->tok, ty_from_name(src), esn, 0, src);
     }
@@ -2643,6 +2661,7 @@ static void gen_call(Gen *g, Node *n) {
       bemit(&g->out, s); bemit(&g->out, ".len; "); bemit(&g->out, i); bemit(&g->out, "++) { ");
       emit_elem_ctype(g, elem); bemit(&g->out, " __xv=OPO_AT("); emit_elem_ctype(g, elem);
       bemit(&g->out, ", "); bemit(&g->out, s); bemit(&g->out, ", "); bemit(&g->out, i);
+      bemit(&g->out, ", "); emit_trap_loc(g, n->tok);
       bemit(&g->out, "); if (!__xh || __xv>__xm) { __xm=__xv; __xh=true; } } (Opt_");
       bemit_tok(&g->out, elem); bemit(&g->out, "){ __xh, __xm }; })");
       return;
@@ -3252,18 +3271,6 @@ static void emit_cast_operand(Gen *g, const char *ct, Node *x, const char *raw) 
 /* the source location a runtime trap reports, as a C string literal — the
  * opossum file:line:col, not the generated C, so the message names the code the
  * programmer wrote */
-static void emit_trap_loc(Gen *g, Token at) {
-  const char *p = (g->d && g->d->path) ? g->d->path : "<input>";
-  bemit(&g->out, "\"");
-  for (; *p; p++) {
-    char s[2] = {*p, 0};
-    if (*p == '"' || *p == '\\') bemit(&g->out, "\\");
-    bemit(&g->out, s);
-  }
-  char b[32];
-  snprintf(b, sizeof(b), ":%d:%d\"", at.line, at.col);
-  bemit(&g->out, b);
-}
 /* `, <bits>, "<type>", "<file:line:col>")` — the trailing arguments every
  * trapping helper takes */
 static void emit_trap_args(Gen *g, const NumInfo *k, Token at, int with_bits) {
@@ -4066,7 +4073,7 @@ static void gen_expr_node(Gen *g, Node *n) {
         bemit(&g->out, "; opo_slice_chk("); bemit(&g->out, lo);
         bemit(&g->out, ", "); bemit(&g->out, hi);
         bemit(&g->out, ", (long long)"); bemit(&g->out, sv);
-        bemit(&g->out, ".len, __FILE__, __LINE__)");
+        bemit(&g->out, ".len, "); emit_trap_loc(g, n->tok); bemit(&g->out, ")");
         bemit(&g->out, "; (OpoSlice){ (void*)((char*)"); bemit(&g->out, sv);
         bemit(&g->out, ".ptr + (size_t)"); bemit(&g->out, lo);
         bemit(&g->out, " * sizeof("); emit_elem_ctype(g, selem);
@@ -4084,6 +4091,7 @@ static void gen_expr_node(Gen *g, Node *n) {
         gen_expr(g, base);
         bemit(&g->out, ", ");
         gen_expr(g, idx);
+        bemit(&g->out, ", "); emit_trap_loc(g, n->tok);
         bemit(&g->out, ")");
         return;
       }
@@ -4107,6 +4115,7 @@ static void gen_expr_node(Gen *g, Node *n) {
         emit_elem_ctype(g, elem);
         bemit(&g->out, ", "); bemit(&g->out, ix); bemit(&g->out, ", ");
         gen_expr(g, idx);
+        bemit(&g->out, ", "); emit_trap_loc(g, n->tok);
         bemit(&g->out, "); })");
         return;
       }
@@ -4116,6 +4125,7 @@ static void gen_expr_node(Gen *g, Node *n) {
       gen_expr(g, base);
       bemit(&g->out, ", ");
       gen_expr(g, idx);
+      bemit(&g->out, ", "); emit_trap_loc(g, n->tok);
       bemit(&g->out, ")");
       return;
     }
@@ -6010,6 +6020,7 @@ static void gen_for(Gen *g, Node *n, int fi) {
       bemit(&g->out, sv);
       bemit(&g->out, ", ");
       bemit(&g->out, iv);
+      bemit(&g->out, ", "); emit_trap_loc(g, n->tok);
       bemit(&g->out, eo ? "));\n" : ");\n");
       Token esn = (struct_find(g, elem) || tagged_find(g, elem)) ? elem : (Token){0};
       var_set_n(g, ename->tok, ty_from_name(elem), esn, 0, elem);
@@ -6087,6 +6098,7 @@ static void gen_for(Gen *g, Node *n, int fi) {
       bemit(&g->out, "OPO_LIST_AT(");
       emit_elem_ctype(g, elem);
       bemit(&g->out, ", "); bemit(&g->out, lv); bemit(&g->out, ", "); bemit(&g->out, iv);
+      bemit(&g->out, ", "); emit_trap_loc(g, n->tok);
       bemit(&g->out, eo ? "));\n" : ");\n");
       bind_elem(g, pat->tok, elem, elem_type_node(g, iter));
       if (eo) own_last(g, pat->tok, eo);
@@ -6125,6 +6137,7 @@ static void gen_for(Gen *g, Node *n, int fi) {
       bemit(&g->out, sv);
       bemit(&g->out, ", ");
       bemit(&g->out, iv);
+      bemit(&g->out, ", "); emit_trap_loc(g, n->tok);
       bemit(&g->out, eo ? "));\n" : ");\n");
       bind_elem(g, pat->tok, elem, elem_type_node(g, iter));
       if (eo) own_last(g, pat->tok, eo);
@@ -7763,7 +7776,7 @@ static const char *RUNTIME =
     "  if (k && dst != s.ptr) memmove(dst, s.ptr, k * esz);\n"
     "  if (k < n) memset((char *)dst + k * esz, 0, (n - k) * esz);\n"
     "  return (OpoSlice){ dst, n }; }\n"
-    "#define OPO_AT(T, s, i) (((T*)(s).ptr)[opo_idx_chk((long long)(i), (long long)(s).len, __FILE__, __LINE__)])\n\n"
+    "#define OPO_AT(T, s, i, at) (((T*)(s).ptr)[opo_idx_chk((long long)(i), (long long)(s).len, at)])\n\n"
     /* --- strings are reference-counted (§11a). A string is a `const char *`
        to NUL-terminated bytes, so every runtime call reads it as before; the
        bytes of a heap string follow a header holding its count, its length
@@ -7964,17 +7977,18 @@ static const char *RUNTIME =
     "#define opo_assert(c) do { if (!(c)) opo_fail(\"assertion failed\", __FILE__, __LINE__); } while (0)\n"
     "#define opo_unreachable() opo_fail(\"reached unreachable code\", __FILE__, __LINE__)\n"
     /* --- bounds checks: an out-of-range index is a bug, so trap rather than
-       hand back memory outside the backing store (SYNTAX.md 11d) --- */
-    "static long long opo_idx_chk(long long i, long long len, const char *file, int line){\n"
+       hand back memory outside the backing store (SYNTAX.md 11d). `at` is the
+       opossum file:line:col of the `[`. --- */
+    "static long long opo_idx_chk(long long i, long long len, const char *at){\n"
     "  if (i < 0 || i >= len){\n"
-    "    fprintf(stderr, \"opossum: index %lld out of bounds for length %lld at %s:%d\\n\",\n"
-    "            i, len, file, line);\n"
+    "    fprintf(stderr, \"opossum: index %lld out of bounds for length %lld at %s\\n\",\n"
+    "            i, len, at);\n"
     "    abort(); }\n"
     "  return i;\n}\n"
-    "static void opo_slice_chk(long long lo, long long hi, long long len, const char *file, int line){\n"
+    "static void opo_slice_chk(long long lo, long long hi, long long len, const char *at){\n"
     "  if (lo < 0 || hi > len || hi < lo){\n"
-    "    fprintf(stderr, \"opossum: slice [%lld..%lld] out of bounds for length %lld at %s:%d\\n\",\n"
-    "            lo, hi, len, file, line);\n"
+    "    fprintf(stderr, \"opossum: slice [%lld..%lld] out of bounds for length %lld at %s\\n\",\n"
+    "            lo, hi, len, at);\n"
     "    abort(); }\n}\n"
     /* --- strings (NUL-terminated; methods return fresh heap copies) --- */
     "static bool opo_streq(const char *a, const char *b){ return strcmp(a,b)==0; }\n"
@@ -8135,7 +8149,7 @@ static const char *RUNTIME =
     "static void *opo_list_slot(OpoList *l){\n"
     "  if (l->len==l->cap){ if(!l->p) opo_coll_born(); l->cap=l->cap?l->cap*2:8; l->p=realloc(l->p,l->cap*l->esz); }\n"
     "  return (char*)l->p + (l->len++)*l->esz; }\n"
-    "#define OPO_LIST_AT(T,l,i) (((T*)(l).p)[opo_idx_chk((long long)(i), (long long)(l).len, __FILE__, __LINE__)])\n"
+    "#define OPO_LIST_AT(T,l,i,at) (((T*)(l).p)[opo_idx_chk((long long)(i), (long long)(l).len, at)])\n"
     /* pervasive-ARC (collections): free a non-escaping local's backing at scope
      * exit; a live counter proves the leak is gone. */
     "static long opo_coll_live = 0;\n"
@@ -8195,10 +8209,10 @@ static const char *RUNTIME =
     "static const char *opo_str_lower(const char *s){\n"
     "  size_t n=strlen(s); char *r=opo_str_dup_n(s,n);\n"
     "  for (size_t i=0;i<n;i++) if (r[i]>='A'&&r[i]<='Z') r[i]=(char)(r[i]-'A'+'a'); return r; }\n"
-    "static const char *opo_str_repeat(const char *s, long long k, const char *file, int line){\n"
+    "static const char *opo_str_repeat(const char *s, long long k, const char *at){\n"
     "  size_t n=strlen(s);\n"
     "  if (k<0 || (n && (unsigned long long)k > (SIZE_MAX-1)/n)){\n"
-    "    fprintf(stderr, \"opossum: repeat count %lld is out of range at %s:%d\\n\", k, file, line);\n"
+    "    fprintf(stderr, \"opossum: repeat count %lld is out of range at %s\\n\", k, at);\n"
     "    abort(); }\n"
     "  size_t tot=n*(size_t)k; char *r=opo_str_alloc(tot);\n"
     "  for (size_t i=0;i<tot;i+=n) memcpy(r+i,s,n);\n"

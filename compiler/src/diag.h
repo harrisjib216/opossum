@@ -34,6 +34,9 @@ typedef struct {
  * compile; every token points into the buffer it was lexed from, which is
  * exactly the information needed. The parser registers each file it reads. */
 void diag_register_source(const char *path, const char *src);
+/* the file whose registered source holds `p` (a token's text), or NULL for a
+ * synthesized token: what a runtime trap names, as a diagnostic does */
+const char *diag_file_of(const char *p);
 
 void diag_init(Diagnostics *d, const char *path);
 void diag_add(Diagnostics *d, DiagSeverity sev, int code, Token at,

@@ -1342,7 +1342,8 @@ static void emit_trap_msg(Asm *a, const char *msg) {
 }
 /* "<file>:<line>:<col>" — the opossum source location a trap reports */
 static void trap_loc(Asm *a, Token at, char *out, size_t n) {
-  snprintf(out, n, "%s:%d:%d", (a->d && a->d->path) ? a->d->path : "<input>",
+  const char *f = diag_file_of(at.start); /* an imported module names its own file */
+  snprintf(out, n, "%s:%d:%d", f ? f : (a->d && a->d->path) ? a->d->path : "<input>",
            at.line, at.col);
 }
 /* the trap a switch expression runs when no arm matched. Sema rejects a
