@@ -3430,7 +3430,7 @@ static void gen_stmt(Asm *a, Node *n) {
           unsupported(a, n->tok, "this returned slice");
           return;
         }
-        emit_defers(a, 0);
+        /* the value first, then the defers (F47): they may change it */
         gen_slice(a, n->kids[0]);
         if (a->cur_sret > 0) { /* into the caller's storage, saved from x8 */
           int sl = loff(a, decl_find(a, a->cur_fn, sret_name()));
@@ -3439,6 +3439,9 @@ static void gen_stmt(Asm *a, Node *n) {
           bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n", sl);
           mov_imm(a, "x1", a->cur_sret);
         }
+        bput(&a->text, "\tstp\tx0, x1, [sp, #-16]!\n");
+        emit_defers(a, 0);
+        bput(&a->text, "\tldp\tx0, x1, [sp], #16\n");
         bfmt(&a->text, "\tb\t%s\n", a->ret_label);
         return;
       }
@@ -3486,12 +3489,19 @@ static void gen_stmt(Asm *a, Node *n) {
           bput(&a->text, "\tmov\tx1, x0\n\tmov\tx0, #1\n");
         }
       } else if (n->nkids > 0) {
-        emit_defers(a, 0); /* defers don't affect the (silent) value computation */
+        /* the value is computed before the defers run (F47): `defer { x = 5 }`
+         * then `return x` returned 5, and a returned string a defer released
+         * or reassigned came back as the new one */
         if (a->arc && type_is_string(a->cur_ret_type)) nstr_own(a, n->kids[0]);
         else
         gen_as(a, n->kids[0], a->cur_ret_float ? T_FLOAT : T_INT);
         if (a->cur_ret_float) emit_round_f32(a, a->cur_ret_nty);
         else emit_narrow(a, a->cur_ret_nty);
+        if (a->ndefer) {
+          if (a->cur_ret_float) push_d0(a); else push_x0(a);
+          emit_defers(a, 0);
+          bput(&a->text, a->cur_ret_float ? "\tldr\td0, [sp], #16\n" : "\tldr\tx0, [sp], #16\n");
+        }
       } else {
         emit_defers(a, 0);
       }

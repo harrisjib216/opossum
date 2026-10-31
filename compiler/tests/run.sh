@@ -636,6 +636,140 @@ else
 fi
 
 echo
+echo "== F47: a return value is computed before the defers run (C, native, obj, self-hosted) =="
+# Natively `return x` ran the defers first and then read x: `var x = 1`,
+# `defer { x = 5 }`, `return x` returned 5 (and `return x + 0`, a float, a u8
+# and a returned [3]i64 the same way), and a returned string that a defer
+# reassigned came back as the new one. C and the self-hosted backend returned
+# 1. The value is computed first now, then the defers run; a string keeps the
+# reference it took, so nothing leaks and nothing is freed early.
+cat > $SCRATCH/opo_f47.opo <<'PROG'
+profile app
+error Bad { no }
+func a1() -> i64 {
+  var x: i64 = 1
+  defer { x = 5 }
+  return x
+}
+func a2() -> i64 {
+  var x: i64 = 1
+  defer { x = 5 }
+  return x + 0
+}
+func a3(i: i64) -> string {
+  var s = format("keep {}", i)
+  defer { s = format("gone {}", i) }
+  return s
+}
+func a4() -> i64? {
+  var x: i64 = 1
+  defer { x = 5 }
+  return x
+}
+func a5() -> f64 {
+  var x: f64 = 1.5
+  defer { x = 5.5 }
+  return x
+}
+func a6(ctx: Context, fail: bool) throws -> i64 {
+  var x: i64 = 1
+  defer { x = 5 }
+  errdefer { ctx.io.println("errdefer ran") }
+  if fail { throw error.no }
+  return x
+}
+func a7(i: i64) -> string? {
+  var s = format("opt {}", i)
+  defer { s = "gone" }
+  return s
+}
+func a9() -> [3]i64 {
+  var xs: [3]i64 = [1, 2, 3]
+  defer { xs[0] = 9 }
+  return xs
+}
+func a10() -> u8 {
+  var b: u8 = 7
+  defer { b = 200 }
+  return b
+}
+func a11(i: i64) throws -> string {
+  var s = format("thr {}", i)
+  defer { s = "gone" }
+  return s
+}
+func work(ctx: Context) {
+  ctx.io.println(a1())
+  ctx.io.println(a2())
+  ctx.io.println(a3(1))
+  ctx.io.println(a4() orelse 0)
+  ctx.io.println(a5())
+  ctx.io.println(a6(ctx, false) catch 0)
+  ctx.io.println(a6(ctx, true) catch 0)
+  ctx.io.println(a7(2) orelse "none")
+  let xs = a9()
+  ctx.io.println(xs[0])
+  ctx.io.println(a10())
+  ctx.io.println(a11(3) catch "bad")
+}
+func main(ctx: Context) {
+  let start = strLive()
+  work(ctx)
+  ctx.io.println(format("live {}", strLive() - start))
+}
+PROG
+f47exp="1|1|keep 1|1|1.5|1|errdefer ran|0|opt 2|1|7|thr 3|live 0|"
+for b in run native obj; do
+  f47o=$(OPO_TMP_PREFIX=$SCRATCH/f47_$b ./build/opo $b $SCRATCH/opo_f47.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$f47o" = "$f47exp" ]; then
+    printf "  ok    %s: return computes its value before the defers change it\n" "$b"
+  else
+    printf "  FAIL  %s return vs defer: %s (want %s)\n" "$b" "$f47o" "$f47exp"; status=1
+  fi
+done
+# the returned string outlives the defer that releases the variable's: no
+# use-after-free (Guard Malloc unmaps freed memory)
+if [ -s $SCRATCH/f47_native.s ] && [ -f /usr/lib/libgmalloc.dylib ] && \
+   clang -o $SCRATCH/f47_gm $SCRATCH/f47_native.s >/dev/null 2>&1; then
+  f47g=$(DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib $SCRATCH/f47_gm 2>/dev/null | tr '\n' '|' || true)
+  if [ "$f47g" = "$f47exp" ]; then
+    printf "  ok    native: the same program runs clean under Guard Malloc\n"
+  else
+    printf "  FAIL  native return vs defer under Guard Malloc: %s\n" "$f47g"; status=1
+  fi
+else
+  printf "  --    skipped the Guard Malloc run (no libgmalloc here)\n"
+fi
+cat > $SCRATCH/opo_f47sh.opo <<'PROG'
+profile app
+func a1() -> i64 {
+  var x: i64 = 1
+  defer { x = 5 }
+  return x
+}
+func a2() -> i64 {
+  var x: i64 = 1
+  defer { x = 5 }
+  return x + 0
+}
+func a5() -> f64 {
+  var x: f64 = 1.5
+  defer { x = 5.5 }
+  return x
+}
+func main(ctx: Context) {
+  ctx.io.println(format("{} {} {}", a1(), a2(), a5()))
+}
+PROG
+./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_f47sh.opo > $SCRATCH/opo_f47sh.s 2>/dev/null || true
+f47s=$(clang $SCRATCH/opo_f47sh.s -o $SCRATCH/opo_f47sh 2>/dev/null && $SCRATCH/opo_f47sh 2>&1 || true)
+if [ "$f47s" = "1 1 1.5" ]; then
+  printf "  ok    self-hosted aarch64: return computes its value before the defers\n"
+else
+  printf "  FAIL  self-hosted aarch64 return vs defer: %s (want 1 1 1.5)\n" "$f47s"; status=1
+fi
+
+echo
 echo "== numeric literals: separators, octal, binary (both backends agree) =="
 # `1_000_000` used to reach C verbatim ("invalid suffix"); 0o755/0b1010 used to
 # reach the native backend as a silent 0 (strtoll base-0 stops at 'o'/'b').
