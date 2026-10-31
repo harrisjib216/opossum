@@ -14861,6 +14861,34 @@ else
 fi
 
 echo
+echo "== a name read as a value is declared =="
+# `println(undefinedVar)` and `Foo{ x: 1 }` with no `Foo` passed sema: clang then
+# reported them with no location, and natively they were E9001s. As a call to
+# nothing declared is, they are E0070.
+und_rejects() {  # $1 = label, $2 = line:col, $3 = a line of main
+  printf 'profile app\nstruct P { x: i64 }\nconst K = 2\nfunc main(ctx: Context) {\n  let p = P{ x: K }\n  ctx.io.println(p.x + sizeOf(i64))\n%s\n}\n' "$3" > $SCRATCH/opo_und.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_und.opo >$SCRATCH/und.txt 2>&1; dc=$?
+  ./build/opo run $SCRATCH/opo_und.opo >$SCRATCH/und_r.txt 2>&1; dr=$?
+  ./build/opo native $SCRATCH/opo_und.opo >$SCRATCH/und_n.txt 2>&1; dn=$?
+  set -e
+  if [ "$dc" -eq 0 ] || [ "$dr" -eq 0 ] || [ "$dn" -eq 0 ]; then
+    printf "  FAIL  %s was accepted (check %s, run %s, native %s)\n" "$1" "$dc" "$dr" "$dn"; status=1
+  elif grep -q "opo_und.opo:$2: error\[E0070\]" $SCRATCH/und.txt && grep -q ': 1 error(s)' $SCRATCH/und.txt &&
+       grep -q "opo_und.opo:$2: error\[E0070\]" $SCRATCH/und_r.txt &&
+       grep -q "opo_und.opo:$2: error\[E0070\]" $SCRATCH/und_n.txt; then
+    printf "  ok    %s is error[E0070] at %s, in both backends\n" "$1" "$2"
+  else
+    printf "  FAIL  %s: expected only error[E0070] at %s, got: %s\n" "$1" "$2" "$(tr '\n' ' ' < $SCRATCH/und.txt)"; status=1
+  fi
+}
+und_rejects "println(undefinedVar)" 7:18 '  ctx.io.println(undefinedVar)'
+und_rejects "undefinedVar + 1 assigned" 8:7 '  var n = 1
+  n = undefinedVar + 1
+  ctx.io.println(n)'
+und_rejects "Foo{ x: 1 } with no Foo" 7:11 '  let f = Foo{ x: 1 }'
+
+echo
 echo "== an array type's length is a constant =="
 # `var w = 3` then `var a: [w]i64` passed sema: C trapped on `a[2]` (length 0)
 # and natively it was E9001; a field `cells: [width]i64` with a top-level

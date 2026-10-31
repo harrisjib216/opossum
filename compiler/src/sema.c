@@ -5142,6 +5142,7 @@ static void check_print_args(Ctx *c, Node *n) {
   }
 }
 
+static int comp_if_declares(Node *n, Token t, int depth);
 /* `u3`, `i10`: an integer of any width (§5), `i128` among them */
 static int is_width_int_name(Token t) {
   if (t.len < 2 || (t.start[0] != 'u' && t.start[0] != 'i')) return 0;
@@ -5172,7 +5173,7 @@ static int is_builtin_fn(Token t) {
 static void check_callee_declared(Ctx *c, Node *n) {
   Node *callee = n->nkids ? n->kids[0] : NULL;
   if (!callee || callee->kind != ND_IDENT || scope_lookup(c->scope, callee->tok) ||
-      is_builtin_fn(callee->tok))
+      is_builtin_fn(callee->tok) || comp_if_declares(c->t->root, callee->tok, 0))
     return;
   for (int i = 0; i < c->t->nenums; i++)
     if (enum_has_variant(&c->t->enums[i], callee->tok)) return;
@@ -5181,15 +5182,73 @@ static void check_callee_declared(Ctx *c, Node *n) {
       callee->tok.len, callee->tok.start);
 }
 
+/* the types a program names without declaring them: the collections, `Box`,
+ * and the capabilities and their test doubles (§11, §12) */
+static int is_builtin_type_name(Token t);
+static int is_builtin_type_value(Token t) {
+  static const char *const b[] = {"List",    "Map",        "Set",       "Channel",
+                                  "Box",     "Weak",       "Context",   "Console",
+                                  "FileSystem", "Net",     "Clock",     "Random",
+                                  "Allocator", "FakeFileSystem", "FakeConsole", "Arena",
+                                  "Response", "type"};
+  for (size_t i = 0; i < sizeof b / sizeof b[0]; i++)
+    if (name_is(t, b[i])) return 1;
+  return is_builtin_type_name(t);
+}
+
+/* `println(undefinedVar)`, `n = undefinedVar + 1`: a name nothing declares,
+ * read as a value. It passed sema; clang reported it with no location, and
+ * natively it was an E9001. A type's name is a value where a builtin takes
+ * one (`sizeOf(i64)`), a bare enum case where a pattern names one, and
+ * `result` is what an `ensures` reads. */
+/* Does a top-level `comp if` (§13) declare `t` in one of its branches? Sema
+ * does not choose a branch, so a name either one declares is declared. */
+static int comp_if_declares(Node *n, Token t, int depth) {
+  if (!n || depth > 8) return 0;
+  for (int i = 0; i < n->nkids; i++) {
+    Node *k = n->kids[i];
+    if (k->kind == ND_IF && (k->flags & F_COMP)) {
+      if (comp_if_declares(k, t, depth + 1)) return 1;
+    } else if (k->kind == ND_BLOCK) {
+      if (comp_if_declares(k, t, depth + 1)) return 1;
+    } else if (depth > 0 && k->kind != ND_BLOCK && tok_eq(k->tok, t) &&
+               (k->kind == ND_VARDECL || k->kind == ND_FUNC || k->kind == ND_STRUCT ||
+                k->kind == ND_ENUM || k->kind == ND_UNION)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static void check_name_declared(Ctx *c, Token t) {
+  if (scope_lookup(c->scope, t) || is_builtin_fn(t) || is_builtin_type_value(t) ||
+      name_is(t, "_") || name_is(t, "result") || is_tvar_type(c, (Type){T_NAMED, 0, t}) ||
+      comp_if_declares(c->t->root, t, 0))
+    return;
+  for (int i = 0; i < c->t->nenums; i++)
+    if (enum_has_variant(&c->t->enums[i], t)) return;
+  ERR(c, SEMA_E_UNKNOWN_FN, t,
+      "`%.*s` is not declared: no binding, function, import or built-in has this name",
+      t.len, t.start);
+}
+
+/* a name that heads a member path or a call, or that a switch pattern names:
+ * its own rules judge it, so only its visibility here */
+static void check_head(Ctx *c, Node *k) {
+  if (k && k->kind == ND_IDENT) check_name_visible(c, k->tok);
+  else check(c, k);
+}
+
 static void check(Ctx *c, Node *n) {
   if (!n) return;
   switch (n->kind) {
     case ND_IDENT:
       check_name_visible(c, n->tok);
+      check_name_declared(c, n->tok);
       return;
     case ND_MEMBER:
     case ND_OPTMEMBER:
-      check_kids(c, n);
+      for (int i = 0; i < n->nkids; i++) check_head(c, n->kids[i]);
       check_member_visible(c, n);
       check_ctx_member(c, n);
       check_struct_member(c, n);
@@ -5209,7 +5268,7 @@ static void check(Ctx *c, Node *n) {
       /* field names/duplicates/order first, then `&x` borrows in the values */
       if (n->nkids > 0) check_structlit(c, n);
       check_mut_structlit(c, n);
-      check_kids(c, n);
+      check_kids(c, n); /* `Foo{ … }` names a declared type, as any value does */
       return;
     case ND_BLOCK: {
       Scope s;
@@ -5369,8 +5428,11 @@ static void check(Ctx *c, Node *n) {
       /* a spliced-in default was checked where it is declared, in its own
        * module; read here it could only produce false errors (a private enum
        * named by a `pub` function's default, say) */
-      for (int i = 0; i < n->nkids; i++)
-        if (!(n->kids[i]->flags & F_DEFAULTED)) check(c, n->kids[i]);
+      for (int i = 0; i < n->nkids; i++) {
+        if (n->kids[i]->flags & F_DEFAULTED) continue;
+        if (i) check(c, n->kids[i]);
+        else check_head(c, n->kids[i]); /* the callee: check_callee_declared's */
+      }
       return;
     case ND_BREAK:
     case ND_CONTINUE:
@@ -5631,7 +5693,10 @@ static void check(Ctx *c, Node *n) {
           for (int e = 0; e < c->t->nenums; e++)
             if (enum_has_variant(&c->t->enums[e], h->tok)) p->flags |= F_ARGSFILLED;
       }
-      check_kids(c, n);
+      for (int i = 0; i < n->nkids; i++) {
+        if (i + 1 < n->nkids) check_head(c, n->kids[i]); /* a pattern */
+        else check(c, n->kids[i]);
+      }
       return;
     case ND_DEFER:
     case ND_ERRDEFER:

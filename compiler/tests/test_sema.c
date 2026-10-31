@@ -119,7 +119,7 @@ int main(void) {
   /* loop control placement */
   expect("break outside loop", "func f() { break }", SEMA_E_LOOPCTL);
   expect("break inside loop ok", "func f() { loop { break } }", 0);
-  expect("continue in for ok", "func f() { for i in xs { continue } }", 0);
+  expect("continue in for ok", "func f(xs: []i64) { for i in xs { continue } }", 0);
 
   /* throws / try effects */
   expect("throw without throws", "func f() { throw error.X }", SEMA_E_THROW);
@@ -271,7 +271,7 @@ int main(void) {
          "  value: i32\n"
          "  pub func bump(self: *Counter, by: i32) { self.value += by }\n"
          "}\n"
-         "func main() throws {\n"
+         "func run(items: []i32) throws {\n"
          "  var c = Counter{ value: 0 }\n"
          "  for i in items { c.bump(i) }\n"
          "}\n",
@@ -785,6 +785,16 @@ int main(void) {
          " return p == q && a[0] < a[1] && c < Color.blue && o == null && s < \"b\" && a.len > 0 }",
          0);
 #undef CMPS
+
+  /* a name read as a value is declared */
+  expect("an undeclared variable", "func f() { println(undefinedVar) }", SEMA_E_UNKNOWN_FN);
+  expect("an undeclared struct literal", "func f() { let p = Foo{ x: 1 } }", SEMA_E_UNKNOWN_FN);
+  expect("names that are declared, built in, patterns or `result` ok",
+         "enum Color { red, blue }\nstruct P { x: i64 }\nconst K = 2\n"
+         "func f(c: Color, a: i64) -> i64\n  ensures result > 0\n{ var fs = FakeFileSystem{}\n"
+         " let l = List<i64>{}\n let p = P{ x: K }\n let n = sizeOf(i64) + sizeOf(P)\n"
+         " let m = switch c { red => 1  blue => 2 }\n return a + m + p.x + n }",
+         0);
 
   /* an array type's length is a constant */
   expect("a var as an array length", "func f() { var w = 3\n var a: [w]i64 }", SEMA_E_ARRAY_LEN);

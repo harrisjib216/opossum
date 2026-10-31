@@ -84,7 +84,7 @@ enum {
   SEMA_E_CTX_MEMBER = 67,     /* `ctx.x` names no member of the built-in `Context` */
   SEMA_E_ORELSE = 68,         /* `a orelse d` where `a` is no optional (§10) */
   SEMA_E_ATTR = 69,           /* `@x` names no attribute (§15) */
-  SEMA_E_UNKNOWN_FN = 70,     /* `f(…)` where nothing named `f` is declared */
+  SEMA_E_UNKNOWN_FN = 70,     /* a name nothing declares, called (`f(…)`) or read */
   SEMA_E_ARRAY_LEN = 71,      /* `[n]T` where `n` is a runtime binding, no constant (§5) */
 };
 
