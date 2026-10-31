@@ -137,11 +137,11 @@ else
   printf "  FAIL  safe_math.opo passed %s/5 tests\n" "$smout"
   status=1
 fi
-iniout=$(./build/opo run ../examples/lib/ini.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$iniout" = "1" ]; then
-  printf "  ok    ini.opo tests pass (Map, string split/slice/indexOf, if-let, optional compares)\n"
+iniout=$(./build/opo run ../examples/lib/ini.opo 2>/dev/null | tr '\n' '|')
+if [ "$iniout" = "ok   parse reads key/value pairs and ignores comments|ok   ini parser survives arbitrary bytes (fuzz: 16 inputs)|all 2 tests passed|" ]; then
+  printf "  ok    ini.opo test and fuzz target pass (Map, string split/slice/indexOf, if-let, optional compares)\n"
 else
-  printf "  FAIL  ini.opo passed %s/1 tests\n" "$iniout"
+  printf "  FAIL  ini.opo printed: %s\n" "$iniout"
   status=1
 fi
 arout=$(./build/opo test ../examples/lib/arena.opo 2>/dev/null | grep -c "^ok  ")
@@ -759,6 +759,79 @@ if [ "$dgot" = "caught Bad seen 5 " ]; then
 else
   printf "  FAIL  discarded catch/try printed: %s\n" "$dgot"; status=1
 fi
+
+echo
+echo "== opo test runs fuzz targets on a fixed set of inputs =="
+# `opo test` skipped `fuzz` blocks without a word: a body of `assert(false)`
+# still reported "all 1 tests passed", and a fuzz-only file did not link (no
+# `main`). Like `go test` running a fuzz target's seed corpus, each target
+# now runs on 16 fixed inputs (ten edge cases, six seeded pseudo-random byte
+# strings), each in a process of its own, and counts as a test. Returning
+# or throwing is fine (§18); a trap or a crash fails it, naming the input.
+printf 'profile app\ntest "plain" { assert(true) }\nfuzz "never true" (input: []byte) {\n  assert(false)\n}\n' > $SCRATCH/opo_fz1.opo
+set +e
+./build/opo test $SCRATCH/opo_fz1.opo > $SCRATCH/fz1.out 2> $SCRATCH/fz1.err; fz1rc=$?
+set -e
+if [ "$fz1rc" = "1" ] && [ "$(tr '\n' '|' < $SCRATCH/fz1.out)" = "ok   plain|" ] &&
+   [ "$(tr '\n' '|' < $SCRATCH/fz1.err)" = "opossum: assertion failed at $SCRATCH/opo_fz1.opo:4:3|opossum: fuzz input 1 of 16 failed: \"\" (0 bytes)|FAIL never true|1 test(s) failed|" ]; then
+  printf "  ok    a fuzz body of assert(false) fails, on the empty input, by name\n"
+else
+  printf "  FAIL  assert(false) fuzz: rc %s out '%s' err '%s'\n" "$fz1rc" \
+         "$(tr '\n' '|' < $SCRATCH/fz1.out)" "$(tr '\n' '|' < $SCRATCH/fz1.err)"; status=1
+fi
+# the inputs are the same every run: their lengths, and their byte sums
+printf 'profile core\nfuzz "lengths" (input: []byte) {\n  println(input.len)\n}\nfuzz "sums" (input: []byte) {\n  var sum: u64 = 0\n  for b in input { sum = sum + u64(b) }\n  println(sum)\n}\n' > $SCRATCH/opo_fz2.opo
+fz2=$(./build/opo test $SCRATCH/opo_fz2.opo 2>&1 | tr '\n' ' ')
+if [ "$fz2" = "0 1 1 1 2 1 6 12 5 1 11 30 4 64 63 6 ok   lengths (fuzz: 16 inputs) 0 0 255 48 94 10 330 1160 892 195 1220 3564 636 8169 8453 551 ok   sums (fuzz: 16 inputs) all 2 tests passed " ]; then
+  printf "  ok    a fuzz-only file builds and runs every target on the same 16 inputs\n"
+else
+  printf "  FAIL  fuzz inputs: %s\n" "$fz2"; status=1
+fi
+# the failing input is named, escaped
+printf 'profile app\nfuzz "minus one" (input: []byte) {\n  if input.len == 2 && input[0] == 45 { assert(false) }\n}\nfuzz "eleven" (input: []byte) {\n  assert(input.len != 11)\n}\n' > $SCRATCH/opo_fz3.opo
+set +e
+./build/opo test $SCRATCH/opo_fz3.opo > $SCRATCH/fz3.out 2> $SCRATCH/fz3.err; fz3rc=$?
+set -e
+if [ "$fz3rc" = "1" ] && [ ! -s $SCRATCH/fz3.out ] &&
+   grep -qxF 'opossum: fuzz input 5 of 16 failed: "-1" (2 bytes)' $SCRATCH/fz3.err &&
+   grep -qxF 'opossum: fuzz input 11 of 16 failed: "F=\x08\xc8\xfa\xe5=(=\x80p" (11 bytes)' $SCRATCH/fz3.err &&
+   grep -qx 'FAIL minus one' $SCRATCH/fz3.err && grep -qx '2 test(s) failed' $SCRATCH/fz3.err; then
+  printf "  ok    the first input that traps is reported, bytes escaped\n"
+else
+  printf "  FAIL  failing fuzz input report: rc %s err '%s'\n" "$fz3rc" "$(tr '\n' '|' < $SCRATCH/fz3.err)"; status=1
+fi
+# throwing is an outcome a fuzz target may have; and opo run of a file with
+# no main runs its fuzz targets as well
+printf 'profile app\nerror E { Bad }\nfunc no(b: []byte) throws -> i64 { throw error.Bad }\nfuzz "always throws" (input: []byte) {\n  let v = try no(input)\n  assert(v == 0)\n}\n' > $SCRATCH/opo_fz4.opo
+fz4t=$(./build/opo test $SCRATCH/opo_fz4.opo 2>&1 | tr '\n' '|')
+fz4r=$(./build/opo run $SCRATCH/opo_fz4.opo 2>&1 | tr '\n' '|')
+if [ "$fz4t" = "ok   always throws (fuzz: 16 inputs)|all 1 tests passed|" ] && [ "$fz4r" = "$fz4t" ]; then
+  printf "  ok    a fuzz target that throws on every input passes (opo test and opo run)\n"
+else
+  printf "  FAIL  throwing fuzz target: test '%s' run '%s'\n" "$fz4t" "$fz4r"; status=1
+fi
+# what the runner cannot run yet is refused, not skipped: a fuzz target that
+# takes anything but one []byte, and a property-based `forall` test (it
+# reached clang with its parameters undeclared)
+fz_refuses() {  # $1 = label, $2 = line:col, $3 = text, $4 = program
+  printf '%s\n' "$4" > $SCRATCH/opo_fzr.opo
+  set +e
+  ./build/opo test $SCRATCH/opo_fzr.opo > $SCRATCH/fzr.txt 2>&1; frc=$?
+  set -e
+  if [ "$frc" != "0" ] && grep -qF "opo_fzr.opo:$2: error[E9001]: code generation does not support $3 yet" $SCRATCH/fzr.txt; then
+    printf "  ok    %s is E9001 at %s\n" "$1" "$2"
+  else
+    printf "  FAIL  %s: rc %s: %s\n" "$1" "$frc" "$(tr '\n' ' ' < $SCRATCH/fzr.txt)"; status=1
+  fi
+}
+fz_refuses "a fuzz target taking a string" 2:6 'a fuzz target that does not take one `[]byte` input' 'profile app
+fuzz "takes a string" (s: string) {
+  assert(s.len >= 0)
+}'
+fz_refuses "a forall test" 2:6 'a property-based `forall` test' 'profile app
+test "prop" forall (xs: []i32) {
+  assert(xs.len >= 0)
+}'
 
 echo
 echo "== native aarch64 backend (opo native) =="

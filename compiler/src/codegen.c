@@ -7436,23 +7436,78 @@ static void gen_free_func(Gen *g, Node *fn) {
 static const char k_test_runtime[] =
     "#ifndef OPO_XSTR\n#define OPO_XSTR2(x) #x\n#define OPO_XSTR(x) OPO_XSTR2(x)\n#endif\n"
     "extern int opo_waitpid_(int, int *, int) __asm__(OPO_XSTR(__USER_LABEL_PREFIX__) \"waitpid\");\n"
+    /* the exit status of child `pid`, or -1 when a signal ended it */
+    "static int opo_child_wait(int pid){\n"
+    "  int st = 0;\n"
+    "  if (opo_waitpid_(pid, &st, 0) != pid) return -1;\n"
+    "  if ((st & 0x7f) == 0) return (st >> 8) & 0xff; /* it exited */\n"
+    "  if ((st & 0x7f) != 6) /* not SIGABRT, which a trap raises after its message */\n"
+    "    fprintf(stderr, \"opossum: the test crashed: %s\\n\", strsignal(st & 0x7f));\n"
+    "  return -1;\n}\n"
     /* 0: it passed; 1: it threw, trapped or crashed */
     "static int opo_run_test(int (*t)(void)){\n"
     "  fflush(stdout); fflush(stderr);\n"
     "  int pid = fork();\n"
     "  if (pid < 0) return t() != 0; /* no process to spare: run it here */\n"
     "  if (pid == 0){ int r = t(); fflush(stdout); fflush(stderr); _exit(r != 0); }\n"
-    "  int st = 0;\n"
-    "  if (opo_waitpid_(pid, &st, 0) != pid) return 1;\n"
-    "  if ((st & 0x7f) == 0) return ((st >> 8) & 0xff) != 0; /* it exited */\n"
-    "  if ((st & 0x7f) != 6) /* not SIGABRT, which a trap raises after its message */\n"
-    "    fprintf(stderr, \"opossum: the test crashed: %s\\n\", strsignal(st & 0x7f));\n"
-    "  return 1;\n}\n";
+    "  return opo_child_wait(pid) != 0;\n}\n";
+
+/* What `opo test` runs a fuzz target on (§18): the way `go test` runs a fuzz
+ * target's seed corpus, a fixed set of inputs, the same on every run — ten
+ * edge cases (empty, a NUL, 0xff, digits, a sign, a newline, a key = value
+ * line, plain text, valid and truncated UTF-8), then six byte strings of 1 to
+ * 64 bytes from splitmix64 with fixed seeds. A fuzz target may return or
+ * throw on any input; a trap or a crash fails it, naming the input. Each
+ * input runs in a child process, as each test does. (`opo fuzz`, which would
+ * search for new inputs, does not exist yet.) */
+static const char k_fuzz_runtime[] =
+    "#define OPO_FUZZ_N 16\n"
+    "static uint64_t opo_sm64(uint64_t *s){\n"
+    "  uint64_t z = (*s += 0x9E3779B97F4A7C15ull);\n"
+    "  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;\n"
+    "  z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;\n"
+    "  return z ^ (z >> 31);\n}\n"
+    "static size_t opo_fuzz_input(int k, unsigned char *b){ /* b holds 64 */\n"
+    "  static const char *fx[] = {\"\", \"\\0\", \"\\xff\", \"0\", \"-1\", \"\\n\", \"a = b\\n\",\n"
+    "                            \"hello, world\", \"\\xc3\\xa9\\xe2\\x82\\xac\", \"\\xc3\"};\n"
+    "  static const size_t fl[] = {0, 1, 1, 1, 2, 1, 6, 12, 5, 1};\n"
+    "  if (k < 10){ memcpy(b, fx[k], fl[k]); return fl[k]; }\n"
+    "  uint64_t s = (uint64_t)k;\n"
+    "  size_t n = 1 + (size_t)(opo_sm64(&s) % 64);\n"
+    "  for (size_t i = 0; i < n; i++) b[i] = (unsigned char)opo_sm64(&s);\n"
+    "  return n;\n}\n"
+    "static void opo_fuzz_report(int k, const unsigned char *b, size_t n){\n"
+    "  fprintf(stderr, \"opossum: fuzz input %d of %d failed: \\\"\", k + 1, OPO_FUZZ_N);\n"
+    "  for (size_t i = 0; i < n; i++){\n"
+    "    unsigned c = b[i];\n"
+    "    if (c == '\"' || c == '\\\\') fprintf(stderr, \"\\\\%c\", c);\n"
+    "    else if (c == '\\n') fputs(\"\\\\n\", stderr);\n"
+    "    else if (c >= 0x20 && c < 0x7f) fputc((int)c, stderr);\n"
+    "    else fprintf(stderr, \"\\\\x%02x\", c);\n"
+    "  }\n"
+    "  fprintf(stderr, \"\\\" (%zu byte%s)\\n\", n, n == 1 ? \"\" : \"s\");\n}\n"
+    /* 0: no input made it trap or crash; 1: one did (reported) */
+    "static int opo_run_fuzz(int (*f)(OpoSlice)){\n"
+    "  unsigned char b[64];\n"
+    "  for (int k = 0; k < OPO_FUZZ_N; k++){\n"
+    "    size_t n = opo_fuzz_input(k, b);\n"
+    "    OpoSlice in = { b, n };\n"
+    "    fflush(stdout); fflush(stderr);\n"
+    "    int pid = fork();\n"
+    "    if (pid < 0){ (void)f(in); continue; } /* no process to spare: run it here */\n"
+    "    if (pid == 0){ (void)f(in); fflush(stdout); fflush(stderr); _exit(0); }\n"
+    "    if (opo_child_wait(pid) != 0){ opo_fuzz_report(k, b, n); return 1; }\n"
+    "  }\n"
+    "  return 0;\n}\n";
 
 /* a `test "name" { ... }` block becomes a function returning 0 on success.
  * Its body is a throws-void context: `try`/`throw`/`catch` work, and a failed
  * assertion aborts (a bug in the code under test). */
 static void gen_test_func(Gen *g, Node *t, int idx) {
+  if (t->flags & F_FORALL) { /* it reached clang with its parameters undeclared */
+    unsupported(g, t->tok, "a property-based `forall` test");
+    return;
+  }
   g->nvars = 0;
   g->self_ptr = 0;
   g->cur_struct = (Token){0};
@@ -7473,6 +7528,43 @@ static void gen_test_func(Gen *g, Node *t, int idx) {
   char sig[64];
   snprintf(sig, sizeof(sig), "static int opo_test_%d(void) {\n", idx);
   bemit(&g->out, sig);
+  fn_begin(g, 1);
+  Node *body = find_kid(t, ND_BLOCK);
+  collect_free_colls(g, body, body);
+  if (body)
+    for (int i = 0; i < body->nkids; i++) gen_stmt(g, body->kids[i]);
+  emit_defers(g, 0);
+  emit_box_releases(g, NULL);
+  emit_coll_frees(g);
+  emit_releases(g, 0);
+  bemit(&g->out, "return 0;\n}\n\n");
+  fn_end(g);
+}
+
+/* a `fuzz "name" (input: []byte) { ... }` target becomes a function of its
+ * input, run on the inputs k_fuzz_runtime makes. Its body is a throws-void
+ * context, as a test's is: a thrown error is an outcome a fuzz target may
+ * have (§18), a trap is not. */
+static void gen_fuzz_func(Gen *g, Node *t, int idx) {
+  Node *params = find_kid(t, ND_PARAMS);
+  Node *p = params && params->nkids == 1 ? params->kids[0] : NULL;
+  Node *pt = p ? param_type(p) : NULL;
+  Node *et = pt && pt->kind == ND_TYPE_SLICE ? seq_elem_type(pt) : NULL;
+  if (!et || et->kind != ND_TYPE_NAME || !(name_is(et->tok, "byte") || name_is(et->tok, "u8"))) {
+    unsupported(g, t->tok, "a fuzz target that does not take one `[]byte` input");
+    return;
+  }
+  seed_body(g, t, (Token){0}, 0); /* the input is in scope, as a parameter is */
+  g->ret_opt = (Token){0};
+  g->cur_throw_kind = 1; /* propagate errors as a nonzero int */
+  g->cur_res_name = (Token){0};
+  g->cur_ret_type = NULL;
+  g->cur_sret = 0;
+  char sig[64];
+  snprintf(sig, sizeof(sig), "static int opo_fuzz_%d(OpoSlice ", idx);
+  bemit(&g->out, sig);
+  bemit_tok(&g->out, p->tok);
+  bemit(&g->out, ") {\n");
   fn_begin(g, 1);
   Node *body = find_kid(t, ND_BLOCK);
   collect_free_colls(g, body, body);
@@ -8781,12 +8873,21 @@ char *codegen_c(Node *root, Diagnostics *out) {
       gen_free_func(g, root->kids[i]);
 
   /* test blocks → test functions */
-  int ntests = 0, has_main = 0;
+  int ntests = 0, nfuzz = 0, has_main = 0;
   for (int i = 0; i < root->nkids; i++) {
     if (root->kids[i]->kind == ND_TEST) gen_test_func(g, root->kids[i], ntests++);
+    else if (root->kids[i]->kind == ND_FUZZ) nfuzz++;
     else if (root->kids[i]->kind == ND_FUNC && name_is(root->kids[i]->tok, "main"))
       has_main = 1;
   }
+  /* the runner `main` is synthesized in test mode, and for a file with tests
+   * or fuzz targets and no `main` of its own */
+  int runner = g_test_mode || (!has_main && ntests + nfuzz > 0);
+  /* fuzz targets → functions of their input; only the runner calls them, so
+   * only it compiles them (a program's `main` never did) */
+  if (runner)
+    for (int i = 0, k = 0; i < root->nkids; i++)
+      if (root->kids[i]->kind == ND_FUZZ) gen_fuzz_func(g, root->kids[i], k++);
 
   /* user main, if any (skipped in test mode so the runner owns `main`) */
   if (!g_test_mode)
@@ -8795,34 +8896,40 @@ char *codegen_c(Node *root, Diagnostics *out) {
         gen_free_func(g, root->kids[i]);
 
   /* `opo test` of a file with no tests says so (it failed to link: no main) */
-  if (g_test_mode && ntests == 0)
+  if (g_test_mode && ntests + nfuzz == 0)
     bemit(&g->out, "int main(void) {\n  printf(\"no tests to run\\n\");\n  return 0;\n}\n");
-  /* synthesize a test runner when there's no user main, or in test mode */
-  if ((g_test_mode || !has_main) && ntests > 0) {
+  /* the runner: each test, and each fuzz target, in source order */
+  else if (runner) {
     bemit(&g->out, k_test_runtime);
+    if (nfuzz) bemit(&g->out, k_fuzz_runtime);
     bemit(&g->out, "int main(void) {\n  int __fail = 0;\n");
-    int k = 0;
+    int kt = 0, kf = 0;
     for (int i = 0; i < root->nkids; i++) {
-      if (root->kids[i]->kind != ND_TEST) continue;
+      int fz = root->kids[i]->kind == ND_FUZZ;
+      if (root->kids[i]->kind != ND_TEST && !fz) continue;
       char line[128];
       Token nm = root->kids[i]->tok; /* the quoted test name */
       /* the name is passed as an ARGUMENT, never as the format string — a test
          named "…%s…" would otherwise read garbage off the varargs list */
-      snprintf(line, sizeof(line),
-               "  if (opo_run_test(opo_test_%d)) { fprintf(stderr, \"FAIL %%s\\n\", ", k);
+      if (fz)
+        snprintf(line, sizeof(line),
+                 "  if (opo_run_fuzz(opo_fuzz_%d)) { fprintf(stderr, \"FAIL %%s\\n\", ", kf++);
+      else
+        snprintf(line, sizeof(line),
+                 "  if (opo_run_test(opo_test_%d)) { fprintf(stderr, \"FAIL %%s\\n\", ", kt++);
       bemit(&g->out, line);
       bemit_strlit(&g->out, nm);
-      bemit(&g->out, "); __fail++; }\n  else printf(\"ok   %s\\n\", ");
+      bemit(&g->out, fz ? "); __fail++; }\n  else printf(\"ok   %s (fuzz: %d inputs)\\n\", "
+                        : "); __fail++; }\n  else printf(\"ok   %s\\n\", ");
       bemit_strlit(&g->out, nm);
-      bemit(&g->out, ");\n");
-      k++;
+      bemit(&g->out, fz ? ", OPO_FUZZ_N);\n" : ");\n");
     }
     bemit(&g->out,
           "  fflush(stdout);\n"
           "  if (__fail) { fprintf(stderr, \"%d test(s) failed\\n\", __fail); return 1; }\n"
           "  printf(\"all %d tests passed\\n\", " );
     char cnt[16];
-    snprintf(cnt, sizeof(cnt), "%d);\n", ntests);
+    snprintf(cnt, sizeof(cnt), "%d);\n", ntests + nfuzz);
     bemit(&g->out, cnt);
     bemit(&g->out, "  return 0;\n}\n");
   }
