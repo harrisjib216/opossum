@@ -196,6 +196,7 @@ allocation. So `[]Point` is a flat, contiguous array of points — cache-friendl
 of pointers to heap objects. You opt **into** the heap explicitly with a pointer (`*T`) or by
 putting data in a growable collection/string (which allocates; ARC manages that allocation in
 `app`, you manage it in `core`). Copies of large values are explicit; pass `&value` to avoid one.
+A fixed array's length is part of its type, `[N]T`, so `N` is a compile-time constant (§11d).
 
 Literals:
 ```opossum
@@ -288,16 +289,20 @@ func half(x: i32) -> i32 { return x / 2 }
 half(b)                // ❌ compile error: b is i64, the parameter is i32
 half(i32(b))           // ✅ checked narrowing
 ```
-A compound assignment `t op= v` is `t = t op v`, so `t` and `v` have one type; a constant
-adapts to `t`. The count of `<<=` and `>>=` is a shift count, which may have any integer type
-(above). A conversion `T(x)` and unary `-` and `~` take a number, and an index takes an
-integer (§11d): a bool, a string, an optional, a struct or an enum value there is a compile
-error.
+A compound assignment `t op= v` is `t = t op v`, so `t` and `v` have one type, a constant
+adapts to `t`, and `op=` has `op`'s rules: `s += "b"` on a string is an error because
+`s + "b"` is, and so is `b |= false` on a bool. The count of `<<=` and `>>=` is a shift count,
+which may have any integer type (above). A conversion `T(x)` and unary `-` take a number, and
+an index takes an integer (§11d): a bool, a string, an optional, a struct or an enum value
+there is a compile error. `%`, the bitwise `&` `|` `^` `~`, the shifts and the wrapping
+`+%` `-%` `*%` work on an integer's bits or width, so they take integers only: on a float they
+are a compile error too.
 ```opossum
 var t: i32 = 0
 t += b                 // ❌ compile error: i32 += i64
 t += i32(b)            // ✅
 let one = i64(true)    // ❌ compile error: T(x) converts a number
+let r = 2.5 % 2.0      // ❌ compile error: `%` takes integers
 ```
 There is **no operator overloading** for user types in v1 (it's a common source of magic). We
 may add a narrow, well-defined form later for numeric/vector/matrix types the graphics stack
@@ -415,6 +420,9 @@ let label = switch code {
   else => "unknown"
 }
 ```
+The subject is evaluated once, whatever the number of arms. A string pattern matches by
+contents, as `==` compares strings.
+
 With tagged unions, arms **bind** the payload (§9):
 ```opossum
 switch shape {
@@ -604,6 +612,11 @@ An error value is always written `error.Name`, in a `throw` and in a comparison 
 set's name is a type, not a prefix for its values: `throw FileError.NotFound` is a compile
 error; write `throw error.NotFound`.
 
+`defer`s run last-registered first. A `return` computes its value before they run, so
+`defer { x = 5 }` does not change what `return x` returns. An error that leaves through `try`
+or `throw` runs the `defer`s and `errdefer`s alike. (When a `defer` inside a loop runs is
+still open, §20.)
+
 ---
 
 ## 11. Memory
@@ -687,6 +700,20 @@ A length is an `i64`, as Go's `len` is an `int`: `.len` of a string, an array, a
 `i32(sl.len)`. An index may be any integer type; a float, a bool or an enum value is a compile
 error.
 
+An array literal with no declared type has its elements' type. Constants alone make it an
+array of `i64`, or of `f64` if one of them is a float (§6's defaults); otherwise the first
+element with a type of its own decides, and every other element must have that type, a
+constant fitting it. With a declared type, every element must have the element type. The
+length in `[N]T` is a compile-time constant, a literal or a `const`. As with any `let`, an
+element of a `let` array cannot be assigned.
+```opossum
+let xs = [200, 300]      // [2]i64
+let ys = [1, 2.5]        // [2]f64
+let zs = [n, 20, 30]     // with n: i8, a [3]i8; 20 and 30 must fit an i8
+var w = 3
+var a: [w]i64            // ❌ compile error: an array's length is a constant
+```
+
 ---
 
 ## 12. Capabilities & effects (no ambient authority)
@@ -729,6 +756,10 @@ func main(ctx: Context) throws {
   try saveReport(ctx.fs, ctx.clock, buildReport())
 }
 ```
+`ctx.x` names one of the `Context`'s members; any other name is a compile error. **Bootstrap
+status:** the compiler's `Context` has two more, `args`, the program's arguments
+(`ctx.args.get(i)` is a `string?`), and `cancel`, a channel that says the program was
+cancelled; `clock`, `rand` and `alloc` are refused as not supported yet.
 
 This single rule pays off four ways:
 - **Security (OS-critical):** a sandboxed app is simply not handed a `Net`, so it *provably
@@ -848,7 +879,7 @@ pub import { Allocator } from std.mem
   (`std.collections`, `std.io`, …). The shipped stdlib lives in `<repo>/std/` (only
   `std/math.opo` so far). `pub` is enforced: importing a private declaration is E0046, and a
   struct literal or private-field access from another module is E0047. The self-hosted
-  compiler resolves only selective `{ … }` imports and does not enforce `pub`. Packages
+  compiler resolves only selective `{ … }` imports, and enforces `pub` the same way. Packages
   (`mod.opo`) are not implemented.
 - Modules expose **pure code and types**; doing I/O still requires a capability (§12), so a
   plain `import` can never grant ambient authority.
@@ -910,6 +941,17 @@ Useful builtins (lowercase, no `@`, to keep it clean):
 sizeOf(T)  alignOf(T)  typeInfo(T)  ptrFromInt(n)  intFromPtr(p)
 bitCast(value, T)  volatileLoad(p)  volatileStore(p, v)  fence()
 ```
+The attributes are the eight above: `@naked`, `@interrupt`, `@export`, `@align`, `@inline`,
+`@noreturn`, `@extern` and `@section`. Any other is a compile error. An attribute comes before
+what it marks: a top-level item, a method, a field or a member binding
+(`struct Frame { @align(16) regs: [31]u64 }`).
+
+**Bootstrap status:** an attribute is never ignored. The C backend lowers `@extern` on a
+function declared without a body and `@export("symbol")` on a function other than `main`;
+the native backend lowers `@extern`. `@inline` on a function or a method is accepted as a
+hint, and `@noreturn` on one whose result is `never`. Every other use of an attribute, any
+attribute on a field or a member binding, and `packed struct` are refused at compile time
+(E9001) until they are implemented.
 
 ---
 
@@ -975,6 +1017,10 @@ struct NonZero {
 // cannot be called with zero — enforced by the compiler, zero runtime cost in the core
 func divide(a: i32, b: NonZero) -> i32 { return a / b.value }
 ```
+`from` is the only way because `value` is not `pub` (§14): outside its module, a struct
+literal, a read or write of `value`, and a zero-filled `NonZero` (`var z: NonZero`, an array
+of them, a struct holding one) are compile errors. A private field with a default may be left
+out, and the module itself may zero-fill its own struct.
 
 ### Contracts — `requires` / `ensures` (proof when possible, trap otherwise)
 ```opossum
@@ -985,6 +1031,14 @@ func divide(a: i32, b: i32) -> i32
   return a / b
 }
 ```
+A clause is a `bool`. `requires` is checked on entry. `ensures` is checked on every normal
+return, after the return value is computed and after the function's `defer`s have run, so it
+sees what the caller will; there `result` is the returned value, of the declared result type.
+A `throws` function's clauses are checked only when it returns: a thrown error is not a result.
+`result` cannot appear in a `requires`, or in the `ensures` of a function that returns nothing.
+A clause is checked in its function's body, so one on a function without a body (`@extern`, a
+protocol requirement) is a compile error. A failed clause traps, naming it:
+`opossum: requires failed at f.opo:3:3`. `comp` folds a call only when its clauses hold.
 
 ### `assert` — interior invariants
 ```opossum
@@ -1069,6 +1123,13 @@ fuzz "png decoder survives any input" (input: []byte) {
   _ = decodePng(input) catch {}   // malformed input must error, never crash
 }
 ```
+A fuzz target takes one `[]byte`. `opo test` runs each target too, as `go test` runs a seed
+corpus: on a fixed set of 16 inputs, the same every run (edge cases such as empty input, a NUL,
+`0xff` and truncated UTF-8, then pseudo-random bytes). Each test and each input runs in a
+process of its own, so a trap fails that test, by name, and the rest still run.
+
+**Bootstrap status:** `forall` property tests are refused (E9001), since nothing generates
+their inputs yet, and there is no `opo fuzz`, which would search for new inputs, either.
 
 ### Contracts as machine-checkable spec
 `requires`/`ensures` (§17) double as a specification an agent can write code *toward* and the
@@ -1163,6 +1224,12 @@ test "counts TODO lines" {
 - Whether structs with optional or fixed-array fields get structural `==`.
 - Whether an enum declared with an integer type (`enum Reg: u32`) converts to that type,
   `u32(Reg.status)`. Today there is no enum → integer conversion (§9), so it is a compile error.
+- How a float constant compares with an `f32`. With `let f: f32 = 0.1`, the compiler compares
+  `f == 0.1` as `f64`s, as C does, so it is `false` and `f > 0.1` is `true`; §6's rule that a
+  constant takes the typed operand's type would make the constant `f32(0.1)`, equal to `f`.
+- When a `defer` inside a loop runs. Today it is registered once and runs when the function
+  exits, so in a three-turn `while` it runs once, after the loop. Zig runs it at the end of
+  each turn; Go registers it each turn and runs them all at function exit.
 
 ---
 

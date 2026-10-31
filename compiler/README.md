@@ -99,7 +99,9 @@ The pipeline, milestone by milestone. Each is independently runnable/testable.
         examples in `tests/run.sh`. `opo fmt <file>` prints; `-w` rewrites in place.
         (Known limit: the parser discards enum *payload labels*, so `circle(radius: f32)`
         formats as `circle(f32)`.)
-  - [ ] `opo test` / `opo fuzz` runners; richer diagnostics (fix-its).
+  - [x] `opo test` — runs each `test` block, and each `fuzz` target on 16 fixed inputs, in a
+        process of its own, so a trap fails that test by name and the rest still run.
+  - [ ] `opo fuzz` (an input-searching runner); richer diagnostics (fix-its).
 
 Design source of truth: [`../docs/SYNTAX.md`](../docs/SYNTAX.md).
 ```

@@ -4,8 +4,8 @@ Sample programs that exercise the v0.4 spec (`../docs/SYNTAX.md`), so you can se
 language in practice. `compiler/tests/run.sh` parses, checks and `opo fmt`-round-trips every
 one of them, and runs most of them.
 
-The last three columns say what each compiler does with the file, measured on 2026-10-28
-against `cc2cf5c`, after the round-2 lanes (see `../docs/ROADMAP.md`):
+The last three columns say what each compiler does with the file, measured on 2026-10-31
+against `b2e0198`, after the round-3 lanes (see `../docs/ROADMAP.md`):
 - **C**: `opo run` (or `opo test` for a test-only file), the C backend and the reference.
 - **native**: `opo native`, our own aarch64 code generator.
 - **self-hosted**: `compiler/selfhost/codegen_arm.opo`, the compiler written in opossum, run
@@ -30,11 +30,11 @@ is supposed to fail.
 | [`defaults.opo`](defaults.opo) | app | struct field defaults (§9) and zero-initialized fields | runs | E9001 | E9001 |
 | [`args.opo`](args.opo) | app | named and default arguments (§7) on functions and methods | runs | runs | E9001 |
 | [`globals.opo`](globals.opo) | app | top-level `const` and `var`, including arrays and structs | runs | E9001 | E9001 |
-| [`loops.opo`](loops.opo) | app | labeled `break`/`continue` on `for`/`while`/`loop`, `loop` as an expression | runs | E9001 | E9001 |
+| [`loops.opo`](loops.opo) | app | labeled `break`/`continue` on `for`/`while`/`loop`, `loop` as an expression | runs | runs | E9001 |
 | [`matrix.opo`](matrix.opo) | app | nested type arguments, `List<List<i64>>` | runs | E9001 | runs |
 | [`app/todo.opo`](app/todo.opo) | app | capabilities, `throws`/`catch`, optionals, `format`, inline `test`s | runs | E9001 | E9001 |
 | [`app/worker_pool.opo`](app/worker_pool.opo) | app | Go-style `go` + channels, `<-`, `for`-over-channel, `select` | runs | E9001 | E9001 |
-| [`lib/arc.opo`](lib/arc.opo) | app | ARC (§11a): boxes freed when the last reference goes | runs | E9001 | **wrong**: never frees |
+| [`lib/arc.opo`](lib/arc.opo) | app | ARC (§11a): boxes freed when the last reference goes | runs | E9001 | E9001 |
 | [`lib/arena.opo`](lib/arena.opo) | core | arena allocation (§11c) | runs | E9001 | runs |
 | [`lib/comptime.opo`](lib/comptime.opo) | app | `comp` folding, `comp if`, reflection intrinsics | runs | E9001 | E9001 |
 | [`lib/typesvalues.opo`](lib/typesvalues.opo) | app | types as values: a function that returns a type (§13) | runs | runs | E9001 |
@@ -47,12 +47,15 @@ is supposed to fail.
 | [`lib/safe_math.opo`](lib/safe_math.opo) | app | refinement types, `requires`/`ensures` contracts, explicit conversions | tests pass | E9001 | runs |
 | [`lib/ini.opo`](lib/ini.opo) | app | untrusted-input parser + a `fuzz` target (defensive boundary) | tests pass | E9001 | E9001 |
 | [`kernel/hello_bare.opo`](kernel/hello_bare.opo) | core | a freestanding program for QEMU `virt`, built with `opo elf` | runs | runs | runs |
-| [`kernel/uart.opo`](kernel/uart.opo) | core | packed register struct, volatile MMIO, no hidden allocation | invalid C | E9001 | E9001 |
+| [`kernel/uart.opo`](kernel/uart.opo) | core | packed register struct, volatile MMIO, no hidden allocation | E9001 | E9001 | E9001 |
 | [`kernel/boot.opo`](kernel/boot.opo) | core | `@naked` boot stub, inline asm, `@export`/`@interrupt`, `never` | E9001 | E9001 | E9001 |
 
-Two caveats. `lib/safe_math.opo` declares `ensures` contracts, and every backend ignores them
-today. `lib/ini.opo` has a `fuzz` block, and `opo test` skips it without saying so; there is no
-`opo fuzz` yet.
+Three notes. `lib/safe_math.opo` declares `requires` and `ensures` contracts, and `opo test`
+checks both (§17). `lib/ini.opo` has a `fuzz` target, which `opo test` runs on 16 fixed inputs
+and counts as a test; there is no `opo fuzz` yet to search for more. The kernel files stop at
+their attributes, which no backend lowers yet: `uart.opo` at its `packed struct` (7:15), and
+`boot.opo` at `@naked`, `@interrupt` and that `packed`, and natively also at its two
+`@export`s, which only C lowers.
 
 `kernel/hello_bare.opo` also boots, with the same output, through `opo elf` and through the
 self-hosted `codegen_arm --free` → `elf.opo` path, which uses no clang, `as` or `ld` at all.
