@@ -14465,6 +14465,68 @@ neg_rejects "-o of an optional" 10:18 '  ctx.io.println(-o)'
 neg_rejects "-p of a struct" 10:18 '  ctx.io.println(-p)'
 
 echo
+echo "== a compound assignment has its operator's rules (F50) =="
+# `var s = "a"` then `s += "b"` passed sema, though `s = s + "b"` was E0011: C
+# failed in clang and natively `println(s)` printed garbage, exit 0. `b |= false`,
+# `o += 1` on an optional, `p += p` on a struct and `s <<= 1` passed too. `t op= v`
+# is `t = t op v` (§6), with every rule of `op`: E0011 on anything but numbers.
+# `& | ^ ~ %` and the wrapping `+% -% *%` act on an integer's bits or width, so on
+# a float they are E0011, binary or compound: `f % 2.0` and `f & g` reached clang
+# as invalid C, and natively `~f` printed `f`.
+cop_rejects() {  # $1 = label, $2 = line:col, $3 = a line of main
+  printf 'profile app\nstruct P { x: i64 }\nfunc main(ctx: Context) {\n  var s = "a"\n  var b = true\n  var o: i64? = 5\n  var f: f64 = 1.5\n  var p = P{ x: 1 }\n  var n: i64 = 7\n  n %%= 4\n  n ^= 1\n  ctx.io.println(format("{} {} {} {} {} {}", s, b, o orelse 0, f, p.x, n))\n%s\n  ctx.io.println(format("{} {} {} {}", s, b, f, n))\n}\n' "$3" > $SCRATCH/opo_cop.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_cop.opo >$SCRATCH/cop.txt 2>&1; oc=$?
+  ./build/opo run $SCRATCH/opo_cop.opo >$SCRATCH/cop_r.txt 2>&1; or=$?
+  ./build/opo native $SCRATCH/opo_cop.opo >$SCRATCH/cop_n.txt 2>&1; on=$?
+  set -e
+  if [ "$oc" -eq 0 ] || [ "$or" -eq 0 ] || [ "$on" -eq 0 ]; then
+    printf "  FAIL  %s was accepted (check %s, run %s, native %s)\n" "$1" "$oc" "$or" "$on"; status=1
+  elif grep -q "opo_cop.opo:$2: error\[E0011\]" $SCRATCH/cop.txt && grep -q ': 1 error(s)' $SCRATCH/cop.txt &&
+       grep -q "opo_cop.opo:$2: error\[E0011\]" $SCRATCH/cop_r.txt &&
+       grep -q "opo_cop.opo:$2: error\[E0011\]" $SCRATCH/cop_n.txt; then
+    printf "  ok    %s is error[E0011] at %s, in both backends\n" "$1" "$2"
+  else
+    printf "  FAIL  %s: expected only error[E0011] at %s, got: %s\n" "$1" "$2" "$(tr '\n' ' ' < $SCRATCH/cop.txt)"; status=1
+  fi
+}
+cop_rejects 's += "b" on a string' 13:5 '  s += "b"'
+cop_rejects 's -= "b" on a string' 13:5 '  s -= "b"'
+cop_rejects 's *= 2 on a string' 13:5 '  s *= 2'
+cop_rejects 's <<= 1 on a string' 13:5 '  s <<= 1'
+cop_rejects 'b |= false on a bool' 13:5 '  b |= false'
+cop_rejects 'b += true on a bool' 13:5 '  b += true'
+cop_rejects 'o += 1 on an optional' 13:5 '  o += 1'
+cop_rejects 'p += p on a struct' 13:5 '  p += p'
+cop_rejects 'f &= 2.0 on an f64' 13:5 '  f &= 2.0'
+cop_rejects 'f %= 2.0 on an f64' 13:5 '  f %= 2.0'
+cop_rejects 'f ^= f on an f64' 13:5 '  f ^= f'
+cop_rejects 'f <<= 1 on an f64' 13:3 '  f <<= 1'
+cop_rejects 'n <<= 2.5, a float count' 13:9 '  n <<= 2.5'
+cop_rejects 'f % 2.0 of an f64' 13:20 '  ctx.io.println(f % 2.0)'
+cop_rejects 'f | f of an f64' 13:20 '  ctx.io.println(f | f)'
+cop_rejects 'f +% 1.0 of an f64' 13:20 '  ctx.io.println(f +% 1.0)'
+cop_rejects '~f of an f64' 13:18 '  ctx.io.println(~f)'
+cop_rejects 'constants 7.5 % 2.0' 13:22 '  ctx.io.println(7.5 % 2.0)'
+# every compound operator still works on integers, and an operator on a type
+# variable is judged per instantiation, not in the generic body (`a + b` in
+# `add<T>` was E0011 for every T); `add("a", "b")` is E0011 at the call
+printf 'profile app\nfunc add<T>(a: T, b: T) -> T { return a + b }\nfunc main(ctx: Context) {\n  let k: u8 = 1\n  var x: i64 = 7\n  x += 1\n  x -= 1\n  x *= 2\n  x /= 2\n  x %%= 4\n  x &= 6\n  x |= 1\n  x ^= 5\n  x <<= 2\n  x >>= k\n  ctx.io.println(format("{} {} {}", x, add(1, 2), add(1.5, 2.0)))\n}\n' > $SCRATCH/opo_copok.opo
+copr=$(./build/opo run $SCRATCH/opo_copok.opo 2>&1) || true
+copn=$(./build/opo native $SCRATCH/opo_copok.opo 2>&1) || true
+if [ "$copr" = "12 3 3.5" ] && [ "$copn" = "12 3 3.5" ]; then
+  printf "  ok    every compound operator on an i64, and a generic a + b: 12 3 3.5 in both backends\n"
+else
+  printf "  FAIL  compound operators gave '%s' (C) and '%s' (native), want '12 3 3.5'\n" "$copr" "$copn"; status=1
+fi
+printf 'func add<T>(a: T, b: T) -> T { return a + b }\nfunc main() { println(add("a", "b")) }\n' > $SCRATCH/opo_copstr.opo
+if ./build/opo check $SCRATCH/opo_copstr.opo 2>&1 | grep -qF 'opo_copstr.opo:2:23: error[E0011]: `add` with `T` = `string` does not type-check'; then
+  printf "  ok    a generic a + b with T = string is error[E0011] at the call\n"
+else
+  printf "  FAIL  a generic a + b with T = string: %s\n" "$(./build/opo check $SCRATCH/opo_copstr.opo 2>&1 | tr '\n' ' ')"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

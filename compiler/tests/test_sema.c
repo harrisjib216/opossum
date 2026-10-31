@@ -623,6 +623,36 @@ int main(void) {
          " for (i, v) in a.enumerate() { if i + 1 < a.len { n = n + i } }\n return n }",
          0);
 
+  /* a compound assignment has every rule of its operator (F50) */
+  expect("string += string", "func f() { var s = \"a\"\n s += \"b\" }", SEMA_E_NUM_MIX);
+  expect("string -= string", "func f() { var s = \"a\"\n s -= \"b\" }", SEMA_E_NUM_MIX);
+  expect("bool |= bool", "func f() { var b = true\n b |= false }", SEMA_E_NUM_MIX);
+  expect("an optional += 1", "func f() { var o: i64? = 5\n o += 1 }", SEMA_E_NUM_MIX);
+  expect("a string <<= 1", "func f() { var s = \"a\"\n s <<= 1 }", SEMA_E_NUM_MIX);
+  expect("f64 &= f64", "func f(g: f64) { var x: f64 = 1.5\n x &= g }", SEMA_E_NUM_MIX);
+  expect("f64 %= a constant", "func f() { var x: f64 = 1.5\n x %= 2.0 }", SEMA_E_NUM_MIX);
+  expect("f64 <<= 1", "func f() { var x: f64 = 1.5\n x <<= 1 }", SEMA_E_NUM_MIX);
+  expect("u8 <<= 2.5", "func f() { var u: u8 = 1\n u <<= 2.5 }", SEMA_E_NUM_MIX);
+  expect("every compound operator on an i64 and an f64 ok",
+         "func f(k: u8) { var x: i64 = 7\n x += 1\n x -= 1\n x *= 2\n x /= 2\n x %= 3\n"
+         " x &= 6\n x |= 1\n x ^= 2\n x <<= 2\n x >>= k\n var g = 1.5\n g += 2\n g -= 0.5\n"
+         " g *= 2\n g /= 2 }",
+         0);
+  /* ...and the binary operators take integers where they act on bits or width */
+  expect("f64 & f64", "func f(x: f64) -> f64 { return x & 2.0 }", SEMA_E_NUM_MIX);
+  expect("f64 % f64", "func f(x: f64) -> f64 { return x % 2.0 }", SEMA_E_NUM_MIX);
+  expect("f64 +% f64", "func f(x: f64) -> f64 { return x +% 2.0 }", SEMA_E_NUM_MIX);
+  expect("~ of an f64", "func f(x: f64) -> f64 { return ~x }", SEMA_E_NUM_MIX);
+  expect("constants 7.5 % 2.0", "func f() { println(7.5 % 2.0) }", SEMA_E_NUM_MIX);
+  /* an operator on a type variable is judged per instantiation, not in the
+   * generic body */
+  expect("a + b on a T ok", "func add<T>(a: T, b: T) -> T { return a + b }", 0);
+  expect("s += z on a T ok", "func add<T>(z: T) -> T { var s: T = z\n s += z\n return s }",
+         0);
+  expect("a + b with T = string",
+         "func add<T>(a: T, b: T) -> T { return a + b }\nfunc f() { let s = add(\"a\", \"b\") }",
+         SEMA_E_NUM_MIX);
+
   if (failures == 0) {
     printf("  all sema unit tests passed\n");
     return 0;

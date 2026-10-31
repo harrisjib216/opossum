@@ -438,11 +438,29 @@ static void need_bool(Ctx *c, Node *n, int code, const char *what) {
 
 static void err_float_at_int(Ctx *c, Token at, Token name);
 static int same_name(Type a, Type b);
+static Node *nominal_decl(Ctx *c, Token name);
+static Node *top_decl(Ctx *c, NodeKind kind, Token name);
+static Node *find_kid_kind(Node *n, NodeKind k);
+
+/* Is `t` a type variable of the function, or of the generic struct, being
+ * checked (`a: T` in `func f<T>`)? It stands for many types, so sema does not
+ * judge an operator on it; each instantiation is checked with `T` bound. */
+static int is_tvar_type(Ctx *c, Type t) {
+  if (t.kind != T_NAMED || nominal_decl(c, t.name)) return 0;
+  Node *st = c->self_type.len ? top_decl(c, ND_STRUCT, c->self_type) : NULL;
+  Node *gs[2] = {c->fn_gens, st ? find_kid_kind(st, ND_GENERICS) : NULL};
+  for (int g = 0; g < 2; g++)
+    for (int i = 0; gs[g] && i < gs[g]->nkids; i++)
+      if (gs[g]->kids[i]->kind == ND_GENERIC_PARAM && tok_eq(gs[g]->kids[i]->tok, t.name))
+        return 1;
+  return 0;
+}
 
 /* combine two operands of an arithmetic/comparison op, enforcing the
  * no-implicit-coercion rule. Returns the resulting numeric type. */
 static Type unify_numeric(Ctx *c, Node *at, Type a, Type b) {
   if (a.kind == T_UNKNOWN || b.kind == T_UNKNOWN) return t_of(T_UNKNOWN);
+  if (is_tvar_type(c, a) || is_tvar_type(c, b)) return t_of(T_UNKNOWN);
   if (!t_numeric(a) || !t_numeric(b)) {
     ERR(c, SEMA_E_NUM_MIX, at->tok,
         "operator needs numeric operands");
@@ -1057,7 +1075,8 @@ static void type_shift_lefts(Ctx *c, Node *e, Token name, int depth) {
  * constant must be 0 or more. Constants on both sides are a constant shift,
  * evaluated exactly. */
 static Type shift_type(Ctx *c, Node *n, Type a, Type b) {
-  if (a.kind == T_UNKNOWN) return a;
+  if (a.kind == T_UNKNOWN || is_tvar_type(c, a)) return t_of(T_UNKNOWN);
+  if (is_tvar_type(c, b)) b = t_of(T_UNKNOWN);
   if (!t_numeric(a) || (b.kind != T_UNKNOWN && !t_numeric(b))) {
     ERR(c, SEMA_E_NUM_MIX, n->tok, "operator needs numeric operands");
     return t_of(T_UNKNOWN);
@@ -1093,6 +1112,56 @@ static Type shift_type(Ctx *c, Node *n, Type a, Type b) {
   }
   if (!a.untyped) return a;
   return (Type){T_INT, 1, {0}};
+}
+
+/* `& | ^ ~` act on an integer's bits, and `%` and the wrapping `+% -% *%` on
+ * its width (§6); a float has neither. `f % 2.0` and `f & g` reached clang as
+ * invalid C, and natively `~f` printed `f`. */
+static int int_only_op(TokenKind op) {
+  switch (op) {
+    case TOK_AMP: case TOK_PIPE: case TOK_CARET: case TOK_TILDE: case TOK_PERCENT:
+    case TOK_PLUSPCT: case TOK_MINUSPCT: case TOK_STARPCT:
+      return 1;
+    default: return 0;
+  }
+}
+static void type_text(Type t, char *buf, size_t cap);
+/* 1 (and reported) when `op`, of type `r`, is one of those on a float */
+static int float_at_int_op(Ctx *c, Token at, TokenKind op, Type r) {
+  if (r.kind != T_FLOAT || !int_only_op(op)) return 0;
+  char got[80];
+  type_text(r, got, sizeof got);
+  ERR(c, SEMA_E_NUM_MIX, at, "`%.*s` takes integers, not %s (§6)", at.len, at.start, got);
+  return 1;
+}
+
+/* The type of `a op b` for an arithmetic, bitwise or shift operator `op`,
+ * reporting what is wrong with it (§6). A compound assignment `t op= v` is
+ * `t = t op v`, so it is checked here too, `n` being its ND_ASSIGN: then
+ * `operands` is 0, its constant having been checked against `t` already. */
+static Type arith_type(Ctx *c, Node *n, TokenKind op, Type a, Type b, int operands) {
+  if (op == TOK_SHL || op == TOK_SHR) return shift_type(c, n, a, b);
+  Type r = unify_numeric(c, n, a, b);
+  if (float_at_int_op(c, n->tok, op, r)) return t_of(T_UNKNOWN);
+  if (operands) check_untyped_operands(c, n, r, a, b);
+  return r;
+}
+
+/* the operator a compound assignment applies: `+` for `+=` */
+static TokenKind compound_op(TokenKind k) {
+  switch (k) {
+    case TOK_PLUSEQ: return TOK_PLUS;
+    case TOK_MINUSEQ: return TOK_MINUS;
+    case TOK_STAREQ: return TOK_STAR;
+    case TOK_SLASHEQ: return TOK_SLASH;
+    case TOK_PERCENTEQ: return TOK_PERCENT;
+    case TOK_AMPEQ: return TOK_AMP;
+    case TOK_PIPEEQ: return TOK_PIPE;
+    case TOK_CARETEQ: return TOK_CARET;
+    case TOK_SHLEQ: return TOK_SHL;
+    case TOK_SHREQ: return TOK_SHR;
+    default: return TOK_EQ;
+  }
 }
 
 /* the value of the `i`th ND_ARG of a call, or NULL */
@@ -1334,12 +1403,7 @@ static Type infer(Ctx *c, Node *n) {
         }
         return t_of(T_BOOL);
       }
-      if (op == TOK_SHL || op == TOK_SHR) return shift_type(c, n, a, b);
-      if (is_arith(op)) {
-        Type r = unify_numeric(c, n, a, b);
-        check_untyped_operands(c, n, r, a, b);
-        return r;
-      }
+      if (is_arith(op)) return arith_type(c, n, op, a, b, 1);
       /* `ch <- v`: a `Channel<T>` carries `T`s */
       if (op == TOK_CHANARROW) {
         Node *ct = value_tnode(c, n->kids[0], 0);
@@ -1368,6 +1432,7 @@ static Type infer(Ctx *c, Node *n) {
           ERR(c, SEMA_E_NUM_MIX, n->tok, "operator needs numeric operands");
           return t_of(T_UNKNOWN);
         }
+        if (float_at_int_op(c, n->tok, n->tok.kind, x)) return t_of(T_UNKNOWN);
         return x;
       }
       /* `*p` is its pointee and `<-ch` its channel's element */
@@ -2647,9 +2712,12 @@ static Node *clone_subst(Node *n, TBind *b, int nb) {
  * collecting what it reports */
 static void check_copy(Ctx *c, Node *decl, TBind *b, int nb, Diagnostics *into) {
   Node *copy = clone_subst(decl, b, nb);
-  int w = 0; /* without its `<T>` it reads as an ordinary function */
+  /* bound, without its `<T>` it reads as an ordinary function; unbound it
+   * keeps it, so it reads as the generic body does (where an operator on a
+   * `T` is not judged) and masks exactly what that body reports */
+  int w = 0;
   for (int i = 0; i < copy->nkids; i++)
-    if (copy->kids[i]->kind != ND_GENERICS) copy->kids[w++] = copy->kids[i];
+    if (!nb || copy->kids[i]->kind != ND_GENERICS) copy->kids[w++] = copy->kids[i];
   copy->nkids = w;
   Node *owner = method_owner(c, decl);
   Ctx ic = *c;
@@ -4845,15 +4913,13 @@ static void check(Ctx *c, Node *n) {
       check_kids(c, n); /* effect checks on lvalue + rhs */
       Type rhs = n->nkids > 1 ? infer(c, n->kids[1]) : t_of(T_UNKNOWN);
       if (n->nkids >= 1) check_assign_target(c, n->kids[0]);
-      /* `t += n` is `t = t + n`, so its operands have one type: with `t: i32`
-       * and `n: i64`, `t += n` stored a truncated sum. The count of `<<=` and
-       * `>>=` is a bit count, not a value of the target's type. */
-      if (n->nkids > 1 && n->tok.kind != TOK_EQ && n->tok.kind != TOK_SHLEQ &&
-          n->tok.kind != TOK_SHREQ) {
-        Type lt = quiet_type(c, n->kids[0]);
-        if ((t_numeric(lt) && t_numeric(rhs)) || enum_of_type(c, lt) || enum_of_type(c, rhs))
-          unify_numeric(c, n, lt, rhs);
-      }
+      /* `t op= v` is `t = t op v` (§6), with every rule of `op`: with `t: i32`
+       * and `n: i64`, `t += n` stored a truncated sum, and `s += "b"` on a
+       * string passed, to fail in clang and print garbage natively, though
+       * `s = s + "b"` was E0011. The count of `<<=` and `>>=` is a bit count,
+       * of any integer type, as a shift's is. */
+      if (n->nkids > 1 && n->tok.kind != TOK_EQ)
+        arith_type(c, n, compound_op(n->tok.kind), quiet_type(c, n->kids[0]), rhs, 0);
       /* `p = &x` where the target is a mutable `*T` place */
       if (n->nkids > 1 && n->tok.kind == TOK_EQ)
         check_mut_borrow(c, storage_tnode(c, n->kids[0]), n->kids[1]);
