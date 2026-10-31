@@ -1875,6 +1875,16 @@ static void emit_defers(Gen *g, int on_error);
 static FuncInfo *emit_guard(Gen *g, Node *call, char *tmp);
 static void emit_err_test(Gen *g, const char *tmp, int res_void);
 static void gen_catch_value(Gen *g, Node *n, FuncInfo *fi, const char *tmp);
+/* The end of an inclusive slice `lo..=hi`, `hi + 1`, through opo_incl_end:
+ * `hi + 1` on the i64 maximum overflowed (undefined in C), and on the u64
+ * maximum it wrapped to 0, so `xs[0..=hi]` was an empty slice. Either end is
+ * past every length, and opo_slice_chk traps on it. */
+static void gen_incl_end(Gen *g, Node *hi) {
+  const NumInfo *k = num_of(g, hi);
+  bemit(&g->out, "opo_incl_end((long long)(");
+  gen_expr(g, hi);
+  bemit(&g->out, k && !k->is_float && !k->is_signed && k->bits == 64 ? "), 1)" : "), 0)");
+}
 
 static const char *print_base(Token name) {
   if (name_is(name, "println")) return "opo_println";
@@ -4058,7 +4068,7 @@ static void gen_expr_node(Gen *g, Node *n) {
         bemit(&g->out, ", ");
         gen_expr(g, idx->kids[0]);
         bemit(&g->out, ", ");
-        if (idx->tok.kind == TOK_RANGE_CLOSED) { bemit(&g->out, "("); gen_expr(g, idx->kids[1]); bemit(&g->out, ")+1"); }
+        if (idx->tok.kind == TOK_RANGE_CLOSED) gen_incl_end(g, idx->kids[1]);
         else gen_expr(g, idx->kids[1]);
         bemit(&g->out, ", "); emit_trap_loc(g, n->tok);
         bemit(&g->out, ")");
@@ -4101,8 +4111,8 @@ static void gen_expr_node(Gen *g, Node *n) {
         bemit(&g->out, "; long long "); bemit(&g->out, lo); bemit(&g->out, " = ");
         gen_expr(g, idx->kids[0]);
         bemit(&g->out, "; long long "); bemit(&g->out, hi); bemit(&g->out, " = ");
-        gen_expr(g, idx->kids[1]);
-        if (idx->tok.kind == TOK_RANGE_CLOSED) bemit(&g->out, " + 1");
+        if (idx->tok.kind == TOK_RANGE_CLOSED) gen_incl_end(g, idx->kids[1]);
+        else gen_expr(g, idx->kids[1]);
         /* a sub-slice may not reach outside its backing store */
         bemit(&g->out, "; opo_slice_chk("); bemit(&g->out, lo);
         bemit(&g->out, ", "); bemit(&g->out, hi);
@@ -8270,6 +8280,11 @@ static const char *RUNTIME =
     "            i, len, at);\n"
     "    abort(); }\n"
     "  return i;\n}\n"
+    /* `lo..=hi` ends at hi + 1, except at the largest i64 (or u64, `u`), whose
+       successor no 64-bit length reaches: there it is INT64_MIN, which every
+       slice check refuses, as the native backend's wrapped add gives */
+    "static long long opo_incl_end(long long hi, int u){\n"
+    "  return hi == INT64_MAX || (u && hi == -1) ? INT64_MIN : hi + 1; }\n"
     "static void opo_slice_chk(long long lo, long long hi, long long len, const char *at){\n"
     "  if (lo < 0 || hi > len || hi < lo){\n"
     "    fprintf(stderr, \"opossum: slice [%lld..%lld] out of bounds for length %lld at %s\\n\",\n"

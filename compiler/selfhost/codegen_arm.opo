@@ -273,6 +273,20 @@ struct Arm {
     io.println(format("\tadrp\t{}, Lixmsg{}@PAGE", reg, k))
     io.println(format("\tadd\t{}, {}, Lixmsg{}@PAGEOFF", reg, reg, k))
   }
+  // x0 = the end of `lo..=hi`, hi (in x0) + 1. The i64 maximum's successor
+  // wraps to the i64 minimum, which the slice check refuses; the u64
+  // maximum's wrapped to 0, and `xs[0..=hi]` was an empty slice: it ends at
+  // the i64 minimum too, as the bootstrap's opo_incl_end does
+  func inclEnd(self: *Arm, p: *Parser, hi: i32, io: Console) {
+    let u = self.isU64(self.numType(p, hi))
+    if u { io.println("\tmvn\tx9, x0") }          // 0 when hi is the u64 maximum
+    io.println("\tadd\tx0, x0, #1")
+    if u {
+      io.println("\tcmp\tx9, #0")
+      io.println("\tmovz\tx9, #32768, lsl #48")
+      io.println("\tcsel\tx0, x9, x0, eq")
+    }
+  }
   func elemSize(self: *Arm, t: string) -> i32 {
     if self.isStructName(t) {
       let s = self.fieldCount(t) * 8
@@ -1900,7 +1914,7 @@ struct Arm {
         self.genExpr(p, p.kid(idx, 0), io)         // lo
         io.println("\tstr\tx0, [sp, #-16]!")
         self.genExpr(p, p.kid(idx, 1), io)         // hi
-        if p.nodes[idx].text == "..=" { io.println("\tadd\tx0, x0, #1") }
+        if p.nodes[idx].text == "..=" { self.inclEnd(p, p.kid(idx, 1), io) }
         io.println("\tmov\tx2, x0")
         io.println("\tldr\tx1, [sp], #16")
         io.println("\tldr\tx0, [sp], #16")
@@ -1913,7 +1927,7 @@ struct Arm {
         self.genExpr(p, p.kid(idx, 0), io)         // lo
         io.println("\tstr\tx0, [sp, #-16]!")
         self.genExpr(p, p.kid(idx, 1), io)         // hi
-        if p.nodes[idx].text == "..=" { io.println("\tadd\tx0, x0, #1") }
+        if p.nodes[idx].text == "..=" { self.inclEnd(p, p.kid(idx, 1), io) }
         io.println("\tmov\tx2, x0")                 // hi
         io.println("\tldr\tx1, [sp], #16")          // lo
         io.println("\tldr\tx0, [sp], #16")          // s

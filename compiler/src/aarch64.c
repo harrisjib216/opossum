@@ -2144,7 +2144,17 @@ static void gen_slice(Asm *a, Node *n) {
     gen_expr(a, rng->kids[0]);             /* lo → x0 */
     bput(&a->text, "\tstr\tx0, [sp, #-16]!\n"); /* save lo */
     gen_expr(a, rng->kids[1]);             /* hi → x0 */
-    if (rng->tok.kind == TOK_RANGE_CLOSED) bput(&a->text, "\tadd\tx0, x0, #1\n");
+    if (rng->tok.kind == TOK_RANGE_CLOSED) {
+      /* `..=` ends at hi + 1. The i64 maximum's successor wraps to the i64
+       * minimum, which the check refuses; the u64 maximum's wrapped to 0, and
+       * `xs[0..=hi]` was an empty slice: it ends at the i64 minimum too, as
+       * the C backend's opo_incl_end does */
+      const NumK *hk = num_of(a, rng->kids[1]);
+      int u64 = hk && !hk->is_float && !hk->is_signed && hk->bits == 64;
+      if (u64) bput(&a->text, "\tmvn\tx9, x0\n"); /* 0 when hi is the u64 maximum */
+      bput(&a->text, "\tadd\tx0, x0, #1\n");
+      if (u64) bput(&a->text, "\tcmp\tx9, #0\n\tmovz\tx9, #32768, lsl #48\n\tcsel\tx0, x9, x0, eq\n");
+    }
     bput(&a->text, "\tldr\tx2, [sp], #16\n");   /* x2 = lo */
     bput(&a->text, "\tldp\tx3, x4, [sp], #16\n"); /* x3 = ptr, x4 = len */
     emit_slice_check(a, "x2", "x0", "x4", n->tok);

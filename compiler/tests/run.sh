@@ -4566,6 +4566,39 @@ bounds_traps "a closed string slice past the end" 'let s = format("{}", arr[0]) 
   'slice [0..4] out of bounds for length 2' 49
 bounds_traps "an inverted string slice" 'let s = "abc"  ctx.io.println(s[arr.len - 1..<1])' \
   'slice [2..1] out of bounds for length 3' 34
+# `lo..=hi` ends at hi + 1. At the i64 maximum the C backend computed that in
+# signed C, which is undefined (it wrapped only because of -fwrapv); at the
+# u64 maximum every backend wrapped it to 0, and arr[0..=hi] was an empty
+# slice, exit 0. Both ends are past every length: the slice check traps on
+# them, the end reading as the i64 minimum, as the wrapped add gives natively.
+bounds_traps "a closed range ending at the i64 maximum" 'let hi: i64 = 9223372036854775807  let b = arr[1..=hi]  println(b.len)' \
+  'slice [1..-9223372036854775808] out of bounds for length 3' 49 native
+bounds_traps "a closed range ending at the u64 maximum" 'let hi: u64 = 18446744073709551615  let b = arr[0..=hi]  println(b.len)' \
+  'slice [0..-9223372036854775808] out of bounds for length 3' 50 native
+bounds_traps "a closed string slice ending at the i64 maximum" 'let hi: i64 = 9223372036854775807  let s = "abc"  println(s[1..=hi])' \
+  'slice [1..-9223372036854775808] out of bounds for length 3' 62
+bounds_traps "a closed string slice ending at the u64 maximum" 'let hi: u64 = 18446744073709551615  let s = "abc"  println(s[0..=hi].len)' \
+  'slice [0..-9223372036854775808] out of bounds for length 3' 63
+# …and the C that does it is defined: built without -fwrapv and with the
+# signed-overflow sanitizer, it traps with that message and reports nothing
+for iub in 'arr[1..=hi].len:14' 's[1..=hi]:12'; do
+  printf 'profile app\nfunc main(ctx: Context) {\n  var arr: [3]i64 = [10, 20, 30]\n  let hi: i64 = 9223372036854775807\n  let s = "abc"\n  println(%s)\n}\n' \
+    "${iub%:*}" > $SCRATCH/opo_incl_ub.opo
+  rm -f $GEN.inclub.c $SCRATCH/opo_incl_ub
+  set +e
+  OPO_TMP_PREFIX=$GEN.inclub ./build/opo run $SCRATCH/opo_incl_ub.opo >/dev/null 2>&1
+  clang -std=c11 -O2 -fsanitize=signed-integer-overflow -fno-sanitize-recover=all -Wno-parentheses-equality \
+    -o $SCRATCH/opo_incl_ub $GEN.inclub.c >/dev/null 2>&1
+  sh -c '"$0" > "$1" 2>&1' $SCRATCH/opo_incl_ub $SCRATCH/opo_incl_ub.txt 2>/dev/null
+  iubrc=$?
+  set -e
+  if [ "$iubrc" = 134 ] && [ "$(cat $SCRATCH/opo_incl_ub.txt)" = \
+       "opossum: slice [1..-9223372036854775808] out of bounds for length 3 at $SCRATCH/opo_incl_ub.opo:6:${iub#*:}" ]; then
+    printf "  ok    the C for %s, ending at the i64 maximum, is defined: it traps, and UBSan reports no overflow\n" "${iub%:*}"
+  else
+    printf "  FAIL  %s under UBSan: rc %s, %s\n" "${iub%:*}" "$iubrc" "$(tr '\n' ' ' < $SCRATCH/opo_incl_ub.txt)"; status=1
+  fi
+done
 cat > $SCRATCH/opo_strb_ok.opo <<'SBEOF'
 profile app
 func main(ctx: Context) {
@@ -16467,6 +16500,23 @@ sh_trapprog sslice '  let s = "abc"
   var k = 5
   println(s[1..<k])'
 sh_traps sslice "slice [1..5] out of bounds for length 3 at $SCRATCH/f28_sslice.opo:5:12"
+# an inclusive end at the u64 maximum wrapped to 0 here too (an empty slice,
+# exit 0); at the i64 maximum it wraps to the i64 minimum. Both trap.
+sh_trapprog uincl '  var a: [3]i64 = [10, 20, 30]
+  let hi: u64 = 18446744073709551615
+  println(a[0..=hi].len)'
+sh_traps uincl "slice [0..-9223372036854775808] out of bounds for length 3 at $SCRATCH/f28_uincl.opo:5:12"
+sh_trapprog suincl '  let s = "abc"
+  let hi: u64 = 18446744073709551615
+  println(s[0..=hi].len)'
+sh_traps suincl "slice [0..-9223372036854775808] out of bounds for length 3 at $SCRATCH/f28_suincl.opo:5:12"
+sh_trapprog iincl '  let s = "abc"
+  let hi: i64 = 9223372036854775807
+  println(s[1..=hi])'
+sh_traps iincl "slice [1..-9223372036854775808] out of bounds for length 3 at $SCRATCH/f28_iincl.opo:5:12"
+printf 'profile app\nfunc main(ctx: Context) {\n  var a: [4]i64 = [1, 2, 3, 4]\n  let hi: u64 = 2\n  let s = "abcd"\n  println(format("{} {}", a[0..=hi].len, s[1..=hi]))\n}\n' > $SCRATCH/f28_uinclok.opo
+sh_runs uinclok '3 bc|'
+sh_same uinclok
 printf 'profile app\nfunc main(ctx: Context) {\n  let s = "hello"\n  var n: i64 = 0\n  var i = 0\n  while i < s.len {\n    if s[i] == 108 { n = n + 1 }\n    i = i + 1\n  }\n  println(format("{} {} {}", n, s[1..<4], s[4]))\n}\n' > $SCRATCH/f28_sok.opo
 sh_runs sok '2 ell 111|'
 sh_same sok
