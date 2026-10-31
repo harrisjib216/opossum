@@ -14624,6 +14624,41 @@ else
 fi
 
 echo
+echo "== a struct value has only its own fields and methods =="
+# `p.zz` on a struct `P` with no `zz` passed sema and reached clang as an unknown
+# field (natively an E9001). A member of a struct value (or of a pointer to one,
+# or through `?.`) is one of its fields or methods, an `extend` block's included;
+# anything else is E0040, as a struct literal naming no field is.
+mem_rejects() {  # $1 = label, $2 = line:col, $3 = a line of main
+  printf 'profile app\nstruct P {\n  x: i64\n  func get(self) -> i64 { return self.x }\n}\nfunc main(ctx: Context) {\n  var p = P{ x: 3 }\n  let o: P? = p\n  ctx.io.println(p.x + p.get() + (o?.x orelse 0))\n%s\n}\n' "$3" > $SCRATCH/opo_mem.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_mem.opo >$SCRATCH/mem.txt 2>&1; mc=$?
+  ./build/opo run $SCRATCH/opo_mem.opo >$SCRATCH/mem_r.txt 2>&1; mr=$?
+  ./build/opo native $SCRATCH/opo_mem.opo >$SCRATCH/mem_n.txt 2>&1; mn=$?
+  set -e
+  if [ "$mc" -eq 0 ] || [ "$mr" -eq 0 ] || [ "$mn" -eq 0 ]; then
+    printf "  FAIL  %s was accepted (check %s, run %s, native %s)\n" "$1" "$mc" "$mr" "$mn"; status=1
+  elif grep -q "opo_mem.opo:$2: error\[E0040\]" $SCRATCH/mem.txt && grep -q ': 1 error(s)' $SCRATCH/mem.txt &&
+       grep -q "opo_mem.opo:$2: error\[E0040\]" $SCRATCH/mem_r.txt &&
+       grep -q "opo_mem.opo:$2: error\[E0040\]" $SCRATCH/mem_n.txt; then
+    printf "  ok    %s is error[E0040] at %s, in both backends\n" "$1" "$2"
+  else
+    printf "  FAIL  %s: expected only error[E0040] at %s, got: %s\n" "$1" "$2" "$(tr '\n' ' ' < $SCRATCH/mem.txt)"; status=1
+  fi
+}
+mem_rejects "println(p.zz)" 10:20 '  ctx.io.println(p.zz)'
+mem_rejects "p.zz = 1" 10:5 '  p.zz = 1'
+mem_rejects "p.zz(), no such method" 10:5 '  p.zz()'
+mem_rejects "o?.zz through an optional" 10:21 '  ctx.io.println(o?.zz orelse 0)'
+mem_rejects "p.len on a struct" 10:20 '  ctx.io.println(p.len)'
+memok=$(printf 'profile app\nstruct P {\n  x: i64\n  func get(self) -> i64 { return self.x }\n}\nfunc main(ctx: Context) {\n  var p = P{ x: 3 }\n  let o: P? = p\n  ctx.io.println(p.x + p.get() + (o?.x orelse 0))\n}\n' > $SCRATCH/opo_memok.opo; ./build/opo run $SCRATCH/opo_memok.opo 2>&1) || true
+if [ "$memok" = "9" ]; then
+  printf "  ok    a struct's fields and methods still read: 9\n"
+else
+  printf "  FAIL  a struct's fields and methods gave '%s', want 9\n" "$memok"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

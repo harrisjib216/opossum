@@ -49,7 +49,8 @@ enum {
   SEMA_E_MUT_RECV = 16,   /* mutating method (`self: *T`) called on an immutable receiver */
   SEMA_E_MUT_BORROW = 17, /* `&x` of an immutable binding where a mutable `*T` is required */
   /* struct literals and field defaults (F26) */
-  SEMA_E_NO_FIELD = 40,      /* literal names a field the struct lacks / too many values */
+  SEMA_E_NO_FIELD = 40,      /* literal names a field the struct lacks / too many values,
+                              * or `p.x` names no field or method of `p`'s struct */
   SEMA_E_DUP_FIELD = 41,     /* literal initializes the same field twice */
   SEMA_E_FIELD_ORDER = 42,   /* positional value after a named field */
   SEMA_E_FIELD_DEFAULT = 43, /* field default is not a constant expression */

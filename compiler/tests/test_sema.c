@@ -710,6 +710,22 @@ int main(void) {
   expect("a Context the program declares is its own struct",
          "struct Context { n: i64 }\nfunc f(ctx: Context) -> i64 { return ctx.n }", 0);
 
+  /* `p.zz` names a field or a method of `p`'s struct */
+#define PS "struct P {\n x: i64\n func get(self) -> i64 { return self.x }\n}\n" \
+           "extend P { func twice(self) -> i64 { return self.x * 2 } }\n"
+  expect("an unknown field", PS "func f(p: P) -> i64 { return p.zz }", SEMA_E_NO_FIELD);
+  expect("an unknown field through a pointer", PS "func f(p: *P) -> i64 { return p.zz }",
+         SEMA_E_NO_FIELD);
+  expect("an unknown method", PS "func f(p: P) { p.zz() }", SEMA_E_NO_FIELD);
+  expect("an unknown field written", PS "func f(p: *P) { p.zz = 1 }", SEMA_E_NO_FIELD);
+  expect("an unknown field of self", "struct B<T> { v: T\n func f(self) -> T { return self.w } }",
+         SEMA_E_NO_FIELD);
+  expect("fields, methods and extend methods ok",
+         PS "func f(p: P, q: *P, o: P?) -> i64 { return p.x + q.x + p.get() + p.twice() + "
+            "(o?.x orelse 0) }",
+         0);
+#undef PS
+
   if (failures == 0) {
     printf("  all sema unit tests passed\n");
     return 0;

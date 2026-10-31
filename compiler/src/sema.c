@@ -4287,6 +4287,33 @@ static void check_ctx_member(Ctx *c, Node *n) {
       n->tok.len, n->tok.start);
 }
 
+/* Does struct `name` declare a field or a method `m`, in its declaration or in
+ * an `extend` block? (Read from the declarations: a signature keeps 48 fields.) */
+static int struct_has_member(Ctx *c, Token name, Token m) {
+  Node *root = c->t->root;
+  for (int i = 0; root && i < root->nkids; i++) {
+    Node *d = root->kids[i];
+    if ((d->kind != ND_STRUCT && d->kind != ND_EXTEND) || !tok_eq(d->tok, name)) continue;
+    for (int j = 0; j < d->nkids; j++)
+      if ((d->kids[j]->kind == ND_FIELD || d->kids[j]->kind == ND_FUNC) &&
+          tok_eq(d->kids[j]->tok, m))
+        return 1;
+  }
+  return 0;
+}
+
+/* `p.zz` where `p` is a value of a declared struct (or a pointer to one): `zz`
+ * has to be one of its fields or methods. It reached clang as an unknown
+ * field, and natively an E9001. */
+static void check_struct_member(Ctx *c, Node *n) {
+  if (!n->nkids) return;
+  StructSig *st = struct_of_expr(c, n->kids[0]);
+  if (!st || !top_decl(c, ND_STRUCT, st->name) || struct_has_member(c, st->name, n->tok))
+    return;
+  ERR(c, SEMA_E_NO_FIELD, n->tok, "struct `%.*s` has no field or method `%.*s`",
+      st->name.len, st->name.start, n->tok.len, n->tok.start);
+}
+
 /* the leftmost token of an expression (a call's callee, a binary's lhs) */
 static Token first_tok(Node *n) {
   while ((n->kind == ND_CALL || n->kind == ND_BINARY || n->kind == ND_MEMBER ||
@@ -5017,6 +5044,7 @@ static void check(Ctx *c, Node *n) {
       check_kids(c, n);
       check_member_visible(c, n);
       check_ctx_member(c, n);
+      check_struct_member(c, n);
       /* `E.bad` for a case of `error E { bad }`: an error value is spelled
        * `error.bad` (§10), and the backends had no `E` to emit */
       if (n->nkids && n->kids[0]->kind == ND_IDENT &&
