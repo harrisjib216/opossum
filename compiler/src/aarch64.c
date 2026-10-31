@@ -2286,6 +2286,16 @@ static void extern_result(Asm *a, Node *ext) {
   else emit_narrow(a, type_nty(rt));
 }
 
+/* the builtins (§15, §17) that have no native lowering yet */
+static int native_lacks_builtin(Token name) {
+  static const char *const names[] = {"ptrFromInt", "intFromPtr", "fence", "volatileLoad",
+                                      "volatileStore", "bitCast", "sizeOf", "alignOf",
+                                      "typeInfo", "assert"};
+  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+    if (name_is(name, names[i])) return 1;
+  return 0;
+}
+
 static void gen_call_func(Asm *a, Node *call) {
   /* only a direct call to a named function lowers to `bl _name`; a method call
    * here (try s.toFloat(), catch on p.area()) used to branch to an unrelated
@@ -2304,6 +2314,14 @@ static void gen_call_func(Asm *a, Node *call) {
     return;
   Node *ext = extern_decl_of(a, callee->tok);
   if (ext && !extern_call_ok(a, call, ext)) return;
+  /* a builtin this backend has no lowering for went out as `bl _ptrFromInt`
+   * and failed at link time with no location (F2): refuse it here */
+  if (!known && !ext && local_idx(a, callee->tok) < 0 && native_lacks_builtin(callee->tok)) {
+    char msg[96];
+    snprintf(msg, sizeof(msg), "the `%.*s` builtin", callee->tok.len, callee->tok.start);
+    unsupported(a, callee->tok, msg);
+    return;
+  }
   /* flat list of pushed words, each with its destination register + class */
   int wreg[32], wf[32], nw = 0, ii = 0, fi = 0, argn = 0;
   for (int i = 1; i < call->nkids; i++) {

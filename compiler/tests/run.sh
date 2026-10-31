@@ -3777,6 +3777,30 @@ if [ -s $SCRATCH/f2vol.c ] && clang -std=c11 -O2 -fwrapv -Wno-parentheses-equali
 else
   printf "  FAIL  C: the volatile program's C did not compile at -O2\n"; status=1
 fi
+# natively the pointer builtins were not recognised and went out as calls to
+# _ptrFromInt etc., failing at link time with no location: E9001 now
+cat > $SCRATCH/opo_f2nat.opo <<'PTEOF'
+profile app
+func main(ctx: Context) {
+  let reg = ptrFromInt(4096)
+  ctx.io.println(intFromPtr(reg))
+  fence()
+  var w: i64 = 3
+  volatileStore(&w, 4)
+  ctx.io.println(volatileLoad(&w))
+}
+PTEOF
+set +e; ./build/opo native $SCRATCH/opo_f2nat.opo >$SCRATCH/f2nat.txt 2>&1; f2n=$?; set -e
+if [ "$f2n" -ne 0 ] && grep -q 'opo_f2nat.opo:3:13: error\[E9001\].*`ptrFromInt` builtin' $SCRATCH/f2nat.txt &&
+   grep -q 'opo_f2nat.opo:4:18: error\[E9001\].*`intFromPtr` builtin' $SCRATCH/f2nat.txt &&
+   grep -q 'opo_f2nat.opo:5:3: error\[E9001\].*`fence` builtin' $SCRATCH/f2nat.txt &&
+   grep -q 'opo_f2nat.opo:7:3: error\[E9001\].*`volatileStore` builtin' $SCRATCH/f2nat.txt &&
+   grep -q 'opo_f2nat.opo:8:18: error\[E9001\].*`volatileLoad` builtin' $SCRATCH/f2nat.txt &&
+   ! grep -q 'undefined' $SCRATCH/f2nat.txt; then
+  printf "  ok    native: ptrFromInt, intFromPtr, fence and the volatile builtins are located E9001s\n"
+else
+  printf "  FAIL  native pointer builtins: exit %s, %s\n" "$f2n" "$(tr '\n' ' ' < $SCRATCH/f2nat.txt)"; status=1
+fi
 
 echo
 echo "== self-hosted backend: arrays and slices =="
