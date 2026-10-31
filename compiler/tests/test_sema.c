@@ -751,6 +751,12 @@ int main(void) {
          "struct S {\n n: i64\n @inline func get(self) -> i64 { return self.n }\n}",
          0);
 
+  /* zero-filling a struct is fine inside its module (§17's rule is across one) */
+  expect("zero-filling a struct of this module ok",
+         "struct S { v: i64 }\nstruct H { s: S }\nfunc f() { var s: S\n let t = S{}\n var h: H\n"
+         " let k = H{}\n var a: [2]S }",
+         0);
+
   if (failures == 0) {
     printf("  all sema unit tests passed\n");
     return 0;

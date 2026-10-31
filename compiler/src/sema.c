@@ -4501,6 +4501,43 @@ static void check_field_type(Ctx *c, Node *st, Node *head, Node *field, Node *va
   check_value_type(c, tn, val, what);
 }
 
+/* The field that zero-initializing a value of type `tn` here would fill
+ * though this module may not name it: a non-`pub` field of another module's
+ * struct, with no default of its own, reached through fields and array
+ * elements (`owner` gets its struct). NULL when there is none. */
+static Node *zero_private_field(Ctx *c, Node *tn, Node **owner, int depth) {
+  if (!tn || depth > 8) return NULL;
+  if (tn->kind == ND_TYPE_ARRAY) return zero_private_field(c, elem_tnode(c, tn), owner, depth + 1);
+  if (tn->kind != ND_TYPE_NAME || is_tvar_tnode(c, tn)) return NULL;
+  Node *st = top_decl(c, ND_STRUCT, tn->tok);
+  for (int i = 0; st && i < st->nkids; i++) {
+    Node *f = st->kids[i];
+    if (f->kind != ND_FIELD || value_kid(f)) continue; /* a default decides it */
+    if (hidden(c, f->file, f->flags)) {
+      *owner = st;
+      return f;
+    }
+    Node *in = zero_private_field(c, decl_type_node(f), owner, depth + 1);
+    if (in) return in;
+  }
+  return NULL;
+}
+
+/* §17: outside its module a refinement type is built only by its own
+ * constructor, so a value of it may not be zero-filled either: `var z:
+ * NonZero` and `NonZero{}` made the zero that `NonZero.from` refuses. `what`
+ * is the value that would be, for the message. 1 when reported. */
+static int check_zero_private(Ctx *c, Token at, Node *tn, const char *what) {
+  Node *owner = NULL, *f = zero_private_field(c, tn, &owner, 0);
+  if (!f) return 0;
+  ERR(c, SEMA_E_PRIVATE_MEMBER, at,
+      "`%.*s.%.*s` is private to module `%s`, so %s cannot be zero-filled here: build "
+      "it with its module's own functions (§14, §17)",
+      owner->tok.len, owner->tok.start, f->tok.len, f->tok.start, f->file ? f->file : "?",
+      what);
+  return 1;
+}
+
 /* `Type{ … }` of a declared struct: every named field exists and is set at
  * most once; positional values come first and do not outnumber the fields.
  * (Omitted fields take their default, or zero — see fill_field_defaults.) */
@@ -4563,6 +4600,24 @@ static void check_structlit(Ctx *c, Node *n) {
       if (f->nkids) check_const_range(c, decl_type_node(fields[idx]), f->kids[0]);
       if (f->nkids) check_field_type(c, st, head, fields[idx], f->kids[0]);
     }
+  }
+  /* a field left out is its default, or zero: `NonZero{}` from another module */
+  for (int j = 0; j < nf; j++) {
+    if (set[j] || value_kid(fields[j])) continue;
+    char what[160];
+    snprintf(what, sizeof what, "field `%.*s` of this `%.*s` literal", fields[j]->tok.len,
+             fields[j]->tok.start, tn.len, tn.start);
+    int bad = hidden(c, fields[j]->file, fields[j]->flags);
+    if (bad)
+      ERR(c, SEMA_E_PRIVATE_MEMBER, first_tok(n),
+          "`%.*s.%.*s` is private to module `%s`, so a literal from another module cannot "
+          "leave it out (it would be zero): build one with its module's own functions "
+          "(§14, §17)",
+          tn.len, tn.start, fields[j]->tok.len, fields[j]->tok.start,
+          fields[j]->file ? fields[j]->file : "?");
+    else
+      bad = check_zero_private(c, first_tok(n), decl_type_node(fields[j]), what);
+    if (bad) return; /* one is enough */
   }
 }
 
@@ -5106,6 +5161,12 @@ static void check(Ctx *c, Node *n) {
         ity = branches_type(c, init, 1);
       check_binding_init(c, n, typenode, init, ity);
       check_untyped_binding(c, n, typenode, init, ity);
+      /* `var z: NonZero` from another module (§17) */
+      if (typenode && !init) {
+        char what[160];
+        snprintf(what, sizeof what, "`%.*s`", n->tok.len, n->tok.start);
+        check_zero_private(c, n->tok, typenode, what);
+      }
       /* `let xs = [200, 300]` is a `[2]i64` (F49) */
       Node *littn = binding_lit_tnode(c, n, typenode, init, 1);
       define_full(c, n->tok, n->flags, SEMA_E_DUP, binding_type(c, n, typenode, init, ity),
@@ -5693,6 +5754,11 @@ static void check_toplevel_binding(Ctx *c, Node *item) {
   check_kids(c, item);
   Node *typenode, *init;
   split_vardecl(item, &typenode, &init);
+  if (typenode && (!init || init->kind == ND_ATTR)) { /* `var g: NonZero` (§17) */
+    char what[160];
+    snprintf(what, sizeof what, "`%.*s`", item->tok.len, item->tok.start);
+    check_zero_private(c, item->tok, typenode, what);
+  }
   if (!init) return;
   Type ity = infer(c, init);
   check_binding_init(c, item, typenode, init, ity);

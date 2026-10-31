@@ -14727,6 +14727,76 @@ if [ "$attrok" = "6" ]; then
 else
   printf "  FAIL  @inline gave '%s', want 6\n" "$attrok"; status=1
 fi
+
+echo
+echo "== §17: a refinement type is built only by its own module =="
+# With `value` not `pub`, another module could still make the zero that
+# `NonZero.from` refuses: `var z: NonZero` zero-filled it, and so did `NonZero{}`,
+# a `[2]NonZero`, and a struct of this module holding one (`var h: H`, `H{}`).
+# Each is E0047 now. (A private field with a default is the module's own choice,
+# so leaving that one out is fine.) The `if let` hole F12 also lists, reading
+# and writing `value` through `if let z = NonZero.from(5)`, is E0047 already:
+# the binding has the payload's type since 76c5134; checked here too.
+cat > $SCRATCH/opo_zp_mod.opo <<'PROG'
+profile app
+pub struct NonZero {
+  value: i64
+  pub func from(v: i64) -> NonZero? {
+    if v == 0 { return null }
+    var z: NonZero
+    z.value = v
+    return z
+  }
+  pub func get(self) -> i64 { return self.value }
+}
+pub struct Pair {
+  pub a: i64
+  b: i64 = 7
+  pub func sum(self) -> i64 { return self.a + self.b }
+}
+PROG
+zp_rejects() {  # $1 = label, $2 = line:col, $3 = lines of main
+  printf 'profile app\nimport { NonZero, Pair } from opo_zp_mod\nstruct H { n: NonZero }\nfunc main(ctx: Context) {\n  let p = Pair{ a: 1 }\n  if let d = NonZero.from(4) { ctx.io.println(d.get() + p.sum()) }\n%s\n}\n' "$3" > $SCRATCH/opo_zp.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_zp.opo >$SCRATCH/zp.txt 2>&1; zc=$?
+  ./build/opo run $SCRATCH/opo_zp.opo >$SCRATCH/zp_r.txt 2>&1; zr=$?
+  ./build/opo native $SCRATCH/opo_zp.opo >$SCRATCH/zp_n.txt 2>&1; zn=$?
+  set -e
+  if [ "$zc" -eq 0 ] || [ "$zr" -eq 0 ] || [ "$zn" -eq 0 ]; then
+    printf "  FAIL  %s was accepted (check %s, run %s, native %s)\n" "$1" "$zc" "$zr" "$zn"; status=1
+  elif grep -q "opo_zp.opo:$2: error\[E0047\]: .NonZero.value. is private" $SCRATCH/zp.txt &&
+       grep -q ': 1 error(s)' $SCRATCH/zp.txt &&
+       grep -q "opo_zp.opo:$2: error\[E0047\]" $SCRATCH/zp_r.txt &&
+       grep -q "opo_zp.opo:$2: error\[E0047\]" $SCRATCH/zp_n.txt; then
+    printf "  ok    %s is error[E0047] at %s, in both backends\n" "$1" "$2"
+  else
+    printf "  FAIL  %s: expected only error[E0047] at %s, got: %s\n" "$1" "$2" "$(tr '\n' ' ' < $SCRATCH/zp.txt)"; status=1
+  fi
+}
+zp_rejects "var z: NonZero" 7:7 '  var z: NonZero
+  ctx.io.println(z.get())'
+zp_rejects "NonZero{}" 7:11 '  let z = NonZero{}
+  ctx.io.println(z.get())'
+zp_rejects "var a: [2]NonZero" 7:7 '  var a: [2]NonZero
+  ctx.io.println(a[0].get())'
+zp_rejects "var h: H, H holding a NonZero" 7:7 '  var h: H
+  ctx.io.println(h.n.get())'
+zp_rejects "H{}, leaving its NonZero out" 7:11 '  let h = H{}
+  ctx.io.println(h.n.get())'
+zp_rejects "reading value through an if let" 7:49 '  if let z = NonZero.from(5) { ctx.io.println(z.value) }'
+zp_rejects "writing value through an if let's copy" 9:7 '  if let z = NonZero.from(5) {
+    var w = z
+    w.value = 0
+    ctx.io.println(w.get())
+  }'
+# the module itself may zero-fill it, and a private field with a default may be
+# left out: Pair{ a: 1 }.sum() is 1 + 7
+zpok=$(printf 'profile app\nimport { NonZero, Pair } from opo_zp_mod\nfunc main(ctx: Context) {\n  let p = Pair{ a: 1 }\n  if let d = NonZero.from(4) { ctx.io.println(d.get() + p.sum()) }\n}\n' > $SCRATCH/opo_zpok.opo; ./build/opo run $SCRATCH/opo_zpok.opo 2>&1) || true
+if [ "$zpok" = "12" ]; then
+  printf "  ok    NonZero.from zero-fills inside its module, and Pair{ a: 1 } takes b's default: 12\n"
+else
+  printf "  FAIL  NonZero.from / Pair default gave '%s', want 12\n" "$zpok"; status=1
+fi
 # a method's attributes reached no backend: the parser dropped them, so
 # `@export("k")` on a method was ignored everywhere. Kept now, an unknown one is
 # E0069 as above, and one no backend lowers on a method is E9001 in both.
