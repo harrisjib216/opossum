@@ -24,6 +24,8 @@ pub struct Asm {
   pub labSect: List<i64>
   pub labOff: List<i64>
   labGlobal: List<i64>
+  labHead: List<i64>       // hash bucket → its first label's index + 1 (0 = none)
+  labNext: List<i64>       // parallel to labName: the next label in its bucket, + 1
   pub relAddr: List<i64>       // __text relocations against symbols
   pub relSym: List<string>
   pub relType: List<i64>       // 2 = BRANCH26, 3 = ADRP page, 4 = ADD pageoff
@@ -38,16 +40,31 @@ pub struct Asm {
   pub failLine: string
   pub failWhy: string
 
+  // A label is found through a hash of its name: the linear scan made
+  // assembling a file quadratic in its labels, and codegen_arm's own output
+  // (a trap's message and its branch for each checked operation) took more
+  // than half an hour.
   pub func labIndex(self: *Asm, n: string) -> i64 {
-    var i = 0
-    while i < self.labName.len {
-      if self.labName[i] == n { return i }
-      i = i + 1
+    if self.labHead.len == 0 { return 0 - 1 }
+    var k = self.labHead[labHash(n)] - 1
+    while k >= 0 {
+      if self.labName[k] == n { return k }
+      k = self.labNext[k] - 1
     }
     return 0 - 1
   }
   func addLabel(self: *Asm, n: string, sect: i64, off: i64) {
+    if self.labHead.len == 0 {
+      var b = 0
+      while b < 65536 {
+        self.labHead.append(0)
+        b = b + 1
+      }
+    }
     if self.labIndex(n) >= 0 { self.fail(n, "label defined twice")  return }
+    let h = labHash(n)
+    self.labNext.append(self.labHead[h])
+    self.labHead[h] = i64(self.labName.len) + 1
     self.labName.append(n)
     self.labSect.append(sect)
     self.labOff.append(off)
@@ -803,14 +820,15 @@ func splitLines(src: string) -> List<string> {
   var out = List<string>{}
   var start = 0
   var i = 0
-  while i < src.len {
+  let total = src.len                   // measured once: not once per byte
+  while i < total {
     if src[i] == '\n' {
       out.append(src[start..<i])
       start = i + 1
     }
     i = i + 1
   }
-  if start < src.len { out.append(src[start..<src.len]) }
+  if start < total { out.append(src[start..<total]) }
   return out
 }
 
@@ -912,10 +930,22 @@ func ascizLen(s: string) -> i64 {
   return n + 1
 }
 
+// a label name's bucket, 0 to 65535
+func labHash(n: string) -> i64 {
+  var h: i64 = 0
+  var i = 0
+  while i < n.len {
+    h = (h * 31 + i64(n[i])) % 65536
+    i = i + 1
+  }
+  return h
+}
+
 func newAsm() -> Asm {
   return Asm{
     text: List<i64>{}, cstr: List<i64>{}, data: List<i64>{},
     labName: List<string>{}, labSect: List<i64>{}, labOff: List<i64>{}, labGlobal: List<i64>{},
+    labHead: List<i64>{}, labNext: List<i64>{},
     relAddr: List<i64>{}, relSym: List<string>{}, relType: List<i64>{},
     drelAddr: List<i64>{}, drelSym: List<string>{},
     brAddr: List<i64>{}, brMn: List<string>{}, brTgt: List<string>{}, brRt: List<i64>{},
