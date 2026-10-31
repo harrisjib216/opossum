@@ -16642,6 +16642,55 @@ sh_traps iincl "slice [1..-9223372036854775808] out of bounds for length 3 at $S
 printf 'profile app\nfunc main(ctx: Context) {\n  var a: [4]i64 = [1, 2, 3, 4]\n  let hi: u64 = 2\n  let s = "abcd"\n  println(format("{} {}", a[0..=hi].len, s[1..=hi]))\n}\n' > $SCRATCH/f28_uinclok.opo
 sh_runs uinclok '3 bc|'
 sh_same uinclok
+
+# F54: on bare metal (--free) a string index was not checked: "abc"[5] read
+# the byte after the string and printed 102. It traps now, as hosted builds
+# and `opo elf` do, with the hosted text over the UART, then halts; `.len`
+# has a measure of its own there (there is no strlen to link), and a string
+# slice, a copy with no heap to put it in, is E9001 at its `[`.
+cat > $SCRATCH/f54_bidx.opo <<'PROG'
+profile core
+func at(s: string, k: i64) -> u8 { return s[k] }
+func main() {
+  let s = "abc"
+  println(s.len)
+  println(at(s, 2))
+  var k = 5
+  println(s[k])
+  println("after the trap")
+}
+PROG
+rm -f $SCRATCH/f54_bidx.elf
+./build/opo run selfhost/codegen_arm.opo --free $SCRATCH/f54_bidx.opo > $SCRATCH/f54_bidx.s 2>/dev/null || true
+./build/opo run selfhost/elf.opo $SCRATCH/f54_bidx.s $SCRATCH/f54_bidx.elf >/dev/null 2>&1 || true
+if [ ! -s $SCRATCH/f54_bidx.elf ]; then
+  printf "  FAIL  the bare-metal string-index program did not build\n"; status=1
+elif command -v qemu-system-aarch64 >/dev/null 2>&1; then
+  qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel $SCRATCH/f54_bidx.elf >$SCRATCH/f54_bidx_q.txt 2>&1 &
+  f54pid=$!
+  sleep 3
+  kill "$f54pid" >/dev/null 2>&1; wait "$f54pid" 2>/dev/null
+  grep -v '^qemu-system-aarch64: ' $SCRATCH/f54_bidx_q.txt > $SCRATCH/f54_bidx_got.txt || true
+  printf '3\n99\nopossum: index 5 out of bounds for length 3 at %s:8:12\n' "$SCRATCH/f54_bidx.opo" > $SCRATCH/f54_bidx_want.txt
+  if cmp -s $SCRATCH/f54_bidx_want.txt $SCRATCH/f54_bidx_got.txt; then
+    printf "  ok    self-hosted --free: s[5] on \"abc\" traps over the UART with the hosted text, and halts\n"
+  else
+    printf "  FAIL  self-hosted --free string index printed: %s\n" "$(tr '\n' '|' < $SCRATCH/f54_bidx_got.txt)"; status=1
+  fi
+else
+  printf "  skip  QEMU not installed — self-hosted bare-metal string index not booted\n"
+fi
+printf 'profile core\nfunc main() {\n  let s = "abc"\n  var k = 3\n  println(s[1..<k])\n}\n' > $SCRATCH/f54_bslice.opo
+set +e
+./build/opo run selfhost/codegen_arm.opo --free $SCRATCH/f54_bslice.opo > $SCRATCH/f54_bslice.s 2> $SCRATCH/f54_bslice.err
+f54rc=$?
+set -e
+if [ "$f54rc" != 0 ] && [ ! -s $SCRATCH/f54_bslice.s ] && \
+   grep -qF "f54_bslice.opo:5:12: error[E9001]: self-hosted backend does not support a string slice under \`--free\` (a substring is a copy, and there is no heap)" $SCRATCH/f54_bslice.err; then
+  printf "  ok    self-hosted --free: a string slice is E9001 at its [ and emits nothing\n"
+else
+  printf "  FAIL  self-hosted --free string slice: rc %s, %s\n" "$f54rc" "$(tr '\n' ' ' < $SCRATCH/f54_bslice.err)"; status=1
+fi
 printf 'profile app\nfunc main(ctx: Context) {\n  let s = "hello"\n  var n: i64 = 0\n  var i = 0\n  while i < s.len {\n    if s[i] == 108 { n = n + 1 }\n    i = i + 1\n  }\n  println(format("{} {} {}", n, s[1..<4], s[4]))\n}\n' > $SCRATCH/f28_sok.opo
 sh_runs sok '2 ell 111|'
 sh_same sok

@@ -261,14 +261,46 @@ struct Arm {
     io.println("\tmov\tx3, x4")
     io.println("\tbl\t_opo_trapfmt")
   }
+  // Bare metal: an index outside a string reports over the UART, with the
+  // hosted text, and halts — the bootstrap's k_bounds_rt_bare. x1 = the
+  // index, x4 = the length, x2 = the location (idxMsg); never returns.
+  func bareIdxTrap(self: *Arm, io: Console) {
+    io.println("\t.section __TEXT,__cstring,cstring_literals")
+    io.println("Lopo_bmsg_index:\t.asciz \"opossum: index \"")
+    io.println("Lopo_bmsg_len:\t.asciz \" out of bounds for length \"")
+    io.println("Lopo_bmsg_at:\t.asciz \" at \"")
+    io.println("Lopo_bmsg_nl:\t.asciz \"\\n\"")
+    io.println("\t.text")
+    io.println("\t.p2align 2")
+    io.println("Lidxbad:")
+    io.println("\tmov\tx19, x1")
+    io.println("\tmov\tx20, x4")
+    io.println("\tmov\tx21, x2")
+    self.excPuts("Lopo_bmsg_index", io)
+    io.println("\tmov\tx0, x19")
+    io.println("\tbl\tLopo_uart_puti")
+    self.excPuts("Lopo_bmsg_len", io)
+    io.println("\tmov\tx0, x20")
+    io.println("\tbl\tLopo_uart_puti")
+    self.excPuts("Lopo_bmsg_at", io)
+    io.println("\tmov\tx0, x21")
+    io.println("\tbl\t_opo_uart_puts")
+    self.excPuts("Lopo_bmsg_nl", io)
+    io.println("\tb\tLopo_halt")
+  }
   // the message an index (or a slice) at node i traps with, its address in
-  // register `reg`
+  // register `reg`. Bare metal has no printf: there it is the location alone,
+  // and the trap (bareIdxTrap) prints the numbers around it.
   func idxMsg(self: *Arm, p: *Parser, i: i32, slice: bool, reg: string, io: Console) {
     let k = self.nextLbl()
     var what = "index %lld out of bounds for length %lld"
     if slice { what = "slice [%lld..%lld] out of bounds for length %lld" }
     io.println("\t.section __TEXT,__cstring,cstring_literals")
-    io.println(format("Lixmsg{}:\t.asciz \"opossum: {} at {}\"", k, what, self.cstr(self.locOf(p, i), true)))
+    if self.freestanding {
+      io.println(format("Lixmsg{}:\t.asciz \"{}\"", k, self.cstr(self.locOf(p, i), false)))
+    } else {
+      io.println(format("Lixmsg{}:\t.asciz \"opossum: {} at {}\"", k, what, self.cstr(self.locOf(p, i), true)))
+    }
     io.println("\t.text")
     io.println(format("\tadrp\t{}, Lixmsg{}@PAGE", reg, k))
     io.println(format("\tadd\t{}, {}, Lixmsg{}@PAGEOFF", reg, reg, k))
@@ -1860,8 +1892,10 @@ struct Arm {
         self.genExpr(p, base, io)
         io.println("\tbl\t_opo_map_len")
       } else if n.text == "len" && self.exprType(p, base) == "string" {
+        // the bounds checks' measure (emitStrBounds): a loop to s.len costs
+        // one strlen, not one a turn, and bare metal has no strlen at all
         self.genExpr(p, base, io)                  // char* → x0
-        io.println("\tbl\t_strlen")
+        io.println("\tbl\t_opo_str_len")
       } else if self.exprType(p, base) == "Context" {
         // ctx.io / ctx.fs / ctx.args are opaque capability handles: they are never
         // dereferenced (calls on them lower to the runtime), so pass a token value
@@ -1939,14 +1973,10 @@ struct Arm {
         self.genExpr(p, idx, io)                    // i
         io.println("\tmov\tx1, x0")
         io.println("\tldr\tx0, [sp], #16")
-        if self.freestanding {
-          io.println("\tldrb\tw0, [x0, x1]")        // s[i] byte (0-255), unchecked
-        } else {
-          // checked as the C backend checks it (F20): an index past the end
-          // read the bytes after the string and exited 0
-          self.idxMsg(p, i, false, "x2", io)
-          io.println("\tbl\t_opo_str_at")
-        }
+        // checked as the C backend checks it (F20), on bare metal too: an
+        // index past the end read the bytes after the string and went on
+        self.idxMsg(p, i, false, "x2", io)
+        io.println("\tbl\t_opo_str_at")
       } else {
         self.genExpr(p, base, io)                   // list ptr
         io.println("\tstr\tx0, [sp, #-16]!")
@@ -3359,7 +3389,21 @@ struct Arm {
   // (a string is never written or freed once made, so its length at an
   // address never changes): a loop over one string measures it once.
   // _opo_str_at (x0 = s, x1 = i, x2 = the trap's message) → s[i]
+  // Bare metal has no strlen: there _opo_str_len counts up to the NUL itself.
   func emitStrBounds(self: *Arm, io: Console) {
+    if self.freestanding {
+      io.println("\t.p2align 2")
+      io.println("_opo_str_len:")
+      io.println("\tmov\tx9, x0")
+      io.println("Lsl_count:")
+      io.println("\tldrb\tw10, [x9], #1")
+      io.println("\tcbnz\tx10, Lsl_count")
+      io.println("\tsub\tx0, x9, x0")
+      io.println("\tsub\tx0, x0, #1")
+      io.println("\tret")
+      self.emitStrAt(io)
+      return
+    }
     io.println("\t.section __DATA,__data")
     io.println("\t.p2align 3")
     io.println("_opo_slcache:\t.space 128")
@@ -3390,6 +3434,9 @@ struct Arm {
     io.println("\tstr\tx0, [x10, #8]")
     io.println("\tldp\tx29, x30, [sp], #32")
     io.println("\tret")
+    self.emitStrAt(io)
+  }
+  func emitStrAt(self: *Arm, io: Console) {
     io.println("\t.p2align 2")
     io.println("_opo_str_at:")
     io.println("\tstp\tx29, x30, [sp, #-48]!")
@@ -4914,6 +4961,11 @@ struct Arm {
         if p.nodes[idx].text != "..<" && p.nodes[idx].text != "..=" {
           self.bad(p, idx, format("the `{}` range operator", p.nodes[idx].text))
         }
+        if self.freestanding && bt == "string" {
+          // a substring is a fresh copy, and bare metal has no heap: this
+          // failed to link (`_opo_str_slice` undefined), with no location
+          self.bad(p, i, "a string slice under `--free` (a substring is a copy, and there is no heap)")
+        }
         self.vExpr(p, p.kid(idx, 0))
         self.vExpr(p, p.kid(idx, 1))
       } else {
@@ -5926,6 +5978,8 @@ struct Arm {
       io.println("\t.text")
       self.emitExceptionVectors(io)
       self.emitBarePrintRuntime(io)
+      self.emitStrBounds(io)
+      self.bareIdxTrap(io)
     }
     if runner && !self.freestanding { self.genTestMain(p, root, io) }
     // C entry: stash argc/argv (capabilities), then call user main(ctx) or run()
@@ -7295,7 +7349,7 @@ test "emits a malloc-based List (new/append/index/len/for-in)" {
 test "emits string runtime ops: len, ==, index, substring" {
   var io = FakeConsole{}
   emitAsm("func run() -> i32 { let s = \"abc\"\n if s == \"abc\" { return s.len + s[0] + (s[0..<2] == \"ab\") } return 0 }", io)
-  assert(io.out.contains("bl\t_strlen"))         // .len
+  assert(io.out.contains("bl\t_opo_str_len"))   // .len
   assert(io.out.contains("bl\t_strcmp"))         // ==
   assert(io.out.contains("ldrb\tw0, [x0, x1]"))  // s[i] byte
   assert(io.out.contains("bl\t_opo_str_slice"))  // s[a..<b] substring
