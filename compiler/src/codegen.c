@@ -4220,13 +4220,16 @@ static void gen_expr_node(Gen *g, Node *n) {
     }
     case ND_MEMBER: gen_member(g, n); return;
     case ND_CALL: gen_call(g, n); return;
-    case ND_ARRAYLIT: { /* [a,b,c] -> (OpoSlice){ (Elem[]){a,b,c}, N } */
+    case ND_ARRAYLIT: { /* [a,b,c] -> ((OpoSlice){ (Elem[]){a,b,c}, N }) */
       /* the backing array has the declared element type when there is one, so
-       * a `[]u8` literal is stored as bytes, not as 8-byte words */
+       * a `[]u8` literal is stored as bytes, not as 8-byte words. The whole
+       * literal is parenthesised: its commas are no macro's argument
+       * separators, so `[10, 20, 30][1]` is one argument of OPO_AT (it was
+       * five, and clang refused the program) */
       Token elem = g->lit_elem.len ? g->lit_elem : arraylit_elem(g, n);
       g->lit_elem = (Token){0};
       int cnt = 0;
-      bemit(&g->out, "(OpoSlice){ (");
+      bemit(&g->out, "((OpoSlice){ (");
       emit_elem_ctype(g, elem);
       bemit(&g->out, "[]){ ");
       for (int i = 0; i < n->nkids; i++) {
@@ -4235,7 +4238,7 @@ static void gen_expr_node(Gen *g, Node *n) {
       }
       bemit(&g->out, " }, ");
       char nb[16];
-      snprintf(nb, sizeof(nb), "%d }", n->nkids);
+      snprintf(nb, sizeof(nb), "%d })", n->nkids);
       bemit(&g->out, nb);
       return;
     }

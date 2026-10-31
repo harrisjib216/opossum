@@ -15781,6 +15781,20 @@ else
 fi
 
 echo
+echo "== C: an array literal indexed directly =="
+# `println([10, 20, 30][1])` passed sema and failed in clang: the literal's
+# compound literal went unparenthesised into the OPO_AT macro, whose commas
+# split it into five arguments. Parenthesised, it reads the element, and an
+# index past the end traps as any other does. (Natively it is still E9001.)
+printf 'func main() {\n  println([10, 20, 30][1])\n  println([1.5, 2.5][1])\n  println(["a", "bc"][1])\n  println([10, 20, 30].len)\n  println([10, 20, 30][5])\n}\n' > $SCRATCH/opo_litidx.opo
+lio=$(./build/opo run $SCRATCH/opo_litidx.opo 2>$SCRATCH/litidx_err.txt | tr '\n' ' ') || true
+if [ "$lio" = "20 2.5 bc 3 " ] && grep -q 'index 5 out of bounds for length 3 at .*opo_litidx.opo:6:23' $SCRATCH/litidx_err.txt; then
+  printf "  ok    C: [10, 20, 30][1] is 20, f64 and string literals too, and [10, 20, 30][5] traps\n"
+else
+  printf "  FAIL  C: an indexed literal gave '%s', stderr: %s\n" "$lio" "$(tr '\n' ' ' < $SCRATCH/litidx_err.txt)"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else
