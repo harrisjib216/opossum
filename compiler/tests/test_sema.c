@@ -848,6 +848,16 @@ int main(void) {
          "func f() -> i64 { let s = S{ x: 1 }\n return s.x + s.y }",
          0);
 
+  /* an enum's member is one of its cases; a path starts at a declared name */
+  expect("an unknown enum case", "enum Color { red, blue }\nfunc f() { let c = Color.purple }",
+         SEMA_E_NO_CASE);
+  expect("an undeclared path head", "func f() { let x = q.NonZero.from(5) }", SEMA_E_UNKNOWN_FN);
+  expect("cases, error values and a payload case ok",
+         "enum Color { red, blue }\nenum Shape { circle(f64), dot }\n"
+         "func f() throws -> Color { let s = Shape.circle(1.0)\n if Color.red == Color.blue "
+         "{ throw error.bad }\n return Color.blue }",
+         0);
+
   if (failures == 0) {
     printf("  all sema unit tests passed\n");
     return 0;

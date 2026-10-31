@@ -15741,6 +15741,46 @@ else
 fi
 
 echo
+echo "== an enum's member is one of its cases, and a path starts at a name =="
+# `Color.purple` on an enum with no `purple` passed sema (both backends then
+# refused it as an expression they did not support); it is E0080. A member
+# path through a module alias nothing declares, `q.Box.make(5)` after `import
+# opo_al_mod` (no `as q`), passed too; its head is E0070, as any undeclared
+# name is. `std` of `std.math.absI` and `error` of `error.X` stay heads.
+cat > $SCRATCH/opo_al_mod.opo <<'PROG'
+profile app
+pub struct Box {
+  pub v: i64
+  pub func make(v: i64) -> Box { return Box{ v: v } }
+}
+PROG
+ecase_rejects() {  # $1 = label, $2 = code, $3 = line:col, $4 = a line of main
+  printf 'profile app\nimport opo_al_mod\nenum Color { red, blue }\nfunc main(ctx: Context) {\n  let c = Color.blue\n  ctx.io.println(c == Color.red)\n%s\n}\n' "$4" > $SCRATCH/opo_ecase.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_ecase.opo >$SCRATCH/ecase.txt 2>&1; ec=$?
+  ./build/opo run $SCRATCH/opo_ecase.opo >$SCRATCH/ecase_r.txt 2>&1; er=$?
+  ./build/opo native $SCRATCH/opo_ecase.opo >$SCRATCH/ecase_n.txt 2>&1; en=$?
+  set -e
+  if [ "$ec" -eq 0 ] || [ "$er" -eq 0 ] || [ "$en" -eq 0 ]; then
+    printf "  FAIL  %s was accepted (check %s, run %s, native %s)\n" "$1" "$ec" "$er" "$en"; status=1
+  elif grep -q "opo_ecase.opo:$3: error\[$2\]" $SCRATCH/ecase.txt && grep -q ': 1 error(s)' $SCRATCH/ecase.txt &&
+       grep -q "opo_ecase.opo:$3: error\[$2\]" $SCRATCH/ecase_r.txt &&
+       grep -q "opo_ecase.opo:$3: error\[$2\]" $SCRATCH/ecase_n.txt; then
+    printf "  ok    %s is error[%s] at %s, in both backends\n" "$1" "$2" "$3"
+  else
+    printf "  FAIL  %s: expected only error[%s] at %s, got: %s\n" "$1" "$2" "$3" "$(tr '\n' ' ' < $SCRATCH/ecase.txt)"; status=1
+  fi
+}
+ecase_rejects "Color.purple" E0080 7:24 '  ctx.io.println(Color.purple)'
+ecase_rejects "q.Box.make(5) with no alias q" E0070 7:11 '  let b = q.Box.make(5)'
+ecok=$(printf 'profile app\nimport opo_al_mod\nenum Color { red, blue }\nfunc main(ctx: Context) {\n  let c = Color.blue\n  ctx.io.println(c == Color.red)\n  ctx.io.println(opo_al_mod.Box.make(5).v)\n}\n' > $SCRATCH/opo_ecok.opo; ./build/opo check $SCRATCH/opo_ecok.opo 2>&1) || true
+if printf '%s' "$ecok" | grep -q 'ok (no problems found)'; then
+  printf "  ok    a real case, and a path through the module's own name, still check\n"
+else
+  printf "  FAIL  a real case or a module path was refused: %s\n" "$(printf '%s' "$ecok" | tr '\n' ' ')"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

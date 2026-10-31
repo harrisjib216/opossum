@@ -91,6 +91,7 @@ enum {
                                * or the `ensures` of a function that returns nothing */
   SEMA_E_CONTRACT_NO_BODY = 73, /* a `requires`/`ensures` on a function with no body here
                                  * (`@extern`, a protocol requirement): nothing checks it */
+  SEMA_E_NO_CASE = 80,        /* `Color.purple`: the enum has no such case */
 };
 
 #endif /* OPO_SEMA_H */

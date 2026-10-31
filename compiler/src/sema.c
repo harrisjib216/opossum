@@ -5249,6 +5249,33 @@ static void check_type_declared(Ctx *c, Node *t, int depth) {
       check_type_declared(c, t->kids[i], depth + 1);
 }
 
+/* `q` of `q.NonZero.from(5)`, the head of a member path: what any name read
+ * as a value may be, the first name of an imported module's path, `std`
+ * (`std.testing.allocator` needs no import), or `error`. An unknown module
+ * alias passed sema. */
+static void check_path_head(Ctx *c, Token t) {
+  if (name_is(t, "error") || name_is(t, "std")) return;
+  Node *root = c->t->root;
+  for (int i = 0; root && i < root->nkids; i++) {
+    Node *path = root->kids[i]->kind == ND_IMPORT ? find_kid_kind(root->kids[i], ND_PATH) : NULL;
+    if (path && path->nkids && tok_eq(path->kids[0]->tok, t)) return;
+  }
+  check_name_declared(c, t);
+}
+
+/* `Color.purple`: a member of an enum's name is one of its cases, or a
+ * function it or an `extend` of it declares. It passed sema, and both
+ * backends refused it as an expression they did not support. */
+static void check_enum_member(Ctx *c, Node *n) {
+  if (!n->nkids || n->kids[0]->kind != ND_IDENT || is_local_name(c, n->kids[0]->tok)) return;
+  EnumSig *e = enum_lookup(c, n->kids[0]->tok);
+  if (!e || enum_has_variant(e, n->tok) || struct_has_member(c, e->name, n->tok)) return;
+  for (int i = 0; i < e->decl->nkids; i++)
+    if (e->decl->kids[i]->kind == ND_FUNC && tok_eq(e->decl->kids[i]->tok, n->tok)) return;
+  ERR(c, SEMA_E_NO_CASE, n->tok, "enum `%.*s` has no case `%.*s`", e->name.len, e->name.start,
+      n->tok.len, n->tok.start);
+}
+
 /* a name that heads a member path or a call, or that a switch pattern names:
  * its own rules judge it, so only its visibility here */
 static void check_head(Ctx *c, Node *k) {
@@ -5266,6 +5293,8 @@ static void check(Ctx *c, Node *n) {
     case ND_MEMBER:
     case ND_OPTMEMBER:
       for (int i = 0; i < n->nkids; i++) check_head(c, n->kids[i]);
+      if (n->nkids && n->kids[0]->kind == ND_IDENT) check_path_head(c, n->kids[0]->tok);
+      check_enum_member(c, n);
       check_member_visible(c, n);
       check_ctx_member(c, n);
       check_struct_member(c, n);
