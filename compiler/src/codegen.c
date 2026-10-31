@@ -2036,7 +2036,7 @@ static void gen_format(Gen *g, Node *n) {
       ai++;
       i++; /* consume '}' */
       bemit(&g->out, t == TY_INT ? (ai - 1 < na && is_unsigned_arg(g, args[ai - 1]) ? "%llu" : "%lld")
-                     : t == TY_FLOAT ? "%g" : "%s");
+                     : "%s"); /* a float is rendered by opo_g */
     } else if (c == '%') {
       bemit(&g->out, "%%");
     } else {
@@ -2051,7 +2051,7 @@ static void gen_format(Gen *g, Node *n) {
     if (is_err_arg(g, a)) { bemit(&g->out, "opo_err_name("); gen_expr(g, a); bemit(&g->out, ")"); }
     else if (used[k] == TY_INT && is_unsigned_arg(g, a)) { bemit(&g->out, "(unsigned long long)("); gen_expr(g, a); bemit(&g->out, ")"); }
     else if (used[k] == TY_INT) { bemit(&g->out, "(long long)("); gen_expr(g, a); bemit(&g->out, ")"); }
-    else if (used[k] == TY_FLOAT) { bemit(&g->out, "(double)("); gen_expr(g, a); bemit(&g->out, ")"); }
+    else if (used[k] == TY_FLOAT) { bemit(&g->out, "opo_g((char[32]){0}, (double)("); gen_expr(g, a); bemit(&g->out, "))"); }
     else if (used[k] == TY_BOOL) { bemit(&g->out, "(("); gen_expr(g, a); bemit(&g->out, ") ? \"true\" : \"false\")"); }
     else gen_borrow(g, a); /* read while formatting */
   }
@@ -2500,7 +2500,7 @@ static void gen_call(Gen *g, Node *n) {
     if (!arg) bemit(&g->out, "\"\"");
     else if (t == TY_INT && is_unsigned_arg(g, arg)) { bemit(&g->out, "opo_format(\"%llu\", (unsigned long long)("); gen_expr(g, arg); bemit(&g->out, "))"); }
     else if (t == TY_INT) { bemit(&g->out, "opo_format(\"%lld\", (long long)("); gen_expr(g, arg); bemit(&g->out, "))"); }
-    else if (t == TY_FLOAT) { bemit(&g->out, "opo_format(\"%g\", (double)("); gen_expr(g, arg); bemit(&g->out, "))"); }
+    else if (t == TY_FLOAT) { bemit(&g->out, "opo_format(\"%s\", opo_g((char[32]){0}, (double)("); gen_expr(g, arg); bemit(&g->out, ")))"); }
     else if (t == TY_BOOL) { bemit(&g->out, "(("); gen_expr(g, arg); bemit(&g->out, ") ? \"true\" : \"false\")"); }
     else gen_borrow(g, arg);
     if (numtmp) bemit(&g->out, ")");
@@ -7970,8 +7970,20 @@ static const char *RUNTIME =
     "  double hi = bits >= 64 ? 18446744073709551616.0 : (double)(1ULL << bits);\n"
     "  if (!(v > -1.0 && v < hi)) opo_trap_conv(ty, at);\n"
     "  return (uint64_t)v; }\n"
-    "static void opo_println_f64(double v){ printf(\"%g\\n\", v); }\n"
-    "static void opo_print_f64(double v){ printf(\"%g\", v); }\n"
+    /* a float prints as %g means: six significant digits, then the trailing
+       zeros of the fraction and a bare point dropped. macOS keeps the zeros
+       when rounding to six digits is an exact tie (printf("%g", 1000005.0)
+       gives 1.00000e+06, not 1e+06), so every float is rendered here: libc's
+       correctly rounded digits, then the zeros dropped (F48). */
+    "static const char *opo_g(char *b, double v){\n"
+    "  snprintf(b, 32, \"%g\", v);\n"
+    "  char *e = b; int dot = 0;\n"
+    "  for (; *e && *e != 'e'; e++) if (*e == '.') dot = 1;\n"
+    "  if (dot){ char *z = e; while (z[-1] == '0') z--; if (z[-1] == '.') z--;\n"
+    "    memmove(z, e, strlen(e) + 1); }\n"
+    "  return b; }\n"
+    "static void opo_println_f64(double v){ char b[32]; printf(\"%s\\n\", opo_g(b, v)); }\n"
+    "static void opo_print_f64(double v){ char b[32]; fputs(opo_g(b, v), stdout); }\n"
     "static void opo_println_bool(bool v){ printf(\"%s\\n\", v?\"true\":\"false\"); }\n"
     "static void opo_print_bool(bool v){ fputs(v?\"true\":\"false\", stdout); }\n"
     /* --- traps: a failed assert/unreachable is a bug, not a recoverable error --- */

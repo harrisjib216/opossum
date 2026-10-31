@@ -168,6 +168,7 @@ typedef struct {
   int used_strcmp;     /* strings were compared → bare metal needs its own strcmp */
   int used_bare_float; /* bare metal printed a float → emit the %g routine */
   int used_bounds;     /* an index or sub-slice was checked → emit the reporters */
+  int used_g;          /* hosted: a float was printed or formatted → emit _opo_g */
   Token errs[64];    /* error variant names; code = index + 1 */
   int nerr;
   int used_errname;  /* an error was rendered → emit the name table */
@@ -1992,8 +1993,7 @@ static int emit_format_string(Asm *a, Token f, int *kinds, int na) {
     const char *conv = NULL;
     if (c == '{' && i + 1 < flen && fb[i + 1] == '}') {
       int k = ai < na ? kinds[ai] : FK_INT;
-      conv = k == FK_FLOAT ? "%g"
-           : (k == FK_STR || k == FK_BOOL || k == FK_ERR) ? "%s"
+      conv = (k == FK_FLOAT || k == FK_STR || k == FK_BOOL || k == FK_ERR) ? "%s" /* a float via _opo_g */
            : k == FK_UINT ? "%llu" : "%lld";
       ai++; i++;
     } else if (c == '%') {
@@ -2049,10 +2049,17 @@ static void gen_format(Asm *a, Node *call) {
   if (!fmtlit || fmtlit->kind != ND_STRING) { unsupported(a, call->tok, "format() with a non-literal format string"); return; }
   int id = emit_format_string(a, fmtlit->tok, kinds, na);
   int saved = na * 8;                    /* two slots past the varargs: size, result */
-  int space = (saved + 16 + 15) & ~15;
+  int nflt = 0;                          /* then a 32-byte buffer per float's text */
+  for (int i = 0; i < na; i++) nflt += kinds[i] == FK_FLOAT;
+  int space = (saved + 16 + nflt * 32 + 15) & ~15;
   bfmt(&a->text, "\tsub\tsp, sp, #%d\n", space);
-  for (int i = 0; i < na; i++) {
-    if (kinds[i] == FK_FLOAT) { gen_as(a, args[i], T_FLOAT); bfmt(&a->text, "\tstr\td0, [sp, #%d]\n", i * 8); }
+  for (int i = 0, fb = saved + 16; i < na; i++) {
+    if (kinds[i] == FK_FLOAT) { /* its %g text, as a string (F48) */
+      a->used_g = 1;
+      gen_as(a, args[i], T_FLOAT);
+      bfmt(&a->text, "\tadd\tx0, sp, #%d\n\tbl\t_opo_g\n\tstr\tx0, [sp, #%d]\n", fb, i * 8);
+      fb += 32;
+    }
     else if (kinds[i] == FK_BOOL) {
       gen_expr(a, args[i]);
       bput(&a->text, "\tadrp\tx9, Ltrue@PAGE\n\tadd\tx9, x9, Ltrue@PAGEOFF\n");
@@ -2241,9 +2248,13 @@ static int gen_print(Asm *a, Node *call) {
     if (nl) bput(&a->text, "\tmovz\tx1, #0x0900, lsl #16\n\tmovz\tw2, #10\n\tstrb\tw2, [x1]\n");
     return 1;
   }
-  int fmt = is_flt ? (nl ? 5 : 4) : is_str ? (nl ? 3 : 2)
-          : is_uns ? (nl ? 7 : 6) : (nl ? 1 : 0);
-  call_printf(a, fmt, is_flt);
+  if (is_flt) { /* rendered by _opo_g, as %g means (F48) */
+    a->used_g = 1;
+    bfmt(&a->text, "\tmov\tx0, #%d\n\tbl\t_opo_printg\n", nl);
+    return 1;
+  }
+  int fmt = is_str ? (nl ? 3 : 2) : is_uns ? (nl ? 7 : 6) : (nl ? 1 : 0);
+  call_printf(a, fmt, 0);
   return 1;
 }
 
@@ -4695,6 +4706,81 @@ static const char *k_bounds_rt_bare =
   "\tbl\t_opo_uart_puts\n"
   "\tb\tLopo_halt\n";
 
+/* Hosted: a float renders as %g means (F48). macOS printf keeps the zeros when
+ * rounding to six digits is an exact tie (1000005.0 printed 1.00000e+06, not
+ * 1e+06), so _opo_g lets snprintf produce the correctly rounded digits and
+ * then drops the trailing zeros of the fraction, and a bare point, in place —
+ * the C backend's opo_g. _opo_g: x0 = a 32-byte buffer, d0 = the value; returns
+ * the buffer. _opo_printg prints d0 so, with a newline when x0 is not 0. */
+static const char *k_hosted_g_rt =
+  "\t.p2align 2\n\t.globl\t_opo_g\n_opo_g:\n"
+  "\tstp\tx29, x30, [sp, #-32]!\n"
+  "\tmov\tx29, sp\n"
+  "\tstr\tx19, [sp, #16]\n"
+  "\tmov\tx19, x0\n"
+  "\tsub\tsp, sp, #16\n"
+  "\tstr\td0, [sp]\n"                 /* the variadic double */
+  "\tmov\tx1, #32\n"
+  "\tadrp\tx2, Lfmt4@PAGE\n"          /* "%g" */
+  "\tadd\tx2, x2, Lfmt4@PAGEOFF\n"
+  "\tbl\t_snprintf\n"
+  "\tadd\tsp, sp, #16\n"
+  "\tmov\tx0, x19\n"
+  "\tldr\tx19, [sp, #16]\n"
+  "\tldp\tx29, x30, [sp], #32\n"
+  "\tmov\tx1, x0\n"                   /* find the mantissa's end: 'e' or NUL */
+  "\tmov\tx3, #0\n"                   /* ...and whether it has a point */
+  "Lopo_gh_scan:\n"
+  "\tldrb\tw2, [x1]\n"
+  "\tcbz\tw2, Lopo_gh_end\n"
+  "\tcmp\tx2, #101\n"                 /* 'e' */
+  "\tb.eq\tLopo_gh_end\n"
+  "\tcmp\tx2, #46\n"                  /* '.' */
+  "\tb.ne\tLopo_gh_next\n"
+  "\tmov\tx3, #1\n"
+  "Lopo_gh_next:\n"
+  "\tadd\tx1, x1, #1\n"
+  "\tb\tLopo_gh_scan\n"
+  "Lopo_gh_end:\n"
+  "\tcbz\tx3, Lopo_gh_done\n"
+  "\tmov\tx4, x1\n"                   /* back over the zeros */
+  "Lopo_gh_zero:\n"
+  "\tsub\tx5, x4, #1\n"
+  "\tldrb\tw2, [x5]\n"
+  "\tcmp\tx2, #48\n"                  /* '0' */
+  "\tb.ne\tLopo_gh_point\n"
+  "\tmov\tx4, x5\n"
+  "\tb\tLopo_gh_zero\n"
+  "Lopo_gh_point:\n"
+  "\tcmp\tx2, #46\n"                  /* and a point left bare */
+  "\tb.ne\tLopo_gh_move\n"
+  "\tmov\tx4, x5\n"
+  "Lopo_gh_move:\n"                     /* the exponent (or NUL) moves down */
+  "\tldrb\tw2, [x1], #1\n"
+  "\tstrb\tw2, [x4], #1\n"
+  "\tcbnz\tw2, Lopo_gh_move\n"
+  "Lopo_gh_done:\n"
+  "\tret\n"
+  "\t.globl\t_opo_printg\n_opo_printg:\n"
+  "\tstp\tx29, x30, [sp, #-64]!\n"
+  "\tmov\tx29, sp\n"
+  "\tstr\tx0, [sp, #16]\n"
+  "\tadd\tx0, sp, #32\n"
+  "\tbl\t_opo_g\n"
+  "\tldr\tx1, [sp, #16]\n"
+  "\tsub\tsp, sp, #16\n"
+  "\tstr\tx0, [sp]\n"                 /* the variadic string */
+  "\tadrp\tx0, Lfmt2@PAGE\n"          /* "%s" */
+  "\tadd\tx0, x0, Lfmt2@PAGEOFF\n"
+  "\tcbz\tx1, Lopo_printg_go\n"
+  "\tadrp\tx0, Lfmt3@PAGE\n"          /* "%s\n" */
+  "\tadd\tx0, x0, Lfmt3@PAGEOFF\n"
+  "Lopo_printg_go:\n"
+  "\tbl\t_printf\n"
+  "\tadd\tsp, sp, #16\n"
+  "\tldp\tx29, x30, [sp], #64\n"
+  "\tret\n";
+
 /* d0 as C's %g: six significant digits, trailing zeros dropped, %e style when
  * the decimal exponent X is below -4 or 6 or more. The value is scaled to
  * 1e5 <= y < 1e6 and rounded to an integer, half to even as printf does. For
@@ -5230,6 +5316,7 @@ char *codegen_asm(Node *root, Diagnostics *out) {
   for (int i = 0; i < root->nkids; i++)
     if (root->kids[i]->kind == ND_FUNC && name_is(root->kids[i]->tok, "main"))
       gen_function(a, root->kids[i], (Token){0});
+  if (a->used_g && !g_freestanding) bput(&a->text, k_hosted_g_rt);
   /* the bounds-trap reporters (bare metal prints its numbers itself) */
   if (a->used_bounds) {
     bput(&a->text, g_freestanding ? k_bounds_rt_bare : k_bounds_rt_hosted);

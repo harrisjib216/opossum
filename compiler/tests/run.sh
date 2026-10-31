@@ -3876,6 +3876,237 @@ btl_check "overflow" run $SCRATCH/btl/ovf.opo "opossum: integer overflow in \`+\
 btl_check "overflow" native $SCRATCH/btl/ovf.opo "opossum: integer overflow in \`+\` on i8 at $SCRATCH/btl/lib/tmod.opo:5:12"
 
 echo
+echo "== F48: a float prints as %g means, in every backend =="
+# %g is six significant digits with the fraction's trailing zeros dropped.
+# macOS printf keeps them when rounding to six digits is an exact tie:
+# println(1000005.0) printed 1.00000e+06 under opo run and opo native (bare
+# metal, with its own routine, printed 1e+06). Hosted floats now render
+# through opo_g / _opo_g, which drop the zeros after snprintf. The oracle is
+# Python's '%g' %, frozen below for 172 doubles: six-digit ties and their
+# neighbours, the %e/%f switch points, subnormals, the largest double, -0 and
+# random values; then inf, -inf and nan.
+cat > $SCRATCH/opo_g48.pairs <<'G48EOF'
+1000005.0 1e+06
+10000050.0 1e+07
+1000005000.0 1e+09
+1000005000000.0 1e+12
+1000005000000000.0 1e+15
+1000015.0 1.00002e+06
+10000150.0 1.00002e+07
+1000015000.0 1.00002e+09
+1000015000000.0 1.00002e+12
+1000015000000000.0 1.00002e+15
+1000025.0 1.00002e+06
+10000250.0 1.00002e+07
+1000025000.0 1.00002e+09
+1000025000000.0 1.00002e+12
+1000025000000000.0 1.00002e+15
+1000105.0 1.0001e+06
+10001050.0 1.0001e+07
+1000105000.0 1.0001e+09
+1000105000000.0 1.0001e+12
+1000105000000000.0 1.0001e+15
+1234565.0 1.23456e+06
+12345650.0 1.23456e+07
+1234565000.0 1.23456e+09
+1234565000000.0 1.23456e+12
+1234565000000000.0 1.23456e+15
+2500005.0 2.5e+06
+25000050.0 2.5e+07
+2500005000.0 2.5e+09
+2500005000000.0 2.5e+12
+2500005000000000.0 2.5e+15
+7777775.0 7.77778e+06
+77777750.0 7.77778e+07
+7777775000.0 7.77778e+09
+7777775000000.0 7.77778e+12
+7777775000000000.0 7.77778e+15
+9999995.0 1e+07
+99999950.0 1e+08
+9999995000.0 1e+10
+9999995000000.0 1e+13
+9999995000000000.0 1e+16
+1000000.0 1e+06
+10000000.0 1e+07
+1000000000.0 1e+09
+1000000000000.0 1e+12
+1000000000000000.0 1e+15
+1000001.0 1e+06
+10000010.0 1e+07
+1000001000.0 1e+09
+1000001000000.0 1e+12
+1000001000000000.0 1e+15
+-1000005.0 -1e+06
+-1000005000.0 -1e+09
+-1234565.0 -1.23456e+06
+-1234565000.0 -1.23456e+09
+-9999995.0 -1e+07
+-9999995000.0 -1e+10
+100.0625 100.062
+10000.25 10000.2
+10000.75 10000.8
+100000.5 100000
+123456.5 123456
+123457.5 123458
+999999.5 1e+06
+999999.0 999999
+100000.0 100000
+0.5 0.5
+1.5 1.5
+2.5 2.5
+0.125 0.125
+12.5 12.5
+1e-05 1e-05
+0.0001 0.0001
+9.99999e-05 9.99999e-05
+9.999995e-05 0.0001
+9.9999e-05 9.9999e-05
+999999.4 999999
+999999.6 1e+06
+123456.0 123456
+1234567.0 1.23457e+06
+5e-324 4.94066e-324
+1e-323 9.88131e-324
+1.5e-323 1.4822e-323
+1e-310 1e-310
+2.2250738585072014e-308 2.22507e-308
+2.225073858507201e-308 2.22507e-308
+1e-300 1e-300
+1.234565e-300 1.23456e-300
+1.7976931348623157e+308 1.79769e+308
+1e+308 1e+308
+1e+300 1e+300
+1.23456789e+200 1.23457e+200
+9.999995e+299 9.99999e+299
+1e+21 1e+21
+1e+22 1e+22
+1e+23 1e+23
+6.02214076e+23 6.02214e+23
+1.602176634e-19 1.60218e-19
+0.1 0.1
+0.2 0.2
+0.3 0.3
+0.3333333333333333 0.333333
+0.6666666666666666 0.666667
+3.14159265358979 3.14159
+2.718281828459045 2.71828
+1.0 1
+10.0 10
+0.0 0
+100.0 100
+42.0 42
+0.001 0.001
+0.01 0.01
+-0.0 -0
+1.0415376738075546e+81 1.04154e+81
+-1.6645142727231682e-238 -1.66451e-238
+-9.267573645063161e-266 -9.26757e-266
+-3.4332980847718506e+53 -3.4333e+53
+-4.107099042722092e-302 -4.1071e-302
+-5.614367815965875e-45 -5.61437e-45
+3.087619468343956e+229 3.08762e+229
+5.602748615796942e-118 5.60275e-118
+-2.3383790912349113e+70 -2.33838e+70
+-1.2720518548926554e-114 -1.27205e-114
+1.109619581867407e+300 1.10962e+300
+6.612556245655545e-37 6.61256e-37
+-2765630841883258.0 -2.76563e+15
+-6.468495196035952e-239 -6.4685e-239
+-4.458075810812498e-298 -4.45808e-298
+6.253835734538564e+273 6.25384e+273
+3.42648946031413e-274 3.42649e-274
+3.861174142813723e+214 3.86117e+214
+2.5124866851169018e-145 2.51249e-145
+-2.9852142834113146e-96 -2.98521e-96
+-5.3830484784245384e+247 -5.38305e+247
+7.039868761135982e-239 7.03987e-239
+-2.61995272456196e-249 -2.61995e-249
+-1.4725313502191023e+230 -1.47253e+230
+-1.1335109931978993e-63 -1.13351e-63
+1.0400401161748483e-191 1.04004e-191
+1.7478258445894258e-14 1.74783e-14
+6.906090904561095e+18 6.90609e+18
+9.673798275055388e-291 9.6738e-291
+-5.481520116785784e+162 -5.48152e+162
+14227980.22440521 1.4228e+07
+2626743188.229818 2.62674e+09
+3055.8364745223544 3055.84
+-6000878.602005395 -6.00088e+06
+-94.67866068132486 -94.6787
+-42196421.96208173 -4.21964e+07
+17.95781328820007 17.9578
+557326.5718683767 557327
+-706190616.1034356 -7.06191e+08
+-56577391.401282884 -5.65774e+07
+56.409374520756906 56.4094
+5476090313.534539 5.47609e+09
+-155391999.783667 -1.55392e+08
+-99849263131.85349 -9.98493e+10
+-602249.2903720681 -602249
+-6898491119.418563 -6.89849e+09
+-614461.921651848 -614462
+6576.553379455699 6576.55
+-5537.237203843495 -5537.24
+-445810855387.3778 -4.45811e+11
+13820160221.705753 1.38202e+10
+0.015274999185699075 0.015275
+806753880597126.5 8.06754e+14
+-41.383702991327034 -41.3837
+-0.09460527445723689 -0.0946053
+363544279.97490835 3.63544e+08
+-2.645361587796811 -2.64536
+2963644535473.9575 2.96364e+12
+202805081521.7197 2.02805e+11
+-8068597625582.994 -8.0686e+12
+G48EOF
+{ printf 'profile core\nfunc main() {\n'
+  while read gv gw; do printf '  println(%s)\n' "$gv"; done < $SCRATCH/opo_g48.pairs
+  printf '  let z = 0.0\n  println(1.0 / z)\n  println(-1.0 / z)\n  println(z / z)\n'
+  printf '  print(1000005.0)\n  print(" ")\n  println(-0.0)\n}\n'; } > $SCRATCH/opo_g48p.opo
+{ printf 'profile app\nfunc main(ctx: Context) {\n'
+  while read gv gw; do printf '  ctx.io.println(format("{}", %s))\n' "$gv"; done < $SCRATCH/opo_g48.pairs
+  printf '  let z = 0.0\n  ctx.io.println(format("{} {} {}", 1.0 / z, -1.0 / z, z / z))\n'
+  printf '  ctx.io.println(format("{}|{}|{}|{}|{}", 1000005.0, 7, 2500005.0, "s", -0.0))\n}\n'; } > $SCRATCH/opo_g48f.opo
+{ while read gv gw; do echo "$gw"; done < $SCRATCH/opo_g48.pairs
+  printf 'inf\n-inf\nnan\n'; } > $SCRATCH/opo_g48.want
+cp $SCRATCH/opo_g48.want $SCRATCH/opo_g48p.want
+printf '1e+06 -0\n' >> $SCRATCH/opo_g48p.want
+{ while read gv gw; do echo "$gw"; done < $SCRATCH/opo_g48.pairs
+  printf 'inf -inf nan\n1e+06|7|2.5e+06|s|-0\n'; } > $SCRATCH/opo_g48f.want
+for gb in run native obj; do
+  ./build/opo $gb $SCRATCH/opo_g48p.opo > $SCRATCH/opo_g48p_got.txt 2>&1 || true
+  ./build/opo $gb $SCRATCH/opo_g48f.opo > $SCRATCH/opo_g48f_got.txt 2>&1 || true
+  if cmp -s $SCRATCH/opo_g48p.want $SCRATCH/opo_g48p_got.txt; then
+    printf "  ok    opo %s: println of 175 floats prints what %%g means (1000005.0 is 1e+06)\n" "$gb"
+  else
+    printf "  FAIL  opo %s println %%g: %s\n" "$gb" "$(diff $SCRATCH/opo_g48p.want $SCRATCH/opo_g48p_got.txt | grep '^[<>]' | head -4 | tr '\n' ' ')"; status=1
+  fi
+  if cmp -s $SCRATCH/opo_g48f.want $SCRATCH/opo_g48f_got.txt; then
+    printf "  ok    opo %s: format(\"{}\", x) renders the same 175 floats the same way\n" "$gb"
+  else
+    printf "  FAIL  opo %s format %%g: %s\n" "$gb" "$(diff $SCRATCH/opo_g48f.want $SCRATCH/opo_g48f_got.txt | grep '^[<>]' | head -4 | tr '\n' ' ')"; status=1
+  fi
+done
+if ./build/opo elf $SCRATCH/opo_g48p.opo -o $SCRATCH/opo_g48p.elf >/dev/null 2>&1; then
+  if command -v qemu-system-aarch64 >/dev/null 2>&1; then
+    qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel $SCRATCH/opo_g48p.elf >$SCRATCH/opo_g48p_q.txt 2>&1 &
+    g48pid=$!
+    sleep 3
+    kill "$g48pid" >/dev/null 2>&1; wait "$g48pid" 2>/dev/null
+    grep -v '^qemu-system-aarch64: ' $SCRATCH/opo_g48p_q.txt > $SCRATCH/opo_g48p_qgot.txt || true
+    if cmp -s $SCRATCH/opo_g48p.want $SCRATCH/opo_g48p_qgot.txt; then
+      printf "  ok    opo elf: bare metal prints the same 175 floats the same way\n"
+    else
+      printf "  FAIL  bare-metal %%g: %s\n" "$(diff $SCRATCH/opo_g48p.want $SCRATCH/opo_g48p_qgot.txt | grep '^[<>]' | head -4 | tr '\n' ' ')"; status=1
+    fi
+  else
+    printf "  skip  QEMU not installed — bare-metal %%g sweep not booted\n"
+  fi
+else
+  printf "  FAIL  opo elf rejected the %%g sweep program\n"; status=1
+fi
+
+echo
 echo "== bool rendering (native matches the C backend) =="
 cat > $SCRATCH/opo_bool_test.opo <<'BLEOF'
 profile app
