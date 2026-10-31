@@ -890,6 +890,35 @@ test "prop" forall (xs: []i32) {
 }'
 
 echo
+echo "== eprint / eprintln write to stderr in every backend =="
+# Natively `eprintln` and `eprint` wrote to stdout (gen_print ignored the
+# stream), so `2>/dev/null` kept a line C sends to stderr. They write to
+# stderr now, every kind of value, as C does.
+cat > $SCRATCH/opo_eprint.opo <<'PROG'
+profile app
+func main(ctx: Context) {
+  ctx.io.eprintln("to stderr")
+  ctx.io.println("to stdout")
+  ctx.io.eprintln(42)
+  ctx.io.eprint(2.5)
+  ctx.io.eprintln(true)
+  let u: u64 = 18446744073709551615
+  ctx.io.eprintln(u)
+  ctx.io.eprintln(1000005.0)
+  ctx.io.println(7)
+}
+PROG
+for be in run native obj; do
+  ./build/opo $be $SCRATCH/opo_eprint.opo > $SCRATCH/ep.out 2> $SCRATCH/ep.err || true
+  epo=$(tr '\n' '|' < $SCRATCH/ep.out); epe=$(tr '\n' '|' < $SCRATCH/ep.err)
+  if [ "$epo" = "to stdout|7|" ] && [ "$epe" = "to stderr|42|2.5true|18446744073709551615|1e+06|" ]; then
+    printf "  ok    %s: eprint/eprintln go to stderr, println to stdout\n" "$be"
+  else
+    printf "  FAIL  %s: stdout '%s' stderr '%s'\n" "$be" "$epo" "$epe"; status=1
+  fi
+done
+
+echo
 echo "== native aarch64 backend (opo native) =="
 nhello=$(./build/opo native ../examples/hello.opo 2>/dev/null)
 if [ "$nhello" = "hello from opossum 🐀" ]; then

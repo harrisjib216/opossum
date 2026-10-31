@@ -1540,6 +1540,17 @@ static void call_printf(Asm *a, int fmt_id, int isfloat) {
   bput(&a->text, "\tadd\tsp, sp, #16\n");
 }
 
+/* the same to stderr: dprintf(2, fmt, x0), unbuffered as C's stderr is */
+static void call_dprintf_err(Asm *a, int fmt_id) {
+  bput(&a->text, "\tmov\tx8, x0\n");
+  bput(&a->text, "\tsub\tsp, sp, #16\n\tstr\tx8, [sp]\n"); /* the variadic value */
+  bput(&a->text, "\tmov\tx0, #2\n");
+  bfmt(&a->text, "\tadrp\tx1, Lfmt%d@PAGE\n", fmt_id);
+  bfmt(&a->text, "\tadd\tx1, x1, Lfmt%d@PAGEOFF\n", fmt_id);
+  bput(&a->text, "\tbl\t_dprintf\n");
+  bput(&a->text, "\tadd\tsp, sp, #16\n");
+}
+
 static const char *cmp_cond(TokenKind k) {
   switch (k) {
     case TOK_LT: return "lt";
@@ -2222,7 +2233,6 @@ static int gen_print(Asm *a, Node *call) {
   else if (name_is(callee->tok, "eprintln")) { nl = 1; err = 1; }
   else if (name_is(callee->tok, "eprint")) { nl = 0; err = 1; }
   else return 0;
-  (void)err;
   Node *arg = NULL;
   for (int i = 1; i < call->nkids; i++)
     if (call->kids[i]->kind == ND_ARG) { arg = call->kids[i]->kids[call->kids[i]->nkids - 1]; break; }
@@ -2249,13 +2259,22 @@ static int gen_print(Asm *a, Node *call) {
     if (nl) bput(&a->text, "\tmovz\tx1, #0x0900, lsl #16\n\tmovz\tw2, #10\n\tstrb\tw2, [x1]\n");
     return 1;
   }
-  if (is_flt) { /* rendered by _opo_g, as %g means (F48) */
+  if (is_flt && !err) { /* rendered by _opo_g, as %g means (F48) */
     a->used_g = 1;
     bfmt(&a->text, "\tmov\tx0, #%d\n\tbl\t_opo_printg\n", nl);
     return 1;
   }
+  if (is_flt) { /* to stderr: rendered into a buffer on the stack, then a string */
+    a->used_g = 1;
+    bput(&a->text, "\tsub\tsp, sp, #32\n\tmov\tx0, sp\n\tbl\t_opo_g\n");
+    call_dprintf_err(a, nl ? 3 : 2);
+    bput(&a->text, "\tadd\tsp, sp, #32\n");
+    return 1;
+  }
   int fmt = is_str ? (nl ? 3 : 2) : is_uns ? (nl ? 7 : 6) : (nl ? 1 : 0);
-  call_printf(a, fmt, 0);
+  /* eprint/eprintln write to stderr, as in C; they went to stdout */
+  if (err) call_dprintf_err(a, fmt);
+  else call_printf(a, fmt, 0);
   return 1;
 }
 
