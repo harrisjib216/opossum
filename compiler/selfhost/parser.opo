@@ -833,6 +833,12 @@ pub struct Parser {
           self.nodes[fn2].opt = self.lastOpt
           self.nodes[fn2].ptr = self.lastPtr
         }
+        if self.curText() == "=" {
+          // a default (§9), the field's one kid: it was read as more fields
+          // (`=`, then each token of the value), so every later field moved
+          self.advance()
+          self.addKid(fn2, self.expr(1))
+        }
         self.addKid(s, fn2)
         // `struct P { x: i64, y: i64 }`: the comma separates fields. Left in
         // the stream it became a third field named "," (24 bytes, y at 16).

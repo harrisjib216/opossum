@@ -75,6 +75,7 @@ struct Arm {
   fnFile: List<string>       // parallel to fnNames: the file (module) that declares it
   fnPub: List<bool>          // …and whether it is `pub`
   sfPub: List<bool>          // parallel to sfStruct: the field is `pub`
+  sfDef: List<i32>           // …and its default's AST index (-1 = none: the zero value)
   sfFile: List<string>       // …and the file its struct is declared in
   tdName: List<string>       // top-level declarations (functions, structs, enums, error
   tdFile: List<string>       // sets): name, file and `pub`, for an import's check
@@ -1399,6 +1400,58 @@ struct Arm {
     if st == "" || self.isFresh(p, v) { return }
     io.println(format("\tbl\t_opo_dup_{}", st))
   }
+  // A struct literal (lit = its node, or -1 for a field's zero value): a heap
+  // block with EVERY field set, in declaration order: the literal's value for
+  // the fields it names, a field's default (§9) for the others, else the zero
+  // value of its type — 0, false, "", an empty List or Map, null, or a nested
+  // struct with its own defaults. Defaults were ignored and an omitted field
+  // was whatever malloc left there.
+  func genStructLit(self: *Arm, p: *Parser, sn: string, lit: i32, io: Console) {
+    io.println(format("\tmov\tx0, #{}", self.elemSize(sn)))
+    io.println("\tbl\t_malloc")
+    io.println("\tstr\tx0, [sp, #-16]!")
+    var k = 0
+    while k < self.sfStruct.len {
+      if self.sfStruct[k] == sn {
+        let fname = self.sfField[k]
+        let ft = self.sfType[k]
+        var v: i32 = 0 - 1
+        if lit >= 0 {
+          var c = p.nodes[lit].first
+          while c != -1 {
+            if p.nodes[c].text == fname && p.nodes[c].first != -1 { v = p.nodes[c].first }
+            c = p.nodes[c].next
+          }
+        }
+        if v < 0 { v = self.sfDef[k] }
+        if v >= 0 {
+          self.genExpr(p, v, io)
+          self.coerce(p, v, ft, io)
+          if self.isStructName(ft) && !self.sfPtr[k] && !self.isPtrExpr(p, v) && !self.isNullLit(p, v) {
+            self.dupIfShared(p, v, ft, io)        // the field's own copy
+          }
+        } else if self.sfPtr[k] || self.sfOpt[k] {
+          io.println("\tmov\tx0, #0")               // null
+        } else if ft == "string" {
+          io.println("\tadrp\tx0, Lempty@PAGE")
+          io.println("\tadd\tx0, x0, Lempty@PAGEOFF")
+        } else if ft == "List" || ft == "[]" {
+          io.println(format("\tmov\tx0, #{}", self.elemSize(self.valOf(self.sfElem[k]))))
+          io.println("\tbl\t_opo_list_new")
+        } else if ft == "Map" {
+          io.println("\tbl\t_opo_map_new")
+        } else if self.isStructName(ft) {
+          self.genStructLit(p, ft, 0 - 1, io)       // its own defaults
+        } else {
+          io.println("\tmov\tx0, #0")               // 0, 0.0, false, the first case
+        }
+        io.println("\tldr\tx1, [sp]")
+        io.println(format("\tstr\tx0, [x1, #{}]", self.sfIndex[k] * 8))
+      }
+      k = k + 1
+    }
+    io.println("\tldr\tx0, [sp], #16")
+  }
   // x0 = a struct value's address → copied into the inline local at frame
   // offset o
   func copyInto(self: *Arm, o: i32, st: string, io: Console) {
@@ -1834,28 +1887,7 @@ struct Arm {
       } else if n.text == "Map" {
         io.println("\tbl\t_opo_map_new")
       } else if self.isStructName(n.text) {
-        // heap-allocate and fill, holding the object pointer on the stack: the
-        // value must outlive this frame (a function may `return Struct{…}`)
-        io.println(format("\tmov\tx0, #{}", self.elemSize(n.text)))
-        io.println("\tbl\t_malloc")
-        io.println("\tstr\tx0, [sp, #-16]!")
-        var c = n.first
-        while c != -1 {
-          let foff = self.fieldIndex(n.text, p.nodes[c].text) * 8
-          if p.nodes[c].first != -1 {
-            self.genExpr(p, p.nodes[c].first, io)
-            self.coerce(p, p.nodes[c].first, self.fieldType(n.text, p.nodes[c].text), io)
-            let fst = self.fieldType(n.text, p.nodes[c].text)
-            if self.isStructName(fst) && !self.fieldIsPtr(n.text, p.nodes[c].text) &&
-               !self.isPtrExpr(p, p.nodes[c].first) && !self.isNullLit(p, p.nodes[c].first) {
-              self.dupIfShared(p, p.nodes[c].first, fst, io)   // the field's own copy
-            }
-          } else { io.println("\tmov\tx0, #0") }
-          io.println("\tldr\tx1, [sp]")
-          io.println(format("\tstr\tx0, [x1, #{}]", foff))
-          c = p.nodes[c].next
-        }
-        io.println("\tldr\tx0, [sp], #16")
+        self.genStructLit(p, n.text, i, io)
       }
     } else if n.kind == NK.lambda {
       let k = self.lamLabel(i)                     // hoisted function's address
@@ -3833,6 +3865,57 @@ struct Arm {
     if v < 0 || !self.isIntName(t) || t == "char" { return }
     if self.isConstInt(p, v) { self.vConstIn(p, v, t) }
   }
+  // the fields struct literal `lit` leaves out (genStructLit fills them): a
+  // default is evaluated here, and a field whose zero value this backend has
+  // no form for is refused
+  func vOmitted(self: *Arm, p: *Parser, lit: i32, sn: string) {
+    var k = 0
+    while k < self.sfStruct.len {
+      if self.sfStruct[k] == sn {
+        var named = false
+        var c = p.nodes[lit].first
+        while c != -1 {
+          if p.nodes[c].text == self.sfField[k] && p.nodes[c].first != -1 { named = true }
+          c = p.nodes[c].next
+        }
+        let ft = self.sfType[k]
+        if !named && self.sfDef[k] >= 0 {
+          self.vInto(p, self.sfDef[k], ft)
+          self.vExpr(p, self.sfDef[k])
+        } else if !named && !self.sfPtr[k] && !self.sfOpt[k] {
+          if ft == "[]" {
+            self.bad(p, lit, format("leaving out the array field `{}` (its zero value would be an empty list here, not N zeros)", self.sfField[k]))
+          } else if self.isEnumName(ft) && self.enumTagged(ft) {
+            self.bad(p, lit, format("leaving out the field `{}`, of `{}`, an enum with payloads (it has no zero value here)", self.sfField[k], ft))
+          } else if self.isStructName(ft) {
+            self.vOmittedNested(p, lit, ft, 0)
+          }
+        }
+      }
+      k = k + 1
+    }
+  }
+  // a nested struct filled in with its own defaults, as genStructLit does
+  func vOmittedNested(self: *Arm, p: *Parser, lit: i32, sn: string, depth: i32) {
+    if depth > 8 { return }
+    var k = 0
+    while k < self.sfStruct.len {
+      if self.sfStruct[k] == sn {
+        let ft = self.sfType[k]
+        if self.sfDef[k] >= 0 {
+          self.vInto(p, self.sfDef[k], ft)
+          self.vExpr(p, self.sfDef[k])
+        } else if !self.sfPtr[k] && !self.sfOpt[k] {
+          if ft == "[]" || (self.isEnumName(ft) && self.enumTagged(ft)) {
+            self.bad(p, lit, format("leaving out the field `{}` of `{}`, which has no zero value here", self.sfField[k], sn))
+          } else if self.isStructName(ft) {
+            self.vOmittedNested(p, lit, ft, depth + 1)
+          }
+        }
+      }
+      k = k + 1
+    }
+  }
   // a struct value of type st is copied at `at`: see arrayFieldOf
   func vStructCopy(self: *Arm, p: *Parser, at: i32, st: string) {
     if st == "" || !self.isStructName(st) { return }
@@ -4610,6 +4693,7 @@ struct Arm {
       if n.text == "List" || n.text == "Map" {
         // container literals take no field initialisers
       } else if self.isStructName(n.text) {
+        self.vOmitted(p, i, n.text)
         var fc = n.first
         while fc != -1 {
           if !self.hasField(n.text, p.nodes[fc].text) {
@@ -5453,6 +5537,7 @@ struct Arm {
             self.sfOpt.append(p.nodes[m].opt)
             self.sfPtr.append(p.nodes[m].ptr)
             self.sfPub.append(p.nodes[m].isPub)
+            self.sfDef.append(p.nodes[m].first)
             self.sfFile.append(n.file)
             fidx = fidx + 1
           } else if p.nodes[m].kind == NK.fn {
@@ -5536,6 +5621,7 @@ struct Arm {
     io.println("Lfmt_gn:\t.asciz \"%g\\n\"")
     io.println("Lfmt_s:\t.asciz \"%s\"")
     io.println("Lfmt_sn:\t.asciz \"%s\\n\"")
+    io.println("Lempty:\t.asciz \"\"")              // a string field's zero value
     io.println("Lfmt_d:\t.asciz \"%lld\"")
     io.println("Lfmt_dn:\t.asciz \"%lld\\n\"")
     io.println("Lfmt_u:\t.asciz \"%llu\"")
@@ -6418,7 +6504,7 @@ func newArm() -> Arm {
     arrNames: List<string>{}, optNames: List<string>{}, fnOpts: List<bool>{}, fnOwner: List<string>{}, okBig: List<i32>{},
     scopePtr: List<bool>{}, fnPtrs: List<bool>{}, sfPtr: List<bool>{},
     visMut: List<i32>{}, mmStruct: List<string>{}, mmName: List<string>{}, fixedArr: List<string>{},
-    fnFile: List<string>{}, fnPub: List<bool>{}, sfPub: List<bool>{}, sfFile: List<string>{},
+    fnFile: List<string>{}, fnPub: List<bool>{}, sfPub: List<bool>{}, sfFile: List<string>{}, sfDef: List<i32>{},
     tdName: List<string>{}, tdFile: List<string>{}, tdPub: List<bool>{},
     fpOpt: List<bool>{}, sfOpt: List<bool>{}
   }

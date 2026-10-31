@@ -16407,6 +16407,38 @@ else
   printf "  FAIL  pub across modules printed '%s' (%s)\n" "$visok" "$(tr '\n' ' ' < $SCRATCH/f28vis/visok.err)"; status=1
 fi
 
+# a struct literal sets every field (§9): the literal's value, the field's
+# default, or the zero value of its type (0, false, "", an empty List, a
+# nested struct with its own defaults). A default was read as more fields,
+# and a field left out held whatever malloc left there.
+cat > $SCRATCH/f28_fielddef.opo <<'PROG'
+profile app
+struct Style {
+  name: string = "plain"
+  weight: i64 = 4 * 2
+  ratio: f64 = 1.5
+  visible: bool = true
+}
+struct Panel {
+  style: Style
+  title: string
+  rows: i64 = 3
+  items: List<i64>
+}
+func main(ctx: Context) {
+  let bold = Style{ weight: 12, name: "bold" }
+  println(format("{} {} {} {}", bold.name, bold.weight, bold.ratio, bold.visible))
+  let p = Panel{ title: "main" }
+  println(format("{} {} {} {} {}", p.title, p.rows, p.style.name, p.style.weight, p.items.len))
+  let bare = Panel{ rows: 1 }
+  println(format("[{}] {} {}", bare.title, bare.title.len, bare.style.ratio))
+}
+PROG
+sh_runs fielddef 'bold 12 1.5 true|main 3 plain 8 0|[] 0 1.5|'
+sh_same fielddef
+printf 'profile app\nstruct G {\n  cells: [4]i64\n  n: i64\n}\nfunc main(ctx: Context) {\n  let g = G{ n: 1 }\n  println(g.cells.len)\n}\n' > $SCRATCH/f28_fieldarr.opo
+f28_rejects fieldarr 'leaving out the array field `cells`'
+
 echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
