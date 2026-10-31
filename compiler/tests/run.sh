@@ -770,6 +770,53 @@ else
 fi
 
 echo
+echo "== a \`try\` that propagates runs the defers and errdefers (C, native, obj) =="
+# Natively a failing `try f()` branched straight to the epilogue: the error
+# came back but no defer or errdefer registered before it ran, so cleanup
+# was silently skipped. C and the self-hosted backend ran them.
+cat > $SCRATCH/opo_trydefer.opo <<'PROG'
+profile app
+error E { bad }
+func inner(fail: bool) throws -> i64 {
+  if fail { throw error.bad }
+  return 7
+}
+func outer(ctx: Context, fail: bool) throws -> i64 {
+  var x: i64 = 1
+  defer { ctx.io.println("defer") }
+  errdefer { ctx.io.println("errdefer") }
+  let v = try inner(fail)
+  x = v
+  return x * 2
+}
+func strs(fail: bool) throws -> string {
+  var s = format("s{}", 1)
+  errdefer { s = "gone" }
+  let v = try inner(fail)
+  return format("{}{}", s, v)
+}
+func work(ctx: Context) {
+  ctx.io.println(outer(ctx, false) catch -1)
+  ctx.io.println(outer(ctx, true) catch -1)
+  ctx.io.println(strs(false) catch "caught")
+  ctx.io.println(strs(true) catch "caught")
+}
+func main(ctx: Context) {
+  let start = strLive()
+  work(ctx)
+  ctx.io.println(format("live {}", strLive() - start))
+}
+PROG
+for b in run native obj; do
+  tdo=$(./build/opo $b $SCRATCH/opo_trydefer.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$tdo" = "defer|14|errdefer|defer|-1|s17|caught|live 0|" ]; then
+    printf "  ok    %s: a propagating try runs the errdefers and defers before it returns\n" "$b"
+  else
+    printf "  FAIL  %s try/defer: %s (want defer|14|errdefer|defer|-1|s17|caught|live 0|)\n" "$b" "$tdo"; status=1
+  fi
+done
+
+echo
 echo "== numeric literals: separators, octal, binary (both backends agree) =="
 # `1_000_000` used to reach C verbatim ("invalid suffix"); 0o755/0b1010 used to
 # reach the native backend as a silent 0 (strtoll base-0 stops at 'o'/'b').

@@ -1359,6 +1359,7 @@ static void emit_switch_trap(Asm *a, Node *sw) {
  * statements before it, so a local they declare was read uninitialized. */
 static void gen_stmt(Asm *a, Node *n);
 static void nstr_own(Asm *a, Node *e);
+static void emit_defers(Asm *a, int on_error);
 static void gen_arm_value(Asm *a, Node *body) {
   int sown = a->arm_sown; /* a string value's arm hands over a reference */
   a->arm_sown = 0;
@@ -2819,7 +2820,14 @@ static void gen_expr_node(Asm *a, Node *n) {
       int isf = expr_type(a, n) == T_FLOAT; /* an f64 result comes back in d0 */
       gen_call_func(a, n->kids[0]); /* x0=err, x1=val (d0 if f64) */
       bfmt(&a->text, "\tcbz\tx0, Ltry%d\n", ok);
-      bfmt(&a->text, "\tb\t%s\n", a->ret_label); /* propagate (x0=err) */
+      /* propagate (x0=err): the defers and errdefers registered so far run
+       * first, as on a `throw`; the error path skipped them all */
+      if (a->ndefer) {
+        push_x0(a);
+        emit_defers(a, 1);
+        bput(&a->text, "\tldr\tx0, [sp], #16\n");
+      }
+      bfmt(&a->text, "\tb\t%s\n", a->ret_label);
       bfmt(&a->text, "Ltry%d:\n", ok);
       if (!isf) bput(&a->text, "\tmov\tx0, x1\n");
       return;
