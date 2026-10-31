@@ -7422,6 +7422,29 @@ static void gen_free_func(Gen *g, Node *fn) {
   gen_body(g, fn);
 }
 
+/* The test runner's own runtime (§18). Each test runs in a child process of
+ * its own: a trap or a crash ends that child, not the runner, so the tests
+ * after it still run and the failing one is named (a trap has already said
+ * why on stderr; a crash is reported here). Before, the first trap aborted
+ * the whole runner. Output is flushed around each child so the lines keep
+ * their order. waitpid comes in by its symbol rather than <sys/wait.h>, so
+ * the program's own names (`wait`, `signal`, `kill` …) stay its own. */
+static const char k_test_runtime[] =
+    "#ifndef OPO_XSTR\n#define OPO_XSTR2(x) #x\n#define OPO_XSTR(x) OPO_XSTR2(x)\n#endif\n"
+    "extern int opo_waitpid_(int, int *, int) __asm__(OPO_XSTR(__USER_LABEL_PREFIX__) \"waitpid\");\n"
+    /* 0: it passed; 1: it threw, trapped or crashed */
+    "static int opo_run_test(int (*t)(void)){\n"
+    "  fflush(stdout); fflush(stderr);\n"
+    "  int pid = fork();\n"
+    "  if (pid < 0) return t() != 0; /* no process to spare: run it here */\n"
+    "  if (pid == 0){ int r = t(); fflush(stdout); fflush(stderr); _exit(r != 0); }\n"
+    "  int st = 0;\n"
+    "  if (opo_waitpid_(pid, &st, 0) != pid) return 1;\n"
+    "  if ((st & 0x7f) == 0) return ((st >> 8) & 0xff) != 0; /* it exited */\n"
+    "  if ((st & 0x7f) != 6) /* not SIGABRT, which a trap raises after its message */\n"
+    "    fprintf(stderr, \"opossum: the test crashed: %s\\n\", strsignal(st & 0x7f));\n"
+    "  return 1;\n}\n";
+
 /* a `test "name" { ... }` block becomes a function returning 0 on success.
  * Its body is a throws-void context: `try`/`throw`/`catch` work, and a failed
  * assertion aborts (a bug in the code under test). */
@@ -8769,6 +8792,7 @@ char *codegen_c(Node *root, Diagnostics *out) {
 
   /* synthesize a test runner when there's no user main, or in test mode */
   if ((g_test_mode || !has_main) && ntests > 0) {
+    bemit(&g->out, k_test_runtime);
     bemit(&g->out, "int main(void) {\n  int __fail = 0;\n");
     int k = 0;
     for (int i = 0; i < root->nkids; i++) {
@@ -8778,7 +8802,7 @@ char *codegen_c(Node *root, Diagnostics *out) {
       /* the name is passed as an ARGUMENT, never as the format string — a test
          named "…%s…" would otherwise read garbage off the varargs list */
       snprintf(line, sizeof(line),
-               "  if (opo_test_%d()) { fprintf(stderr, \"FAIL %%s\\n\", ", k);
+               "  if (opo_run_test(opo_test_%d)) { fprintf(stderr, \"FAIL %%s\\n\", ", k);
       bemit(&g->out, line);
       bemit_strlit(&g->out, nm);
       bemit(&g->out, "); __fail++; }\n  else printf(\"ok   %s\\n\", ");
@@ -8787,6 +8811,7 @@ char *codegen_c(Node *root, Diagnostics *out) {
       k++;
     }
     bemit(&g->out,
+          "  fflush(stdout);\n"
           "  if (__fail) { fprintf(stderr, \"%d test(s) failed\\n\", __fail); return 1; }\n"
           "  printf(\"all %d tests passed\\n\", " );
     char cnt[16];

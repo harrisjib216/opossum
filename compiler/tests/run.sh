@@ -654,6 +654,65 @@ for be in run native obj; do
 done
 
 echo
+echo "== opo test: each test in a process of its own =="
+# A trap in one test aborted the whole runner: the tests after it never ran,
+# and nothing named the one that failed. Each test now runs in a child
+# process; a trap (which has printed its own message) or a crash fails that
+# test, by name, and the runner goes on. The summary lines are unchanged.
+cat > $SCRATCH/opo_tiso.opo <<'PROG'
+profile app
+error E { Bad }
+func rec(n: i64) -> i64 { return rec(n + 1) + 1 }
+func boom() throws -> i64 { throw error.Bad }
+test "first" { assert(1 + 1 == 2) }
+test "traps" {
+  assert(1 + 1 == 3)
+}
+test "recurses forever" { assert(rec(0) > 0) }
+test "throws" {
+  let v = try boom()
+  assert(v == 0)
+}
+test "overflows" {
+  var x: u8 = 255
+  x = x + 1
+  assert(x == 0)
+}
+test "last" { assert(true) }
+PROG
+set +e
+./build/opo test $SCRATCH/opo_tiso.opo > $SCRATCH/tiso.out 2> $SCRATCH/tiso.err; tirc=$?
+./build/opo test $SCRATCH/opo_tiso.opo > $SCRATCH/tiso.both 2>&1
+set -e
+tiout=$(tr '\n' '|' < $SCRATCH/tiso.out)
+tierr=$(grep -v '^opossum: the test crashed: ' $SCRATCH/tiso.err | tr '\n' '|')
+tiwant="opossum: assertion failed at $SCRATCH/opo_tiso.opo:7:3|FAIL traps|FAIL recurses forever|FAIL throws|opossum: integer overflow in \`+\` on u8 at $SCRATCH/opo_tiso.opo:16:9|FAIL overflows|4 test(s) failed|"
+if [ "$tirc" = "1" ] && [ "$tiout" = "ok   first|ok   last|" ] && [ "$tierr" = "$tiwant" ] &&
+   [ "$(grep -c '^opossum: the test crashed: ' $SCRATCH/tiso.err || true)" = "1" ]; then
+  printf "  ok    a trap, a crash, a throw and an overflow each fail their own test; the rest run\n"
+else
+  printf "  FAIL  isolated tests: rc %s out '%s' err '%s'\n" "$tirc" "$tiout" \
+         "$(tr '\n' '|' < $SCRATCH/tiso.err)"; status=1
+fi
+# the same run with both streams in one file keeps the order things happened in
+tiboth=$(grep -v '^opossum: the test crashed: ' $SCRATCH/tiso.both | tr '\n' '|')
+if [ "$tiboth" = "ok   first|opossum: assertion failed at $SCRATCH/opo_tiso.opo:7:3|FAIL traps|FAIL recurses forever|FAIL throws|opossum: integer overflow in \`+\` on u8 at $SCRATCH/opo_tiso.opo:16:9|FAIL overflows|ok   last|4 test(s) failed|" ]; then
+  printf "  ok    interleaved output stays in order (2>&1)\n"
+else
+  printf "  FAIL  interleaved runner output: %s\n" "$tiboth"; status=1
+fi
+# a file without `main` runs the same runner under opo run
+set +e
+./build/opo run $SCRATCH/opo_tiso.opo > $SCRATCH/tiso_r.out 2>/dev/null; trrc=$?
+set -e
+if [ "$trrc" = "1" ] && [ "$(tr '\n' '|' < $SCRATCH/tiso_r.out)" = "ok   first|ok   last|" ]; then
+  printf "  ok    opo run of a test-only file isolates its tests too\n"
+else
+  printf "  FAIL  opo run of the test-only file: rc %s out '%s'\n" "$trrc" \
+         "$(tr '\n' '|' < $SCRATCH/tiso_r.out)"; status=1
+fi
+
+echo
 echo "== native aarch64 backend (opo native) =="
 nhello=$(./build/opo native ../examples/hello.opo 2>/dev/null)
 if [ "$nhello" = "hello from opossum 🐀" ]; then
