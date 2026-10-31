@@ -1454,8 +1454,19 @@ static Type infer(Ctx *c, Node *n) {
       return t_of(T_UNKNOWN); /* &x */
     }
     case ND_ORELSE: {
-      infer(c, n->kids[0]);
+      Type a = infer(c, n->kids[0]);
       Type d = infer(c, n->kids[1]);
+      /* `a orelse 3` with `a: i64`: a value that is never null has no default
+       * (§10), and reached clang as a struct access on an integer */
+      if ((a.kind == T_INT || a.kind == T_FLOAT || a.kind == T_BOOL || a.kind == T_STRING ||
+           (a.kind == T_NAMED && nominal_decl(c, a.name))) &&
+          !opt_payload(value_tnode(c, n->kids[0], 0))) {
+        char got[80];
+        type_text(a, got, sizeof got);
+        ERR(c, SEMA_E_ORELSE, n->tok,
+            "`orelse` takes an optional, but this value is %s, which is never null (§10)", got);
+        return a;
+      }
       /* `opt orelse 0` with `opt: i64?` is an `i64`, and the default has to be
        * one: it was the default's type, so an untyped `0` let an `i64` pass
        * where an `i32` is declared */

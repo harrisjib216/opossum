@@ -82,6 +82,7 @@ enum {
   SEMA_E_WRAPTRUNC = 48,      /* `wrapTruncate(T, x)` used with a non-integer T or bad arity */
   /* capabilities (§12) */
   SEMA_E_CTX_MEMBER = 67,     /* `ctx.x` names no member of the built-in `Context` */
+  SEMA_E_ORELSE = 68,         /* `a orelse d` where `a` is no optional (§10) */
 };
 
 #endif /* OPO_SEMA_H */

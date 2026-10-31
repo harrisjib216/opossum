@@ -14659,6 +14659,39 @@ else
 fi
 
 echo
+echo "== orelse takes an optional =="
+# `a orelse 3` with `a: i64` passed sema and reached clang as `.has` on an
+# integer (natively an E9001); so did a string, a bool, a struct and a call that
+# returns no optional. A value that is never null has no default (§10): E0068.
+oe_rejects() {  # $1 = label, $2 = line:col, $3 = a line of main
+  printf 'profile app\nstruct P { x: i64 }\nfunc one() -> i64 { return 1 }\nfunc none() -> i64? { return null }\nfunc main(ctx: Context) {\n  let a: i64 = 5\n  let s = "x"\n  let p = P{ x: 1 }\n  let o: i64? = null\n  ctx.io.println(format("{} {} {} {} {}", a, s, p.x, o orelse 3, none() orelse 4))\n%s\n}\n' "$3" > $SCRATCH/opo_oe.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_oe.opo >$SCRATCH/oe.txt 2>&1; ec=$?
+  ./build/opo run $SCRATCH/opo_oe.opo >$SCRATCH/oe_r.txt 2>&1; er=$?
+  ./build/opo native $SCRATCH/opo_oe.opo >$SCRATCH/oe_n.txt 2>&1; en=$?
+  set -e
+  if [ "$ec" -eq 0 ] || [ "$er" -eq 0 ] || [ "$en" -eq 0 ]; then
+    printf "  FAIL  %s was accepted (check %s, run %s, native %s)\n" "$1" "$ec" "$er" "$en"; status=1
+  elif grep -q "opo_oe.opo:$2: error\[E0068\]" $SCRATCH/oe.txt && grep -q ': 1 error(s)' $SCRATCH/oe.txt &&
+       grep -q "opo_oe.opo:$2: error\[E0068\]" $SCRATCH/oe_r.txt &&
+       grep -q "opo_oe.opo:$2: error\[E0068\]" $SCRATCH/oe_n.txt; then
+    printf "  ok    %s is error[E0068] at %s, in both backends\n" "$1" "$2"
+  else
+    printf "  FAIL  %s: expected only error[E0068] at %s, got: %s\n" "$1" "$2" "$(tr '\n' ' ' < $SCRATCH/oe.txt)"; status=1
+  fi
+}
+oe_rejects "an i64 orelse 3" 11:20 '  ctx.io.println(a orelse 3)'
+oe_rejects "a string orelse" 11:20 '  ctx.io.println(s orelse "y")'
+oe_rejects "a struct orelse" 11:21 '  ctx.io.println((p orelse P{ x: 2 }).x)'
+oe_rejects "a call returning an i64, orelse" 11:24 '  ctx.io.println(one() orelse 3)'
+oeok=$(printf 'profile app\nstruct P { x: i64 }\nfunc one() -> i64 { return 1 }\nfunc none() -> i64? { return null }\nfunc main(ctx: Context) {\n  let a: i64 = 5\n  let s = "x"\n  let p = P{ x: 1 }\n  let o: i64? = null\n  ctx.io.println(format("{} {} {} {} {}", a, s, p.x, o orelse 3, none() orelse 4))\n}\n' > $SCRATCH/opo_oeok.opo; ./build/opo run $SCRATCH/opo_oeok.opo 2>&1) || true
+if [ "$oeok" = "5 x 1 3 4" ]; then
+  printf "  ok    orelse on optionals still defaults: 5 x 1 3 4\n"
+else
+  printf "  FAIL  orelse on optionals gave '%s', want '5 x 1 3 4'\n" "$oeok"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

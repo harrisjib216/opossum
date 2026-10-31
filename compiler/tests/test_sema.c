@@ -726,6 +726,20 @@ int main(void) {
          0);
 #undef PS
 
+  /* `orelse` takes an optional (§10) */
+  expect("an i64 orelse 3", "func f(a: i64) -> i64 { return a orelse 3 }", SEMA_E_ORELSE);
+  expect("a string orelse", "func f(s: string) -> string { return s orelse \"y\" }",
+         SEMA_E_ORELSE);
+  expect("a struct orelse", "struct P { x: i64 }\nfunc f(p: P) -> P { return p orelse p }",
+         SEMA_E_ORELSE);
+  expect("a call's i64 orelse", "func g() -> i64 { return 1 }\nfunc f() -> i64 { return g() orelse 3 }",
+         SEMA_E_ORELSE);
+  expect("optionals orelse ok",
+         "struct Q { v: i64? }\nfunc g() -> i64? { return null }\n"
+         "func f(o: i64?, q: Q, s: string) -> i64 { return (o orelse 1) + (g() orelse 2) + "
+         "(q.v orelse 3) + (s.indexOf(\"c\") orelse 0) }",
+         0);
+
   if (failures == 0) {
     printf("  all sema unit tests passed\n");
     return 0;
