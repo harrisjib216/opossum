@@ -581,6 +581,18 @@ func encodeOne(a: *Asm, s: string) {
     a.emit(0x9AC00C00 + regOf(opAt(ops, 2)) * 65536 + regOf(opAt(ops, 1)) * 32 + regOf(opAt(ops, 0)))
     return
   }
+  // an unsigned quotient, and the high halves of a product: codegen_arm's
+  // overflow checks on * and its u64 division (SYNTAX.md 6)
+  if mn == "udiv" {
+    a.emit(0x9AC00800 + regOf(opAt(ops, 2)) * 65536 + regOf(opAt(ops, 1)) * 32 + regOf(opAt(ops, 0)))
+    return
+  }
+  if mn == "smulh" || mn == "umulh" {
+    var hbase = 0x9B407C00
+    if mn == "umulh" { hbase = 0x9BC07C00 }
+    a.emit(hbase + regOf(opAt(ops, 2)) * 65536 + regOf(opAt(ops, 1)) * 32 + regOf(opAt(ops, 0)))
+    return
+  }
   if mn == "and" || mn == "orr" || mn == "eor" {
     let third = opAt(ops, 2)
     if third.len > 0 && third[0] == '#' {

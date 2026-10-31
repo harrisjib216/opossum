@@ -66,6 +66,7 @@ struct Arm {
   arrNames: List<string>     // locals/params holding a fixed array or slice (`[N]T`/`[]T`)
   optNames: List<string>     // locals/params declared T?: two slots, the payload then presence
   fnOpts: List<bool>         // parallel to fnNames: it returns T? (x0 payload, x1 presence)
+  fnOwner: List<string>      // parallel to fnNames: the struct a method belongs to ("" = free)
   fpOpt: List<bool>          // parallel to fpFn: the parameter is T? (two registers)
   sfOpt: List<bool>          // parallel to sfStruct: the field is T? (one word, a reference)
 
@@ -150,8 +151,14 @@ struct Arm {
     if n.kind == NK.name { return self.localElem(n.text) }
     if n.kind == NK.structlit { return n.typ }
     if n.kind == NK.arraylit {
-      if n.first != -1 { return self.exprType(p, n.first) }
-      return ""
+      if n.first == -1 { return "" }
+      let at = self.exprType(p, n.first)
+      if self.isIntName(at) {                    // [200, 300] holds i64s
+        let nt = self.numType(p, n.first)
+        if nt == "" { return "i64" }
+        if self.isIntName(nt) { return nt }
+      }
+      return at
     }
     if n.kind == NK.index {                     // a[lo..<hi] keeps a's element type
       if p.nodes[p.kid(i, 1)].kind == NK.range { return self.elemType(p, p.kid(i, 0)) }
@@ -346,6 +353,226 @@ struct Arm {
       io.println("\tbl\t_abort")
     }
     io.println(format("Lcvok{}:", k))
+  }
+  // ---- arithmetic traps (SYNTAX.md 6, 17) -----------------------------------
+  // "<file>:<line>:<col>", where the bootstrap's traps say a node is
+  func locOf(self: *Arm, p: *Parser, i: i32) -> string {
+    var f = "<input>"
+    if i < 0 { return f }
+    if p.nodes[i].file.len > 0 { f = p.nodes[i].file }
+    return format("{}:{}:{}", f, p.nodes[i].line, p.nodes[i].col)
+  }
+  // text that sits inside an .asciz "…": a path may hold a quote or a
+  // backslash; `pct` also doubles `%`, for a string printf reads as a format
+  func cstr(self: *Arm, s: string, pct: bool) -> string {
+    var out = ""
+    var k = 0
+    var from = 0
+    while k < s.len {
+      let c = s[k]
+      if c == '"' || c == '\\' || (pct && c == '%') {
+        var esc = "\\\\"
+        if c == '"' { esc = "\\\"" }
+        if c == '%' { esc = "%%" }
+        out = format("{}{}{}", out, s[from..<k], esc)
+        from = k + 1
+      }
+      k = k + 1
+    }
+    return format("{}{}", out, s[from..<s.len])
+  }
+  // report `msg` and stop: on stderr then abort (exit status 134, as the
+  // bootstrap's runtime aborts), or over the UART then halt on bare metal
+  func trapNow(self: *Arm, msg: string, io: Console) {
+    let k = self.nextLbl()
+    io.println("\t.section __TEXT,__cstring,cstring_literals")
+    io.println(format("Lovmsg{}:\t.asciz \"{}\"", k, self.cstr(msg, false)))
+    io.println("\t.text")
+    io.println(format("\tadrp\tx0, Lovmsg{}@PAGE", k))
+    io.println(format("\tadd\tx0, x0, Lovmsg{}@PAGEOFF", k))
+    if self.freestanding {
+      io.println("\tbl\t_opo_uart_puts")
+      io.println(format("Lovhalt{}:", k))
+      io.println(format("\tb\tLovhalt{}", k))
+    } else {
+      io.println("\tmov\tx1, #1")
+      io.println("\tbl\t_opo_eputs")
+      io.println("\tbl\t_abort")
+    }
+  }
+  // trap with `msg` unless the flags say `cond`
+  func trapUnless(self: *Arm, cond: string, msg: string, io: Console) {
+    let k = self.nextLbl()
+    io.println(format("\tb.{}\tLovok{}", cond, k))
+    self.trapNow(msg, io)
+    io.println(format("Lovok{}:", k))
+  }
+  // trap unless `cond`, with a message that shows a runtime value: `fmt` is a
+  // printf format holding one %lld, given x1. Bare metal has no printf: there
+  // the message is `plain`.
+  func trapUnlessV(self: *Arm, cond: string, fmt: string, plain: string, io: Console) {
+    if self.freestanding {
+      self.trapUnless(cond, plain, io)
+      return
+    }
+    let k = self.nextLbl()
+    io.println(format("\tb.{}\tLovok{}", cond, k))
+    io.println("\t.section __TEXT,__cstring,cstring_literals")
+    io.println(format("Lovmsg{}:\t.asciz \"{}\"", k, fmt))
+    io.println("\t.text")
+    io.println(format("\tadrp\tx0, Lovmsg{}@PAGE", k))
+    io.println(format("\tadd\tx0, x0, Lovmsg{}@PAGEOFF", k))
+    io.println("\tbl\t_opo_trapfmt")
+    io.println(format("Lovok{}:", k))
+  }
+  // dst = src narrowed to integer type t, sign- or zero-extended back to 64 bits
+  func narrowReg(self: *Arm, dst: string, src: string, t: string, io: Console) {
+    if t == "i8" { io.println(format("\tsxtb\tx{}, w{}", dst, src)) }
+    else if t == "i16" { io.println(format("\tsxth\tx{}, w{}", dst, src)) }
+    else if t == "i32" { io.println(format("\tsxtw\tx{}, w{}", dst, src)) }
+    else if t == "u8" || t == "byte" { io.println(format("\tand\tx{}, x{}, #0xff", dst, src)) }
+    else if t == "u16" { io.println(format("\tand\tx{}, x{}, #0xffff", dst, src)) }
+    else if t == "u32" || t == "char" { io.println(format("\tmov\tw{}, w{}", dst, src)) }
+    else if dst != src { io.println(format("\tmov\tx{}, x{}", dst, src)) }
+  }
+  // x0 = x0 <op> x1 on integers of type t0, as the bootstrap computes it: + - *
+  // trap on overflow at the type's width, / and % on a zero divisor (and / on
+  // MIN / -1), a shift count at or past the width traps, >> is logical for an
+  // unsigned type, and << keeps the type's low bits. The same lowering and the
+  // same messages as the native backend's emit_int_binop. `at` locates it.
+  // Every integer used to compute in plain 64-bit arithmetic: a u8 at 255 + 1
+  // was 256, 10 / 0 was 0 and 1 << 64 was 1.
+  func intOp(self: *Arm, p: *Parser, at: i32, op: string, t0: string, io: Console) {
+    let t = self.opType(t0)
+    var tn = t
+    if t == "byte" { tn = "u8" }
+    let bits = self.intBits(t)
+    let uns = self.isUnsignedType(t)
+    let loc = self.locOf(p, at)
+    if op == "+" || op == "-" || op == "*" {
+      let msg = format("opossum: integer overflow in `{}` on {} at {}", op, tn, loc)
+      var mn = "add"
+      if op == "-" { mn = "sub" } else if op == "*" { mn = "mul" }
+      if bits < 64 {
+        // both operands are in range, so the 64-bit result is exact: the
+        // question is only whether it survives narrowing
+        io.println(format("\t{}\tx0, x0, x1", mn))
+        self.narrowReg("1", "0", t, io)
+        io.println("\tcmp\tx1, x0")
+        self.trapUnless("eq", msg, io)
+      } else if op == "*" && uns {
+        io.println("\tumulh\tx2, x0, x1")           // the high half must be zero
+        io.println("\tmul\tx0, x0, x1")
+        io.println("\tcmp\tx2, #0")
+        self.trapUnless("eq", msg, io)
+      } else if op == "*" {
+        io.println("\tmul\tx2, x0, x1")             // the high half must be the
+        io.println("\tsmulh\tx3, x0, x1")           // low half's sign fill
+        io.println("\tmov\tx1, #63")
+        io.println("\tasr\tx1, x2, x1")
+        io.println("\tcmp\tx3, x1")
+        io.println("\tmov\tx0, x2")
+        self.trapUnless("eq", msg, io)
+      } else if uns {
+        if op == "+" {                              // a carry: the sum is below a
+          io.println("\tadd\tx2, x0, x1")
+          io.println("\tcmp\tx2, x0")
+          io.println("\tmov\tx0, x2")
+        } else {                                    // a borrow: a is below b
+          io.println("\tcmp\tx0, x1")
+          io.println("\tsub\tx0, x0, x1")
+        }
+        self.trapUnless("hs", msg, io)
+      } else {
+        // signed: overflow iff the operands' signs allow it and the result's
+        // differs — ~(a^b)&(a^r) for +, (a^b)&(a^r) for -, read by its sign
+        io.println(format("\t{}\tx2, x0, x1", mn))
+        io.println("\teor\tx1, x0, x1")
+        if op == "+" { io.println("\tmvn\tx1, x1") }
+        io.println("\teor\tx0, x0, x2")
+        io.println("\tand\tx0, x0, x1")
+        io.println("\tcmp\tx0, #0")
+        io.println("\tmov\tx0, x2")
+        self.trapUnless("ge", msg, io)
+      }
+      return
+    }
+    if op == "/" || op == "%" {
+      io.println("\tcmp\tx1, #0")
+      self.trapUnless("ne", format("opossum: divide by zero in `{}` on {} at {}", op, tn, loc), io)
+      if uns {
+        if op == "/" { io.println("\tudiv\tx0, x0, x1") }
+        else { io.println("\tudiv\tx2, x0, x1")  io.println("\tmsub\tx0, x2, x1, x0") }
+        return
+      }
+      let ovf = format("opossum: integer overflow in `/` on {} at {}", tn, loc)
+      if op == "/" && bits == 64 {
+        let k = self.nextLbl()                      // MIN / -1 has no i64 answer
+        io.println("\tmvn\tx3, xzr")
+        io.println("\tcmp\tx1, x3")
+        io.println(format("\tb.ne\tLdivok{}", k))
+        io.println("\tmovz\tx2, #0")
+        io.println("\tmovk\tx2, #32768, lsl #48")
+        io.println("\tcmp\tx0, x2")
+        io.println(format("\tb.ne\tLdivok{}", k))
+        self.trapNow(ovf, io)
+        io.println(format("Ldivok{}:", k))
+      }
+      if op == "/" { io.println("\tsdiv\tx0, x0, x1") }
+      else { io.println("\tsdiv\tx2, x0, x1")  io.println("\tmsub\tx0, x2, x1, x0") }
+      if op == "/" && bits < 64 {                  // -128 / -1 is 128: not an i8
+        self.narrowReg("1", "0", t, io)
+        io.println("\tcmp\tx1, x0")
+        self.trapUnless("eq", ovf, io)
+      }
+      return
+    }
+    if op == "<<" || op == ">>" {
+      // the count compares unsigned, so a negative one is out of range too
+      io.println(format("\tcmp\tx1, #{}", bits))
+      self.trapUnlessV("lo",
+        format("opossum: shift count %lld out of range for {} (width {}) at {}", tn, bits, self.cstr(loc, true)),
+        format("opossum: shift count out of range for {} (width {}) at {}", tn, bits, loc), io)
+      if op == "<<" {
+        io.println("\tlsl\tx0, x0, x1")
+        self.narrowReg("0", "0", t, io)             // << keeps the type's low bits
+      } else if uns {
+        io.println("\tlsr\tx0, x0, x1")
+      } else {
+        io.println("\tasr\tx0, x0, x1")
+      }
+      return
+    }
+    self.binOp(op, io)                              // & | ^ and the rest
+  }
+  // -x and ~x on integer type t: negating the minimum of a signed type, or
+  // anything but 0 of an unsigned one, has no answer; ~ keeps the type's bits
+  func intUnop(self: *Arm, p: *Parser, at: i32, op: string, t0: string, io: Console) {
+    let t = self.opType(t0)
+    var tn = t
+    if t == "byte" { tn = "u8" }
+    if op == "~" {
+      io.println("\tmvn\tx0, x0")
+      self.narrowReg("0", "0", t, io)
+      return
+    }
+    let msg = format("opossum: integer overflow in `-` on {} at {}", tn, self.locOf(p, at))
+    if self.isUnsignedType(t) {
+      io.println("\tcmp\tx0, #0")
+      self.trapUnless("eq", msg, io)
+      return
+    }
+    io.println("\tneg\tx0, x0")
+    if self.intBits(t) < 64 {
+      self.narrowReg("1", "0", t, io)
+      io.println("\tcmp\tx1, x0")
+      self.trapUnless("eq", msg, io)
+    } else {
+      io.println("\tmovz\tx1, #0")                  // only MIN negates to itself
+      io.println("\tmovk\tx1, #32768, lsl #48")
+      io.println("\tcmp\tx0, x1")
+      self.trapUnless("ne", msg, io)
+    }
   }
   func isStructName(self: *Arm, t: string) -> bool {
     var i = 0
@@ -628,6 +855,137 @@ struct Arm {
       return "i32"
     }
     return "i32"
+  }
+  // ---- integer types, as the bootstrap's sema gives them (SYNTAX.md 3, 6) ----
+  // exprType() answers what shape a value has here (a string, a List, a
+  // struct); for a number it says "i32" both for an i32 and for whatever it
+  // cannot type, so it cannot say where `+` overflows. numType() is the
+  // number's own type: declared, or inferred as the bootstrap infers it, and
+  // "" for an untyped constant (a literal, or arithmetic on literals alone),
+  // which takes the other operand's type, or else is an i64.
+  func isIntName(self: *Arm, t: string) -> bool {
+    return t == "i8" || t == "i16" || t == "i32" || t == "i64" || t == "isize" ||
+           t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "usize" ||
+           t == "byte" || t == "char"
+  }
+  func intBits(self: *Arm, t: string) -> i32 {
+    if t == "i8" || t == "u8" || t == "byte" { return 8 }
+    if t == "i16" || t == "u16" { return 16 }
+    if t == "i32" || t == "u32" || t == "char" { return 32 }
+    return 64
+  }
+  func isU64(self: *Arm, t: string) -> bool { return t == "u64" || t == "usize" }
+  // a method's declared result, found by its struct (two structs may both
+  // have a `len`); fnRet() alone matches the first method of that name
+  func methodRet(self: *Arm, owner: string, name: string) -> string {
+    var k = 0
+    while k < self.fnNames.len {
+      if self.fnNames[k] == name && self.fnOwner[k] == owner { return self.fnRets[k] }
+      k = k + 1
+    }
+    return self.fnRet(name)
+  }
+  func numType(self: *Arm, p: *Parser, i: i32) -> string {
+    let n = p.nodes[i]
+    if n.kind == NK.num {
+      if self.isFloatLit(n.text) { return "f64" }
+      return ""
+    }
+    if n.kind == NK.name {
+      if n.text == "true" || n.text == "false" { return "bool" }
+      if self.off(n.text) < 0 { return "?" }
+      return self.localType(n.text)
+    }
+    if n.kind == NK.unop {
+      if n.text == "-" || n.text == "~" { return self.numType(p, p.kid(i, 0)) }
+      return self.exprType(p, i)
+    }
+    if n.kind == NK.binop {
+      let op = n.text
+      if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" ||
+         op == ">=" || op == "&&" || op == "||" { return "bool" }
+      let l = self.numType(p, p.kid(i, 0))
+      if op == "<<" || op == ">>" { return l }      // the count does not type it
+      if op == "catch" && p.nodes[p.kid(i, 1)].kind == NK.block { return l }
+      let r = self.numType(p, p.kid(i, 1))
+      if l == "" { return r }
+      return l
+    }
+    if n.kind == NK.member {
+      let bt = self.exprType(p, p.kid(i, 0))
+      if n.text == "len" && (bt == "List" || bt == "Map" || bt == "string") { return "i64" }
+      return self.exprType(p, i)
+    }
+    if n.kind == NK.index {
+      if p.nodes[p.kid(i, 1)].kind != NK.range && self.exprType(p, p.kid(i, 0)) == "string" {
+        return "u8"                                  // a string's byte (§5)
+      }
+      return self.exprType(p, i)
+    }
+    if n.kind == NK.call {
+      if n.text.len > 0 {
+        if self.isPrimType(n.text) && p.kidCount(i) == 1 { return n.text }
+        if n.text == "wrapTruncate" && p.kidCount(i) == 2 { return p.nodes[p.kid(i, 0)].text }
+        if self.localType(n.text) == "fn" { return "?" }   // a lambda's result is not tracked
+        if self.isDeclaredFn(n.text) {
+          let fr = self.methodRet("", n.text)
+          if fr == "" { return "void" }
+          return fr
+        }
+        return self.exprType(p, i)
+      }
+      let callee = n.first
+      if p.nodes[callee].kind == NK.member {
+        let mn = p.nodes[callee].text
+        let recv = p.kid(callee, 0)
+        var st = self.exprType(p, recv)
+        if p.nodes[recv].kind == NK.name && self.isStructName(p.nodes[recv].text) { st = p.nodes[recv].text }
+        if mn == "toInt" && st == "string" { return "i64" }
+        if self.isStructName(st) && self.isDeclaredFn(mn) {
+          let mr = self.methodRet(st, mn)
+          if mr == "" { return "void" }
+          return mr
+        }
+      }
+      return self.exprType(p, i)
+    }
+    if n.kind == NK.ifst {
+      let b = p.kid(i, 1)
+      if b >= 0 { return self.branchNum(p, b) }
+    }
+    if n.kind == NK.switchst {
+      var a: i32 = 1
+      while a < p.kidCount(i) {
+        let bt = self.branchNum(p, p.kid(i, a))
+        if bt != "" && bt != "i32" { return bt }
+        a = a + 1
+      }
+      return self.exprType(p, i)
+    }
+    if n.kind == NK.tryx { return self.numType(p, p.kid(i, 0)) }
+    return self.exprType(p, i)
+  }
+  // numType() of the value a branch yields (branchType's twin)
+  func branchNum(self: *Arm, p: *Parser, i: i32) -> string {
+    let n = p.nodes[i]
+    if n.kind == NK.arm { return self.branchNum(p, p.kid(i, p.kidCount(i) - 1)) }
+    if n.kind != NK.block { return self.numType(p, i) }
+    var c = n.first
+    var last: i32 = 0 - 1
+    while c != -1 {
+      last = c
+      c = p.nodes[c].next
+    }
+    if last < 0 { return "?" }
+    if p.nodes[last].kind == NK.estmt { return self.numType(p, p.kid(last, 0)) }
+    if p.nodes[last].kind == NK.ifst || p.nodes[last].kind == NK.switchst { return self.numType(p, last) }
+    return "?"
+  }
+  // the type an integer operation runs at: an untyped constant (or a value
+  // this backend cannot type) computes as an i64
+  func opType(self: *Arm, t: string) -> string {
+    if self.isIntName(t) { return t }
+    return "i64"
   }
   func isFloat(self: *Arm, t: string) -> bool { return t == "f64" || t == "f32" }
   // the literal `null` — comparing an optional against it asks whether the value
@@ -1033,6 +1391,12 @@ struct Arm {
   func letDeclType(self: *Arm, p: *Parser, i: i32) -> string {
     let n = p.nodes[i]
     var ty = if n.typ != "" { n.typ } else { self.exprType(p, p.kid(i, 0)) }
+    if n.typ == "" && self.isIntName(ty) {
+      // an integer's own type: `let x = 5` is an i64, and `let b = s[i]` a
+      // u8, as in the bootstrap (§3) — not the "i32" exprType() guesses
+      let nt = self.numType(p, p.kid(i, 0))
+      if nt == "" { ty = "i64" } else if self.isIntName(nt) { ty = nt }
+    }
     if ty == "[]" { ty = "List" }               // []T / [N]T reuse the List runtime
     return ty
   }
@@ -1043,7 +1407,15 @@ struct Arm {
     return elem
   }
   func forDeclType(self: *Arm, p: *Parser, i: i32) -> string {
-    let et = self.elemType(p, p.kid(i, 0))
+    let iter = p.kid(i, 0)
+    if p.nodes[iter].kind == NK.range {
+      // `for i in lo..<hi` counts in the bounds' type, an i64 for literals
+      var rt = self.numType(p, p.kid(iter, 0))
+      if rt == "" { rt = self.numType(p, p.kid(iter, 1)) }
+      if self.isIntName(rt) { return rt }
+      return "i64"
+    }
+    let et = self.elemType(p, iter)
     if et != "" { return et }
     return "i32"
   }
@@ -1100,6 +1472,17 @@ struct Arm {
   // from a DECLARED type: a local, a parameter, a call's return type, or a
   // nested wrapping operation. A literal adapts to the other side.
   func isWrapOp(self: *Arm, op: string) -> bool { return op == "+%" || op == "-%" || op == "*%" }
+  // the integer operators that can trap (SYNTAX.md 6): see intOp
+  func isArith(self: *Arm, op: string) -> bool {
+    return op == "+" || op == "-" || op == "*" || op == "/" || op == "%" || op == "<<" || op == ">>"
+  }
+  func isOrderOp(self: *Arm, op: string) -> bool { return op == "<" || op == "<=" || op == ">" || op == ">=" }
+  // the type two operands of a comparison share (an untyped side adapts)
+  func cmpType(self: *Arm, p: *Parser, i: i32) -> string {
+    let l = self.numType(p, p.kid(i, 0))
+    if l == "" { return self.numType(p, p.kid(i, 1)) }
+    return l
+  }
   func wrapType(self: *Arm, p: *Parser, i: i32) -> string {
     let n = p.nodes[i]
     if n.kind == NK.num { return "" }
@@ -1108,15 +1491,15 @@ struct Arm {
       if l != "" { return l }
       return self.wrapType(p, p.kid(i, 1))
     }
-    return self.exprType(p, i)
+    return self.numType(p, i)
   }
-  // The widths it can wrap at faithfully. "i32" is not one of them: it is also
-  // what an untyped integer (an i64 in the C backend) reads as here, so the two
-  // cannot be told apart. u64/usize wrap correctly but a result of 2^63 or more
-  // would then print and compare as negative. Both stay E9001.
+  // The widths it can wrap at: every integer type numType() names. Only two
+  // untyped literals (`200 +% 100`), whose width the context decides, stay
+  // E9001. (An i32 used to be refused because exprType() could not tell it
+  // from an untyped integer, and a u64 because one of 2^63 or more printed
+  // and compared as negative.)
   func wrapWidthOK(self: *Arm, t: string) -> bool {
-    return t == "u8" || t == "byte" || t == "u16" || t == "u32" || t == "char" ||
-           t == "i8" || t == "i16" || t == "i64" || t == "isize"
+    return self.isIntName(t)
   }
   // keep the low bits of x0 that type `t` holds, sign- or zero-extended
   func wrapTo(self: *Arm, t: string, io: Console) {
@@ -1328,10 +1711,10 @@ struct Arm {
       if n.text == "!" {
         io.println("\tcmp\tx0, #0")                // logical not
         io.println("\tcset\tx0, eq")
-      } else if n.text == "~" {
-        io.println("\tmvn\tx0, x0")                // bitwise complement
+      } else if n.text == "-" && p.nodes[p.kid(i, 0)].kind == NK.num {
+        io.println("\tneg\tx0, x0")                // a negative literal
       } else {
-        io.println("\tneg\tx0, x0")                // arithmetic negate
+        self.intUnop(p, i, n.text, self.numType(p, p.kid(i, 0)), io)
       }
     } else if n.kind == NK.tryx {
       self.genExpr(p, p.kid(i, 0), io)          // value in x0, flag maybe set
@@ -1492,8 +1875,23 @@ struct Arm {
       }
       io.println("\tmov\tx1, x0")
       io.println("\tldr\tx0, [sp], #16")        // pop left
-      if flt { self.binOpF(n.text, io) } else { self.binOp(n.text, io) }
-      if !flt && self.isWrapOp(n.text) { self.wrapTo(self.wrapType(p, i), io) }
+      if flt {
+        self.binOpF(n.text, io)
+      } else if self.isWrapOp(n.text) {
+        self.binOp(n.text, io)
+        self.wrapTo(self.wrapType(p, i), io)
+      } else if self.isArith(n.text) {
+        self.intOp(p, i, n.text, self.numType(p, i), io)
+      } else if self.isOrderOp(n.text) && self.isU64(self.cmpType(p, i)) {
+        // a u64 of 2^63 or more is no negative number: compare unsigned
+        io.println("\tcmp\tx0, x1")
+        if n.text == "<" { io.println("\tcset\tx0, lo") }
+        else if n.text == "<=" { io.println("\tcset\tx0, ls") }
+        else if n.text == ">" { io.println("\tcset\tx0, hi") }
+        else { io.println("\tcset\tx0, hs") }
+      } else {
+        self.binOp(n.text, io)
+      }
     } else if n.kind == NK.str_ {
       let lb = self.strLabel(i)
       io.println(format("\tadrp\tx0, Lstr{}@PAGE", lb))
@@ -1506,7 +1904,7 @@ struct Arm {
       if self.isPrimType(n.text) && p.kidCount(i) == 1 {
         let ca = p.kid(i, 0)                       // explicit conversion T(x)
         self.genExpr(p, ca, io)
-        self.convTo(p, i, n.text, self.exprType(p, ca), self.isIntLitArg(p, ca), io)
+        self.convTo(p, i, n.text, self.numType(p, ca), self.isIntLitArg(p, ca), io)
         return
       }
       if n.text == "wrapTruncate" && p.kidCount(i) == 2 {
@@ -1538,7 +1936,7 @@ struct Arm {
         } else if self.isFloat(fat) {
           io.println("\tfmov\td0, x0")                // a float travels as its bits
           io.println("\tbl\tLopo_uart_putg")
-        } else if self.isUnsignedType(fat) {
+        } else if self.isUnsignedType(fat) || self.isUnsignedType(self.numType(p, farg)) {
           io.println("\tbl\tLopo_uart_putu")
         } else {
           io.println("\tbl\tLopo_uart_puti")          // signed, or a plain enum's ordinal
@@ -1574,6 +1972,7 @@ struct Arm {
         io.println("\tstr\tx0, [sp]")
         var fl = "Lfmt_dn"
         if at == "string" || at == "bool" || self.isFloat(at) { if pk == "println" { fl = "Lfmt_sn" } else { fl = "Lfmt_s" } }
+        else if self.isU64(self.numType(p, arg)) { if pk == "println" { fl = "Lfmt_un" } else { fl = "Lfmt_u" } }
         else { if pk == "println" { fl = "Lfmt_dn" } else { fl = "Lfmt_d" } }
         io.println(format("\tadrp\tx0, {}@PAGE", fl))
         io.println(format("\tadd\tx0, x0, {}@PAGEOFF", fl))
@@ -1837,17 +2236,12 @@ struct Arm {
         if n.text == "=" {
           io.println("\tstr\tx0, [x1]")
         } else {
-          io.println("\tldr\tx2, [x1]")         // x2 = current value
-          if n.text == "+=" { io.println("\tadd\tx0, x2, x0") }
-          else if n.text == "-=" { io.println("\tsub\tx0, x2, x0") }
-          else if n.text == "*=" { io.println("\tmul\tx0, x2, x0") }
-          else if n.text == "/=" { io.println("\tsdiv\tx0, x2, x0") }
-          else if n.text == "%=" { io.println("\tsdiv\tx3, x2, x0")  io.println("\tmsub\tx0, x3, x0, x2") }
-          else if n.text == "&=" { io.println("\tand\tx0, x2, x0") }
-          else if n.text == "|=" { io.println("\torr\tx0, x2, x0") }
-          else if n.text == "^=" { io.println("\teor\tx0, x2, x0") }
-          else if n.text == "<<=" { io.println("\tlsl\tx0, x2, x0") }
-          else if n.text == ">>=" { io.println("\tasr\tx0, x2, x0") }
+          io.println("\tstr\tx1, [sp, #-16]!")  // keep the address
+          io.println("\tmov\tx1, x0")           // x1 = the right operand
+          io.println("\tldr\tx9, [sp]")
+          io.println("\tldr\tx0, [x9]")         // x0 = the current value
+          self.augOp(p, i, lv, io)
+          io.println("\tldr\tx1, [sp], #16")
           io.println("\tstr\tx0, [x1]")
         }
       } else if p.nodes[lv].kind == NK.name && self.isOptName(p.nodes[lv].text) {
@@ -1858,20 +2252,15 @@ struct Arm {
       } else if p.nodes[lv].kind == NK.name {
         let o = self.off(p.nodes[lv].text)
         self.genExpr(p, p.kid(i, 1), io)        // rhs → x0
+        // an int literal stored into a float local becomes that float (it was
+        // stored as the integer's bits, and `f = 2` then printed 1e-323)
+        self.coerce(p, p.kid(i, 1), self.localType(p.nodes[lv].text), io)
         if n.text == "=" {
           io.println(format("\tstr\tx0, [x29, #{}]", o))
         } else {
-          io.println(format("\tldr\tx1, [x29, #{}]", o))   // x1 = current
-          if n.text == "+=" { io.println("\tadd\tx0, x1, x0") }
-          else if n.text == "-=" { io.println("\tsub\tx0, x1, x0") }
-          else if n.text == "*=" { io.println("\tmul\tx0, x1, x0") }
-          else if n.text == "/=" { io.println("\tsdiv\tx0, x1, x0") }
-          else if n.text == "%=" { io.println("\tsdiv\tx2, x1, x0")  io.println("\tmsub\tx0, x2, x0, x1") }
-          else if n.text == "&=" { io.println("\tand\tx0, x1, x0") }
-          else if n.text == "|=" { io.println("\torr\tx0, x1, x0") }
-          else if n.text == "^=" { io.println("\teor\tx0, x1, x0") }
-          else if n.text == "<<=" { io.println("\tlsl\tx0, x1, x0") }
-          else if n.text == ">>=" { io.println("\tasr\tx0, x1, x0") }
+          io.println("\tmov\tx1, x0")           // x1 = the right operand
+          io.println(format("\tldr\tx0, [x29, #{}]", o))   // x0 = current
+          self.augOp(p, i, lv, io)
           io.println(format("\tstr\tx0, [x29, #{}]", o))
         }
       }
@@ -1953,6 +2342,17 @@ struct Arm {
     } else if n.kind == NK.estmt {
       self.genExpr(p, p.kid(i, 0), io)          // evaluate for effect (e.g. a call)
     }
+  }
+  // x0 = x0 <op> x1 for the compound assignment i (`a += b` is `a = a + b`):
+  // checked at the target's integer type, or a float operation on a float
+  // target (`f += 1.5` used to add the two doubles' bit patterns)
+  func augOp(self: *Arm, p: *Parser, i: i32, lv: i32, io: Console) {
+    let op = p.nodes[i].text[0..<p.nodes[i].text.len - 1]
+    if self.isFloat(self.exprType(p, lv)) {
+      self.binOpF(op, io)
+      return
+    }
+    self.intOp(p, i, op, self.numType(p, lv), io)
   }
   // switch <subject> { pat => body … else => body } — integer patterns for now
   // (enum-variant patterns arrive with the enum step). Works as stmt or expr:
@@ -2136,6 +2536,7 @@ struct Arm {
         var at = ""
         if ai < n { at = self.exprType(p, p.kid(i, ai + 1)) }
         if at == "string" || at == "error" || at == "bool" || self.isFloat(at) { io.print("%s") }
+        else if ai < n && self.isU64(self.numType(p, p.kid(i, ai + 1))) { io.print("%llu") }
         else { io.print("%lld") }
         ai = ai + 1
         j = j + 2
@@ -2772,6 +3173,31 @@ struct Arm {
     io.println("Leputs_done:")
     io.println("\tldp\tx29, x30, [sp], #32")
     io.println("\tret")
+    // a trap whose message shows runtime values: (x0 = a printf format, x1
+    // and x2 its %lld arguments) → the message on stderr, then abort
+    io.println("\t.section __DATA,__data")
+    io.println("\t.p2align 3")
+    io.println("_opo_trapbuf:\t.space 512")
+    io.println("\t.text")
+    io.println("\t.p2align 2")
+    io.println("_opo_trapfmt:")
+    io.println("\tstp\tx29, x30, [sp, #-32]!")
+    io.println("\tmov\tx29, sp")
+    io.println("\tmov\tx3, x0")
+    io.println("\tsub\tsp, sp, #16")
+    io.println("\tstr\tx1, [sp]")                // darwin: variadic arguments on the stack
+    io.println("\tstr\tx2, [sp, #8]")
+    io.println("\tadrp\tx0, _opo_trapbuf@PAGE")
+    io.println("\tadd\tx0, x0, _opo_trapbuf@PAGEOFF")
+    io.println("\tmov\tx1, #512")
+    io.println("\tmov\tx2, x3")
+    io.println("\tbl\t_snprintf")
+    io.println("\tadd\tsp, sp, #16")
+    io.println("\tadrp\tx0, _opo_trapbuf@PAGE")
+    io.println("\tadd\tx0, x0, _opo_trapbuf@PAGEOFF")
+    io.println("\tmov\tx1, #1")
+    io.println("\tbl\t_opo_eputs")
+    io.println("\tbl\t_abort")
   }
 
   // capabilities: argv access + whole-file read (libc fopen/fread)
@@ -3375,6 +3801,10 @@ struct Arm {
       if n.text != "=" && (self.exprType(p, lv) == "string" || self.exprType(p, p.kid(i, 1)) == "string") {
         // `s += "b"` added the two pointers (F50): the C backend says E0011
         self.bad(p, i, format("the `{}` operator on a string (build one with format())", n.text))
+      }
+      if n.text != "=" && self.isFloat(self.exprType(p, lv)) &&
+         n.text != "+=" && n.text != "-=" && n.text != "*=" && n.text != "/=" {
+        self.bad(p, i, format("the `{}` operator on a floating-point value", n.text))
       }
       if n.text == "=" && p.nodes[lv].kind == NK.name && self.isArrName(p.nodes[lv].text) {
         self.vArrayCopy(p, p.kid(i, 1))
@@ -4343,6 +4773,7 @@ struct Arm {
       let n = p.nodes[c]
       if n.kind == NK.fn {
         self.fnNames.append(n.text)
+        self.fnOwner.append("")
         self.fnRets.append(n.typ)
         self.fnElems.append(n.typ2)
         self.fnOpts.append(n.opt)
@@ -4362,6 +4793,7 @@ struct Arm {
             fidx = fidx + 1
           } else if p.nodes[m].kind == NK.fn {
             self.fnNames.append(p.nodes[m].text)   // method name (stable); return type
+            self.fnOwner.append(n.text)
             self.fnRets.append(p.nodes[m].typ)
             self.fnElems.append(p.nodes[m].typ2)
             self.fnOpts.append(p.nodes[m].opt)
@@ -4436,6 +4868,8 @@ struct Arm {
     io.println("Lfmt_sn:\t.asciz \"%s\\n\"")
     io.println("Lfmt_d:\t.asciz \"%lld\"")
     io.println("Lfmt_dn:\t.asciz \"%lld\\n\"")
+    io.println("Lfmt_u:\t.asciz \"%llu\"")
+    io.println("Lfmt_un:\t.asciz \"%llu\\n\"")
     var s = 0
     while s < self.strNodes.len {
       io.println(format("Lstr{}:\t.asciz {}", s, p.nodes[self.strNodes[s]].text))
@@ -5195,7 +5629,7 @@ func newArm() -> Arm {
     freestanding: false, testMode: false,
     loopId: 0, loopKind: 0, curStruct: "", fnName: "", fnTest: 0, lbl: 0,
     errs: List<string>{}, visNames: List<string>{}, visLam: 0, visBase: 0,
-    arrNames: List<string>{}, optNames: List<string>{}, fnOpts: List<bool>{},
+    arrNames: List<string>{}, optNames: List<string>{}, fnOpts: List<bool>{}, fnOwner: List<string>{},
     fpOpt: List<bool>{}, sfOpt: List<bool>{}
   }
 }
@@ -5533,13 +5967,14 @@ test "a frame past stp's 504 bytes moves sp first; one past 4 KB is E9001" {
   assert(errs[0].contains("4192 bytes of stack (frames over 4 KB)"))
 }
 
-test "+% -% *% wrap at the declared width; an undeclared one is E9001" {
+test "+% -% *% wrap at the declared width; two untyped literals are E9001" {
   var io = FakeConsole{}
   emitAsm("func ck(a: u8, b: u8) -> u8 { return a +% b }\nfunc mx(s: u32, x: u32) -> u32 { return s *% 31 +% x -% 1 }\nfunc run() -> i32 { return 0 }", io)
   assert(io.out.contains("and\tx0, x0, #0xff"))    // u8: keep 8 bits
   assert(io.out.contains("mov\tw0, w0"))           // u32: keep 32, zero-extended
-  // an untyped integer (an i64 in C) and an i32 read the same here: refused
-  var p = newParser("func run() -> i32 { var n = 5\n return n +% 1 }")
+  // `var n = 5` is an i64, so n +% 1 wraps at 64 bits; two literals have no
+  // width of their own: refused
+  var p = newParser("func run() -> i32 { var n = 5\n let m = n +% 1\n return 200 +% 100 }")
   let root = p.program()
   let errs = checkProgram(&p, root, false, false)
   assert(errs.len == 1)
@@ -5733,7 +6168,8 @@ test "assigns through struct fields and list elements (real lvalues)" {
   var io3 = FakeConsole{}
   emitAsm("struct S { n: i32 }\nfunc run() -> i32 { var s = S{n: 1}\n s.n = 7\n s.n += 2\n return s.n }", io3)
   assert(io3.out.contains("str\tx0, [x1]"))       // field store
-  assert(io3.out.contains("ldr\tx2, [x1]"))       // read-modify-write for +=
+  assert(io3.out.contains("ldr\tx0, [x9]"))       // read-modify-write for +=
+  assert(io3.out.contains("integer overflow in `+` on i32"))   // …checked at the field's type
 }
 
 test "a static method takes no receiver; `== null` is a presence test" {

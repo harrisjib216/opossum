@@ -10406,10 +10406,12 @@ else
   fi
 fi
 # resolution must not depend on the working directory: the same file compiled
-# from / through an absolute path has to give byte-identical assembly
+# from / through an absolute path has to give byte-identical assembly, once
+# the path a trap message names (the file as it was given, as in C) is the same
 HERE=$(pwd)
 (cd / && "$HERE/build/opo" run "$HERE/selfhost/codegen_arm.opo" \
-    "$HERE/../examples/lib/stdlib.opo" > $SCRATCH/imp_abs.s 2>/dev/null) || true
+    "$HERE/../examples/lib/stdlib.opo" > $SCRATCH/imp_abs0.s 2>/dev/null) || true
+sed "s|$HERE/||g" $SCRATCH/imp_abs0.s > $SCRATCH/imp_abs.s
 if [ -s $SCRATCH/imp_abs.s ] && diff -q $SCRATCH/imp_stdlib.s $SCRATCH/imp_abs.s >/dev/null 2>&1; then
   printf "  ok    the same program resolves std.math identically from another working directory\n"
 else
@@ -10555,27 +10557,38 @@ PROG
   else
     printf "  FAIL  the wrapping program did not assemble (%s)\n" "$(head -1 $SCRATCH/wr.err)"; status=1
   fi
-  # a width this backend cannot know or represent is refused, never guessed
-  wrbad=0
-  for body in 'var n = 5
-  ctx.io.println(format("{}", n +% 1))' 'let n: i32 = 2147483647
-  ctx.io.println(format("{}", n +% 1))' 'var z: u64 = 0
-  ctx.io.println(format("{}", z -% 1))' 'let x: u8 = 200 +% 100
-  ctx.io.println(format("{}", x))'; do
-    printf 'profile app\nfunc main(ctx: Context) {\n  %s\n}\n' "$body" > $SCRATCH/wr_no.opo
-    set +e
-    ./build/opo run selfhost/codegen_arm.opo $SCRATCH/wr_no.opo > $SCRATCH/wr_no.s 2> $SCRATCH/wr_no.err
-    wnrc=$?
-    set -e
-    if [ "$wnrc" != "0" ] && [ ! -s $SCRATCH/wr_no.s ] && \
-       grep -q "error\[E9001\]: self-hosted backend does not support the wrapping" $SCRATCH/wr_no.err; then
-      wrbad=$((wrbad + 1))
-    fi
-  done
-  if [ "$wrbad" = "4" ]; then
-    printf "  ok    +%% on an untyped, i32 or u64 operand (or two literals) is E9001 and emits nothing\n"
+  # an untyped local is an i64, an i32 and a u64 have their own widths (a u64
+  # prints unsigned now), so these wrap as the C backend wraps them; only two
+  # literals, whose width the context decides, are refused
+  cat > $SCRATCH/wr_w.opo <<'PROG'
+profile app
+func main(ctx: Context) {
+  var n = 5
+  ctx.io.println(format("{}", n +% 1))
+  let m: i32 = 2147483647
+  ctx.io.println(format("{}", m +% 1))
+  var z: u64 = 0
+  ctx.io.println(format("{}", z -% 1))
+}
+PROG
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/wr_w.opo > $SCRATCH/wr_w.s 2>$SCRATCH/wr_w.err || true
+  wrw=$( clang $SCRATCH/wr_w.s -o $SCRATCH/wr_w_bin 2>/dev/null && $SCRATCH/wr_w_bin | tr '\n' ' ' || true)
+  wrwc=$(./build/opo run $SCRATCH/wr_w.opo 2>&1 | tr '\n' ' ')
+  if [ "$wrw" = "6 -2147483648 18446744073709551615 " ] && [ "$wrw" = "$wrwc" ]; then
+    printf "  ok    +%% on an untyped local, an i32 and a u64 wraps as the C backend does: %s\n" "$wrw"
   else
-    printf "  FAIL  only %s/4 unknowable wrapping widths were refused\n" "$wrbad"; status=1
+    printf "  FAIL  +%% on i64/i32/u64 gave '%s' (C '%s') %s\n" "$wrw" "$wrwc" "$(head -1 $SCRATCH/wr_w.err)"; status=1
+  fi
+  printf 'profile app\nfunc main(ctx: Context) {\n  let x: u8 = 200 +%% 100\n  ctx.io.println(format("{}", x))\n}\n' > $SCRATCH/wr_no.opo
+  set +e
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/wr_no.opo > $SCRATCH/wr_no.s 2> $SCRATCH/wr_no.err
+  wnrc=$?
+  set -e
+  if [ "$wnrc" != "0" ] && [ ! -s $SCRATCH/wr_no.s ] && \
+     grep -q "error\[E9001\]: self-hosted backend does not support the wrapping" $SCRATCH/wr_no.err; then
+    printf "  ok    +%% on two untyped literals is E9001 and emits nothing\n"
+  else
+    printf "  FAIL  +%% on two literals was not refused: %s\n" "$(cat $SCRATCH/wr_no.err)"; status=1
   fi
 else
   printf "  skip  clang not installed — wrapping operators not exercised\n"
@@ -15905,6 +15918,113 @@ sh_runs char '128512|233|98|10|'
 sh_same char
 printf 'profile app\nenum Shape { circle(f64), dot }\nfunc main(ctx: Context) {\n  let s = Shape.dot\n  println(s == Shape.dot)\n}\n' > $SCRATCH/f28_enumeq.opo
 f28_rejects enumeq 'an enum with payloads'
+
+# integers compute at their own type: + - * trap on overflow at its width,
+# / and % on zero (and / on MIN / -1), a shift count at or past the width
+# traps, -x of a signed minimum or a nonzero unsigned traps, and a u64 prints,
+# compares, divides and shifts unsigned. All of it computed in plain 64-bit
+# arithmetic: a u8 at 255 + 1 was 256, 10 / 0 was 0 and 1 << 64 was 1.
+# sh_traps <probe> <message>: the program aborts (134, as the C backend's
+# abort() does) with exactly the C backend's message on stderr
+sh_traps() {
+  set +e
+  ./build/opo run selfhost/codegen_arm.opo "$SCRATCH/f28_$1.opo" > "$SCRATCH/f28_$1.s" 2> "$SCRATCH/f28_$1.err"
+  clang "$SCRATCH/f28_$1.s" -o "$SCRATCH/f28_$1.bin" 2>/dev/null
+  # in a shell of its own, so the abort's "Abort trap: 6" stays out of the log
+  sh -c '"$0" > "$1" 2> "$2"' "$SCRATCH/f28_$1.bin" "$SCRATCH/f28_$1.out" "$SCRATCH/f28_$1.eout" 2>/dev/null
+  shrc=$?
+  ./build/opo run "$SCRATCH/f28_$1.opo" > /dev/null 2> "$SCRATCH/f28_$1.ceout"
+  set -e
+  if [ "$shrc" = "134" ] && [ "$(cat "$SCRATCH/f28_$1.eout")" = "opossum: $2" ] && \
+     cmp -s "$SCRATCH/f28_$1.eout" "$SCRATCH/f28_$1.ceout"; then
+    printf "  ok    self-hosted %s traps like the C backend: %s\n" "$1" "$2"
+  else
+    printf "  FAIL  self-hosted %s: rc %s, stderr '%s' (C: '%s'), want 'opossum: %s' %s\n" "$1" "$shrc" \
+      "$(cat "$SCRATCH/f28_$1.eout")" "$(cat "$SCRATCH/f28_$1.ceout")" "$2" "$(head -1 "$SCRATCH/f28_$1.err")"; status=1
+  fi
+}
+sh_trapprog() {   # $1 = probe, $2 = main's body
+  printf 'profile app\nfunc main(ctx: Context) {\n%s\n}\n' "$2" > "$SCRATCH/f28_$1.opo"
+}
+sh_trapprog ovu8 '  var a: u8 = 255
+  a = a + 1
+  println(a)'
+sh_traps ovu8 "integer overflow in \`+\` on u8 at $SCRATCH/f28_ovu8.opo:4:9"
+sh_trapprog ovi32 '  var a: i32 = 2147483647
+  a = a + 1
+  println(a)'
+sh_traps ovi32 "integer overflow in \`+\` on i32 at $SCRATCH/f28_ovi32.opo:4:9"
+sh_trapprog ovmul '  var x: i64 = 3037000500
+  println(x * x)'
+sh_traps ovmul "integer overflow in \`*\` on i64 at $SCRATCH/f28_ovmul.opo:4:13"
+sh_trapprog ovaug '  var a: u8 = 250
+  a += 6
+  println(a)'
+sh_traps ovaug "integer overflow in \`+\` on u8 at $SCRATCH/f28_ovaug.opo:4:5"
+sh_trapprog ovsub '  var x: u64 = 3
+  var y: u64 = 5
+  println(x - y)'
+sh_traps ovsub "integer overflow in \`-\` on u64 at $SCRATCH/f28_ovsub.opo:5:13"
+sh_trapprog div0 '  var z = 0
+  println(10 / z)'
+sh_traps div0 "divide by zero in \`/\` on i64 at $SCRATCH/f28_div0.opo:4:14"
+sh_trapprog mod0 '  var z: u8 = 0
+  var t: u8 = 10
+  println(t % z)'
+sh_traps mod0 "divide by zero in \`%\` on u8 at $SCRATCH/f28_mod0.opo:5:13"
+sh_trapprog divmin '  var x: i8 = -128
+  var y: i8 = -1
+  println(x / y)'
+sh_traps divmin "integer overflow in \`/\` on i8 at $SCRATCH/f28_divmin.opo:5:13"
+sh_trapprog shl64 '  var s = 64
+  println(1 << s)'
+sh_traps shl64 "shift count 64 out of range for i64 (width 64) at $SCRATCH/f28_shl64.opo:4:13"
+sh_trapprog shlneg '  var a: i32 = 5
+  var s: i32 = -1
+  println(a << s)'
+sh_traps shlneg "shift count -1 out of range for i32 (width 32) at $SCRATCH/f28_shlneg.opo:5:13"
+sh_trapprog negmin '  var a: i8 = -128
+  println(-a)'
+sh_traps negmin "integer overflow in \`-\` on i8 at $SCRATCH/f28_negmin.opo:4:11"
+cat > $SCRATCH/f28_u64.opo <<'PROG'
+profile app
+func main(ctx: Context) {
+  var a: u64 = 9223372036854775807
+  a = a * 2 + 1
+  var b: u64 = 1
+  println(a)
+  println(a > b)
+  println(a / 2)
+  println(a >> 60)
+  println(format("{} {}", a, b < a))
+}
+PROG
+sh_runs u64 '18446744073709551615|true|9223372036854775807|15|18446744073709551615 true|'
+sh_same u64
+cat > $SCRATCH/f28_ints.opo <<'PROG'
+profile app
+func main(ctx: Context) {
+  var a: u8 = 200
+  println(a << 1)
+  var b: u8 = 5
+  println(~b)
+  var f = 1.5
+  f += 2
+  f *= 2.0
+  println(f)
+  var g: f64 = 1.0
+  g = 2
+  println(g)
+  let xs = [2147483647, 5]
+  println(xs[0] + 1)
+  var i = 2147483647
+  i += 1
+  println(i)
+  for k in 2147483646..<2147483648 { println(k + 1) }
+}
+PROG
+sh_runs ints '144|250|7|2|2147483648|2147483648|2147483647|2147483648|'
+sh_same ints
 
 echo
 if [ "$status" -eq 0 ]; then

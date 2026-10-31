@@ -431,8 +431,10 @@ pub struct Parser {
       return tr
     }
     if t == "!" || t == "-" || t == "&" || t == "~" {
+      let opAt = self.pos
       self.advance()
       let u = self.mk(NK.unop, t)
+      self.stamp(u, opAt)                    // where its trap or refusal points
       self.addKid(u, self.unary())
       return u
     }
