@@ -817,14 +817,6 @@ static void fmt_generics(F *f, Node *g) {
 }
 
 static void fmt_func(F *f, Node *n) {
-  /* attributes, each on its own line */
-  for (int i = 0; i < n->nkids; i++) {
-    if (n->kids[i]->kind == ND_ATTR) {
-      fmt_attr(f, n->kids[i]);
-      nl(f);
-      indent(f);
-    }
-  }
   emit_visibility(f, n->flags);
   emit(&f->out, "func ");
   emit_tok(&f->out, n->tok);
@@ -1018,6 +1010,25 @@ static void fmt_vardecl(F *f, Node *n) {
 }
 
 static void fmt_decl(F *f, Node *n) {
+  /* a declaration's attributes are its leading children (the parser puts
+   * them first, on a top-level item and on a member alike): each on its own
+   * line, then the declaration as if it had none. They were printed for a
+   * function only, so `@align(16) var g` lost its `@align`, `@bogus struct S`
+   * became a field named `bogus`, and an attribute on a binding with no
+   * value was printed as its value. */
+  int na = 0;
+  while (na < n->nkids && n->kids[na]->kind == ND_ATTR) {
+    fmt_attr(f, n->kids[na++]);
+    nl(f);
+    indent(f);
+  }
+  if (na) {
+    Node bare = *n;
+    bare.kids += na;
+    bare.nkids -= na;
+    fmt_decl(f, &bare);
+    return;
+  }
   /* top-level `comp if` conditional compilation */
   if (n->kind == ND_IF && (n->flags & F_COMP)) {
     emit(&f->out, "comp ");

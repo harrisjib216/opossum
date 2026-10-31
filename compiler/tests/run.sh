@@ -15656,6 +15656,43 @@ done
 [ "$ut_ok" = 1 ] && printf "  ok    let x: Foo = 3 with no Foo is error[E0070] at 4:10, in check, run and native\n"
 
 echo
+echo "== opo fmt keeps every attribute =="
+# fmt printed a function's attributes and no others: `@align(16) var g` lost
+# its `@align`, `@bogus struct S {…}` came back with a field named `bogus`, and
+# `@align(4096) var page: [4]i64` (no value) came back as `var page: [4]i64 =
+# align(4096)`. Every attribute is printed where it was, and the tree is unchanged.
+cat > $SCRATCH/opo_fmtattr.opo <<'PROG'
+@align(16) var g: i64 = 3
+@align(4096) var page: [4]i64
+@bogus struct S {
+  n: i64
+  @inline func get(self) -> i64 { return self.n }
+}
+@x enum E { a, b }
+@section(".boot") func early() {}
+@export("k") @inline func two() -> i64 { return 2 }
+@extern func labs(n: i64) -> i64
+PROG
+./build/opo fmt $SCRATCH/opo_fmtattr.opo > $SCRATCH/opo_fmtattr1.opo 2>&1 || true
+./build/opo fmt $SCRATCH/opo_fmtattr1.opo > $SCRATCH/opo_fmtattr2.opo 2>&1 || true
+./build/opo ast $SCRATCH/opo_fmtattr.opo > $SCRATCH/fmtattr.ast0 2>&1 || true
+./build/opo ast $SCRATCH/opo_fmtattr1.opo > $SCRATCH/fmtattr.ast1 2>&1 || true
+fa_ok=1
+for want in '@align(16)' '@align(4096)' '@bogus' '  @inline' '@x' '@section(".boot")' '@export("k")' '@extern'; do
+  grep -qxF -- "$want" $SCRATCH/opo_fmtattr1.opo || { printf "  FAIL  opo fmt lost the attribute line '%s'\n" "$want"; status=1; fa_ok=0; }
+done
+if grep -q '= align\|^  bogus$' $SCRATCH/opo_fmtattr1.opo; then
+  printf "  FAIL  opo fmt printed an attribute as a value or a field: %s\n" "$(tr '\n' ' ' < $SCRATCH/opo_fmtattr1.opo)"; status=1; fa_ok=0
+fi
+if ! diff -q $SCRATCH/opo_fmtattr1.opo $SCRATCH/opo_fmtattr2.opo >/dev/null; then
+  printf "  FAIL  opo fmt is not idempotent on attributes\n"; status=1; fa_ok=0
+fi
+if ! diff -q $SCRATCH/fmtattr.ast0 $SCRATCH/fmtattr.ast1 >/dev/null; then
+  printf "  FAIL  opo fmt changed the tree of attributed declarations: %s\n" "$(diff $SCRATCH/fmtattr.ast0 $SCRATCH/fmtattr.ast1 | tr '\n' ' ')"; status=1; fa_ok=0
+fi
+[ "$fa_ok" = 1 ] && printf "  ok    opo fmt keeps attributes on functions, methods, bindings, structs and enums, idempotent, same tree\n"
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else
