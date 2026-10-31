@@ -68,6 +68,7 @@ struct Arm {
   fnOpts: List<bool>         // parallel to fnNames: it returns T? (x0 payload, x1 presence)
   fnOwner: List<string>      // parallel to fnNames: the struct a method belongs to ("" = free)
   okBig: List<i32>           // literals of 2^63 or more that meet a u64 (see vFits)
+  explNames: List<string>    // the current function's parameters and lets declared with a type
   scopePtr: List<bool>       // parallel to scopeNames: the local holds a pointer (`*T`, `&x`)
   fnPtrs: List<bool>         // parallel to fnNames: it returns a pointer `*T`
   sfPtr: List<bool>          // parallel to sfStruct: the field is a pointer `*T`
@@ -1575,6 +1576,7 @@ struct Arm {
         if n.kind == NK.letd && n.first != -1 && p.nodes[p.kid(i, 0)].kind == NK.arraylit {
           self.fixedArr.append(n.text)
         }
+        if (n.kind == NK.param || n.kind == NK.letd) && n.typ != "" { self.explNames.append(n.text) }
         self.cursor = self.cursor + size
         if n.typ == "[]" || (n.kind == NK.letd && n.typ == "" && n.first != -1 &&
                              p.nodes[p.kid(i, 0)].kind == NK.arraylit) {
@@ -3716,6 +3718,7 @@ struct Arm {
     self.scopeElem = List<string>{}
     self.scopePtr = List<bool>{}
     self.fixedArr = List<string>{}
+    self.explNames = List<string>{}
     self.tmpNodes = List<i32>{}
     self.tmpOffs = List<i32>{}
     self.defNodes = List<i32>{}
@@ -3935,6 +3938,68 @@ struct Arm {
       k = k + 1
     }
     return t
+  }
+  // the integer type of v when it is DECLARED, not inferred: a parameter or a
+  // let/var written with its type, a struct field, a function's result, or a
+  // conversion T(x); "" otherwise. Where it is inferred this backend's types
+  // are not always the bootstrap's, so only a declared one is judged.
+  func declInt(self: *Arm, p: *Parser, v: i32) -> string {
+    let n = p.nodes[v]
+    var t = ""
+    if n.kind == NK.name && self.off(n.text) >= 0 && self.hasName(self.explNames, n.text) {
+      t = self.localType(n.text)
+    } else if n.kind == NK.member && !self.isChain(p, v) {
+      let bt = self.exprType(p, p.kid(v, 0))
+      if self.isStructName(bt) && self.hasField(bt, n.text) { t = self.fieldType(bt, n.text) }
+    } else if n.kind == NK.call && n.text.len > 0 && self.isPrimType(n.text) && p.kidCount(v) == 1 {
+      t = n.text
+    } else if n.kind == NK.call && n.text.len > 0 && self.isDeclaredFn(n.text) && self.localType(n.text) != "fn" {
+      t = self.methodRet("", n.text)
+    }
+    if self.isIntName(t) && t != "char" { return t }
+    return ""
+  }
+  // a declared integer of another type handed to integer type t: the
+  // bootstrap's E0012, in its words (kind 0 = an initializer of `name`, 1 =
+  // an assignment to it, 2 = parameter `name` of `owner`, 3 = the result of
+  // `owner`); `let b: u8 = a` with a: i64 kept the i64's value
+  func vTyped(self: *Arm, p: *Parser, v: i32, t: string, at: i32, kind: i32, name: string, owner: string) {
+    if v < 0 || !self.isIntName(t) || t == "char" || self.isConstInt(p, v) { return }
+    let vt = self.declInt(p, v)
+    if vt == "" || self.normInt(vt) == self.normInt(t) { return }
+    let hint = format("(§6: no implicit numeric conversion; convert it explicitly with `{}(…)`)", t)
+    if kind == 0 { self.semaErr(p, at, "E0012", format("cannot initialize `{}` with a value of a different type", name)) }
+    else if kind == 1 { self.semaErr(p, at, "E0012", format("cannot assign a value of a different type to `{}`", name)) }
+    else if kind == 2 { self.semaErr(p, v, "E0012", format("parameter `{}` of `{}` is `{}`, but this value is `{}` {}", name, owner, t, vt, hint)) }
+    else { self.semaErr(p, v, "E0012", format("the return type of `{}` is `{}`, but this value is `{}` {}", owner, t, vt, hint)) }
+  }
+  // `fn` names free functions only, no method (arguments are matched by name)
+  func freeOnly(self: *Arm, fn: string) -> bool {
+    var k = 0
+    while k < self.fnNames.len {
+      if self.fnNames[k] == fn && self.fnOwner[k] != "" { return false }
+      k = k + 1
+    }
+    return true
+  }
+  // the name of parameter idx of function `fn` (a free function first)
+  func paramNameOf(self: *Arm, p: *Parser, fn: string, idx: i32) -> string {
+    var c = p.nodes[0].first
+    while c != -1 {
+      if p.nodes[c].kind == NK.fn && p.nodes[c].text == fn {
+        var k: i32 = 0
+        var q = p.nodes[c].first
+        while q != -1 {
+          if p.nodes[q].kind == NK.param {
+            if k == idx { return p.nodes[q].text }
+            k = k + 1
+          }
+          q = p.nodes[q].next
+        }
+      }
+      c = p.nodes[c].next
+    }
+    return ""
   }
   // constant v is handed to integer type t (an initializer, an assignment,
   // an argument, a result, a field): E0044 unless it fits. (A typed value of
@@ -4528,7 +4593,10 @@ struct Arm {
     if n.kind == NK.letd {
       if self.off(n.text) < 0 { self.bad(p, i, format("the binding `{}`", n.text)) }
       let init = p.kid(i, 0)                   // a catch's value: see vBlock
-      if n.typ != "" { self.vInto(p, init, n.typ) }
+      if n.typ != "" {
+        self.vInto(p, init, n.typ)
+        if !n.opt { self.vTyped(p, init, n.typ, i, 0, n.text, "") }
+      }
       if self.localKind(n.text) == 1 { self.vStructCopy(p, i, self.localType(n.text)) }
       if self.isValuelessCatch(p, init) { self.vCatch(p, init) }
       else if self.isOptName(n.text) { self.vOpt(p, init) }
@@ -4576,12 +4644,19 @@ struct Arm {
       if n.text != "<<=" && n.text != ">>=" {
         self.vInto(p, p.kid(i, 1), lvt)       // `a += b` is `a = a + b`
       }
+      if n.text == "=" && p.nodes[lv].kind == NK.name && !self.isOptName(p.nodes[lv].text) &&
+         self.hasName(self.explNames, p.nodes[lv].text) {
+        self.vTyped(p, p.kid(i, 1), lvt, lv, 1, p.nodes[lv].text, "")
+      }
       if n.text == "=" { self.vStructCopy(p, i, self.structVal(p, lv)) }
 
       if optLv { self.vOpt(p, p.kid(i, 1)) } else { self.vExpr(p, p.kid(i, 1)) }
     } else if n.kind == NK.ret {
       if p.kidCount(i) > 0 && self.fnTest == 0 && self.fnName != "" {
         self.vInto(p, p.kid(i, 0), self.methodRet(self.curStruct, self.fnName))
+        if !self.fnIsOpt(self.fnName) && self.curStruct == "" && self.fnName != "opo_usermain" {
+          self.vTyped(p, p.kid(i, 0), self.methodRet("", self.fnName), i, 3, "", self.fnName)
+        }
         if !self.fnIsPtr(self.curStruct, self.fnName) {
           self.vStructCopy(p, i, self.methodRet(self.curStruct, self.fnName))
         }
@@ -5221,6 +5296,9 @@ struct Arm {
   func vArg(self: *Arm, p: *Parser, a: i32, fn: string, idx: i32) -> i32 {
     let pt = self.paramTypeSure(fn, idx)
     if pt != "" { self.vInto(p, a, pt) }
+    if pt != "" && !self.paramIsOpt(fn, idx) && self.freeOnly(fn) && self.paramNameOf(p, fn, idx) != "" {
+      self.vTyped(p, a, pt, a, 2, self.paramNameOf(p, fn, idx), fn)
+    }
     if self.paramIsOpt(fn, idx) {
       self.vOpt(p, a)
       return 2
@@ -5312,6 +5390,7 @@ struct Arm {
     self.scopeElem = List<string>{}
     self.scopePtr = List<bool>{}
     self.fixedArr = List<string>{}
+    self.explNames = List<string>{}
     self.tmpNodes = List<i32>{}
     self.tmpOffs = List<i32>{}
     self.defNodes = List<i32>{}
@@ -5595,6 +5674,7 @@ struct Arm {
     self.scopeElem = List<string>{}
     self.scopePtr = List<bool>{}
     self.fixedArr = List<string>{}
+    self.explNames = List<string>{}
     self.tmpNodes = List<i32>{}
     self.tmpOffs = List<i32>{}
     self.cursor = 16
@@ -6752,7 +6832,7 @@ func newArm() -> Arm {
     freestanding: false, testMode: false,
     loopId: 0, loopKind: 0, curStruct: "", fnName: "", fnTest: 0, lbl: 0,
     errs: List<string>{}, visNames: List<string>{}, visLam: 0, visBase: 0,
-    arrNames: List<string>{}, optNames: List<string>{}, fnOpts: List<bool>{}, fnOwner: List<string>{}, okBig: List<i32>{},
+    arrNames: List<string>{}, optNames: List<string>{}, fnOpts: List<bool>{}, fnOwner: List<string>{}, okBig: List<i32>{}, explNames: List<string>{},
     scopePtr: List<bool>{}, fnPtrs: List<bool>{}, sfPtr: List<bool>{},
     visMut: List<i32>{}, capNames: List<string>{}, mmStruct: List<string>{}, mmName: List<string>{}, fixedArr: List<string>{},
     fnFile: List<string>{}, fnPub: List<bool>{}, sfPub: List<bool>{}, sfFile: List<string>{}, sfDef: List<i32>{},

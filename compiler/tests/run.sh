@@ -11137,8 +11137,8 @@ if command -v clang >/dev/null 2>&1; then
   scrc=$?
   set -e
   if [ "$scrc" -ne 0 ] && [ ! -s $SCRATCH/sc_sh.s ] \
-     && grep -q "opo_scope.opo:30:11: error\[E9001\]: self-hosted backend does not support redeclaring \`x\` while an outer \`x\` is in scope" $SCRATCH/sc_sh.err \
-     && grep -q "opo_scope.opo:18:11: error\[E9001\]: self-hosted backend does not support \`v\` declared again as a \`string\`" $SCRATCH/sc_sh.err; then
+     && grep -q "opo_scope.opo:30:9: error\[E9001\]: self-hosted backend does not support redeclaring \`x\` while an outer \`x\` is in scope" $SCRATCH/sc_sh.err \
+     && grep -q "opo_scope.opo:18:9: error\[E9001\]: self-hosted backend does not support \`v\` declared again as a \`string\`" $SCRATCH/sc_sh.err; then
     printf "  ok    self-hosted: shadowing and a retyped sibling are E9001 and emit nothing\n"
   else
     printf "  FAIL  self-hosted scoping gave rc %s: %s\n" "$scrc" "$(head -3 $SCRATCH/sc_sh.err | tr '\n' ' ')"; status=1
@@ -16604,6 +16604,25 @@ if [ "$tfrc" = "1" ] && [ "$tfo" = "in first|ok   first passes|ok   fourth passe
 else
   printf "  FAIL  forked tests: rc %s out '%s' err '%s'\n" "$tfrc" "$tfo" "$tfe"; status=1
 fi
+
+# a declared integer handed to another integer type is the bootstrap's E0012,
+# in its words and at its place: `var b: u8 = a` with a: i64 kept the i64's
+# value (300). Only declared types are judged (a parameter, a typed let, a
+# field, a result, a conversion); an inferred one is left to the bootstrap.
+sh_sema mixlet E0012 4:7 'cannot initialize `b` with a value of a different type' 'func main(ctx: Context) {
+  var a: i64 = 300
+  var b: u8 = a
+  println(b)
+}'
+sh_sema mixarg E0012 4:12 'parameter `x` of `f` is `u8`, but this value is `i64` (§6: no implicit numeric conversion; convert it explicitly with `u8(…)`)' 'func f(x: u8) -> u8 { return x }
+func main(ctx: Context) { var b: i64 = 3
+ println(f(b)) }'
+sh_sema mixret E0012 2:31 'the return type of `f` is `u8`, but this value is `i64` (§6: no implicit numeric conversion; convert it explicitly with `u8(…)`)' 'func f(x: i64) -> u8 { return x }
+func main(ctx: Context) { println(f(3)) }'
+sh_sema mixset E0012 4:2 'cannot assign a value of a different type to `b`' 'func main(ctx: Context) { var a: i64 = 1
+ var b: u8 = 2
+ b = a
+ println(b) }'
 
 echo
 if [ "$status" -eq 0 ]; then

@@ -557,8 +557,10 @@ pub struct Parser {
     if t == "let" || t == "var" {
       self.advance()
       let nm = self.curText()
+      let nameAt = self.pos
       self.advance()                       // name
       let n = self.mk(NK.letd, nm)
+      self.stamp(n, nameAt)                // located at its name
       self.nodes[n].isVar = t == "var"
       if self.curText() == ":" {           // an explicit type: `var x: i32? = null`
         self.advance()
