@@ -24,6 +24,7 @@ pub struct Node {
   pub typ2: string      // its first type argument: List<Token> → "Token" ("" if none)
   pub opt: bool         // the declared type is optional, `T?` (typ is still T)
   pub ptr: bool         // the declared type is a pointer, `*T` (typ is still T)
+  pub isVar: bool       // a `var` binding (a `let` is immutable)
   pub first: i32
   pub next: i32
   pub file: string      // origin of the token this node starts at — diagnostics
@@ -145,7 +146,7 @@ pub struct Parser {
     return ""
   }
   func mk(self: *Parser, k: NK, text: string) -> i32 {
-    self.nodes.append(Node{ kind: k, text: text, typ: "", typ2: "", opt: false, ptr: false, first: -1, next: -1,
+    self.nodes.append(Node{ kind: k, text: text, typ: "", typ2: "", opt: false, ptr: false, isVar: false, first: -1, next: -1,
                             file: self.curFile(), line: self.curLine(), col: self.curCol() })
     return i32(self.nodes.len) - 1
   }
@@ -557,6 +558,7 @@ pub struct Parser {
       let nm = self.curText()
       self.advance()                       // name
       let n = self.mk(NK.letd, nm)
+      self.nodes[n].isVar = t == "var"
       if self.curText() == ":" {           // an explicit type: `var x: i32? = null`
         self.advance()
         self.nodes[n].typ = self.typeBase()

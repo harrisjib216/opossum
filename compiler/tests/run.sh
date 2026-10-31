@@ -2699,7 +2699,7 @@ struct Point { x: i32  y: i32
   func sum(self: *Point) -> i32 { return self.x + self.y }
   func scale(self: *Point, k: i32) -> i32 { return (self.x + self.y) * k }
 }
-func run() -> i32 { let p = Point{ x: 3, y: 4 }
+func run() -> i32 { var p = Point{ x: 3, y: 4 }
   return p.sum() + p.scale(2) }
 PROG
   ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_pt.opo > $SCRATCH/opo_arm_pt.s 2>/dev/null || true
@@ -16275,6 +16275,80 @@ else
   printf "  FAIL  self-hosted fuzz target: rc %s %s\n" "$fzrc" "$(tr '\n' ' ' < $SCRATCH/f28_fuzz.err)"; status=1
 fi
 sh_runs fuzzmain '3|'
+
+# a `let`, a parameter and a loop variable are immutable (§4): an assignment
+# to or through one, a `self: *T` method called on one, and a mutable pointer
+# taken to one are the bootstrap's E0002 / E0016 / E0017, said the same way at
+# the same place. They compiled: `let p` then `p.bump()` mutated p.
+sh_sema() {   # $1 = probe, $2 = code, $3 = line:col, $4 = message, $5 = program
+  printf 'profile app\n%s\n' "$5" > "$SCRATCH/f28_$1.opo"
+  set +e
+  ./build/opo run selfhost/codegen_arm.opo "$SCRATCH/f28_$1.opo" > "$SCRATCH/f28_$1.s" 2> "$SCRATCH/f28_$1.err"
+  smrc=$?
+  ./build/opo check "$SCRATCH/f28_$1.opo" > "$SCRATCH/f28_$1.cerr" 2>&1
+  set -e
+  if [ "$smrc" != "0" ] && [ ! -s "$SCRATCH/f28_$1.s" ] && \
+     grep -qF "f28_$1.opo:$3: error[$2]: $4" "$SCRATCH/f28_$1.err" && \
+     grep -qF "f28_$1.opo:$3: error[$2]: $4" "$SCRATCH/f28_$1.cerr"; then
+    printf "  ok    self-hosted %s: %s at %s, as the bootstrap says it\n" "$1" "$2" "$3"
+  else
+    printf "  FAIL  self-hosted %s: rc %s, '%s' (C: '%s')\n" "$1" "$smrc" "$(tr '\n' ' ' < "$SCRATCH/f28_$1.err")" \
+      "$(tr '\n' ' ' < "$SCRATCH/f28_$1.cerr")"; status=1
+  fi
+}
+sh_sema letset E0002 4:3 'cannot assign to immutable binding `x` (declare it with `var`)' 'func main(ctx: Context) {
+  let x = 1
+  x = 2
+  println(x)
+}'
+sh_sema letmeth E0016 8:3 'cannot call mutating method `bump` on immutable binding `p` (declare it with `var`)' 'struct P {
+  x: i64
+  func bump(self: *P) { self.x = self.x + 1 }
+}
+func main(ctx: Context) {
+  let p = P{ x: 1 }
+  p.bump()
+  println(p.x)
+}'
+sh_sema parset E0002 3:23 'cannot assign through parameter `p` (parameters are immutable — take a `*T` to mutate the caller'"'"'s value)' 'struct P { x: i64 }
+func f(p: P) -> i64 { p.x = 5
+  return p.x }
+func main(ctx: Context) { println(f(P{ x: 1 })) }'
+sh_sema letptr E0017 5:6 'cannot take a mutable pointer to immutable binding `p` (declare it with `var`, or take `*const T`)' 'struct P { x: i64 }
+func f(p: *P) { p.x = 5 }
+func main(ctx: Context) { let p = P{ x: 1 }
+  f(&p)
+  println(p.x) }'
+sh_sema forset E0002 3:20 'cannot assign to immutable binding `i` (declare it with `var`)' 'func main(ctx: Context) {
+  for i in 0..<3 { i = 5 }
+}'
+sh_sema letarr E0002 4:3 'cannot assign through immutable binding `xs` (declare it with `var`)' 'func main(ctx: Context) {
+  let xs = [1, 2]
+  xs[0] = 5
+  println(xs[0])
+}'
+cat > $SCRATCH/f28_mutok.opo <<'PROG'
+profile app
+struct P {
+  x: i64
+  func set(self: *P) { self.x = 2 }
+}
+struct H { p: P }
+func main(ctx: Context) {
+  var h = H{ p: P{ x: 1 } }
+  h.p.set()
+  var xs = [1, 2]
+  xs[0] = 5
+  var o = 1
+  if true {
+    let o2 = 3
+    o = o2
+  }
+  println(format("{} {} {}", h.p.x, xs[0], o))
+}
+PROG
+sh_runs mutok '2 5 3|'
+sh_same mutok
 
 echo
 if [ "$status" -eq 0 ]; then

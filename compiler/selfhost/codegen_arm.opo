@@ -71,6 +71,10 @@ struct Arm {
   scopePtr: List<bool>       // parallel to scopeNames: the local holds a pointer (`*T`, `&x`)
   fnPtrs: List<bool>         // parallel to fnNames: it returns a pointer `*T`
   sfPtr: List<bool>          // parallel to sfStruct: the field is a pointer `*T`
+  visMut: List<i32>          // verify: parallel to visNames: 0 = immutable, 1 = `var`, 2 = a parameter
+  fixedArr: List<string>     // lets/vars initialized with an array literal (a value, not a view)
+  mmStruct: List<string>     // mutating methods (a `self: *T` receiver): (struct, name)
+  mmName: List<string>
   fpOpt: List<bool>          // parallel to fpFn: the parameter is T? (two registers)
   sfOpt: List<bool>          // parallel to sfStruct: the field is T? (one word, a reference)
 
@@ -1513,6 +1517,9 @@ struct Arm {
         self.scopeKinds.append(kind)
         self.scopeElem.append(elem)
         self.scopePtr.append(isPtr)
+        if n.kind == NK.letd && n.first != -1 && p.nodes[p.kid(i, 0)].kind == NK.arraylit {
+          self.fixedArr.append(n.text)
+        }
         self.cursor = self.cursor + size
         if n.typ == "[]" || (n.kind == NK.letd && n.typ == "" && n.first != -1 &&
                              p.nodes[p.kid(i, 0)].kind == NK.arraylit) {
@@ -3590,6 +3597,7 @@ struct Arm {
     self.scopeKinds = List<i32>{}
     self.scopeElem = List<string>{}
     self.scopePtr = List<bool>{}
+    self.fixedArr = List<string>{}
     self.tmpNodes = List<i32>{}
     self.tmpOffs = List<i32>{}
     self.defNodes = List<i32>{}
@@ -3845,6 +3853,62 @@ struct Arm {
     }
     return ""
   }
+  // ---- §4: a `let`, a parameter or a loop variable is immutable ----------------
+  // The bootstrap's sema says E0002 / E0016 / E0017 (in its words); this
+  // backend had no such rule, so `let p` then `p.bump()` mutated p.
+  func hasName(self: *Arm, xs: List<string>, name: string) -> bool {
+    var k = 0
+    while k < xs.len {
+      if xs[k] == name { return true }
+      k = k + 1
+    }
+    return false
+  }
+  func isMutating(self: *Arm, st: string, mn: string) -> bool {
+    var k = 0
+    while k < self.mmStruct.len {
+      if self.mmStruct[k] == st && self.mmName[k] == mn { return true }
+      k = k + 1
+    }
+    return false
+  }
+  // the binding at the root of a write (`b` of `b.x.y = …`), or -1 when the
+  // write goes through a pointer or into a collection's element, which any
+  // binding may do
+  func mutRoot(self: *Arm, p: *Parser, i: i32) -> i32 {
+    let n = p.nodes[i]
+    if n.kind == NK.name {
+      if self.off(n.text) < 0 || self.isPtrLocal(n.text) { return 0 - 1 }   // writes through a `*T`
+      return i
+    }
+    if n.kind == NK.member && !self.isChain(p, i) {
+      let b = p.kid(i, 0)
+      if self.isPtrExpr(p, b) { return 0 - 1 }
+      return self.mutRoot(p, b)
+    }
+    return 0 - 1
+  }
+  // `what` is done to binding r: an error unless it is a `var`. how: 0 =
+  // assigned to, 1 = assigned through, 2 = a mutating method `mn` called on it,
+  // 3 = a mutable pointer taken to it
+  func vMutable(self: *Arm, p: *Parser, r: i32, how: i32, mn: string) {
+    if r < 0 { return }
+    let name = p.nodes[r].text
+    var mk = self.visNames.len - 1                // the innermost binding of that name
+    while mk >= self.visBase && self.visNames[mk] != name { mk = mk - 1 }
+    if mk < self.visBase || self.visMut[mk] == 1 { return }
+    let par = self.visMut[mk] == 2
+    var who = format("immutable binding `{}`", name)
+    var fix = "(declare it with `var`)"
+    if par {
+      who = format("parameter `{}`", name)
+      fix = "(parameters are immutable — take a `*T` to mutate the caller's value)"
+    }
+    if how == 0 { self.semaErr(p, r, "E0002", format("cannot assign to {} {}", who, fix)) }
+    else if how == 1 { self.semaErr(p, r, "E0002", format("cannot assign through {} {}", who, fix)) }
+    else if how == 2 { self.semaErr(p, r, "E0016", format("cannot call mutating method `{}` on {} {}", mn, who, fix)) }
+    else if !par { self.semaErr(p, r, "E0017", format("cannot take a mutable pointer to {} (declare it with `var`, or take `*const T`)", who)) }
+  }
   // the Map runtime finds a key with strcmp: any other key type would be read
   // as a string pointer (the C backend refuses it too)
   func vMapType(self: *Arm, p: *Parser, at: i32, ty: string, args: string) {
@@ -4008,11 +4072,15 @@ struct Arm {
   // safely, since the two lifetimes never overlap.
   func vScopeFn(self: *Arm, p: *Parser, i: i32) {
     self.visNames = List<string>{}
+    self.visMut = List<i32>{}
     self.visLam = 0
     self.visBase = 0
     var c = p.nodes[i].first
     while c != -1 {
-      if p.nodes[c].kind == NK.param { self.visNames.append(p.nodes[c].text) }
+      if p.nodes[c].kind == NK.param {
+        self.visNames.append(p.nodes[c].text)
+        self.visMut.append(2)
+      }
       c = p.nodes[c].next
     }
     let body = p.kid(i, p.kidCount(i) - 1)
@@ -4028,14 +4096,17 @@ struct Arm {
   }
   func visTrunc(self: *Arm, n: i32) {
     var out = List<string>{}
+    var om = List<i32>{}
     var k: i32 = 0
     while k < n {
       out.append(self.visNames[k])
+      om.append(self.visMut[k])
       k = k + 1
     }
     self.visNames = out
+    self.visMut = om
   }
-  func vDeclare(self: *Arm, p: *Parser, at: i32, name: string, ty: string, elem: string) {
+  func vDeclare(self: *Arm, p: *Parser, at: i32, name: string, ty: string, elem: string, mut: i32) {
     if name == "" || name == "_" { return }
     if self.visHas(name) {
       self.bad(p, at, format("redeclaring `{}` while an outer `{}` is in scope (one frame slot per name)", name, name))
@@ -4043,6 +4114,7 @@ struct Arm {
       self.bad(p, at, format("`{}` declared again as a `{}`, where an earlier `{}` in this function is a `{}` (one frame slot per name)", name, ty, name, self.slotType(name)))
     }
     self.visNames.append(name)
+    self.visMut.append(mut)
   }
   // the type a name's one frame slot was laid out for: T? is two words
   func slotType(self: *Arm, name: string) -> string {
@@ -4069,13 +4141,15 @@ struct Arm {
       if n.first != -1 { self.vScope(p, p.kid(i, 0)) }   // read in the outer scope
       var lty = self.letDeclType(p, i)
       if self.letIsOpt(p, i) { lty = format("{}?", lty) }
-      self.vDeclare(p, i, n.text, lty, self.letDeclElem(p, i))
+      var mut: i32 = 0
+      if n.isVar { mut = 1 }
+      self.vDeclare(p, i, n.text, lty, self.letDeclElem(p, i), mut)
       return
     }
     if n.kind == NK.forst {
       self.vScope(p, p.kid(i, 0))
       let k = i32(self.visNames.len)
-      self.vDeclare(p, i, n.text, self.forDeclType(p, i), "")
+      self.vDeclare(p, i, n.text, self.forDeclType(p, i), "", 0)
       self.vScope(p, p.kid(i, 1))
       self.visTrunc(k)
       return
@@ -4083,7 +4157,7 @@ struct Arm {
     if n.kind == NK.ifst && n.text != "" {               // if-let: bound in `then` only
       self.vScope(p, p.kid(i, 0))
       let k = i32(self.visNames.len)
-      self.vDeclare(p, i, n.text, self.exprType(p, p.kid(i, 0)), "")   // as collect() types it
+      self.vDeclare(p, i, n.text, self.exprType(p, p.kid(i, 0)), "", 0)   // as collect() types it
       self.vScope(p, p.kid(i, 1))
       self.visTrunc(k)
       self.vScope(p, p.kid(i, 2))
@@ -4100,7 +4174,7 @@ struct Arm {
             if p.nodes[bf].kind == NK.param {
               var bt = self.variantFieldType(p.nodes[c].text, bi)
               if bt == "" { bt = "i32" }
-              self.vDeclare(p, bf, p.nodes[bf].text, bt, "")
+              self.vDeclare(p, bf, p.nodes[bf].text, bt, "", 0)
               bi = bi + 1
             }
             bf = p.nodes[bf].next
@@ -4115,10 +4189,29 @@ struct Arm {
     if n.kind == NK.binop && n.text == "catch" && n.typ != "" {   // `catch (e)`
       self.vScope(p, p.kid(i, 0))
       let k = i32(self.visNames.len)
-      self.vDeclare(p, i, n.typ, "error", "")
+      self.vDeclare(p, i, n.typ, "error", "", 0)
       self.vScope(p, p.kid(i, 1))
       self.visTrunc(k)
       return
+    }
+    // a write to a binding, or a mutating method or `&` on one: as the
+    // bootstrap's sema says it (see vMutable), at the binding in scope here
+    if n.kind == NK.assign {
+      let lv = p.kid(i, 0)
+      if p.nodes[lv].kind == NK.name && self.off(p.nodes[lv].text) >= 0 { self.vMutable(p, lv, 0, "") }
+      else if p.nodes[lv].kind == NK.member { self.vMutable(p, self.mutRoot(p, lv), 1, "") }
+      else if p.nodes[lv].kind == NK.index && p.nodes[p.kid(lv, 0)].kind == NK.name &&
+              self.hasName(self.fixedArr, p.nodes[p.kid(lv, 0)].text) {
+        self.vMutable(p, p.kid(lv, 0), 1, "")   // an array value's element (a List's or a view's is not)
+      }
+    } else if n.kind == NK.unop && n.text == "&" {
+      self.vMutable(p, self.mutRoot(p, p.kid(i, 0)), 3, "")
+    } else if n.kind == NK.call && n.text == "" && n.first >= 0 && p.nodes[n.first].kind == NK.member {
+      let mrecv = p.kid(n.first, 0)
+      let mst = self.exprType(p, mrecv)
+      if self.isStructName(mst) && self.isMutating(mst, p.nodes[n.first].text) {
+        self.vMutable(p, self.mutRoot(p, mrecv), 2, p.nodes[n.first].text)
+      }
     }
     if n.kind == NK.lambda {                              // its own frame and names
       let base = self.visBase
@@ -4127,7 +4220,10 @@ struct Arm {
       self.visLam = self.visLam + 1
       var c = n.first
       while c != -1 {
-        if p.nodes[c].kind == NK.param { self.visNames.append(p.nodes[c].text) } else { self.vScope(p, c) }
+        if p.nodes[c].kind == NK.param {
+          self.visNames.append(p.nodes[c].text)
+          self.visMut.append(2)
+        } else { self.vScope(p, c) }
         c = p.nodes[c].next
       }
       self.visLam = self.visLam - 1
@@ -4249,6 +4345,7 @@ struct Arm {
         self.vInto(p, p.kid(i, 1), lvt)       // `a += b` is `a = a + b`
       }
       if n.text == "=" { self.vStructCopy(p, i, self.structVal(p, lv)) }
+
       if optLv { self.vOpt(p, p.kid(i, 1)) } else { self.vExpr(p, p.kid(i, 1)) }
     } else if n.kind == NK.ret {
       if p.kidCount(i) > 0 && self.fnTest == 0 && self.fnName != "" {
@@ -4959,6 +5056,7 @@ struct Arm {
     self.scopeKinds = List<i32>{}
     self.scopeElem = List<string>{}
     self.scopePtr = List<bool>{}
+    self.fixedArr = List<string>{}
     self.tmpNodes = List<i32>{}
     self.tmpOffs = List<i32>{}
     self.defNodes = List<i32>{}
@@ -5222,6 +5320,7 @@ struct Arm {
     self.scopeKinds = List<i32>{}
     self.scopeElem = List<string>{}
     self.scopePtr = List<bool>{}
+    self.fixedArr = List<string>{}
     self.tmpNodes = List<i32>{}
     self.tmpOffs = List<i32>{}
     self.cursor = 16
@@ -5290,6 +5389,9 @@ struct Arm {
             if p0 == -1 || p.nodes[p0].text != "self" {
               self.smStruct.append(n.text)
               self.smName.append(p.nodes[m].text)
+            } else if p.nodes[p0].ptr {
+              self.mmStruct.append(n.text)        // `self: *T`: it may mutate
+              self.mmName.append(p.nodes[m].text)
             }
           }
           m = p.nodes[m].next
@@ -6232,6 +6334,7 @@ func newArm() -> Arm {
     errs: List<string>{}, visNames: List<string>{}, visLam: 0, visBase: 0,
     arrNames: List<string>{}, optNames: List<string>{}, fnOpts: List<bool>{}, fnOwner: List<string>{}, okBig: List<i32>{},
     scopePtr: List<bool>{}, fnPtrs: List<bool>{}, sfPtr: List<bool>{},
+    visMut: List<i32>{}, mmStruct: List<string>{}, mmName: List<string>{}, fixedArr: List<string>{},
     fpOpt: List<bool>{}, sfOpt: List<bool>{}
   }
 }
@@ -6593,7 +6696,7 @@ test "emits a stack-machine push/pop for binary operands" {
 
 test "emits if/else, while, comparisons, and calls" {
   var io = FakeConsole{}
-  emitAsm("func f(n: i32) -> i32 { var t = 0\n while n > 0 { t += g(n)\n n -= 1 }\n if t > 9 { return 1 } else { return 0 } }\nfunc g(x: i32) -> i32 { return x }", io)
+  emitAsm("func f(n: i32) -> i32 { var t: i32 = 0\n var k = n\n while k > 0 { t += g(k)\n k -= 1 }\n if t > 9 { return 1 } else { return 0 } }\nfunc g(x: i32) -> i32 { return x }", io)
   assert(io.out.contains("cset\tx0, gt"))
   assert(io.out.contains("cbz\tx0, Lwend"))
   assert(io.out.contains("bl\t_g"))
