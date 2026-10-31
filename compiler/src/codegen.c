@@ -6083,13 +6083,46 @@ static EnumInfo *subject_enum(Gen *g, Node *subj) {
   return NULL;
 }
 
-static void emit_pat_cond(Gen *g, Node *subj, Node *pat) {
+/* The subject of a switch is evaluated once, before any arm is tested: each
+ * pattern used to re-evaluate it, so `switch next() { 5 => … 6 => … }` called
+ * next() once per arm (and a range pattern twice), and each test saw another
+ * value. A subject that is a name or a literal is read in place; anything
+ * else goes into a temporary, `sv`, which the tests read instead. */
+static int switch_subj_simple(Node *subj) {
+  switch (subj->kind) {
+    case ND_IDENT: case ND_SELF: case ND_INT: case ND_FLOAT: case ND_CHAR:
+    case ND_BOOL: case ND_STRING: case ND_RAWSTRING:
+      return 1;
+    default:
+      return 0;
+  }
+}
+/* the switch subject in a test: the temporary when there is one */
+static void emit_subj(Gen *g, Node *subj, const char *sv) {
+  if (sv) bemit(&g->out, sv);
+  else gen_borrow(g, subj);
+}
+/* `__auto_type <sv> = <subject>;` for a subject that is not read in place
+ * (a fresh string borrowed here is a statement temporary, released when the
+ * statement ends); `sv` is left empty for one that is */
+static void emit_subj_tmp(Gen *g, Node *subj, char *sv, size_t n) {
+  sv[0] = 0;
+  if (switch_subj_simple(subj)) return;
+  snprintf(sv, n, "__sws%d", g->tmp++);
+  bemit(&g->out, "__auto_type ");
+  bemit(&g->out, sv);
+  bemit(&g->out, " = ");
+  gen_borrow(g, subj);
+  bemit(&g->out, "; ");
+}
+
+static void emit_pat_cond(Gen *g, Node *subj, const char *sv, Node *pat) {
   /* bare enum-variant pattern (`red =>`): qualify against the subject's enum */
   if (pat->kind == ND_IDENT) {
     EnumInfo *e = subject_enum(g, subj);
     if (e && enum_has_variant(e, pat->tok)) {
       bemit(&g->out, "(");
-      gen_expr(g, subj);
+      emit_subj(g, subj, sv);
       bemit(&g->out, " == ");
       bemit_tok(&g->out, e->name);
       bemit(&g->out, "_");
@@ -6100,17 +6133,17 @@ static void emit_pat_cond(Gen *g, Node *subj, Node *pat) {
   }
   if (pat->kind == ND_RANGE) {
     bemit(&g->out, "(");
-    gen_expr(g, subj);
+    emit_subj(g, subj, sv);
     bemit(&g->out, " >= ");
     gen_expr(g, pat->kids[0]);
     bemit(&g->out, " && ");
-    gen_expr(g, subj);
+    emit_subj(g, subj, sv);
     bemit(&g->out, pat->tok.kind == TOK_RANGE_CLOSED ? " <= " : " < ");
     gen_expr(g, pat->kids[1]);
     bemit(&g->out, ")");
   } else {
     bemit(&g->out, "(");
-    gen_borrow(g, subj);
+    emit_subj(g, subj, sv);
     bemit(&g->out, " == ");
     gen_borrow(g, pat);
     bemit(&g->out, ")");
@@ -6118,12 +6151,12 @@ static void emit_pat_cond(Gen *g, Node *subj, Node *pat) {
 }
 
 /* the disjunction of an arm's patterns: (p0 || p1 || ...) */
-static void emit_arm_cond(Gen *g, Node *subj, Node *arm) {
+static void emit_arm_cond(Gen *g, Node *subj, const char *sv, Node *arm) {
   int npat = arm->nkids - 1; /* last kid is the body */
   bemit(&g->out, "(");
   for (int p = 0; p < npat; p++) {
     if (p) bemit(&g->out, " || ");
-    emit_pat_cond(g, subj, arm->kids[p]);
+    emit_pat_cond(g, subj, sv, arm->kids[p]);
   }
   bemit(&g->out, ")");
 }
@@ -6410,8 +6443,15 @@ static void emit_switch_ternary(Gen *g, Node *sw) {
   else if (na > 0) { fallback = arms[na - 1]->kids[arms[na - 1]->nkids - 1]; conds = na - 1; }
   else { unsupported(g, sw->tok, "empty switch"); return; }
 
+  char svb[32];
+  const char *sv = NULL;
+  if (!switch_subj_simple(subj)) { /* `({ __auto_type t = subj; <chain>; })` */
+    bemit(&g->out, "({ ");
+    emit_subj_tmp(g, subj, svb, sizeof(svb));
+    sv = svb;
+  }
   for (int k = 0; k < conds; k++) {
-    emit_arm_cond(g, subj, arms[k]);
+    emit_arm_cond(g, subj, sv, arms[k]);
     bemit(&g->out, " ? (");
     gen_arm_value_k(g, arms[k]->kids[arms[k]->nkids - 1], sown);
     bemit(&g->out, ") : ");
@@ -6420,17 +6460,18 @@ static void emit_switch_ternary(Gen *g, Node *sw) {
     /* no `else`: the last arm still has to match — trap when it doesn't,
      * rather than handing back its value for a subject no arm names */
     bemit(&g->out, "((");
-    emit_arm_cond(g, subj, arms[na - 1]);
+    emit_arm_cond(g, subj, sv, arms[na - 1]);
     bemit(&g->out, " ? (void)0 : ");
     emit_switch_fail(g, sw);
     bemit(&g->out, "), (");
     gen_arm_value_k(g, fallback, sown);
     bemit(&g->out, "))");
-    return;
+  } else {
+    bemit(&g->out, "(");
+    gen_arm_value_k(g, fallback, sown);
+    bemit(&g->out, ")");
   }
-  bemit(&g->out, "(");
-  gen_arm_value_k(g, fallback, sown);
-  bemit(&g->out, ")");
+  if (sv) bemit(&g->out, "; })");
 }
 
 /* a switch arm body in statement position (block or expression) */
@@ -6452,10 +6493,18 @@ static void gen_switch_stmt(Gen *g, Node *sw) {
   TaggedInfo *ti = subject_tagged(g, subj);
   Node *arms[64], *else_arm;
   int na = collect_arms(sw, arms, &else_arm);
+  char svb[32];
+  const char *sv = NULL;
+  if (!ti && !switch_subj_simple(subj)) { /* `{ __auto_type t = subj; if … }` */
+    bemit(&g->out, "{ ");
+    emit_subj_tmp(g, subj, svb, sizeof(svb));
+    bemit(&g->out, "\n");
+    sv = svb;
+  }
   for (int k = 0; k < na; k++) {
     bemit(&g->out, k == 0 ? "if " : "else if ");
     if (ti) emit_tagged_cond(g, subj, ti, arms[k]);
-    else emit_arm_cond(g, subj, arms[k]);
+    else emit_arm_cond(g, subj, sv, arms[k]);
     bemit(&g->out, " {\n");
     int save = g->nvars; /* an arm's payload names and locals end with it */
     if (ti && arms[k]->nkids - 1 == 1) emit_tagged_bindings(g, subj, ti, arms[k]->kids[0]);
@@ -6469,9 +6518,10 @@ static void gen_switch_stmt(Gen *g, Node *sw) {
     bemit(&g->out, "}\n");
   }
   if (else_arm) {
-    bemit(&g->out, "else ");
+    bemit(&g->out, na ? "else " : "");
     gen_arm_body(g, else_arm->kids[else_arm->nkids - 1]);
   }
+  if (sv) bemit(&g->out, "}\n");
 }
 
 /* select { [name =] <- ch => body ... } — poll each arm's channel; run the

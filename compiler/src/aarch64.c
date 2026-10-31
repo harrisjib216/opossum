@@ -1291,15 +1291,8 @@ static void load_struct_addr(Asm *a, Node *n) {
   else bfmt(&a->text, "\tadd\tx0, x29, #%d\n", a->offs[i]);            /* struct is inline */
 }
 
-/* compare `subj` against a scalar `val`; leaves the flags set (cmp x0, x1) */
 static void gen_borrow(Asm *a, Node *n);
 static void nstr_arg(Asm *a, Node *v);
-static void gen_cmp(Asm *a, Node *subj, Node *val) {
-  gen_borrow(a, subj); /* only compared */
-  push_x0(a);
-  gen_borrow(a, val);
-  bput(&a->text, "\tmov\tx1, x0\n\tldr\tx0, [sp], #16\n\tcmp\tx0, x1\n");
-}
 
 /* abort with `msg` (a newline is appended). Hosted: report on stderr, then
  * abort. Freestanding: report over the UART, then halt. Clobbers x0-x2, which
@@ -1383,9 +1376,75 @@ static int if_value_scalar(Asm *a, Node *n) {
   return 1;
 }
 
-/* a `switch` used as an expression: result (int or string address) in x0 */
-static void gen_switch_expr(Asm *a, Node *sw) {
-  Node *subj = sw->kids[0];
+/* The subject of a switch is evaluated once, into a hidden slot of its own,
+ * before any arm is tested: each pattern used to evaluate it again, so
+ * `switch next() { 5 => … 6 => … }` called next() once per arm (a range
+ * pattern twice) and each test saw another value. */
+static Token sw_subj_name(void) { return tok_lit("switch#"); }
+/* the subject's class: a float compares with fcmp, an unsigned integer's
+ * range with the unsigned conditions */
+enum { SWS_INT, SWS_UINT, SWS_FLOAT };
+static int sw_subj_class(Asm *a, Node *subj) {
+  if (expr_type(a, subj) == T_FLOAT) return SWS_FLOAT;
+  const NumK *k = num_of(a, subj);
+  return (k && !k->is_signed) ? SWS_UINT : SWS_INT;
+}
+/* evaluate the subject into its slot; returns the slot's offset */
+static int sw_subj_store(Asm *a, Node *sw, int cls) {
+  int off = loff(a, decl_find(a, sw, sw_subj_name()));
+  if (cls == SWS_FLOAT) {
+    gen_as(a, sw->kids[0], T_FLOAT);
+    bfmt(&a->text, "\tstr\td0, [x29, #%d]\n", off);
+  } else {
+    gen_borrow(a, sw->kids[0]); /* a fresh string waits in its own slot */
+    bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off);
+  }
+  return off;
+}
+/* compare the subject in its slot with `val`: the flags hold subject vs val */
+static void sw_subj_cmp(Asm *a, int off, int cls, Node *val) {
+  if (cls == SWS_FLOAT) {
+    gen_as(a, val, T_FLOAT);
+    bfmt(&a->text, "\tfmov\td1, d0\n\tldr\td0, [x29, #%d]\n\tfcmp\td0, d1\n", off);
+    return;
+  }
+  gen_borrow(a, val);
+  bfmt(&a->text, "\tmov\tx1, x0\n\tldr\tx0, [x29, #%d]\n\tcmp\tx0, x1\n", off);
+}
+/* branch to Lsw<hit> when one of the arm's patterns matches the subject */
+static void sw_arm_tests(Asm *a, Node *arm, int off, int cls, int hit) {
+  int npat = arm->nkids - 1;
+  for (int p = 0; p < npat; p++) {
+    Node *pat = arm->kids[p];
+    if (pat->kind == ND_RANGE) {
+      int skip = a->label++;
+      int u = cls == SWS_UINT;
+      sw_subj_cmp(a, off, cls, pat->kids[0]);
+      bfmt(&a->text, "\tb.%s\tLsw%d\n", u ? "lo" : "lt", skip);
+      sw_subj_cmp(a, off, cls, pat->kids[1]);
+      if (pat->tok.kind == TOK_RANGE_CLOSED) bfmt(&a->text, "\tb.%s\tLsw%d\n", u ? "hi" : "gt", skip);
+      else bfmt(&a->text, "\tb.%s\tLsw%d\n", u ? "hs" : "ge", skip);
+      bfmt(&a->text, "\tb\tLsw%d\n", hit);
+      bfmt(&a->text, "Lsw%d:\n", skip);
+    } else {
+      sw_subj_cmp(a, off, cls, pat);
+      bfmt(&a->text, "\tb.eq\tLsw%d\n", hit);
+    }
+  }
+}
+/* an arm body in statement position: its value, if any, is not kept */
+static void gen_arm_stmt(Asm *a, Node *body) {
+  int sv = a->nvis;
+  if (body->kind == ND_BLOCK || body->kind == ND_BREAK || body->kind == ND_CONTINUE)
+    gen_block(a, body);
+  else
+    gen_borrow(a, body);
+  a->nvis = sv;
+}
+
+/* a `switch` used as an expression (result in x0/d0), or as a statement
+ * (`stmt`: each arm's body runs and leaves nothing) */
+static void gen_switch_k(Asm *a, Node *sw, int stmt) {
   Node *arms[64], *elsearm = NULL;
   int na = 0;
   for (int i = 1; i < sw->nkids; i++) {
@@ -1394,43 +1453,33 @@ static void gen_switch_expr(Asm *a, Node *sw) {
     if (arm->flags & F_ELSE) elsearm = arm;
     else if (na < 64) arms[na++] = arm;
   }
-  /* without an `else` every arm is tested and a subject no arm names traps */
-  int nconds;
-  Node *fallback = NULL;
-  if (elsearm) { nconds = na; fallback = elsearm->kids[elsearm->nkids - 1]; }
-  else if (na > 0) nconds = na;
-  else { unsupported(a, sw->tok, "empty switch"); return; }
+  /* without an `else` every arm is tested; a subject no arm names traps in a
+   * switch expression and does nothing in a switch statement */
+  Node *fallback = elsearm ? elsearm->kids[elsearm->nkids - 1] : NULL;
+  if (!na && !fallback) { unsupported(a, sw->tok, "empty switch"); return; }
 
+  int cls = sw_subj_class(a, sw->kids[0]);
+  int off = sw_subj_store(a, sw, cls);
   int end = a->label++;
-  for (int k = 0; k < nconds; k++) {
+  for (int k = 0; k < na; k++) {
     Node *arm = arms[k];
-    int npat = arm->nkids - 1;
     int hit = a->label++, next = a->label++;
-    for (int p = 0; p < npat; p++) {
-      Node *pat = arm->kids[p];
-      if (pat->kind == ND_RANGE) {
-        int skip = a->label++;
-        gen_cmp(a, subj, pat->kids[0]);
-        bfmt(&a->text, "\tb.lt\tLsw%d\n", skip);
-        gen_cmp(a, subj, pat->kids[1]);
-        bfmt(&a->text, "\tb%s\tLsw%d\n", pat->tok.kind == TOK_RANGE_CLOSED ? ".gt" : ".ge", skip);
-        bfmt(&a->text, "\tb\tLsw%d\n", hit);
-        bfmt(&a->text, "Lsw%d:\n", skip);
-      } else {
-        gen_cmp(a, subj, pat);
-        bfmt(&a->text, "\tb.eq\tLsw%d\n", hit);
-      }
-    }
+    sw_arm_tests(a, arm, off, cls, hit);
     bfmt(&a->text, "\tb\tLsw%d\n", next);
     bfmt(&a->text, "Lsw%d:\n", hit);
-    gen_arm_value(a, arm->kids[arm->nkids - 1]);
+    if (stmt) gen_arm_stmt(a, arm->kids[arm->nkids - 1]);
+    else gen_arm_value(a, arm->kids[arm->nkids - 1]);
     bfmt(&a->text, "\tb\tLsw%d\n", end);
     bfmt(&a->text, "Lsw%d:\n", next);
   }
-  if (fallback) gen_arm_value(a, fallback);
-  else emit_switch_trap(a, sw);
+  if (fallback) {
+    if (stmt) gen_arm_stmt(a, fallback); else gen_arm_value(a, fallback);
+  } else if (!stmt) {
+    emit_switch_trap(a, sw);
+  }
   bfmt(&a->text, "Lsw%d:\n", end);
 }
+static void gen_switch_expr(Asm *a, Node *sw) { gen_switch_k(a, sw, 0); }
 
 /* load the address of string literal `id` into x0 */
 static void load_str_addr(Asm *a, int id) {
@@ -1715,8 +1764,9 @@ static void emit_int_binop(Asm *a, TokenKind op, Token nty, Token at) {
 }
 
 /* emit one tagged-switch arm: bind its payload (if a `variant(a,b)` pattern),
- * then evaluate its body */
-static void emit_tagged_arm(Asm *a, TaggedI *t, Node *subj, Node *arm) {
+ * then evaluate its body (`stmt`: run it as a statement) */
+static void gen_arm_stmt(Asm *a, Node *body);
+static void emit_tagged_arm(Asm *a, TaggedI *t, Node *subj, Node *arm, int stmt) {
   Node *pat = arm->kids[0];
   int sv = a->nvis; /* the payload names are in scope in this arm only */
   if (pat->kind == ND_CALL) {
@@ -1737,12 +1787,14 @@ static void emit_tagged_arm(Asm *a, TaggedI *t, Node *subj, Node *arm) {
       p++;
     }
   }
-  gen_arm_value(a, arm->kids[arm->nkids - 1]);
+  if (stmt) gen_arm_stmt(a, arm->kids[arm->nkids - 1]);
+  else gen_arm_value(a, arm->kids[arm->nkids - 1]);
   a->nvis = sv;
 }
 
-/* a `switch` on a tagged union in expression position (result in x0/d0) */
-static void gen_tagged_switch(Asm *a, Node *sw, TaggedI *t) {
+/* a `switch` on a tagged union, as an expression (result in x0/d0) or as a
+ * statement (`stmt`) */
+static void gen_tagged_switch_k(Asm *a, Node *sw, TaggedI *t, int stmt) {
   Node *subj = sw->kids[0];
   Node *arms[64], *elsearm = NULL;
   int na = 0;
@@ -1764,14 +1816,19 @@ static void gen_tagged_switch(Asm *a, Node *sw, TaggedI *t) {
     load_struct_addr(a, subj);
     bput(&a->text, "\tldr\tx1, [x0]\n"); /* tag */
     bfmt(&a->text, "\tcmp\tx1, #%d\n\tb.ne\tLts%d\n", vidx, next);
-    emit_tagged_arm(a, t, subj, arms[k]);
+    emit_tagged_arm(a, t, subj, arms[k], stmt);
     bfmt(&a->text, "\tb\tLts%d\n", end);
     bfmt(&a->text, "Lts%d:\n", next);
   }
-  if (fallback) gen_arm_value(a, fallback->kids[fallback->nkids - 1]);
-  else emit_switch_trap(a, sw);
+  if (fallback) {
+    if (stmt) gen_arm_stmt(a, fallback->kids[fallback->nkids - 1]);
+    else gen_arm_value(a, fallback->kids[fallback->nkids - 1]);
+  } else if (!stmt) {
+    emit_switch_trap(a, sw);
+  }
   bfmt(&a->text, "Lts%d:\n", end);
 }
+static void gen_tagged_switch(Asm *a, Node *sw, TaggedI *t) { gen_tagged_switch_k(a, sw, t, 0); }
 
 /* an expression whose natural rendering is "true"/"false" */
 static int is_bool_expr(Asm *a, Node *n) {
@@ -3312,6 +3369,16 @@ static void gen_stmt(Asm *a, Node *n) {
     case ND_EXPRSTMT:
       gen_borrow(a, n->kids[0]); /* a value nobody keeps */
       return;
+    case ND_SWITCH: { /* a switch statement: each arm's body runs as a statement */
+      Token st = expr_struct(a, n->kids[0]);
+      TaggedI *t = st.len ? tagged_find(a, st) : NULL;
+      int keep = a->arm_sown;
+      a->arm_sown = 0;
+      if (t) gen_tagged_switch_k(a, n, t, 1);
+      else gen_switch_k(a, n, 1);
+      a->arm_sown = keep;
+      return;
+    }
     case ND_DEFER:
     case ND_ERRDEFER:
       if (a->ndefer < 64) {
@@ -3839,6 +3906,7 @@ static void collect_locals(Asm *a, Node *n) {
       Token st = expr_struct(a, n->kids[0]);
       TaggedI *t = st.len ? tagged_find(a, st) : NULL;
       collect_locals(a, n->kids[0]);
+      if (!t) decl_add(a, n, sw_subj_name(), 1, (Token){0}, 0); /* the subject */
       for (int i = 1; i < n->nkids; i++) {
         Node *arm = n->kids[i];
         if (t && arm->kind == ND_ARM) { collect_tagged_arm(a, t, arm); continue; }

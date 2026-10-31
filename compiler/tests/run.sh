@@ -12047,6 +12047,140 @@ for b in run native; do
 done
 
 echo
+echo "== a switch evaluates its subject once (C, native, obj) =="
+# Each pattern evaluated the subject again: `switch next(ctx, 6) { 5 => … 6 =>
+# … }` called next() once per arm and a range pattern twice, in both
+# backends, so a subject with an effect ran it again and each test could see
+# another value. It is evaluated once now, before any arm is tested.
+cat > $SCRATCH/opo_swonce.opo <<'PROG'
+profile app
+func next(ctx: Context, k: i64) -> i64 {
+  ctx.io.println("called")
+  return k
+}
+func main(ctx: Context) {
+  let v = switch next(ctx, 6) {
+    5 => "five"
+    6 => "six"
+    else => "other"
+  }
+  ctx.io.println(v)
+  let w = switch next(ctx, 3) {
+    1..<3 => "low"
+    3..=4 => "mid"
+    else => "high"
+  }
+  ctx.io.println(w)
+  var r: i64 = 0
+  switch next(ctx, 9) {
+    1, 2 => { r = 1 }
+    7..=8 => { r = 2 }
+    else => { r = 3 }
+  }
+  ctx.io.println(r)
+}
+PROG
+for b in run native obj; do
+  swo=$(./build/opo $b $SCRATCH/opo_swonce.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$swo" = "called|six|called|mid|called|3|" ]; then
+    printf "  ok    %s: a switch subject with an effect runs it once\n" "$b"
+  else
+    printf "  FAIL  %s: switch subject evaluated more than once: %s (want called|six|called|mid|called|3|)\n" "$b" "$swo"; status=1
+  fi
+done
+
+echo
+echo "== a switch statement runs natively (C, native, obj) =="
+# Natively every switch in statement position was E9001 ("this statement").
+# It lowers like the expression form now, each arm's body run as a statement:
+# blocks, a `return`, `break`/`continue` out of an enclosing loop, a tagged
+# subject with payload names, an enum, a float and an unsigned range (whose
+# bounds compare unsigned: 18446744073709551615 is not below 10).
+cat > $SCRATCH/opo_swstmt.opo <<'PROG'
+profile app
+enum Shape {
+  circle(f64)
+  square(i64)
+}
+enum Color { red, green, blue }
+func kind(k: i64) -> i64 {
+  let sq = Shape.square(7)
+  if k == 2 {
+    switch sq {
+      circle(r) => { return 0 }
+      square(n) => { return n }
+    }
+  }
+  var rr = 2.0
+  if k == 1 { rr = 0.5 }
+  let sh = Shape.circle(rr)
+  switch sh {
+    circle(r) => {
+      if r > 1.0 { return 10 }
+      return 11
+    }
+    square(n) => { return n }
+  }
+  return -1
+}
+func cname(c: Color) -> string {
+  var out = "?"
+  switch c {
+    Color.red => { out = "red" }
+    Color.green, Color.blue => { out = "gb" }
+  }
+  return out
+}
+func f(x: f64) -> string {
+  var r = "none"
+  switch x {
+    0.5 => { r = "half" }
+    1.0..<2.0 => { r = "one-ish" }
+    else => { r = "big" }
+  }
+  return r
+}
+func u(x: u64) -> string {
+  return switch x {
+    0..<10 => "small"
+    10..=18446744073709551615 => "large"
+    else => "?"
+  }
+}
+func main(ctx: Context) {
+  ctx.io.println(kind(0))
+  ctx.io.println(kind(1))
+  ctx.io.println(kind(2))
+  ctx.io.println(cname(Color.red))
+  ctx.io.println(cname(Color.blue))
+  ctx.io.println(f(0.5))
+  ctx.io.println(f(1.5))
+  ctx.io.println(f(9.0))
+  ctx.io.println(u(5))
+  ctx.io.println(u(18446744073709551615))
+  var i: i64 = 0
+  var acc = ""
+  while i < 6 {
+    i = i + 1
+    switch i {
+      2 => continue
+      5 => break
+      else => { acc = format("{}{}", acc, i) }
+    }
+  }
+  ctx.io.println(acc)
+}
+PROG
+for b in run native obj; do
+  sso=$(./build/opo $b $SCRATCH/opo_swstmt.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$sso" = "10|11|7|red|gb|half|one-ish|big|small|large|134|" ]; then
+    printf "  ok    %s: switch statements (tagged, enum, float, unsigned range, break/continue)\n" "$b"
+  else
+    printf "  FAIL  %s switch statements: %s (want 10|11|7|red|gb|half|one-ish|big|small|large|134|)\n" "$b" "$sso"; status=1
+  fi
+done
+
+echo
 echo "== a \`break\` value names the innermost binding (C, native) =="
 # A value loop was typed by its `break` value against the names outside the
 # loop, before the body's own names were bindings: under an outer `x: i64`,
