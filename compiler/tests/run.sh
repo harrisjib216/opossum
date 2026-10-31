@@ -3370,6 +3370,69 @@ if ./build/opo elf $SCRATCH/opo_bpr.opo -o $SCRATCH/opo_bpr.elf >/dev/null 2>&1;
 else
   printf "  FAIL  opo elf rejected the number-printing program\n"; status=1
 fi
+# Past 1e22 the bare-metal %g scales in several inexact steps, so a value
+# within a few units of a rounding tie at the sixth digit printed that digit
+# one off: 209 of 582 seven-digit literals ending in 5 between 1e-320 and
+# 1e307 did (9.999995e299 printed 1e+300). Such a near-tie is now decided
+# exactly (Lopo_gx). Each pair is a literal and what '%g' % it prints in
+# Python; opo run must print the same.
+cat > $SCRATCH/opo_btie.pairs <<'BTIEEOF'
+9.811685e-309 9.81169e-309
+2.386645e-276 2.38664e-276
+1.226185e-256 1.22619e-256
+6.040975e-234 6.04098e-234
+9.593005e-201 9.59301e-201
+1.384105e-185 1.3841e-185
+8.551095e-157 8.5511e-157
+9.262875e-127 9.26287e-127
+4.051595e-103 4.0516e-103
+4.205485e-72 4.20548e-72
+8.042685e-48 8.04268e-48
+2.742445e-21 2.74244e-21
+3.838555e50 3.83855e+50
+1.373895e78 1.37389e+78
+6.717055e108 6.71705e+108
+4.681715e134 4.68171e+134
+4.003105e172 4.00311e+172
+1.385485e195 1.38548e+195
+6.801015e236 6.80102e+236
+5.988285e257 5.98828e+257
+6.757685e284 6.75768e+284
+9.999995e299 9.99999e+299
+1.000005e30 1.00001e+30
+1.000005e-30 1.00001e-30
+2.500005e-310 2.5e-310
+1.234565e-320 1.23467e-320
+7.777775e200 7.77778e+200
+BTIEEOF
+{ printf 'profile core\nfunc main() {\n'
+  while read btv btw; do printf '  println(%s)\n' "$btv"; done < $SCRATCH/opo_btie.pairs
+  printf '}\n'; } > $SCRATCH/opo_btie.opo
+while read btv btw; do echo "$btw"; done < $SCRATCH/opo_btie.pairs > $SCRATCH/opo_btie.want
+./build/opo run $SCRATCH/opo_btie.opo > $SCRATCH/opo_btie_run.txt 2>&1 || true
+if cmp -s $SCRATCH/opo_btie.want $SCRATCH/opo_btie_run.txt; then
+  printf "  ok    opo run: %s near-ties at extreme exponents print as Python's %%g does\n" "$(wc -l < $SCRATCH/opo_btie.want | tr -d ' ')"
+else
+  printf "  FAIL  opo run near-ties: %s\n" "$(diff $SCRATCH/opo_btie.want $SCRATCH/opo_btie_run.txt | grep '^>' | head -3 | tr '\n' ' ')"; status=1
+fi
+if ./build/opo elf $SCRATCH/opo_btie.opo -o $SCRATCH/opo_btie.elf >/dev/null 2>&1; then
+  if command -v qemu-system-aarch64 >/dev/null 2>&1; then
+    qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel $SCRATCH/opo_btie.elf >$SCRATCH/opo_btie_q.txt 2>&1 &
+    btiepid=$!
+    sleep 3
+    kill "$btiepid" >/dev/null 2>&1; wait "$btiepid" 2>/dev/null
+    grep -v '^qemu-system-aarch64: ' $SCRATCH/opo_btie_q.txt > $SCRATCH/opo_btie_got.txt || true
+    if cmp -s $SCRATCH/opo_btie.want $SCRATCH/opo_btie_got.txt; then
+      printf "  ok    opo elf: the same near-ties round exactly on bare metal (9.999995e299 is 9.99999e+299)\n"
+    else
+      printf "  FAIL  bare-metal near-ties: %s\n" "$(diff $SCRATCH/opo_btie.want $SCRATCH/opo_btie_got.txt | grep '^[<>]' | head -4 | tr '\n' ' ')"; status=1
+    fi
+  else
+    printf "  skip  QEMU not installed — bare-metal near-ties not booted\n"
+  fi
+else
+  printf "  FAIL  opo elf rejected the near-tie program\n"; status=1
+fi
 # VBAR_EL1 is 0 out of reset and nothing set it, so any CPU exception jumped to
 # address 0 and the image hung without a word. _start now installs a vector
 # table whose handler names the exception class (ESR_EL1) and the pc over the

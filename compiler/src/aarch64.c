@@ -4702,9 +4702,13 @@ static const char *k_bounds_rt_bare =
  * correctly rounded; when y ends in exactly .5 the exact product (Dekker's
  * two-product, since neither encoder has an FMA) says which way the true value
  * lies, so the digits are exact. Past that range the scale takes several
- * steps and the sixth digit can be off by one when the value sits within
- * about 1e-15 of a rounding boundary. A NaN prints `nan` with no sign, as the
- * C backend's printf does here. */
+ * inexact steps by 1e22, so y can be off in its last few bits: a value whose
+ * y lies within 2^-20 of n + 1/2 (a 7-digit decimal ending in 5, such as
+ * 9.999995e299, written as a literal) printed its sixth digit one off. There
+ * Lopo_gx decides exactly instead: with x = m * 2^q, it compares
+ * m * 10^s * 2^(q+1) with (2n + 1), putting each power on whichever side
+ * keeps both integers, in 40-limb (32 bits each) numbers in Lopo_g_bn. A NaN
+ * prints `nan` with no sign, as the C backend's printf does here. */
 static const char *k_bare_float_rt =
   "Lopo_uart_putg:\n"
   "\tmov\tx15, x30\n"
@@ -4806,6 +4810,23 @@ static const char *k_bare_float_rt =
   "\tfsub\td4, d3, d4\n"             /* y's fraction, exactly */
   "\tmovz\tx4, #0x3fe0, lsl #48\n"
   "\tfmov\td5, x4\n"                 /* 0.5 */
+  "\tmov\tx4, #5\n"
+  "\tsub\tx4, x4, x5\n"              /* s = 5 - X: did the scale take steps? */
+  "\tcmp\tx4, #22\n"
+  "\tb.gt\tLopo_gx_near\n"
+  "\tadd\tx4, x4, #22\n"
+  "\tcmp\tx4, #0\n"
+  "\tb.ge\tLopo_g_half\n"
+  "Lopo_gx_near:\n"                  /* ...then within 2^-20 of .5 is decided exactly */
+  "\tfsub\td6, d4, d5\n"
+  "\tmovz\tx4, #0x3eb0, lsl #48\n"
+  "\tfmov\td16, x4\n"                /* 2^-20 */
+  "\tfneg\td17, d16\n"
+  "\tfcmp\td6, d16\n"
+  "\tb.ge\tLopo_g_half\n"
+  "\tfcmp\td6, d17\n"
+  "\tb.gt\tLopo_gx\n"
+  "Lopo_g_half:\n"
   "\tfcmp\td4, d5\n"
   "\tb.lt\tLopo_g_rounded\n"
   "\tb.gt\tLopo_g_roundup\n"
@@ -4950,6 +4971,112 @@ static const char *k_bare_float_rt =
   "\tsdiv\tx9, x9, x11\n"
   "\tadd\tx10, x10, #48\n"
   "\tstrb\tw10, [x1]\n"
+  "\tret\n"
+  "Lopo_gx:\n"                       /* round y exactly: x*10^s against n + 1/2 */
+  "\tadrp\tx8, Lopo_g_bn@PAGE\n"
+  "\tadd\tx8, x8, Lopo_g_bn@PAGEOFF\n" /* A: 40 limbs at x8, B: 40 more after it */
+  "\tmov\tx4, #0\n"
+  "\tmov\tx0, #0\n"
+  "Lopo_gx_clear:\n"
+  "\tadd\tx13, x8, x4, lsl #3\n"
+  "\tstr\tx0, [x13]\n"
+  "\tadd\tx4, x4, #1\n"
+  "\tcmp\tx4, #80\n"
+  "\tb.lt\tLopo_gx_clear\n"
+  "\tmov\tx4, #52\n"
+  "\tlsr\tx3, x2, x4\n"
+  "\tand\tx3, x3, #2047\n"           /* the biased exponent */
+  "\tmov\tx4, #12\n"
+  "\tlsl\tx0, x2, x4\n"
+  "\tlsr\tx0, x0, x4\n"              /* the 52 fraction bits */
+  "\tcbz\tx3, Lopo_gx_sub\n"
+  "\tmov\tx4, #1\n"
+  "\tmov\tx6, #52\n"
+  "\tlsl\tx4, x4, x6\n"
+  "\torr\tx0, x0, x4\n"              /* m, with its implicit bit */
+  "\tsub\tx12, x3, #1074\n"          /* t = q + 1, q = e - 1075 */
+  "\tb\tLopo_gx_m\n"
+  "Lopo_gx_sub:\n"
+  "\tmov\tx12, #0\n"
+  "\tsub\tx12, x12, #1073\n"         /* a subnormal: q = -1074 */
+  "Lopo_gx_m:\n"
+  "\tmov\tx4, #32\n"
+  "\tlsr\tx6, x0, x4\n"
+  "\tstr\tx6, [x8, #8]\n"
+  "\tlsl\tx0, x0, x4\n"
+  "\tlsr\tx0, x0, x4\n"
+  "\tstr\tx0, [x8]\n"                /* A = m */
+  "\tadd\tx0, x7, x7\n"
+  "\tadd\tx0, x0, #1\n"
+  "\tstr\tx0, [x8, #320]\n"          /* B = 2n + 1 */
+  "\tmov\tx6, #5\n"
+  "\tsub\tx6, x6, x5\n"              /* A *= 10^s, or B *= 10^-s */
+  "\tmov\tx9, x8\n"
+  "\tcmp\tx6, #0\n"
+  "\tb.ge\tLopo_gx_p10\n"
+  "\tneg\tx6, x6\n"
+  "\tadd\tx9, x8, #320\n"
+  "Lopo_gx_p10:\n"                   /* by 10^9 at a time, then by 10 */
+  "\tmov\tx0, x6\n"
+  "\tmov\tx4, #9\n"
+  "\tsdiv\tx6, x0, x4\n"
+  "\tmsub\tx2, x6, x4, x0\n"
+  "\tmovz\tx10, #0xca00\n"
+  "\tmovk\tx10, #0x3b9a, lsl #16\n"
+  "\tbl\tLopo_gx_muln\n"
+  "\tmov\tx6, x2\n"
+  "\tmov\tx10, #10\n"
+  "\tbl\tLopo_gx_muln\n"
+  "\tmov\tx6, x12\n"                 /* A *= 2^t, or B *= 2^-t */
+  "\tmov\tx9, x8\n"
+  "\tcmp\tx6, #0\n"
+  "\tb.ge\tLopo_gx_p2\n"
+  "\tneg\tx6, x6\n"
+  "\tadd\tx9, x8, #320\n"
+  "Lopo_gx_p2:\n"                    /* by 2^31 at a time, then by 2 */
+  "\tmov\tx0, x6\n"
+  "\tmov\tx4, #31\n"
+  "\tsdiv\tx6, x0, x4\n"
+  "\tmsub\tx2, x6, x4, x0\n"
+  "\tmovz\tx10, #0x8000, lsl #16\n"
+  "\tbl\tLopo_gx_muln\n"
+  "\tmov\tx6, x2\n"
+  "\tmov\tx10, #2\n"
+  "\tbl\tLopo_gx_muln\n"
+  "\tmov\tx4, #39\n"                 /* compare, from the top limb down */
+  "Lopo_gx_cmp:\n"
+  "\tadd\tx13, x8, x4, lsl #3\n"
+  "\tldr\tx0, [x13]\n"
+  "\tldr\tx6, [x13, #320]\n"
+  "\tcmp\tx0, x6\n"
+  "\tb.hi\tLopo_g_roundup\n"
+  "\tb.lo\tLopo_g_rounded\n"
+  "\tsub\tx4, x4, #1\n"
+  "\tcmp\tx4, #0\n"
+  "\tb.ge\tLopo_gx_cmp\n"
+  "\tand\tx4, x7, #1\n"              /* exactly n + 1/2: to the even digit */
+  "\tcbz\tx4, Lopo_g_rounded\n"
+  "\tb\tLopo_g_roundup\n"
+  "Lopo_gx_muln:\n"                  /* the number at x9 *= x10 (< 2^32), x6 times; keeps x2 */
+  "\tcbz\tx6, Lopo_gx_muln_ret\n"
+  "\tmov\tx11, #0\n"                 /* carry */
+  "\tmov\tx4, #0\n"
+  "\tmov\tx3, #32\n"
+  "Lopo_gx_limb:\n"
+  "\tadd\tx13, x9, x4, lsl #3\n"
+  "\tldr\tx0, [x13]\n"
+  "\tmul\tx0, x0, x10\n"
+  "\tadd\tx0, x0, x11\n"
+  "\tlsr\tx11, x0, x3\n"
+  "\tlsl\tx0, x0, x3\n"
+  "\tlsr\tx0, x0, x3\n"
+  "\tstr\tx0, [x13]\n"
+  "\tadd\tx4, x4, #1\n"
+  "\tcmp\tx4, #40\n"
+  "\tb.lt\tLopo_gx_limb\n"
+  "\tsub\tx6, x6, #1\n"
+  "\tb\tLopo_gx_muln\n"
+  "Lopo_gx_muln_ret:\n"
   "\tret\n";
 
 /* The string runtime (hosted, ARC on). A heap string is the 24-byte header
@@ -5177,6 +5304,8 @@ char *codegen_asm(Node *root, Diagnostics *out) {
   }
   /* bare metal: the bottom of the stack is the first byte past the image —
    * __data is laid out last, and this is its last line (see emit_prologue) */
+  if (g_freestanding && a->used_bare_float) /* %g's exact rounding (Lopo_gx) */
+    bput(&out_buf, "\t.section __DATA,__data\n\t.p2align 3\nLopo_g_bn:\n\t.space 640\n");
   if (g_freestanding)
     bput(&out_buf, "\t.section __DATA,__data\n\t.p2align 3\n_opo_stack_bottom:\n");
 
