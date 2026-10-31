@@ -118,6 +118,7 @@ typedef struct {
 typedef struct {
   Buf text;   /* .text section (code) */
   Buf cstr;   /* __cstring section (string literals) */
+  Buf cold;   /* the current function's bounds-trap stubs, placed after its ret */
   Diagnostics *d;
   EnumI enums[32];
   int nenum;
@@ -166,6 +167,7 @@ typedef struct {
   int used_bare_int;   /* bare metal printed an integer → emit the decimal routines */
   int used_strcmp;     /* strings were compared → bare metal needs its own strcmp */
   int used_bare_float; /* bare metal printed a float → emit the %g routine */
+  int used_bounds;     /* an index or sub-slice was checked → emit the reporters */
   Token errs[64];    /* error variant names; code = index + 1 */
   int nerr;
   int used_errname;  /* an error was rendered → emit the name table */
@@ -1595,6 +1597,49 @@ static void emit_trap_unless(Asm *a, const char *cond, const char *msg) {
   bfmt(&a->text, "L%d:\n", ok);
 }
 
+/* F20: bounds checks, with the C backend's text and exit (opo_idx_chk,
+ * opo_slice_chk):
+ *   opossum: index 5 out of bounds for length 3 at f.opo:4:12
+ *   opossum: slice [1..99] out of bounds for length 3 at f.opo:4:12
+ * At the access a check is one compare and a branch that is not taken. The
+ * branch goes to a stub after the function's `ret` (a->cold), which puts the
+ * values and the `.opo` location in registers and jumps to a shared reporter
+ * (k_bounds_rt_*). A negative index or bound is a huge unsigned one, so
+ * unsigned compares cover both ends. */
+static int cstr_loc(Asm *a, Token at) {
+  char loc[512];
+  trap_loc(a, at, loc, sizeof(loc));
+  int id = a->nstr++;
+  bfmt(&a->cstr, "Lstr%d:\n\t.asciz \"", id);
+  for (const char *p = loc; *p; p++) { /* the path can hold a quote or a backslash */
+    char c[2] = {*p, 0};
+    if (*p == '"' || *p == '\\') bput(&a->cstr, "\\");
+    bput(&a->cstr, c);
+  }
+  bput(&a->cstr, "\"\n");
+  return id;
+}
+/* trap unless 0 <= ireg < lreg (signed values) */
+static void emit_index_check(Asm *a, const char *ireg, const char *lreg, Token at) {
+  int k = a->label++, id = cstr_loc(a, at);
+  a->used_bounds = 1;
+  bfmt(&a->text, "\tcmp\t%s, %s\n\tb.hs\tLbnd%d\n", ireg, lreg, k);
+  bfmt(&a->cold, "Lbnd%d:\n\tmov\tx9, %s\n\tmov\tx1, %s\n\tmov\tx0, x9\n", k, ireg, lreg);
+  bfmt(&a->cold, "\tadrp\tx2, Lstr%d@PAGE\n\tadd\tx2, x2, Lstr%d@PAGEOFF\n\tb\tLopo_trap_index\n",
+       id, id);
+}
+/* trap unless 0 <= lo <= hi <= len: hi <= len and lo <= hi, both unsigned */
+static void emit_slice_check(Asm *a, const char *lo, const char *hi, const char *len, Token at) {
+  int k = a->label++, id = cstr_loc(a, at);
+  a->used_bounds = 1;
+  bfmt(&a->text, "\tcmp\t%s, %s\n\tb.hi\tLbnd%d\n", hi, len, k);
+  bfmt(&a->text, "\tcmp\t%s, %s\n\tb.hi\tLbnd%d\n", lo, hi, k);
+  bfmt(&a->cold, "Lbnd%d:\n\tmov\tx9, %s\n\tmov\tx10, %s\n\tmov\tx2, %s\n", k, lo, hi, len);
+  bfmt(&a->cold, "\tmov\tx0, x9\n\tmov\tx1, x10\n"
+                 "\tadrp\tx3, Lstr%d@PAGE\n\tadd\tx3, x3, Lstr%d@PAGEOFF\n\tb\tLopo_trap_slice\n",
+       id, id);
+}
+
 /* Can no value of the source integer type fail to convert? Mirrors
  * codegen.c's conv_lossless, so both backends make the same conversions free. */
 static int conv_lossless(int sbits, int ssigned, int tbits, int tsigned) {
@@ -2076,15 +2121,16 @@ static void gen_slice(Asm *a, Node *n) {
       is_slice_expr(a, n->kids[0], NULL, NULL)) {
     Node *rng = n->kids[1];
     gen_slice(a, n->kids[0]);              /* x0=ptr, x1=len */
-    bput(&a->text, "\tstr\tx0, [sp, #-16]!\n"); /* save ptr */
+    bput(&a->text, "\tstp\tx0, x1, [sp, #-16]!\n"); /* save ptr, len */
     gen_expr(a, rng->kids[0]);             /* lo → x0 */
     bput(&a->text, "\tstr\tx0, [sp, #-16]!\n"); /* save lo */
     gen_expr(a, rng->kids[1]);             /* hi → x0 */
     if (rng->tok.kind == TOK_RANGE_CLOSED) bput(&a->text, "\tadd\tx0, x0, #1\n");
     bput(&a->text, "\tldr\tx2, [sp], #16\n");   /* x2 = lo */
+    bput(&a->text, "\tldp\tx3, x4, [sp], #16\n"); /* x3 = ptr, x4 = len */
+    emit_slice_check(a, "x2", "x0", "x4", n->tok);
     bput(&a->text, "\tsub\tx1, x0, x2\n");      /* len = hi - lo */
-    bput(&a->text, "\tldr\tx0, [sp], #16\n");   /* x0 = ptr */
-    bput(&a->text, "\tadd\tx0, x0, x2, lsl #3\n"); /* ptr += lo * 8 */
+    bput(&a->text, "\tadd\tx0, x3, x2, lsl #3\n"); /* ptr += lo * 8 */
     return;
   }
   if (n->kind == ND_CALL && type_is_slice(func_ret_type(a, n))) {
@@ -2752,10 +2798,11 @@ static void gen_expr_node(Asm *a, Node *n) {
     case ND_INDEX: { /* slice[i] → element at ptr + i*8 */
       int elemf = 0, elems = 0;
       if (!is_slice_expr(a, n->kids[0], &elemf, &elems)) { unsupported(a, n->tok, "indexing this value"); return; }
-      gen_slice(a, n->kids[0]);        /* ptr → x0 */
-      push_x0(a);
+      gen_slice(a, n->kids[0]);        /* ptr → x0, len → x1 */
+      bput(&a->text, "\tstp\tx0, x1, [sp, #-16]!\n");
       gen_expr(a, n->kids[1]);          /* index → x0 */
-      bput(&a->text, "\tmov\tx2, x0\n\tldr\tx0, [sp], #16\n"); /* x2=idx, x0=ptr */
+      bput(&a->text, "\tmov\tx2, x0\n\tldp\tx0, x1, [sp], #16\n"); /* x2=idx, x0=ptr, x1=len */
+      emit_index_check(a, "x2", "x1", n->tok);
       if (elemf) bput(&a->text, "\tldr\td0, [x0, x2, lsl #3]\n");
       else bput(&a->text, "\tldr\tx0, [x0, x2, lsl #3]\n");
       return;
@@ -3302,10 +3349,11 @@ static void gen_stmt(Asm *a, Node *n) {
           unsupported(a, n->tok, "this assignment target");
           return;
         }
-        gen_slice(a, tgt->kids[0]);                       /* x0 = ptr */
-        push_x0(a);
+        gen_slice(a, tgt->kids[0]);                       /* x0 = ptr, x1 = len */
+        bput(&a->text, "\tstp\tx0, x1, [sp, #-16]!\n");
         gen_expr(a, tgt->kids[1]);                        /* x0 = index */
-        bput(&a->text, "\tldr\tx1, [sp], #16\n");
+        bput(&a->text, "\tldp\tx1, x3, [sp], #16\n");      /* x1 = ptr, x3 = len */
+        emit_index_check(a, "x0", "x3", tgt->tok);
         bput(&a->text, "\tadd\tx0, x1, x0, lsl #3\n");    /* x0 = &xs[i] */
         push_x0(a);                                       /* keep the address */
         Token enty = slice_elem_nty(a, tgt->kids[0]);
@@ -4397,6 +4445,11 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
     emit_trap_msg(a, msg);
     free(msg);
   }
+  if (a->cold.n) { /* the bounds-trap stubs: out of the hot path */
+    bput(&a->text, a->cold.s);
+    a->cold.n = 0;
+    a->cold.s[0] = 0;
+  }
   bput(&a->text, "\n");
   a->ret_label = NULL;
   free(retlbl);
@@ -4563,6 +4616,84 @@ static const char *k_bare_int_rt =
   "\tstrb\tw5, [x1]\n"
   "Lopo_putu_ret:\n"
   "\tret\n";
+
+/* The reporters a bounds check's stub jumps to (emit_index_check): index in
+ * x0 and length in x1, or lo, hi and length in x0-x2; the `.opo` location is
+ * the next register. Neither returns. Hosted: snprintf the C backend's
+ * message onto the stack (variadic arguments go on the stack on Apple arm64),
+ * write it to stderr, abort. Bare metal: the same text over the UART, then
+ * halt; the decimal routine and puts are leaves that touch no stack, so x19-x22
+ * survive them. */
+static const char *k_bounds_rt_hosted =
+  "Lopo_trap_index:\n"
+  "\tsub\tsp, sp, #1056\n"
+  "\tstp\tx0, x1, [sp]\n"
+  "\tstr\tx2, [sp, #16]\n"
+  "\tadrp\tx2, Lopo_bfmt_index@PAGE\n"
+  "\tadd\tx2, x2, Lopo_bfmt_index@PAGEOFF\n"
+  "\tb\tLopo_trap_fmt\n"
+  "Lopo_trap_slice:\n"
+  "\tsub\tsp, sp, #1056\n"
+  "\tstp\tx0, x1, [sp]\n"
+  "\tstp\tx2, x3, [sp, #16]\n"
+  "\tadrp\tx2, Lopo_bfmt_slice@PAGE\n"
+  "\tadd\tx2, x2, Lopo_bfmt_slice@PAGEOFF\n"
+  "Lopo_trap_fmt:\n"                 /* snprintf(sp + 32, 1024, fmt, ...) */
+  "\tadd\tx0, sp, #32\n"
+  "\tmov\tx1, #1024\n"
+  "\tbl\t_snprintf\n"
+  "\tsxtw\tx0, w0\n"
+  "\tmov\tx2, #1023\n"
+  "\tcmp\tx0, x2\n"
+  "\tcsel\tx2, x0, x2, lt\n"       /* what fit in the buffer */
+  "\tmov\tx0, #2\n"
+  "\tadd\tx1, sp, #32\n"
+  "\tbl\t_write\n"
+  "\tbl\t_abort\n";
+static const char *k_bounds_rt_bare =
+  "Lopo_trap_index:\n"
+  "\tmov\tx19, x0\n"
+  "\tmov\tx20, x1\n"
+  "\tmov\tx21, x2\n"
+  "\tadrp\tx0, Lopo_bmsg_index@PAGE\n"
+  "\tadd\tx0, x0, Lopo_bmsg_index@PAGEOFF\n"
+  "\tbl\t_opo_uart_puts\n"
+  "\tmov\tx0, x19\n"
+  "\tbl\tLopo_uart_puti\n"
+  "\tb\tLopo_trap_len\n"
+  "Lopo_trap_slice:\n"
+  "\tmov\tx19, x0\n"
+  "\tmov\tx22, x1\n"
+  "\tmov\tx20, x2\n"
+  "\tmov\tx21, x3\n"
+  "\tadrp\tx0, Lopo_bmsg_slice@PAGE\n"
+  "\tadd\tx0, x0, Lopo_bmsg_slice@PAGEOFF\n"
+  "\tbl\t_opo_uart_puts\n"
+  "\tmov\tx0, x19\n"
+  "\tbl\tLopo_uart_puti\n"
+  "\tadrp\tx0, Lopo_bmsg_dots@PAGE\n"
+  "\tadd\tx0, x0, Lopo_bmsg_dots@PAGEOFF\n"
+  "\tbl\t_opo_uart_puts\n"
+  "\tmov\tx0, x22\n"
+  "\tbl\tLopo_uart_puti\n"
+  "\tadrp\tx0, Lopo_bmsg_close@PAGE\n"
+  "\tadd\tx0, x0, Lopo_bmsg_close@PAGEOFF\n"
+  "\tbl\t_opo_uart_puts\n"
+  "Lopo_trap_len:\n"                 /* " out of bounds for length <x20> at <x21>\n" */
+  "\tadrp\tx0, Lopo_bmsg_len@PAGE\n"
+  "\tadd\tx0, x0, Lopo_bmsg_len@PAGEOFF\n"
+  "\tbl\t_opo_uart_puts\n"
+  "\tmov\tx0, x20\n"
+  "\tbl\tLopo_uart_puti\n"
+  "\tadrp\tx0, Lopo_bmsg_at@PAGE\n"
+  "\tadd\tx0, x0, Lopo_bmsg_at@PAGEOFF\n"
+  "\tbl\t_opo_uart_puts\n"
+  "\tmov\tx0, x21\n"
+  "\tbl\t_opo_uart_puts\n"
+  "\tadrp\tx0, Lopo_bmsg_nl@PAGE\n"
+  "\tadd\tx0, x0, Lopo_bmsg_nl@PAGEOFF\n"
+  "\tbl\t_opo_uart_puts\n"
+  "\tb\tLopo_halt\n";
 
 /* d0 as C's %g: six significant digits, trailing zeros dropped, %e style when
  * the decimal exponent X is below -4 or 6 or more. The value is scaled to
@@ -4972,6 +5103,25 @@ char *codegen_asm(Node *root, Diagnostics *out) {
   for (int i = 0; i < root->nkids; i++)
     if (root->kids[i]->kind == ND_FUNC && name_is(root->kids[i]->tok, "main"))
       gen_function(a, root->kids[i], (Token){0});
+  /* the bounds-trap reporters (bare metal prints its numbers itself) */
+  if (a->used_bounds) {
+    bput(&a->text, g_freestanding ? k_bounds_rt_bare : k_bounds_rt_hosted);
+    if (g_freestanding) {
+      a->used_bare_int = 1;
+      bput(&a->cstr, "Lopo_bmsg_index:\n\t.asciz \"opossum: index \"\n"
+                     "Lopo_bmsg_slice:\n\t.asciz \"opossum: slice [\"\n"
+                     "Lopo_bmsg_dots:\n\t.asciz \"..\"\n"
+                     "Lopo_bmsg_close:\n\t.asciz \"]\"\n"
+                     "Lopo_bmsg_len:\n\t.asciz \" out of bounds for length \"\n"
+                     "Lopo_bmsg_at:\n\t.asciz \" at \"\n"
+                     "Lopo_bmsg_nl:\n\t.asciz \"\\n\"\n");
+    } else {
+      bput(&a->cstr, "Lopo_bfmt_index:\n\t.asciz \"opossum: index %lld out of bounds for "
+                     "length %lld at %s\\n\"\n"
+                     "Lopo_bfmt_slice:\n\t.asciz \"opossum: slice [%lld..%lld] out of bounds "
+                     "for length %lld at %s\\n\"\n");
+    }
+  }
   /* bare metal: the decimal and %g printers, if anything printed a number */
   if (g_freestanding && a->used_bare_int) bput(&a->text, k_bare_int_rt);
   /* bare metal has no libc: string `==`, ordering and a string switch call
@@ -5034,6 +5184,7 @@ char *codegen_asm(Node *root, Diagnostics *out) {
   for (int i = 0; i < a->ndefer; i++) free(a->defer_vis[i]);
   free(a->text.s);
   free(a->cstr.s);
+  free(a->cold.s);
   free(a->sdata.s);
   free(a);
   if (had) { free(out_buf.s); return NULL; }

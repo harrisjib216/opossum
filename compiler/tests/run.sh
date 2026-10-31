@@ -3373,9 +3373,12 @@ fi
 # VBAR_EL1 is 0 out of reset and nothing set it, so any CPU exception jumped to
 # address 0 and the image hung without a word. _start now installs a vector
 # table whose handler names the exception class (ESR_EL1) and the pc over the
-# UART, then halts. The fault: a read 256 MB past an [4]i64, beyond QEMU virt's
-# 128 MB of RAM, which the native backend does not bounds-check (F20). When it
-# does, this program will stop at that check instead: pick another fault.
+# UART, then halts. The fault used to be a read 256 MB past an [4]i64, beyond
+# QEMU virt's 128 MB of RAM; native code is bounds-checked now (F20), so no
+# opossum program can reach that read and the read below stops at the check.
+# The fault is made instead: `return 23130` in boom() is one `movz x0, #0x5a5a`
+# (d28b4b40), which is overwritten in the image with `udf #0` (00000000). The
+# handler must name that class and the pc of exactly that instruction.
 cat > $SCRATCH/opo_bexc.opo <<'BEXCEOF'
 profile core
 func peek(i: i64) -> i64 {
@@ -3383,32 +3386,97 @@ func peek(i: i64) -> i64 {
   a[0] = 7
   return a[i]
 }
+func boom() -> i64 {
+  return 23130
+}
 func main() {
   println("before the fault")
   if peek(0) == 7 { println("in bounds ok") }
-  if peek(33554432) == 0 { println("read zero past RAM") } else { println("read nonzero past RAM") }
+  println(boom())
   println("after the fault")
+  println(peek(33554432))
 }
 BEXCEOF
 if ./build/opo elf $SCRATCH/opo_bexc.opo -o $SCRATCH/opo_bexc.elf >/dev/null 2>&1; then
-  if command -v qemu-system-aarch64 >/dev/null 2>&1; then
+  bexcx=$(od -An -v -tx1 $SCRATCH/opo_bexc.elf | tr -d ' \n')
+  bexci=$(printf '%s' "$bexcx" | awk '{ print index($0, "404b8bd2") }')
+  bexcn=$(printf '%s' "$bexcx" | awk '{ print gsub("404b8bd2", "") }')
+  bexco=$(( (bexci - 1) / 2 ))
+  # the pc that instruction runs at: the PT_LOAD's p_vaddr + (offset - p_offset)
+  bexcph=$(od -An -tu8 -j 32 -N 8 $SCRATCH/opo_bexc.elf | tr -d ' ')
+  bexcfo=$(od -An -tu8 -j $((bexcph + 8)) -N 8 $SCRATCH/opo_bexc.elf | tr -d ' ')
+  bexcva=$(od -An -tu8 -j $((bexcph + 16)) -N 8 $SCRATCH/opo_bexc.elf | tr -d ' ')
+  bexcpc=$(printf '0x%x' $((bexcva + bexco - bexcfo)))
+  if [ "$bexcn" != 1 ] || [ $((bexco % 4)) != 0 ]; then
+    printf "  FAIL  opo elf: the movz to patch occurs %s times (offset %s)\n" "$bexcn" "$bexco"; status=1
+  elif command -v qemu-system-aarch64 >/dev/null 2>&1; then
+    printf '\000\000\000\000' | dd of=$SCRATCH/opo_bexc.elf bs=1 seek=$bexco conv=notrunc 2>/dev/null
     qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel $SCRATCH/opo_bexc.elf >$SCRATCH/opo_bexc_q.txt 2>&1 &
     bexcpid=$!
     sleep 3
     kill "$bexcpid" >/dev/null 2>&1; wait "$bexcpid" 2>/dev/null
     if grep -qxF "in bounds ok" $SCRATCH/opo_bexc_q.txt && \
-       grep -q '^opossum: CPU exception: data abort (EC 0x25, ESR_EL1 0x[0-9a-f]*) at pc 0x4008[0-9a-f]*$' $SCRATCH/opo_bexc_q.txt && \
-       ! grep -q "past RAM\|after the fault" $SCRATCH/opo_bexc_q.txt; then
-      printf "  ok    opo elf: a data abort prints its exception class and pc over the UART, and halts\n"
+       grep -qx "opossum: CPU exception: undefined instruction (EC 0x0, ESR_EL1 0x2000000) at pc $bexcpc" $SCRATCH/opo_bexc_q.txt && \
+       ! grep -q "23130\|after the fault\|out of bounds" $SCRATCH/opo_bexc_q.txt; then
+      printf "  ok    opo elf: an undefined instruction prints its exception class and pc over the UART, and halts\n"
     else
-      printf "  FAIL  bare-metal data abort on QEMU printed: %s\n" "$(tr '\n' ' ' < $SCRATCH/opo_bexc_q.txt)"; status=1
+      printf "  FAIL  bare-metal exception on QEMU (want pc %s) printed: %s\n" "$bexcpc" "$(tr '\n' ' ' < $SCRATCH/opo_bexc_q.txt)"; status=1
     fi
   else
     printf "  skip  QEMU not installed — bare-metal exception not booted\n"
   fi
 else
-  printf "  FAIL  opo elf rejected the out-of-bounds read program\n"; status=1
+  printf "  FAIL  opo elf rejected the CPU-exception program\n"; status=1
 fi
+# F20 on bare metal: an index or sub-slice outside the array traps with the
+# hosted text over the UART and halts (the read 256 MB past RAM above is
+# stopped here now).
+cat > $SCRATCH/opo_bbnd.opo <<'BBNDEOF'
+profile core
+func peek(i: i64) -> i64 {
+  var a: [4]i64
+  a[0] = 7
+  return a[i]
+}
+func cut(lo: i64, hi: i64) -> i64 {
+  var a: [4]i64
+  let s = a[lo..<hi]
+  return s.len
+}
+func main() {
+  println(peek(0))
+  println(cut(1, 3))
+  println(peek(33554432))
+  println("after the trap")
+}
+BBNDEOF
+bbnd_boot() {   # $1 = label, $2 = the line the trap must print
+  if ./build/opo elf $SCRATCH/opo_bbnd.opo -o $SCRATCH/opo_bbnd.elf >/dev/null 2>&1; then
+    if command -v qemu-system-aarch64 >/dev/null 2>&1; then
+      qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel $SCRATCH/opo_bbnd.elf >$SCRATCH/opo_bbnd_q.txt 2>&1 &
+      bbndpid=$!
+      sleep 3
+      kill "$bbndpid" >/dev/null 2>&1; wait "$bbndpid" 2>/dev/null
+      grep -v '^qemu-system-aarch64: ' $SCRATCH/opo_bbnd_q.txt > $SCRATCH/opo_bbnd_got.txt || true
+      printf '7\n2\n%s\n' "$2" > $SCRATCH/opo_bbnd_want.txt
+      if cmp -s $SCRATCH/opo_bbnd_want.txt $SCRATCH/opo_bbnd_got.txt; then
+        printf "  ok    opo elf: %s traps over the UART with the hosted text, and halts\n" "$1"
+      else
+        printf "  FAIL  bare-metal %s printed: %s\n" "$1" "$(tr '\n' '|' < $SCRATCH/opo_bbnd_got.txt)"; status=1
+      fi
+    else
+      printf "  skip  QEMU not installed — bare-metal bounds trap not booted\n"
+    fi
+  else
+    printf "  FAIL  opo elf rejected the bounds-trap program\n"; status=1
+  fi
+}
+bbnd_boot "an index 256 MB past a [4]i64" \
+  "opossum: index 33554432 out of bounds for length 4 at $SCRATCH/opo_bbnd.opo:5:11"
+sed 's/println(peek(33554432))/println(cut(3, 2))/' \
+  $SCRATCH/opo_bbnd.opo > $SCRATCH/opo_bbnd2.opo && mv $SCRATCH/opo_bbnd2.opo $SCRATCH/opo_bbnd.opo
+bbnd_boot "an inverted sub-slice" \
+  "opossum: slice [3..2] out of bounds for length 4 at $SCRATCH/opo_bbnd.opo:9:12"
 
 echo
 echo "== native: a function name of any length =="
@@ -3601,28 +3669,85 @@ if [ "$nb" = "$cb" ]; then
 else
   printf "  FAIL  in-bounds backends disagree: C=%s native=%s\n" "$cb" "$nb"; status=1
 fi
+# the checks must not refuse what is in bounds: a slice up to the end, an
+# empty one at the end, a closed range to the last element, writes at both
+# ends, a sub-slice of a sub-slice and a slice parameter
+cat > $SCRATCH/opo_bounds_edge.opo <<'BEEOF'
+profile app
+func total(xs: []i64) -> i64 {
+  var t = 0
+  for i in 0..<xs.len { t += xs[i] }
+  return t
+}
+func main(ctx: Context) {
+  var arr: [5]i64 = [1, 2, 3, 4, 5]
+  arr[4] = 50
+  arr[0] += 10
+  let all = arr[0..<arr.len]
+  let none = arr[5..<5]
+  let last = arr[4..=4]
+  let mid = arr[1..<4]
+  let inner = mid[1..<3]
+  ctx.io.println(format("{} {} {} {} {} {} {} {}", all.len, none.len, last[0], mid[2], inner[1], total(mid), total(arr[0..=4]), inner[0..<0].len))
+}
+BEEOF
+for bb in run native obj; do
+  beg=$(./build/opo $bb $SCRATCH/opo_bounds_edge.opo 2>&1)
+  if [ "$beg" = "5 0 50 4 4 9 70 0" ]; then
+    printf "  ok    in-bounds edges (empty, to the end, nested, writes) pass the checks (opo %s)\n" "$bb"
+  else
+    printf "  FAIL  in-bounds edges under opo %s printed: %s\n" "$bb" "$beg"; status=1
+  fi
+done
 # each of these must TRAP (non-zero exit), not return usable memory, and say
 # where: the opossum file:line:col of the `[`, never the generated C file
+# $5 = "native": opo native and opo obj must trap with the same text and exit
+# status as C (F20: native checked nothing, so arr[5] read 0, arr[1..<99] had
+# length 98 and an out-of-bounds write exited 0).
 bounds_traps() {   # $1 = label, $2 = body line (line 4), $3 = the trap's text before " at ", $4 = its column
-  printf 'profile app\nfunc main(ctx: Context) {\n  let arr: [3]i64 = [10, 20, 30]\n  %s\n}\n' "$2" \
+  printf 'profile app\nfunc main(ctx: Context) {\n  var arr: [3]i64 = [10, 20, 30]\n  %s\n}\n' "$2" \
     > $SCRATCH/opo_bounds_bad.opo
   bwant="opossum: $3 at $SCRATCH/opo_bounds_bad.opo:4:$4"
-  if ./build/opo run $SCRATCH/opo_bounds_bad.opo >$SCRATCH/bo.txt 2>&1; then
-    printf "  FAIL  %s did NOT trap (printed: %s)\n" "$1" "$(tr '\n' ' ' < $SCRATCH/bo.txt)"; status=1
-  elif grep -qxF "$bwant" $SCRATCH/bo.txt; then
-    printf "  ok    %s traps, naming the .opo line:col\n" "$1"
-  else
-    printf "  FAIL  %s: wanted '%s', got: %s\n" "$1" "$bwant" "$(tr '\n' ' ' < $SCRATCH/bo.txt)"; status=1
-  fi
+  bbacks=run
+  [ "${5:-}" = native ] && bbacks="run native obj"
+  bcrc=
+  for bb in $bbacks; do
+    set +e
+    ./build/opo $bb $SCRATCH/opo_bounds_bad.opo >$SCRATCH/bo.txt 2>&1
+    brc=$?
+    set -e
+    [ "$bb" = run ] && bcrc=$brc
+    if [ "$brc" = 0 ]; then
+      printf "  FAIL  %s did NOT trap under opo %s (printed: %s)\n" "$1" "$bb" "$(tr '\n' ' ' < $SCRATCH/bo.txt)"; status=1
+    elif [ "$brc" != "$bcrc" ]; then
+      printf "  FAIL  %s: opo %s exits %s, C exits %s\n" "$1" "$bb" "$brc" "$bcrc"; status=1
+    elif grep -qxF "$bwant" $SCRATCH/bo.txt; then
+      printf "  ok    %s traps under opo %s, naming the .opo line:col\n" "$1" "$bb"
+    else
+      printf "  FAIL  %s (opo %s): wanted '%s', got: %s\n" "$1" "$bb" "$bwant" "$(tr '\n' ' ' < $SCRATCH/bo.txt)"; status=1
+    fi
+  done
 }
 bounds_traps "arr[1..<99] sub-slice past the end" 'let b = arr[1..<99]  ctx.io.println(format("{}", b.len))' \
-  'slice [1..99] out of bounds for length 3' 14
+  'slice [1..99] out of bounds for length 3' 14 native
 bounds_traps "arr[0..=5] closed range past the end" 'let b = arr[0..=5]  ctx.io.println(format("{}", b.len))' \
-  'slice [0..6] out of bounds for length 3' 14
+  'slice [0..6] out of bounds for length 3' 14 native
 bounds_traps "arr[5] element index past the end" 'ctx.io.println(format("{}", arr[5]))' \
-  'index 5 out of bounds for length 3' 34
+  'index 5 out of bounds for length 3' 34 native
 bounds_traps "arr[-1] negative element index" 'let i = 0 - 1  ctx.io.println(format("{}", arr[i]))' \
-  'index -1 out of bounds for length 3' 49
+  'index -1 out of bounds for length 3' 49 native
+bounds_traps "arr[3] = v, a write past the end" 'arr[arr.len] = 4  println(arr[0])' \
+  'index 3 out of bounds for length 3' 6 native
+bounds_traps "arr[-1] += v, a compound write before the start" 'let i = 0 - 1  arr[i] += 4  println(arr[0])' \
+  'index -1 out of bounds for length 3' 21 native
+bounds_traps "an inverted sub-slice" 'let lo = 2  let b = arr[lo..<1]  println(b.len)' \
+  'slice [2..1] out of bounds for length 3' 26 native
+bounds_traps "a sub-slice from a negative start" 'let lo = 0 - 1  let b = arr[lo..<1]  println(b.len)' \
+  'slice [-1..1] out of bounds for length 3' 30 native
+bounds_traps "an index past a sub-slice's own length" 'let s = arr[1..<3]  println(s[0])  println(s[2])' \
+  'index 2 out of bounds for length 2' 47 native
+bounds_traps "a float element past the end" 'let f: [2]f64 = [1.5, 2.5]  let i = 2  println(f[i])' \
+  'index 2 out of bounds for length 2' 51 native
 bounds_traps "a List index past its length" 'var ns = List<i64>{}  ns.append(7)  ctx.io.println(ns[arr.len])' \
   'index 3 out of bounds for length 1' 56
 bounds_traps "a negative repeat count" 'let s = "ab"  ctx.io.println(s.repeat(arr.len - 4))' \
@@ -3682,6 +3807,8 @@ btl_check() {   # $1 = label, $2 = backend, $3 = program, $4 = wanted line
   fi
 }
 btl_check "bounds" run $SCRATCH/btl/idx.opo "opossum: index 3 out of bounds for length 3 at $SCRATCH/btl/lib/tmod.opo:2:12"
+btl_check "bounds" native $SCRATCH/btl/idx.opo "opossum: index 3 out of bounds for length 3 at $SCRATCH/btl/lib/tmod.opo:2:12"
+btl_check "bounds" obj $SCRATCH/btl/idx.opo "opossum: index 3 out of bounds for length 3 at $SCRATCH/btl/lib/tmod.opo:2:12"
 btl_check "overflow" run $SCRATCH/btl/ovf.opo "opossum: integer overflow in \`+\` on i8 at $SCRATCH/btl/lib/tmod.opo:5:12"
 btl_check "overflow" native $SCRATCH/btl/ovf.opo "opossum: integer overflow in \`+\` on i8 at $SCRATCH/btl/lib/tmod.opo:5:12"
 
