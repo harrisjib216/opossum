@@ -15693,6 +15693,54 @@ fi
 [ "$fa_ok" = 1 ] && printf "  ok    opo fmt keeps attributes on functions, methods, bindings, structs and enums, idempotent, same tree\n"
 
 echo
+echo "== a field's or a member binding's attribute is kept, and judged =="
+# The parser dropped every attribute on a struct field or a member `let`/`var`/
+# `const` without a word: `struct S { @align(8) x: i64 }` was laid out as if
+# it had none, and `@bogus x` passed. They are kept now: an unknown one is
+# E0069, and one no backend lowers there is E9001 in C and natively. opo fmt
+# prints them where they were.
+fattr_rejects() {  # $1 = label, $2 = code, $3 = line:col, $4 = drivers that refuse, $5 = members
+  printf 'profile app\nstruct S {\n%s\n  y: i64 = 2\n}\nfunc main(ctx: Context) {\n  let s = S{ x: 1 }\n  ctx.io.println(s.x + s.y)\n}\n' "$5" > $SCRATCH/opo_fattr.opo
+  fa_ok=1
+  for drv in $4; do
+    set +e; ./build/opo $drv $SCRATCH/opo_fattr.opo > $SCRATCH/fattr.txt 2>&1; frc=$?; set -e
+    if [ "$frc" -eq 0 ] || ! grep -q "opo_fattr.opo:$3: error\[$2\]" $SCRATCH/fattr.txt ||
+       ! grep -q ': 1 error(s)' $SCRATCH/fattr.txt; then
+      printf "  FAIL  opo %s of %s: rc %s: %s\n" "$drv" "$1" "$frc" "$(tr '\n' ' ' < $SCRATCH/fattr.txt)"; status=1; fa_ok=0
+    fi
+  done
+  [ "$fa_ok" = 1 ] && printf "  ok    %s is error[%s] at %s (%s)\n" "$1" "$2" "$3" "$4"
+}
+fattr_rejects "@bogus on a field" E0069 3:4 "check run native" '  @bogus x: i64'
+fattr_rejects "@bogus on a member const" E0069 4:4 "check run native" '  x: i64
+  @bogus const K = 3'
+fattr_rejects "@align(8) on a field" E9001 3:4 "run native" '  @align(8) x: i64'
+fattr_rejects "@inline on a member const" E9001 4:4 "run native" '  x: i64
+  @inline const K = 3'
+if ./build/opo check $SCRATCH/opo_fattr.opo >/dev/null 2>&1; then
+  printf "  ok    a known attribute on a member passes opo check (its default stays its default)\n"
+else
+  printf "  FAIL  a known attribute on a member was refused by opo check\n"; status=1
+fi
+cat > $SCRATCH/opo_fmtfattr.opo <<'PROG'
+struct S {
+  @align(8) x: i64
+  @align(16) y: i64 = 2
+  @inline const K = 3
+  @export("m") pub func get(self) -> i64 { return self.x }
+}
+PROG
+./build/opo fmt $SCRATCH/opo_fmtfattr.opo > $SCRATCH/opo_fmtfattr1.opo 2>&1 || true
+./build/opo ast $SCRATCH/opo_fmtfattr.opo > $SCRATCH/fmtfattr.ast0 2>&1 || true
+./build/opo ast $SCRATCH/opo_fmtfattr1.opo > $SCRATCH/fmtfattr.ast1 2>&1 || true
+if [ "$(grep -c '^  @' $SCRATCH/opo_fmtfattr1.opo || true)" = "4" ] && diff -q $SCRATCH/fmtfattr.ast0 $SCRATCH/fmtfattr.ast1 >/dev/null &&
+   grep -qx '  y: i64 = 2' $SCRATCH/opo_fmtfattr1.opo; then
+  printf "  ok    opo fmt keeps the attributes of fields, a member const and a method, same tree\n"
+else
+  printf "  FAIL  opo fmt on member attributes gave: %s\n" "$(tr '\n' ' ' < $SCRATCH/opo_fmtfattr1.opo)"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

@@ -840,6 +840,14 @@ int main(void) {
          " var l = List<P>{}\n var m = Map<string, []i64>{}\n let o: P? = null\n return P{ x: 1 } }",
          0);
 
+  /* a field's and a member binding's attributes are kept, and judged */
+  expect("@bogus on a field", "struct S {\n @bogus x: i64\n}", SEMA_E_ATTR);
+  expect("@bogus on a member binding", "struct S {\n n: i64\n @bogus const K = 1\n}", SEMA_E_ATTR);
+  expect("a known attribute on a field is no default",
+         "struct S {\n @align(8) x: i64\n @align(8) y: i64 = 2\n}\n"
+         "func f() -> i64 { let s = S{ x: 1 }\n return s.x + s.y }",
+         0);
+
   if (failures == 0) {
     printf("  all sema unit tests passed\n");
     return 0;

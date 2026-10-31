@@ -768,7 +768,7 @@ static Node *fill_type_kid(Node *n) {
 }
 static Node *fill_value_kid(Node *n) {
   for (int i = 0; i < n->nkids; i++)
-    if (!fill_is_type(n->kids[i]->kind)) return n->kids[i];
+    if (!fill_is_type(n->kids[i]->kind) && n->kids[i]->kind != ND_ATTR) return n->kids[i];
   return NULL;
 }
 static Node *fill_find(Node **arr, int n, Token name) {

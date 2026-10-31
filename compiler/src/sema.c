@@ -4176,7 +4176,7 @@ static int is_type_kind(NodeKind k) {
 /* the value child of a field (`name: T = expr`) or a vardecl, or NULL */
 static Node *value_kid(Node *n) {
   for (int i = 0; i < n->nkids; i++)
-    if (!is_type_kind(n->kids[i]->kind)) return n->kids[i];
+    if (!is_type_kind(n->kids[i]->kind) && n->kids[i]->kind != ND_ATTR) return n->kids[i];
   return NULL;
 }
 
@@ -4927,7 +4927,7 @@ static void split_vardecl(Node *n, Node **typenode, Node **init) {
   *typenode = *init = NULL;
   for (int i = 0; i < n->nkids; i++) {
     if (is_type_kind(n->kids[i]->kind)) *typenode = n->kids[i];
-    else *init = n->kids[i];
+    else if (n->kids[i]->kind != ND_ATTR) *init = n->kids[i];
   }
 }
 
@@ -6051,7 +6051,7 @@ static void check_attrs(Ctx *c, Node *decl) {
 static void check_type_members(Ctx *c, Node *type) {
   for (int i = 0; i < type->nkids; i++) {
     Node *m = type->kids[i];
-    if (m->kind == ND_FUNC) check_attrs(c, m);
+    check_attrs(c, m); /* a method's, a field's, a member binding's */
     /* a protocol's methods are requirements, with no body of their own */
     if (m->kind == ND_FUNC && type->kind != ND_PROTOCOL) check_fn_body(c, m, 1);
     if (m->kind == ND_FUNC) check_func(c, m);

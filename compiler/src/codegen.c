@@ -516,15 +516,17 @@ int codegen_reject_attrs(Node *root, Diagnostics *out, const char *who, int expo
     if (it->kind != ND_STRUCT && it->kind != ND_EXTEND) continue;
     for (int m = 0; m < it->nkids; m++) {
       Node *fn = it->kids[m];
-      if (fn->kind != ND_FUNC) continue;
       for (int k = 0; k < fn->nkids; k++) {
         Node *a = fn->kids[k];
-        if (a->kind != ND_ATTR || attr_is(a, "inline") ||
-            (attr_is(a, "noreturn") && returns_never(fn)))
+        if (a->kind != ND_ATTR) continue;
+        if (fn->kind == ND_FUNC &&
+            (attr_is(a, "inline") || (attr_is(a, "noreturn") && returns_never(fn))))
           continue;
+        /* nothing lowers one on a field or a member binding (`@align(8) x`) */
         diag_add(out, DIAG_ERROR, CODEGEN_E_UNSUPPORTED, a->tok,
-                 "%s does not support the `@%.*s` attribute on a method yet", who, a->tok.len,
-                 a->tok.start);
+                 "%s does not support the `@%.*s` attribute on a %s yet", who, a->tok.len,
+                 a->tok.start, fn->kind == ND_FUNC ? "method" : fn->kind == ND_FIELD ? "field"
+                                                                : "member binding");
         bad++;
       }
     }

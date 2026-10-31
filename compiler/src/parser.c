@@ -919,6 +919,19 @@ static Node *parse_func(P *p, int flags) {
 }
 
 /* one member inside a struct/extend body */
+/* `attrs` in front of `n`'s children, where a top-level item keeps them */
+static Node *with_attrs(Node *n, Node **attrs, int nattrs) {
+  if (!nattrs) return n;
+  Node **k = malloc((size_t)(n->nkids + nattrs) * sizeof(Node *));
+  for (int i = 0; i < nattrs; i++) k[i] = attrs[i];
+  for (int i = 0; i < n->nkids; i++) k[nattrs + i] = n->kids[i];
+  free(n->kids);
+  n->kids = k;
+  n->nkids += nattrs;
+  n->kid_cap = n->nkids;
+  return n;
+}
+
 static Node *parse_member(P *p) {
   int flags = 0;
   Node *attrs[16];
@@ -934,26 +947,13 @@ static Node *parse_member(P *p) {
   if (match(p, TOK_KW_PUB)) flags |= F_PUB;
   if (match(p, TOK_KW_WEAK)) flags |= F_WEAK;
 
-  if (at(p, TOK_KW_FUNC)) {
-    /* a method keeps its attributes as leading children, as a top-level
-     * function does, so sema can tell `@inline` from `@bogus` */
-    Node *fn = parse_func(p, flags);
-    if (nattrs) {
-      Node **k = malloc((size_t)(fn->nkids + nattrs) * sizeof(Node *));
-      for (int i = 0; i < nattrs; i++) k[i] = attrs[i];
-      for (int i = 0; i < fn->nkids; i++) k[nattrs + i] = fn->kids[i];
-      free(fn->kids);
-      fn->kids = k;
-      fn->nkids += nattrs;
-      fn->kid_cap = fn->nkids;
-    }
-    return fn;
-  }
-  /* (a field's or a member binding's attributes are dropped, as they were) */
-  for (int i = 0; i < nattrs; i++) node_free(attrs[i]);
-  if (at(p, TOK_KW_CONST)) { Node *v = parse_var(p, F_CONST | flags); return v; }
-  if (at(p, TOK_KW_LET)) return parse_var(p, F_LET | flags);
-  if (at(p, TOK_KW_VAR)) return parse_var(p, F_VAR | flags);
+  /* a member keeps its attributes as leading children, as a top-level item
+   * does, so sema can tell `@inline` from `@bogus` and a backend can refuse
+   * one it does not lower: a field's or a member binding's were dropped */
+  if (at(p, TOK_KW_FUNC)) return with_attrs(parse_func(p, flags), attrs, nattrs);
+  if (at(p, TOK_KW_CONST)) return with_attrs(parse_var(p, F_CONST | flags), attrs, nattrs);
+  if (at(p, TOK_KW_LET)) return with_attrs(parse_var(p, F_LET | flags), attrs, nattrs);
+  if (at(p, TOK_KW_VAR)) return with_attrs(parse_var(p, F_VAR | flags), attrs, nattrs);
 
   /* field: name : type [= default] */
   Node *f = node_new(ND_FIELD, cur(p));
@@ -962,7 +962,7 @@ static Node *parse_member(P *p) {
   expect(p, TOK_COLON, "expected ':' after field name");
   node_add(f, parse_type(p));
   if (match(p, TOK_EQ)) node_add(f, parse_expr(p));
-  return f;
+  return with_attrs(f, attrs, nattrs);
 }
 
 static void parse_conformances(P *p, Node *into) {
