@@ -216,14 +216,8 @@ struct Arm {
   // here, the way genFmt() parks its derived format strings.
   func genTrap(self: *Arm, p: *Parser, i: i32, what: string, io: Console) {
     let k = self.nextLbl()
-    var f = "<input>"
-    var ln: i32 = 0
-    if i >= 0 {
-      if p.nodes[i].file.len > 0 { f = p.nodes[i].file }
-      ln = p.nodes[i].line
-    }
     io.println("\t.section __TEXT,__cstring,cstring_literals")
-    io.println(format("Ltrap{}:\t.asciz \"opossum: {} at {}:{}\"", k, what, f, ln))
+    io.println(format("Ltrap{}:\t.asciz \"opossum: {} at {}\"", k, what, self.cstr(self.locOf(p, i), false)))
     io.println("\t.text")
     io.println(format("\tadrp\tx0, Ltrap{}@PAGE", k))
     io.println(format("\tadd\tx0, x0, Ltrap{}@PAGEOFF", k))
@@ -5361,7 +5355,7 @@ struct Arm {
         let rok = self.nextLbl()
         self.genExpr(p, p.kid(rq, 0), io)
         io.println(format("\tcbnz\tx0, Lasrt{}", rok))
-        self.genTrap(p, rq, "assertion failed", io)
+        self.genTrap(p, rq, "requires failed", io)
         io.println(format("Lasrt{}:", rok))
       }
       rq = p.nodes[rq].next
@@ -5369,29 +5363,6 @@ struct Arm {
     let body = p.kid(i, p.kidCount(i) - 1)
     if body >= 0 && p.nodes[body].kind == NK.block { self.genBlock(p, body, io) }
     io.println(format("{}:", self.retLbl()))
-    // `ensures <cond>`: checked on every return that returns a value (not on
-    // an error path), with `result` bound to it, and trapping as a failed
-    // `requires` does
-    if self.hasEnsures(p, i) {
-      let ek = self.nextLbl()
-      let ro = self.off("result")
-      io.println(format("\tstr\tx0, [x29, #{}]", ro))
-      self.loadErr(io)
-      io.println(format("\tcbnz\tx1, Lens{}", ek))
-      var eq = n.first
-      while eq != -1 {
-        if p.nodes[eq].kind == NK.reqd && p.nodes[eq].text == "ensures" {
-          let eok = self.nextLbl()
-          self.genExpr(p, p.kid(eq, 0), io)
-          io.println(format("\tcbnz\tx0, Lasrt{}", eok))
-          self.genTrap(p, eq, "assertion failed", io)
-          io.println(format("Lasrt{}:", eok))
-        }
-        eq = p.nodes[eq].next
-      }
-      io.println(format("Lens{}:", ek))
-      io.println(format("\tldr\tx0, [x29, #{}]", ro))
-    }
     // every exit funnels through here, so the armed defers run once, in reverse
     // (LIFO) order, around the return value
     let keepOpt = self.fnIsOpt(self.fnName)      // a T? result is x0 and x1
@@ -5417,6 +5388,29 @@ struct Arm {
       }
       if keepOpt { io.println("\tldp\tx0, x1, [sp], #16") }
       else { io.println("\tldr\tx0, [sp], #16") }
+    }
+    // `ensures <cond>`: checked on every normal return, once the result is
+    // computed and the defers have run, with `result` bound to it (not on an
+    // error return), as the bootstrap checks it
+    if self.hasEnsures(p, i) {
+      let ek = self.nextLbl()
+      let ro = self.off("result")
+      io.println(format("\tstr\tx0, [x29, #{}]", ro))
+      self.loadErr(io)
+      io.println(format("\tcbnz\tx1, Lens{}", ek))
+      var eq = n.first
+      while eq != -1 {
+        if p.nodes[eq].kind == NK.reqd && p.nodes[eq].text == "ensures" {
+          let eok = self.nextLbl()
+          self.genExpr(p, p.kid(eq, 0), io)
+          io.println(format("\tcbnz\tx0, Lasrt{}", eok))
+          self.genTrap(p, eq, "ensures failed", io)
+          io.println(format("Lasrt{}:", eok))
+        }
+        eq = p.nodes[eq].next
+      }
+      io.println(format("Lens{}:", ek))
+      io.println(format("\tldr\tx0, [x29, #{}]", ro))
     }
     self.epilogue(frame, io)
   }
@@ -5489,7 +5483,11 @@ struct Arm {
       }
       c = p.nodes[c].next
     }
-    io.println(format("Lfmt_tall:\t.asciz \"all {} tests passed\\n\"", nt))
+    if nt == 0 {                                // as `opo test` says it
+      io.println("Lfmt_tall:\t.asciz \"no tests to run\\n\"")
+    } else {
+      io.println(format("Lfmt_tall:\t.asciz \"all {} tests passed\\n\"", nt))
+    }
     io.println("\t.section __DATA,__data")
     io.println("\t.p2align 3")
     io.println("_opo_testbuf:\t.space 64")
@@ -7325,7 +7323,8 @@ test "T(x) is checked like the C backend; wrapTruncate keeps the low bits" {
 test "requires is an entry assertion; error.Variant is a value" {
   var io = FakeConsole{}
   emitAsm("error E { Bad }\nfunc f(lo: i32, hi: i32) -> i32\n  requires lo <= hi\n  ensures  result >= lo\n{\n return lo\n}\nfunc run() -> i32 { let e = error.Bad\n if e == error.Bad { return f(1, 2) }\n return 0 }", io)
-  assert(io.out.contains("opossum: assertion failed at"))   // the precondition traps
+  assert(io.out.contains("opossum: requires failed at"))    // the precondition traps
+  assert(io.out.contains("opossum: ensures failed at"))     // …and the postcondition
   assert(io.out.contains("cbnz\tx0, Lasrt"))
   assert(io.out.contains("bl\t_f"))                         // the body still runs
   assert(io.out.contains("mov\tx0, #1"))                    // error.Bad is code 1

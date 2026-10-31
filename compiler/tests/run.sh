@@ -9926,7 +9926,7 @@ PROG
     set -e
     if [ "$rqn" = "$rqc" ] && [ "$rqn" != "0" ] && \
        diff -q $SCRATCH/sm_req.nout $SCRATCH/sm_req.cout >/dev/null && \
-       grep -q "^opossum: assertion failed at " $SCRATCH/sm_req.nerr && \
+       grep -q "^opossum: requires failed at .*sm_req.opo:[0-9]*:[0-9]*$" $SCRATCH/sm_req.nerr && \
        ! grep -q never $SCRATCH/sm_req.nout; then
       printf '  ok    a violated "requires" traps under both backends (exit %s)\n' "$rqn"
     else
@@ -16245,7 +16245,7 @@ func main(ctx: Context) {
   println(clampTo(50, 0, 10))
 }
 PROG
-sh_traps ensures "assertion failed at $SCRATCH/f28_ensures.opo:4" nocmp
+sh_traps ensures "ensures failed at $SCRATCH/f28_ensures.opo:4:3" nocmp
 sed 's/if x > hi { return x }/if x > hi { return hi }/' $SCRATCH/f28_ensures.opo > $SCRATCH/f28_ensok.opo
 sh_runs ensok '5|0|10|'
 
@@ -16518,6 +16518,53 @@ elif command -v qemu-system-aarch64 >/dev/null 2>&1; then
   fi
 else
   printf "  skip  QEMU not installed — self-hosted bare-metal near-ties not booted\n"
+fi
+
+# the contract and assertion traps say what failed and where, as the C and
+# native backends now do: `requires failed` / `ensures failed` at the clause's
+# keyword, `assertion failed` at the call, with a column; `ensures` is checked
+# after the defers have run. A test run with no tests says so.
+cat > $SCRATCH/f28_contract.opo <<'PROG'
+profile app
+func half(a: i64) -> i64
+  requires a >= 0
+  ensures result * 2 == a
+{
+  defer eprintln("deferred")
+  return a / 2
+}
+func main(ctx: Context) {
+  println(half(8))
+  println(half(7))
+}
+PROG
+set +e
+./build/opo run selfhost/codegen_arm.opo $SCRATCH/f28_contract.opo > $SCRATCH/f28_contract.s 2>/dev/null
+clang $SCRATCH/f28_contract.s -o $SCRATCH/f28_contract.bin 2>/dev/null
+sh -c '"$0" > "$1" 2> "$2"' $SCRATCH/f28_contract.bin $SCRATCH/f28_contract.out $SCRATCH/f28_contract.eout 2>/dev/null
+ctrc=$?
+set -e
+if [ "$ctrc" = "134" ] && [ "$(tr '\n' '|' < $SCRATCH/f28_contract.eout)" = "deferred|deferred|opossum: ensures failed at $SCRATCH/f28_contract.opo:4:3|" ]; then
+  printf "  ok    a failed ensures traps after the defers: ensures failed at 4:3\n"
+else
+  printf "  FAIL  ensures after defers: rc %s, stderr '%s'\n" "$ctrc" "$(tr '\n' '|' < $SCRATCH/f28_contract.eout)"; status=1
+fi
+sed -e 's/println(half(7))/println(half(0 - 2))/' -e '/println(half(8))/d' $SCRATCH/f28_contract.opo > $SCRATCH/f28_requires.opo
+sh_traps requires "requires failed at $SCRATCH/f28_requires.opo:3:3" nocmp
+sh_trapprog assertcol '  var k = 3
+  assert(k == 4)'
+sh_traps assertcol "assertion failed at $SCRATCH/f28_assertcol.opo:4:3" nocmp
+printf 'profile app\nfunc helper() -> i64 { return 1 }\n' > $SCRATCH/f28_notests.opo
+set +e
+./build/opo run selfhost/codegen_arm.opo --test $SCRATCH/f28_notests.opo > $SCRATCH/f28_notests.s 2>/dev/null
+clang $SCRATCH/f28_notests.s -o $SCRATCH/f28_notests.bin 2>/dev/null
+ntout=$($SCRATCH/f28_notests.bin 2>&1)
+ntrc=$?
+set -e
+if [ "$ntrc" = "0" ] && [ "$ntout" = "no tests to run" ]; then
+  printf "  ok    a self-hosted test run with no tests says 'no tests to run' and exits 0\n"
+else
+  printf "  FAIL  no-test run: rc %s '%s'\n" "$ntrc" "$ntout"; status=1
 fi
 
 echo
