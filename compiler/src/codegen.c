@@ -2532,11 +2532,16 @@ static void gen_call(Gen *g, Node *n) {
     Ty t = arg ? infer(g, arg) : TY_STR;
     /* a number is rendered into a statement temporary (it was never freed) */
     int numtmp = arg && (t == TY_INT || t == TY_FLOAT) && tmp_open(g);
-    if (!arg) bemit(&g->out, "\"\"");
+    /* the texts are string literals with headers, as every string printed
+     * is: the printer reads its length from the header (opo_put) */
+    if (!arg) gen_str_lit(g, "", 0);
     else if (t == TY_INT && is_unsigned_arg(g, arg)) { bemit(&g->out, "opo_format(\"%llu\", (unsigned long long)("); gen_expr(g, arg); bemit(&g->out, "))"); }
     else if (t == TY_INT) { bemit(&g->out, "opo_format(\"%lld\", (long long)("); gen_expr(g, arg); bemit(&g->out, "))"); }
     else if (t == TY_FLOAT) { bemit(&g->out, "opo_format(\"%s\", opo_g((char[32]){0}, (double)("); gen_expr(g, arg); bemit(&g->out, ")))"); }
-    else if (t == TY_BOOL) { bemit(&g->out, "(("); gen_expr(g, arg); bemit(&g->out, ") ? \"true\" : \"false\")"); }
+    else if (t == TY_BOOL) {
+      bemit(&g->out, "(("); gen_expr(g, arg); bemit(&g->out, ") ? ");
+      gen_str_lit(g, "true", 4); bemit(&g->out, " : "); gen_str_lit(g, "false", 5); bemit(&g->out, ")");
+    }
     else gen_borrow(g, arg);
     if (numtmp) bemit(&g->out, ")");
     char tail[24];
@@ -2637,7 +2642,7 @@ static void gen_call(Gen *g, Node *n) {
       bemit(&g->out, base);
       bemit(&g->out, suffix);
       bemit(&g->out, "(");
-      if (arg) gen_borrow(g, arg); else bemit(&g->out, "\"\"");
+      if (arg) gen_borrow(g, arg); else gen_str_lit(g, "", 0);
       bemit(&g->out, ")");
       return;
     }
@@ -8122,10 +8127,17 @@ static const char *RUNTIME =
     "  char *buf = opo_str_alloc((size_t)n);\n"
     "  va_start(ap, fmt); vsnprintf(buf, (size_t)n + 1, fmt, ap); va_end(ap);\n"
     "  return buf;\n}\n"
-    "static void opo_println(const char *s){ printf(\"%s\\n\", s); }\n"
-    "static void opo_print(const char *s){ fputs(s, stdout); }\n"
-    "static void opo_eprintln(const char *s){ fprintf(stderr, \"%s\\n\", s); }\n"
-    "static void opo_eprint(const char *s){ fputs(s, stderr); }\n"
+    /* a string prints as all of its bytes, as many as its length (§5): a 0
+       byte inside one (read from a file) cut the line short */
+    "static long long opo_str_blen(const char *s);\n"
+    /* not inlined: a C string with no header (one from outside) must be read
+       as memory, not as a literal clang can see the bounds of */
+    "static __attribute__((noinline)) void opo_put(const char *s, FILE *f){\n"
+    "  if (s) fwrite(s, 1, (size_t)opo_str_blen(s), f); }\n"
+    "static void opo_println(const char *s){ opo_put(s, stdout); fputc('\\n', stdout); }\n"
+    "static void opo_print(const char *s){ opo_put(s, stdout); }\n"
+    "static void opo_eprintln(const char *s){ opo_put(s, stderr); fputc('\\n', stderr); }\n"
+    "static void opo_eprint(const char *s){ opo_put(s, stderr); }\n"
     "static void opo_println_int(long long v){ printf(\"%lld\\n\", v); }\n"
     "static void opo_print_int(long long v){ printf(\"%lld\", v); }\n"
     "static void opo_println_u64(unsigned long long v){ printf(\"%llu\\n\", v); }\n"
@@ -8395,15 +8407,19 @@ static const char *RUNTIME =
     /* capabilities: Console / FileSystem / args — one concrete type each, with a
      * runtime flag so a Fake is the same C type as the real one */
     "typedef struct { char *s; size_t len, cap; } OpoStrBuf;\n"
-    "static void opo_sbuf_add(OpoStrBuf *b, const char *s){ size_t n=strlen(s);\n"
+    /* n bytes of s; a string's are its length's worth (opo_str_blen), read
+       in a call clang cannot fold, as opo_put's are */
+    "static void opo_sbuf_addn(OpoStrBuf *b, const char *s, size_t n){\n"
     "  if (b->len+n+1>b->cap){ b->cap=(b->len+n+1)*2; b->s=realloc(b->s,b->cap);} \n"
     "  memcpy(b->s+b->len,s,n); b->len+=n; b->s[b->len]=0; }\n"
+    "static __attribute__((noinline)) void opo_sbuf_add(OpoStrBuf *b, const char *s){\n"
+    "  if (s) opo_sbuf_addn(b, s, (size_t)opo_str_blen(s)); }\n"
     "typedef struct { OpoStrBuf *buf; } OpoConsole; /* buf!=NULL => captures (fake) */\n"
     "static OpoConsole opo_console_real(void){ OpoConsole c; c.buf=NULL; return c; }\n"
     "static OpoConsole opo_console_fake(void){ OpoConsole c; c.buf=calloc(1,sizeof(OpoStrBuf)); return c; }\n"
     "static void opo_console_write(OpoConsole c, const char *s, int nl, int err){\n"
-    "  if (c.buf){ opo_sbuf_add(c.buf,s); if(nl) opo_sbuf_add(c.buf,\"\\n\"); }\n"
-    "  else { FILE *f=err?stderr:stdout; fputs(s,f); if(nl) fputc('\\n',f); } }\n"
+    "  if (c.buf){ opo_sbuf_add(c.buf,s); if(nl) opo_sbuf_addn(c.buf,\"\\n\",1); }\n"
+    "  else { FILE *f=err?stderr:stdout; opo_put(s,f); if(nl) fputc('\\n',f); } }\n"
     "static const char *opo_console_out(OpoConsole c){\n"
     "  return (c.buf&&c.buf->s) ? opo_str_dup_n(c.buf->s, c.buf->len) : opo_str_dup_n(\"\", 0); }\n"
     "typedef struct { int fake; OpoMap files; } OpoFS;\n"

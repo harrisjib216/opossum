@@ -4652,6 +4652,28 @@ else
   printf "  FAIL  a string holding a 0 byte (rc %s): %s %s\n" "$snrc" "$(tr '\n' '|' < $SCRATCH/opo_strnul.out)" \
     "$(cat $SCRATCH/opo_strnul.err)"; status=1
 fi
+# …and it prints as all of its bytes: println, print, eprintln and a
+# Console's println wrote it up to the 0 byte ("ab"), as fputs and %s stop
+cat > $SCRATCH/opo_strnulp.opo <<SNPEOF
+profile app
+func main(ctx: Context) {
+  let f = ctx.fs.readAll("$SCRATCH/opo_strnul.bin") catch { return }
+  println(f)
+  print(f[2..<5])
+  println("|")
+  eprintln(f)
+  ctx.io.println(f)
+}
+SNPEOF
+./build/opo run $SCRATCH/opo_strnulp.opo > $SCRATCH/opo_strnulp.out 2> $SCRATCH/opo_strnulp.err || true
+printf 'ab\000cd\n\000cd|\nab\000cd\n' > $SCRATCH/opo_strnulp.want
+printf 'ab\000cd\n' > $SCRATCH/opo_strnulp.ewant
+if cmp -s $SCRATCH/opo_strnulp.want $SCRATCH/opo_strnulp.out && cmp -s $SCRATCH/opo_strnulp.ewant $SCRATCH/opo_strnulp.err; then
+  printf "  ok    a string holding a 0 byte prints all of its bytes (println, print, eprintln, Console)\n"
+else
+  printf "  FAIL  printing a string holding a 0 byte gave: %s / %s\n" "$(od -c < $SCRATCH/opo_strnulp.out | tr '\n' ' ')" \
+    "$(od -c < $SCRATCH/opo_strnulp.err | tr '\n' ' ')"; status=1
+fi
 # …and `.len` reads the header in O(1): a `while i < s.len` loop that cannot
 # hoist the strlen (it appends to a List) took 64 s over 2 MB; over 4 MB it is
 # well under a second. The C emitted for `.len` calls no strlen, nor does the
