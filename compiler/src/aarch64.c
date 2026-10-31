@@ -1381,10 +1381,11 @@ static int if_value_scalar(Asm *a, Node *n) {
  * `switch next() { 5 => … 6 => … }` called next() once per arm (a range
  * pattern twice) and each test saw another value. */
 static Token sw_subj_name(void) { return tok_lit("switch#"); }
-/* the subject's class: a float compares with fcmp, an unsigned integer's
- * range with the unsigned conditions */
-enum { SWS_INT, SWS_UINT, SWS_FLOAT };
+/* the subject's class: a float compares with fcmp, a string by contents, an
+ * unsigned integer's range with the unsigned conditions */
+enum { SWS_INT, SWS_UINT, SWS_FLOAT, SWS_STR };
 static int sw_subj_class(Asm *a, Node *subj) {
+  if (is_str_expr(a, subj)) return SWS_STR;
   if (expr_type(a, subj) == T_FLOAT) return SWS_FLOAT;
   const NumK *k = num_of(a, subj);
   return (k && !k->is_signed) ? SWS_UINT : SWS_INT;
@@ -1401,7 +1402,8 @@ static int sw_subj_store(Asm *a, Node *sw, int cls) {
   }
   return off;
 }
-/* compare the subject in its slot with `val`: the flags hold subject vs val */
+/* compare the subject in its slot with `val`: the flags hold subject vs val
+ * (for a string, strcmp's result vs 0) */
 static void sw_subj_cmp(Asm *a, int off, int cls, Node *val) {
   if (cls == SWS_FLOAT) {
     gen_as(a, val, T_FLOAT);
@@ -1409,7 +1411,15 @@ static void sw_subj_cmp(Asm *a, int off, int cls, Node *val) {
     return;
   }
   gen_borrow(a, val);
-  bfmt(&a->text, "\tmov\tx1, x0\n\tldr\tx0, [x29, #%d]\n\tcmp\tx0, x1\n", off);
+  bfmt(&a->text, "\tmov\tx1, x0\n\tldr\tx0, [x29, #%d]\n", off);
+  if (cls == SWS_STR) {
+    /* a string pattern matches by contents, as `==` does (F46): comparing
+     * the addresses missed every subject that was not that very literal.
+     * strcmp's int result goes up to bit 63 first (see `==`). */
+    bput(&a->text, "\tbl\t_strcmp\n\tmov\tx1, #32\n\tlsl\tx0, x0, x1\n\tcmp\tx0, #0\n");
+  } else {
+    bput(&a->text, "\tcmp\tx0, x1\n");
+  }
 }
 /* branch to Lsw<hit> when one of the arm's patterns matches the subject */
 static void sw_arm_tests(Asm *a, Node *arm, int off, int cls, int hit) {

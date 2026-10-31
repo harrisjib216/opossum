@@ -12181,6 +12181,65 @@ for b in run native obj; do
 done
 
 echo
+echo "== F46: a switch on a string compares contents (C, native, obj) =="
+# An arm compared the subject's address with its literal's: pick(format("{}",
+# "a")) printed "missed" in both backends, though the two strings are ==, and
+# natively even pick("a") missed (each literal use has its own address). A
+# string pattern matches by contents now, as == does, in an expression or a
+# statement switch, for every value of a multi-value arm.
+cat > $SCRATCH/opo_swstr.opo <<'PROG'
+profile app
+func pick(s: string) -> string {
+  return switch s {
+    "a" => "matched"
+    "b", "c" => "bc"
+    else => "missed"
+  }
+}
+func stmt(s: string) -> i64 {
+  var r: i64 = 0
+  switch s {
+    "a" => { r = 1 }
+    "b", "c" => { r = 2 }
+    else => { r = 3 }
+  }
+  return r
+}
+func main(ctx: Context) {
+  ctx.io.println(pick("a"))
+  ctx.io.println(pick(format("{}", "a")))
+  ctx.io.println(pick(format("{}", "c")))
+  ctx.io.println(pick("ab"))
+  ctx.io.println(pick(""))
+  ctx.io.println(stmt(format("{}", "b")))
+  ctx.io.println(stmt("a"))
+  ctx.io.println(stmt("a "))
+  let k: i64 = 4
+  let v = switch format("a{}", k) {
+    "a3" => "three"
+    "a4" => "four"
+    else => "other"
+  }
+  ctx.io.println(v)
+  let ws = ["x", "yy", "x"]
+  for w in ws {
+    switch w {
+      "x" => ctx.io.println("an x")
+      else => ctx.io.println(format("other {}", w))
+    }
+  }
+}
+PROG
+for b in run native obj; do
+  sso=$(./build/opo $b $SCRATCH/opo_swstr.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$sso" = "matched|matched|bc|missed|missed|2|1|3|four|an x|other yy|an x|" ]; then
+    printf "  ok    %s: a string switch arm matches by contents\n" "$b"
+  else
+    printf "  FAIL  %s string switch: %s (want matched|matched|bc|missed|missed|2|1|3|four|an x|other yy|an x|)\n" "$b" "$sso"; status=1
+  fi
+done
+
+echo
 echo "== a \`break\` value names the innermost binding (C, native) =="
 # A value loop was typed by its `break` value against the names outside the
 # loop, before the body's own names were bindings: under an outer `x: i64`,

@@ -6141,6 +6141,14 @@ static void emit_pat_cond(Gen *g, Node *subj, const char *sv, Node *pat) {
     bemit(&g->out, pat->tok.kind == TOK_RANGE_CLOSED ? " <= " : " < ");
     gen_expr(g, pat->kids[1]);
     bemit(&g->out, ")");
+  } else if (is_string(g, subj) && is_string(g, pat)) {
+    /* a string pattern matches by contents, as `==` does (F46): comparing
+     * the pointers missed every subject that was not the literal itself */
+    bemit(&g->out, "opo_streq(");
+    emit_subj(g, subj, sv);
+    bemit(&g->out, ", ");
+    gen_borrow(g, pat);
+    bemit(&g->out, ")");
   } else {
     bemit(&g->out, "(");
     emit_subj(g, subj, sv);
