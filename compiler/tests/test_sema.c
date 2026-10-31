@@ -255,6 +255,7 @@ int main(void) {
   expect("bool switch expression with true and false ok",
          "func f(b: bool) -> i32 { return switch b { true => 1  false => 0 } }", 0);
   expect("enum sema cannot see stays quiet (backend traps instead)",
+         "comp if true { enum Arch { arm, x86 } }\n"
          "func f(a: Arch) -> i32 { return switch a { Arch.arm => 1 } }", 0);
   expect("bare names no enum declares stay quiet",
          "func f(g: func() -> Thing) -> i32 { return switch g() { alpha => 1  beta => 2 } }", 0);
@@ -802,6 +803,16 @@ int main(void) {
          "var width: i64 = 3\nstruct G { cells: [width]i64 }", SEMA_E_ARRAY_LEN);
   expect("constant lengths ok",
          "const N = 4\nfunc f() { const M = 2\n var a: [N]i64\n var b: [M * 2]i64\n var c: [3]i64 }",
+         0);
+
+  /* a type name is declared */
+  expect("an undeclared type", "func f() { let x: Foo = 3 }", SEMA_E_UNKNOWN_FN);
+  expect("an undeclared result type", "func f() -> Bar { return 1 }", SEMA_E_UNKNOWN_FN);
+  expect("an undeclared element type", "func f() { var l = List<Baz>{} }", SEMA_E_UNKNOWN_FN);
+  expect("built-in, declared, any-width, generic and opaque-pointee types ok",
+         "struct P { x: i64 }\nfunc g<T>(x: T, xs: []T) -> T { return x }\n"
+         "func f(c: Context, fs: FileSystem, p: *Opaque, q: [*]u8) -> P { let y: u3 = 1\n"
+         " var l = List<P>{}\n var m = Map<string, []i64>{}\n let o: P? = null\n return P{ x: 1 } }",
          0);
 
   if (failures == 0) {

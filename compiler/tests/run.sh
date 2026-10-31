@@ -14934,6 +14934,23 @@ else
 fi
 
 echo
+echo "== a type name is declared =="
+# `let x: Foo = 3` with no `Foo` passed sema; natively it printed 3 (the binding
+# was an integer), and C refused it as an unsupported variable type. A type name
+# is a built-in one, a declared or imported one, an integer of any width, or a
+# type variable; what a pointer points at may stay opaque. Anything else is E0070.
+printf 'profile app\nstruct P { x: i64 }\nfunc main(ctx: Context) {\n  let x: Foo = 3\n  ctx.io.println(x)\n}\n' > $SCRATCH/opo_utype.opo
+ut_ok=1
+for drv in check run native; do
+  set +e; ./build/opo $drv $SCRATCH/opo_utype.opo > $SCRATCH/utype.txt 2>&1; trc=$?; set -e
+  if [ "$trc" -eq 0 ] || ! grep -q 'opo_utype.opo:4:10: error\[E0070\]: .Foo. is not declared' $SCRATCH/utype.txt ||
+     ! grep -q ': 1 error(s)' $SCRATCH/utype.txt; then
+    printf "  FAIL  opo %s of let x: Foo: rc %s: %s\n" "$drv" "$trc" "$(tr '\n' ' ' < $SCRATCH/utype.txt)"; status=1; ut_ok=0
+  fi
+done
+[ "$ut_ok" = 1 ] && printf "  ok    let x: Foo = 3 with no Foo is error[E0070] at 4:10, in check, run and native\n"
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

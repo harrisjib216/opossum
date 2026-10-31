@@ -5232,6 +5232,23 @@ static void check_name_declared(Ctx *c, Token t) {
       t.len, t.start);
 }
 
+/* `let x: Foo = 3` with no `Foo`: a type name nothing declares. It passed
+ * sema, and natively the binding was an integer (it printed 3). A type name
+ * is a built-in one, a declared or imported one, or a type variable. What a
+ * pointer points at may stay opaque (§15's `frame: *TrapFrame`). */
+static void check_type_declared(Ctx *c, Node *t, int depth) {
+  if (!t || depth > 16 || t->kind == ND_TYPE_PTR || t->kind == ND_TYPE_MANYPTR) return;
+  if (t->kind == ND_TYPE_NAME && !scope_lookup(c->scope, t->tok) &&
+      !is_width_int_name(t->tok) &&
+      !is_builtin_type_value(t->tok) && !is_tvar_type(c, (Type){T_NAMED, 0, t->tok}) &&
+      !comp_if_declares(c->t->root, t->tok, 0))
+    ERR(c, SEMA_E_UNKNOWN_FN, t->tok, "`%.*s` is not declared: no type has this name",
+        t->tok.len, t->tok.start);
+  for (int i = 0; i < t->nkids; i++)
+    if (is_type_kind(t->kids[i]->kind) || t->kids[i]->kind == ND_TYPE_ARGS)
+      check_type_declared(c, t->kids[i], depth + 1);
+}
+
 /* a name that heads a member path or a call, or that a switch pattern names:
  * its own rules judge it, so only its visibility here */
 static void check_head(Ctx *c, Node *k) {
@@ -5715,9 +5732,11 @@ static void check(Ctx *c, Node *n) {
     case ND_TYPE_ARGS:
     case ND_RET:
       check_type_visible(c, n, 0);
+      check_type_declared(c, n, 0);
       return;
     case ND_TYPE_ARRAY:
       check_type_visible(c, n, 0);
+      check_type_declared(c, n, 0);
       if (n->nkids > 0) check(c, n->kids[0]); /* the length expression */
       /* `var a: [w]i64` with `var w = 3`: the length of a `[N]T` is known at
        * compile time (§5). C made a field of one empty and trapped on a
@@ -5775,7 +5794,10 @@ static void check_func(Ctx *c, Node *fn) {
 
   /* a signature reaches for type names as much as a body does (§14) */
   for (int i = 0; i < fn->nkids; i++) {
-    if (fn->kids[i]->kind == ND_RET) check_type_visible(&fc, fn->kids[i], 0);
+    if (fn->kids[i]->kind == ND_RET) {
+      check_type_visible(&fc, fn->kids[i], 0);
+      check_type_declared(&fc, fn->kids[i], 0);
+    }
     if (fn->kids[i]->kind != ND_PARAMS) continue;
     Node *ps = fn->kids[i];
     for (int j = 0; j < ps->nkids; j++)
