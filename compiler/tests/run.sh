@@ -16104,6 +16104,76 @@ PROG
 sh_runs bigu64 '18446744073709551615|true|18446744073709551614|'
 sh_same bigu64
 
+# a struct is a value (§5): binding, assigning, returning, storing it in a
+# field, a list, a Map or a payload copies it, nested struct values too. A
+# struct was one shared heap block: `var b = a; b.x = 99` changed a, and so did
+# writing to a copy returned from a method, a parameter copied into a var, or a
+# list element read into a var.
+cat > $SCRATCH/f28_structval.opo <<'PROG'
+profile app
+struct P { x: i64, y: i64 }
+struct Line { a: P, b: P, name: string }
+struct Holder {
+  p: P
+  xs: List<i64>
+  func get(self: *Holder) -> P { return self.p }
+  func bump(self: *Holder) { self.p.x = self.p.x + 1 }
+}
+func twice(p: P) -> P {
+  var q = p
+  q.x = q.x * 2
+  return q
+}
+func main(ctx: Context) {
+  var a = P{ x: 1, y: 2 }
+  var b = a
+  b.x = 99
+  let t = twice(a)
+  println(format("{} {} {}", a.x, b.x, t.x))
+  let k = a
+  a.y = 3
+  println(k.y)
+  var h = Holder{ p: a, xs: List<i64>{} }
+  a.x = 7
+  var g = h.get()
+  g.x = 50
+  h.bump()
+  println(format("{} {}", h.p.x, g.x))
+  var h2 = h
+  h2.p.x = 40
+  h2.xs.append(5)
+  println(format("{} {}", h.p.x, h.xs.len))
+  var ps = List<P>{}
+  ps.append(a)
+  var e = ps[0]
+  e.x = 1000
+  ps[0] = P{ x: 5, y: 6 }
+  println(format("{} {} {}", ps[0].x, ps[0].y, e.x))
+  for q in ps {
+    ps[0].x = 11
+    println(q.x)
+  }
+  var l1 = Line{ a: a, b: P{ x: 3, y: 4 }, name: "l" }
+  var l2 = l1
+  l2.a.x = 100
+  println(format("{} {}", l1.a.x, l1 == l2))
+  l2.a.x = l1.a.x
+  println(l1 == l2)
+}
+PROG
+sh_runs structval '1 99 2|2|2 50|2 0|5 6 1000|5|7 false|true|'
+sh_same structval
+cat > $SCRATCH/f28_structarr.opo <<'PROG'
+profile app
+struct Grid { cells: [4]i64 }
+func main(ctx: Context) {
+  let g = Grid{ cells: [1, 2, 3, 4] }
+  var h = g
+  println(h.cells[0])
+}
+PROG
+f28_rejects structarr 'which holds the array field `cells`'
+
 echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"

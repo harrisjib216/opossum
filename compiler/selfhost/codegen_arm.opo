@@ -68,6 +68,9 @@ struct Arm {
   fnOpts: List<bool>         // parallel to fnNames: it returns T? (x0 payload, x1 presence)
   fnOwner: List<string>      // parallel to fnNames: the struct a method belongs to ("" = free)
   okBig: List<i32>           // literals of 2^63 or more that meet a u64 (see vFits)
+  scopePtr: List<bool>       // parallel to scopeNames: the local holds a pointer (`*T`, `&x`)
+  fnPtrs: List<bool>         // parallel to fnNames: it returns a pointer `*T`
+  sfPtr: List<bool>          // parallel to sfStruct: the field is a pointer `*T`
   fpOpt: List<bool>          // parallel to fpFn: the parameter is T? (two registers)
   sfOpt: List<bool>          // parallel to sfStruct: the field is T? (one word, a reference)
 
@@ -1310,6 +1313,133 @@ struct Arm {
     if p.nodes[i].text != "" { return p.kid(i, 0) }
     return p.kid(i, 1)
   }
+  // ---- §5: a struct is a value ------------------------------------------------
+  // A struct value lives behind its address (a heap block, a list element, or
+  // inline in a frame); a `*T` is an address too, but copying one does not
+  // copy what it points to. These say which an expression is.
+  func isPtrLocal(self: *Arm, name: string) -> bool {
+    var k = 0
+    while k < self.scopeNames.len {
+      if self.scopeNames[k] == name { return self.scopePtr[k] }
+      k = k + 1
+    }
+    return false
+  }
+  func fieldIsPtr(self: *Arm, st: string, field: string) -> bool {
+    var k = 0
+    while k < self.sfStruct.len {
+      if self.sfStruct[k] == st && self.sfField[k] == field { return self.sfPtr[k] }
+      k = k + 1
+    }
+    return false
+  }
+  func fnIsPtr(self: *Arm, owner: string, name: string) -> bool {
+    var k = 0
+    while k < self.fnNames.len {
+      if self.fnNames[k] == name && (owner == "" || self.fnOwner[k] == owner) { return self.fnPtrs[k] }
+      k = k + 1
+    }
+    return false
+  }
+  func isPtrExpr(self: *Arm, p: *Parser, i: i32) -> bool {
+    let n = p.nodes[i]
+    if n.kind == NK.name { return self.isPtrLocal(n.text) }
+    if n.kind == NK.unop { return n.text == "&" }
+    if n.kind == NK.member && p.nodes[p.kid(i, 0)].kind == NK.name && self.isEnumName(p.nodes[p.kid(i, 0)].text) {
+      return false
+    }
+    if n.kind == NK.member { return self.fieldIsPtr(self.exprType(p, p.kid(i, 0)), n.text) }
+    if n.kind == NK.call {
+      if n.text.len > 0 { return self.localType(n.text) != "fn" && self.fnIsPtr("", n.text) }
+      let callee = n.first
+      if p.nodes[callee].kind != NK.member { return false }
+      let recv = p.kid(callee, 0)
+      var st = self.exprType(p, recv)
+      if p.nodes[recv].kind == NK.name && self.isStructName(p.nodes[recv].text) { st = p.nodes[recv].text }
+      return self.isStructName(st) && self.fnIsPtr(st, p.nodes[callee].text)
+    }
+    return false
+  }
+  // the struct whose VALUE expression i is ("" for anything else, a pointer too)
+  func structVal(self: *Arm, p: *Parser, i: i32) -> string {
+    let t = self.exprType(p, i)
+    if !self.isStructName(t) || self.isPtrExpr(p, i) { return "" }
+    return t
+  }
+  // a value nothing else holds: a literal, or what a call returns (a result is
+  // always a copy of its own: see the `ret` lowering)
+  func isFresh(self: *Arm, p: *Parser, i: i32) -> bool {
+    let n = p.nodes[i]
+    if n.kind == NK.structlit { return true }
+    if n.kind == NK.tryx { return self.isFresh(p, p.kid(i, 0)) }
+    if n.kind != NK.call { return false }
+    // a user function's or method's result; not `xs.get(i)`, which is the
+    // element's own address
+    if n.text.len > 0 { return self.isDeclaredFn(n.text) && self.localType(n.text) != "fn" }
+    let callee = n.first
+    if p.nodes[callee].kind != NK.member { return false }
+    let recv = p.kid(callee, 0)
+    if p.nodes[recv].kind == NK.name && self.isStructName(p.nodes[recv].text) { return true }
+    return self.isStructName(self.exprType(p, recv))
+  }
+  // x0 = the address of a struct value of type st → x0 = a heap copy of its
+  // own, unless it is fresh already
+  func dupIfShared(self: *Arm, p: *Parser, v: i32, st: string, io: Console) {
+    if st == "" || self.isFresh(p, v) { return }
+    io.println(format("\tbl\t_opo_dup_{}", st))
+  }
+  // x0 = a struct value's address → copied into the inline local at frame
+  // offset o
+  func copyInto(self: *Arm, o: i32, st: string, io: Console) {
+    io.println("\tmov\tx1, x0")
+    io.println(format("\tadd\tx0, x29, #{}", o))
+    io.println(format("\tbl\t_opo_cp_{}", st))
+  }
+  // x0 = an optional struct's payload, x1 its presence: a present payload
+  // becomes a copy of its own
+  func dupPresent(self: *Arm, st: string, io: Console) {
+    let k = self.nextLbl()
+    io.println(format("\tcbz\tx1, Lnodup{}", k))
+    io.println("\tstr\tx1, [sp, #-16]!")
+    io.println(format("\tbl\t_opo_dup_{}", st))
+    io.println("\tldr\tx1, [sp], #16")
+    io.println(format("Lnodup{}:", k))
+  }
+  func dupOptIfShared(self: *Arm, p: *Parser, v: i32, name: string, io: Console) {
+    let st = self.localType(name)
+    if !self.isStructName(st) || self.isFresh(p, v) || self.isNullLit(p, v) || self.isPtrExpr(p, v) { return }
+    self.dupPresent(st, io)
+  }
+  // the array field a copy of struct st (or a struct value it holds) would
+  // have to copy, "" if none: an array is a shared list here, and a `[N]T`
+  // copies while a `[]T` shares, which this backend cannot tell apart
+  func arrayFieldOf(self: *Arm, st: string, depth: i32) -> string {
+    if depth > 8 { return "" }
+    var k = 0
+    while k < self.sfStruct.len {
+      if self.sfStruct[k] == st && !self.sfPtr[k] {
+        if self.sfType[k] == "[]" { return self.sfField[k] }
+        if self.isStructName(self.sfType[k]) {
+          let inner = self.arrayFieldOf(self.sfType[k], depth + 1)
+          if inner != "" { return inner }
+        }
+      }
+      k = k + 1
+    }
+    return ""
+  }
+  // a struct with no nested value to copy deeply: a word-for-word copy is a copy
+  func structFlat(self: *Arm, st: string) -> bool {
+    var k = 0
+    while k < self.sfStruct.len {
+      if self.sfStruct[k] == st && !self.sfPtr[k] {
+        let ft = self.sfType[k]
+        if self.isStructName(ft) || ft == "List" || ft == "[]" { return false }
+      }
+      k = k + 1
+    }
+    return true
+  }
   // gather params/lets/for-vars of a function into fixed 8-byte frame slots
   func collect(self: *Arm, p: *Parser, i: i32) {
     let n = p.nodes[i]
@@ -1326,6 +1456,10 @@ struct Arm {
         var kind: i32 = 0
         var size: i32 = 8
         var elem = ""
+        var isPtr = false
+        var isOpt = false
+        if n.kind == NK.param { isOpt = n.opt }
+        else if n.kind == NK.letd { isOpt = self.letIsOpt(p, i) }
         if n.kind == NK.param {
           ty = if n.typ != "" { n.typ } else { "i32" }
           // an unannotated `self` receiver takes the enclosing struct's type,
@@ -1334,18 +1468,22 @@ struct Arm {
           elem = n.typ2                            // a List<T> param keeps T
           if ty == "[]" { ty = "List" }            // a []T param is a List too
           if self.isStructName(ty) { kind = 2 }   // struct params arrive by pointer
+          isPtr = n.ptr
         } else if n.kind == NK.letd {
           ty = self.letDeclType(p, i)
           elem = self.letDeclElem(p, i)
-          if self.isStructName(ty) { kind = 2 }   // struct values are held by pointer
+          isPtr = n.ptr || (n.typ == "" && n.first != -1 && self.isPtrExpr(p, p.kid(i, 0)))
+          if self.isStructName(ty) {
+            // a struct VALUE is stored inline, in the frame, and binding one
+            // copies it (§5): it used to hold the source's address, so after
+            // `var b = a`, `b.x = 99` changed a. A pointer stays a pointer.
+            if isPtr || isOpt { kind = 2 } else { kind = 1  size = self.elemSize(ty) }
+          }
         } else {
-          // for v in <iterable>: a struct element binds by address
+          // for v in <iterable>: a struct element is copied out, as a value
           ty = self.forDeclType(p, i)
-          if self.isStructName(ty) { kind = 2 }
+          if self.isStructName(ty) { kind = 1  size = self.elemSize(ty) }
         }
-        var isOpt = false
-        if n.kind == NK.param { isOpt = n.opt }
-        else if n.kind == NK.letd { isOpt = self.letIsOpt(p, i) }
         if isOpt {                                 // T?: the payload, then presence
           size = 16
           self.optNames.append(n.text)
@@ -1355,6 +1493,7 @@ struct Arm {
         self.scopeTypes.append(ty)
         self.scopeKinds.append(kind)
         self.scopeElem.append(elem)
+        self.scopePtr.append(isPtr)
         self.cursor = self.cursor + size
         if n.typ == "[]" || (n.kind == NK.letd && n.typ == "" && n.first != -1 &&
                              p.nodes[p.kid(i, 0)].kind == NK.arraylit) {
@@ -1374,6 +1513,7 @@ struct Arm {
           self.scopeTypes.append(bt)
           self.scopeKinds.append(0)
           self.scopeElem.append("")
+          self.scopePtr.append(false)
           self.cursor = self.cursor + 8
         }
         if p.nodes[bf].kind == NK.param { bi = bi + 1 }
@@ -1386,6 +1526,7 @@ struct Arm {
       self.scopeTypes.append(self.exprType(p, p.kid(i, 0)))   // i32 a string printed its address
       self.scopeKinds.append(0)
       self.scopeElem.append("")
+      self.scopePtr.append(false)
       self.cursor = self.cursor + 8
     }
     if n.kind == NK.binop && n.text == "catch" && n.typ != "" && self.off(n.typ) < 0 {
@@ -1394,6 +1535,7 @@ struct Arm {
       self.scopeTypes.append("error")
       self.scopeKinds.append(0)
       self.scopeElem.append("")
+      self.scopePtr.append(false)
       self.cursor = self.cursor + 8
     }
     if n.kind == NK.defr {
@@ -1670,6 +1812,11 @@ struct Arm {
           if p.nodes[c].first != -1 {
             self.genExpr(p, p.nodes[c].first, io)
             self.coerce(p, p.nodes[c].first, self.fieldType(n.text, p.nodes[c].text), io)
+            let fst = self.fieldType(n.text, p.nodes[c].text)
+            if self.isStructName(fst) && !self.fieldIsPtr(n.text, p.nodes[c].text) &&
+               !self.isPtrExpr(p, p.nodes[c].first) && !self.isNullLit(p, p.nodes[c].first) {
+              self.dupIfShared(p, p.nodes[c].first, fst, io)   // the field's own copy
+            }
           } else { io.println("\tmov\tx0, #0") }
           io.println("\tldr\tx1, [sp]")
           io.println(format("\tstr\tx0, [x1, #{}]", foff))
@@ -1727,7 +1874,10 @@ struct Arm {
       }
     } else if n.kind == NK.unop {
       if n.text == "&" {
-        self.genAddr(p, p.kid(i, 0), io)   // &x — struct values are already by-pointer
+        // &x: a struct value is an address already (a field holding one holds
+        // that address: its own slot's address was a pointer to a pointer)
+        if self.isStructName(self.exprType(p, p.kid(i, 0))) { self.genExpr(p, p.kid(i, 0), io) }
+        else { self.genAddr(p, p.kid(i, 0), io) }
         return
       }
       self.genExpr(p, p.kid(i, 0), io)
@@ -1764,38 +1914,17 @@ struct Arm {
         return
       }
       if (n.text == "==" || n.text == "!=") && self.isStructName(self.exprType(p, p.kid(i, 0))) {
-        // two struct values compare field by field; both operands are
-        // addresses, so a pointer compare would answer the wrong question
+        // two struct values compare field by field (_opo_eq_S, which follows
+        // nested struct values too); both operands are addresses, so a
+        // pointer compare would answer the wrong question
         let sn = self.exprType(p, p.kid(i, 0))
-        let nf = self.fieldCount(sn)
-        let id = self.nextLbl()
         self.genExpr(p, p.kid(i, 0), io)
         io.println("\tstr\tx0, [sp, #-16]!")
         self.genExpr(p, p.kid(i, 1), io)
         io.println("\tstr\tx0, [sp, #-16]!")
-        var f: i32 = 0
-        while f < nf {
-          let ft = self.fieldTypeAt(sn, f)
-          io.println("\tldr\tx9, [sp, #16]")
-          io.println("\tldr\tx10, [sp]")
-          if ft == "string" {
-            io.println(format("\tldr\tx0, [x9, #{}]", f * 8))
-            io.println(format("\tldr\tx1, [x10, #{}]", f * 8))
-            io.println("\tbl\t_strcmp")
-            io.println("\tcmp\tx0, #0")
-          } else {
-            io.println(format("\tldr\tx3, [x9, #{}]", f * 8))
-            io.println(format("\tldr\tx4, [x10, #{}]", f * 8))
-            io.println("\tcmp\tx3, x4")
-          }
-          io.println(format("\tb.ne\tLsne{}", id))
-          f = f + 1
-        }
-        io.println("\tmov\tx0, #1")
-        io.println(format("\tb\tLsed{}", id))
-        io.println(format("Lsne{}:", id))
-        io.println("\tmov\tx0, #0")
-        io.println(format("Lsed{}:", id))
+        io.println("\tldr\tx0, [sp, #16]")
+        io.println("\tldr\tx1, [sp]")
+        io.println(format("\tbl\t_opo_eq_{}", sn))
         io.println("\tadd\tsp, sp, #32")
         if n.text == "!=" {
           io.println("\tcmp\tx0, #0")
@@ -2052,6 +2181,7 @@ struct Arm {
           while fa != -1 {                          // payload fields follow it
             self.genExpr(p, fa, io)
             self.coerce(p, fa, self.variantFieldType(mname, fi - 1), io)
+            self.dupIfShared(p, fa, self.structVal(p, fa), io)   // a payload's own copy
             io.println("\tldr\tx2, [sp]")
             io.println(format("\tstr\tx0, [x2, #{}]", fi * 8))
             fi = fi + 1
@@ -2103,6 +2233,7 @@ struct Arm {
         }
         if p.nodes[recv].kind == NK.name && p.nodes[recv].text == "Box" && mname == "new" {
           self.genExpr(p, p.nodes[callee].next, io)   // value → x0
+          self.dupIfShared(p, p.nodes[callee].next, self.structVal(p, p.nodes[callee].next), io)
           io.println("\tbl\t_opo_box_new")
           return
         }
@@ -2136,6 +2267,10 @@ struct Arm {
           self.genExpr(p, recv, io)              // list ptr
           io.println("\tstr\tx0, [sp, #-16]!")
           self.genExpr(p, p.nodes[callee].next, io)   // value argument
+          // the element is copied in word by word; a struct holding another
+          // struct value (or a List) needs a deep copy first
+          let ast = self.structVal(p, p.nodes[callee].next)
+          if ast != "" && !self.structFlat(ast) { self.dupIfShared(p, p.nodes[callee].next, ast, io) }
           io.println("\tmov\tx1, x0")
           io.println("\tldr\tx0, [sp], #16")
           io.println("\tbl\t_opo_list_append")
@@ -2147,6 +2282,8 @@ struct Arm {
           self.genExpr(p, p.nodes[callee].next, io)   // key
           io.println("\tstr\tx0, [sp, #-16]!")
           self.genExpr(p, p.nodes[p.nodes[callee].next].next, io)   // value
+          let mvn = p.nodes[p.nodes[callee].next].next
+          self.dupIfShared(p, mvn, self.structVal(p, mvn), io)   // the Map's own copy
           io.println("\tmov\tx2, x0")
           io.println("\tldr\tx1, [sp], #16")
           io.println("\tldr\tx0, [sp], #16")
@@ -2243,11 +2380,16 @@ struct Arm {
       let o = self.off(n.text)
       if self.isOptName(n.text) {                 // T?: the payload, then presence
         self.genOpt(p, it, self.localType(n.text), io)
+        self.dupOptIfShared(p, it, n.text, io)
         io.println(format("\tstr\tx0, [x29, #{}]", o))
         io.println(format("\tstr\tx1, [x29, #{}]", o + 8))
         return
       }
       self.genExpr(p, it, io)
+      if self.localKind(n.text) == 1 {           // a struct value: copy it in
+        self.copyInto(o, self.localType(n.text), io)
+        return
+      }
       io.println(format("\tstr\tx0, [x29, #{}]", o))
     } else if n.kind == NK.assign {
       let lv = p.kid(i, 0)
@@ -2257,8 +2399,21 @@ struct Arm {
         io.println("\tstr\tx0, [sp, #-16]!")
         self.genExpr(p, p.kid(i, 1), io)          // rhs → x0
         self.coerce(p, p.kid(i, 1), self.exprType(p, lv), io)
+        let lst = self.structVal(p, lv)
+        if n.text == "=" && lst != "" && p.nodes[lv].kind == NK.member {
+          // a struct field holds its own copy: the value's address used to be
+          // stored, so the field and the source shared one value
+          self.dupIfShared(p, p.kid(i, 1), lst, io)
+        }
         io.println("\tldr\tx1, [sp], #16")      // x1 = address
-        if n.text == "=" {
+        if n.text == "=" && lst != "" && p.nodes[lv].kind == NK.index {
+          // a list element is stored inline: copy the value into it (its
+          // address used to be written over the element's first word)
+          io.println("\tmov\tx2, x0")
+          io.println("\tmov\tx0, x1")
+          io.println("\tmov\tx1, x2")
+          io.println(format("\tbl\t_opo_cp_{}", lst))
+        } else if n.text == "=" {
           io.println("\tstr\tx0, [x1]")
         } else {
           io.println("\tstr\tx1, [sp, #-16]!")  // keep the address
@@ -2272,6 +2427,7 @@ struct Arm {
       } else if p.nodes[lv].kind == NK.name && self.isOptName(p.nodes[lv].text) {
         let oo = self.off(p.nodes[lv].text)     // `k = v` on a T?: both words
         self.genOpt(p, p.kid(i, 1), self.localType(p.nodes[lv].text), io)
+        self.dupOptIfShared(p, p.kid(i, 1), p.nodes[lv].text, io)
         io.println(format("\tstr\tx0, [x29, #{}]", oo))
         io.println(format("\tstr\tx1, [x29, #{}]", oo + 8))
       } else if p.nodes[lv].kind == NK.name {
@@ -2280,7 +2436,9 @@ struct Arm {
         // an int literal stored into a float local becomes that float (it was
         // stored as the integer's bits, and `f = 2` then printed 1e-323)
         self.coerce(p, p.kid(i, 1), self.localType(p.nodes[lv].text), io)
-        if n.text == "=" {
+        if n.text == "=" && self.localKind(p.nodes[lv].text) == 1 {
+          self.copyInto(o, self.localType(p.nodes[lv].text), io)   // a struct value
+        } else if n.text == "=" {
           io.println(format("\tstr\tx0, [x29, #{}]", o))
         } else {
           io.println("\tmov\tx1, x0")           // x1 = the right operand
@@ -2290,11 +2448,21 @@ struct Arm {
         }
       }
     } else if n.kind == NK.ret {
+      // a struct result is a value of its own: returning a local's, a field's
+      // or a parameter's address let the caller write into the original (and
+      // a local's frame is gone once the function returns)
+      var rst = ""
+      if p.kidCount(i) > 0 && !self.fnIsPtr(self.curStruct, self.fnName) &&
+         self.isStructName(self.methodRet(self.curStruct, self.fnName)) {
+        rst = self.methodRet(self.curStruct, self.fnName)
+      }
       if p.kidCount(i) > 0 && self.fnIsOpt(self.fnName) {
         self.genOpt(p, p.kid(i, 0), self.fnRet(self.fnName), io)   // x0 payload, x1 presence
+        if rst != "" && !self.isFresh(p, p.kid(i, 0)) { self.dupPresent(rst, io) }
       } else if p.kidCount(i) > 0 {
         self.genExpr(p, p.kid(i, 0), io)
         self.coerce(p, p.kid(i, 0), self.fnRet(self.fnName), io)
+        if rst != "" && !self.isPtrExpr(p, p.kid(i, 0)) { self.dupIfShared(p, p.kid(i, 0), rst, io) }
       }
       io.println(format("\tb\t{}", self.retLbl()))
     } else if n.kind == NK.ifst {
@@ -2520,7 +2688,11 @@ struct Arm {
       io.println("\tmov\tx0, x19")
       io.println("\tmov\tx1, x20")
       io.println("\tbl\t_opo_list_get")
-      io.println(format("\tstr\tx0, [x29, #{}]", xoff))   // loop var = element
+      if self.localKind(p.nodes[i].text) == 1 {   // a struct element: a copy
+        self.copyInto(xoff, self.localType(p.nodes[i].text), io)
+      } else {
+        io.println(format("\tstr\tx0, [x29, #{}]", xoff))   // loop var = element
+      }
       self.genBlock(p, body, io)
       io.println(format("Lforcont{}:", id))
       io.println("\tadd\tx20, x20, #1")
@@ -3375,6 +3547,7 @@ struct Arm {
     self.scopeTypes = List<string>{}
     self.scopeKinds = List<i32>{}
     self.scopeElem = List<string>{}
+    self.scopePtr = List<bool>{}
     self.tmpNodes = List<i32>{}
     self.tmpOffs = List<i32>{}
     self.defNodes = List<i32>{}
@@ -3594,6 +3767,35 @@ struct Arm {
   func vInto(self: *Arm, p: *Parser, v: i32, t: string) {
     if v < 0 || !self.isIntName(t) || t == "char" { return }
     if self.isConstInt(p, v) { self.vConstIn(p, v, t) }
+  }
+  // a struct value of type st is copied at `at`: see arrayFieldOf
+  func vStructCopy(self: *Arm, p: *Parser, at: i32, st: string) {
+    if st == "" || !self.isStructName(st) { return }
+    let af = self.arrayFieldOf(st, 0)
+    if af != "" {
+      self.bad(p, at, format("copying a `{}` value, which holds the array field `{}` (an array is a shared list here, so the copy would alias it)", st, af))
+    }
+  }
+  // the field of struct st that has no structural equality (as the bootstrap
+  // judges it: scalars, strings, plain enums and such structs do), "" if none
+  func eqBadField(self: *Arm, st: string, depth: i32) -> string {
+    var k = 0
+    while k < self.sfStruct.len {
+      if self.sfStruct[k] == st {
+        let ft = self.sfType[k]
+        var ok = !self.sfPtr[k] && !self.sfOpt[k] && self.sfElem[k] == ""
+        if ok && self.isStructName(ft) {
+          ok = depth < 8 && self.eqBadField(ft, depth + 1) == ""
+        } else if ok && self.isEnumName(ft) {
+          ok = !self.enumTagged(ft)
+        } else if ok {
+          ok = self.isPrimType(ft) || ft == "string" || ft == "bool"
+        }
+        if !ok { return self.sfField[k] }
+      }
+      k = k + 1
+    }
+    return ""
   }
   // the Map runtime finds a key with strcmp: any other key type would be read
   // as a string pointer (the C backend refuses it too)
@@ -3948,6 +4150,7 @@ struct Arm {
       if self.off(n.text) < 0 { self.bad(p, i, format("the binding `{}`", n.text)) }
       let init = p.kid(i, 0)                   // a catch's value: see vBlock
       if n.typ != "" { self.vInto(p, init, n.typ) }
+      if self.localKind(n.text) == 1 { self.vStructCopy(p, i, self.localType(n.text)) }
       if self.isValuelessCatch(p, init) { self.vCatch(p, init) }
       else if self.isOptName(n.text) { self.vOpt(p, init) }
       else { self.vExpr(p, init) }
@@ -3994,10 +4197,14 @@ struct Arm {
       if n.text != "<<=" && n.text != ">>=" {
         self.vInto(p, p.kid(i, 1), lvt)       // `a += b` is `a = a + b`
       }
+      if n.text == "=" { self.vStructCopy(p, i, self.structVal(p, lv)) }
       if optLv { self.vOpt(p, p.kid(i, 1)) } else { self.vExpr(p, p.kid(i, 1)) }
     } else if n.kind == NK.ret {
       if p.kidCount(i) > 0 && self.fnTest == 0 && self.fnName != "" {
         self.vInto(p, p.kid(i, 0), self.methodRet(self.curStruct, self.fnName))
+        if !self.fnIsPtr(self.curStruct, self.fnName) {
+          self.vStructCopy(p, i, self.methodRet(self.curStruct, self.fnName))
+        }
       }
       if p.kidCount(i) > 0 && self.fnIsOpt(self.fnName) { self.vOpt(p, p.kid(i, 0)) }
       else if p.kidCount(i) > 0 { self.vExpr(p, p.kid(i, 0)) }
@@ -4142,6 +4349,7 @@ struct Arm {
       self.vExpr(p, p.kid(iter, 1))
     } else if self.exprType(p, iter) == "List" {
       self.vExpr(p, iter)
+      if self.localKind(p.nodes[i].text) == 1 { self.vStructCopy(p, i, self.localType(p.nodes[i].text)) }
     } else {
       self.bad(p, i, format("iterating a value of type `{}` (only integer ranges and List)", self.exprType(p, iter)))
     }
@@ -4196,6 +4404,7 @@ struct Arm {
           }
           if p.nodes[fc].first != -1 && self.hasField(n.text, p.nodes[fc].text) {
             self.vInto(p, p.nodes[fc].first, self.fieldType(n.text, p.nodes[fc].text))
+            if !self.fieldIsPtr(n.text, p.nodes[fc].text) { self.vStructCopy(p, fc, self.structVal(p, p.nodes[fc].first)) }
           }
           if p.nodes[fc].first != -1 && self.fieldIsOpt(n.text, p.nodes[fc].text) {
             self.vOpt(p, p.nodes[fc].first)       // a reference field: 0 is null
@@ -4363,6 +4572,8 @@ struct Arm {
     if op == "==" || op == "!=" {
       if self.isStructName(lt) && self.fieldCount(lt) == 0 {
         self.bad(p, i, format("comparing `{}` values (the struct has no fields to compare)", lt))
+      } else if self.isStructName(lt) && self.eqBadField(lt, 0) != "" {
+        self.bad(p, i, format("comparing `{}` values (field `{}` has no structural equality)", lt, self.eqBadField(lt, 0)))
       }
       if (self.isEnumName(lt) && self.enumTagged(lt)) || (self.isEnumName(rt) && self.enumTagged(rt)) {
         // a value of an enum with payloads is a block: `==` compared addresses
@@ -4583,6 +4794,11 @@ struct Arm {
     if (st == "List" && (mname == "append" || mname == "get")) ||
        (st == "Map" && (mname == "set" || mname == "get" || mname == "has")) {
       self.vExpr(p, recv)
+      var ca = a0
+      while ca != -1 {
+        self.vStructCopy(p, ca, self.structVal(p, ca))
+        ca = p.nodes[ca].next
+      }
       let nd = self.vArgs(p, a0)
       return
     }
@@ -4689,6 +4905,7 @@ struct Arm {
     self.scopeTypes = List<string>{}
     self.scopeKinds = List<i32>{}
     self.scopeElem = List<string>{}
+    self.scopePtr = List<bool>{}
     self.tmpNodes = List<i32>{}
     self.tmpOffs = List<i32>{}
     self.defNodes = List<i32>{}
@@ -4928,6 +5145,7 @@ struct Arm {
     self.scopeTypes = List<string>{}
     self.scopeKinds = List<i32>{}
     self.scopeElem = List<string>{}
+    self.scopePtr = List<bool>{}
     self.tmpNodes = List<i32>{}
     self.tmpOffs = List<i32>{}
     self.cursor = 16
@@ -4965,6 +5183,7 @@ struct Arm {
         self.fnRets.append(n.typ)
         self.fnElems.append(n.typ2)
         self.fnOpts.append(n.opt)
+        self.fnPtrs.append(n.ptr)
         self.noteParams(p, c, n.text)
       } else if n.kind == NK.structd {
         self.structNames.append(n.text)
@@ -4978,6 +5197,7 @@ struct Arm {
             self.sfElem.append(p.nodes[m].typ2)
             self.sfIndex.append(fidx)
             self.sfOpt.append(p.nodes[m].opt)
+            self.sfPtr.append(p.nodes[m].ptr)
             fidx = fidx + 1
           } else if p.nodes[m].kind == NK.fn {
             self.fnNames.append(p.nodes[m].text)   // method name (stable); return type
@@ -4985,6 +5205,7 @@ struct Arm {
             self.fnRets.append(p.nodes[m].typ)
             self.fnElems.append(p.nodes[m].typ2)
             self.fnOpts.append(p.nodes[m].opt)
+            self.fnPtrs.append(p.nodes[m].ptr)
             self.noteParams(p, m, p.nodes[m].text)
             // `func from(v: i32) -> T?` inside a struct has no `self`: it is a
             // STATIC method, called as Type.from(v) with no receiver at all
@@ -5185,6 +5406,7 @@ struct Arm {
       self.emitCapRuntime(io)                   // argv/file capabilities
       self.emitGRuntime(io)                     // a float's %g text
       self.emitArcRuntime(io)                   // Box/ARC (thin refcount, leak-based)
+      self.emitStructRuntime(io)                // struct copies and equality
     } else {
       // the bottom of the stack: the first byte past the image. elf.opo lays
       // __data out last, and this is the last thing in it (see prologue())
@@ -5661,6 +5883,121 @@ struct Arm {
   // ARC surface, native-bounded: Box = {rc, val} on the heap; a live counter for
   // arcLive(). NO automatic retain/release (rc stays 1) and boxes are never freed
   // — acceptable for a short-lived compiler. rcOf/b.get read the header directly.
+  // per struct S: _opo_cp_S (x0 = dst, x1 = src) copies a value word by word,
+  // giving each nested struct value a copy of its own and each List field a
+  // header of its own (a List field copies as the C backend's OpoList struct
+  // does: the same elements, its own length); _opo_dup_S (x0 = src) → x0 = a
+  // new heap copy (null stays null); _opo_eq_S (x0, x1) → x0 = 1 when every
+  // field is equal: strings by content, floats as floats, nested structs field
+  // by field (they used to compare by address)
+  func emitStructRuntime(self: *Arm, io: Console) {
+    io.println("\t.p2align 2")
+    io.println("_opo_list_hdr:")                 // (x0 = list) -> a header of its own
+    io.println("\tcbz\tx0, Llisthdr_null")
+    io.println("\tstp\tx29, x30, [sp, #-32]!")
+    io.println("\tmov\tx29, sp")
+    io.println("\tstr\tx0, [x29, #16]")
+    io.println("\tmov\tx0, #32")
+    io.println("\tbl\t_malloc")
+    io.println("\tldr\tx1, [x29, #16]")
+    var w = 0
+    while w < 4 {
+      io.println(format("\tldr\tx2, [x1, #{}]", w * 8))
+      io.println(format("\tstr\tx2, [x0, #{}]", w * 8))
+      w = w + 1
+    }
+    io.println("\tldp\tx29, x30, [sp], #32")
+    io.println("Llisthdr_null:")
+    io.println("\tret")
+    var si = 0
+    while si < self.structNames.len {
+      let sn = self.structNames[si]
+      let nf = self.fieldCount(sn)
+      io.println("\t.p2align 2")
+      io.println(format("_opo_cp_{}:", sn))
+      io.println("\tstp\tx29, x30, [sp, #-32]!")
+      io.println("\tmov\tx29, sp")
+      io.println("\tstr\tx0, [x29, #16]")
+      io.println("\tstr\tx1, [x29, #24]")
+      var f: i32 = 0
+      while f < nf {
+        let ft = self.fieldTypeAt(sn, f)
+        let fp = self.fieldPtrAt(sn, f)
+        io.println("\tldr\tx1, [x29, #24]")
+        io.println(format("\tldr\tx0, [x1, #{}]", f * 8))
+        if !fp && self.isStructName(ft) { io.println(format("\tbl\t_opo_dup_{}", ft)) }
+        else if !fp && ft == "List" { io.println("\tbl\t_opo_list_hdr") }
+        io.println("\tldr\tx1, [x29, #16]")
+        io.println(format("\tstr\tx0, [x1, #{}]", f * 8))
+        f = f + 1
+      }
+      io.println("\tldp\tx29, x30, [sp], #32")
+      io.println("\tret")
+      io.println("\t.p2align 2")
+      io.println(format("_opo_dup_{}:", sn))
+      io.println(format("\tcbz\tx0, Ldupnull_{}", sn))
+      io.println("\tstp\tx29, x30, [sp, #-32]!")
+      io.println("\tmov\tx29, sp")
+      io.println("\tstr\tx0, [x29, #16]")
+      io.println(format("\tmov\tx0, #{}", self.elemSize(sn)))
+      io.println("\tbl\t_malloc")
+      io.println("\tstr\tx0, [x29, #24]")
+      io.println("\tldr\tx1, [x29, #16]")
+      io.println(format("\tbl\t_opo_cp_{}", sn))
+      io.println("\tldr\tx0, [x29, #24]")
+      io.println("\tldp\tx29, x30, [sp], #32")
+      io.println(format("Ldupnull_{}:", sn))
+      io.println("\tret")
+      io.println("\t.p2align 2")
+      io.println(format("_opo_eq_{}:", sn))
+      io.println("\tstp\tx29, x30, [sp, #-32]!")
+      io.println("\tmov\tx29, sp")
+      io.println("\tstr\tx0, [x29, #16]")
+      io.println("\tstr\tx1, [x29, #24]")
+      f = 0
+      while f < nf {
+        let ft = self.fieldTypeAt(sn, f)
+        io.println("\tldr\tx9, [x29, #16]")
+        io.println("\tldr\tx10, [x29, #24]")
+        io.println(format("\tldr\tx0, [x9, #{}]", f * 8))
+        io.println(format("\tldr\tx1, [x10, #{}]", f * 8))
+        if ft == "string" {
+          io.println("\tbl\t_strcmp")
+          io.println("\tsxtw\tx0, w0")
+          io.println("\tcmp\tx0, #0")
+          io.println(format("\tb.ne\tLeqne_{}", sn))
+        } else if self.isStructName(ft) && !self.fieldPtrAt(sn, f) {
+          io.println(format("\tbl\t_opo_eq_{}", ft))
+          io.println(format("\tcbz\tx0, Leqne_{}", sn))
+        } else if self.isFloat(ft) {
+          io.println("\tfmov\td0, x0")
+          io.println("\tfmov\td1, x1")
+          io.println("\tfcmp\td0, d1")
+          io.println(format("\tb.ne\tLeqne_{}", sn))
+        } else {
+          io.println("\tcmp\tx0, x1")
+          io.println(format("\tb.ne\tLeqne_{}", sn))
+        }
+        f = f + 1
+      }
+      io.println("\tmov\tx0, #1")
+      io.println(format("\tb\tLeqend_{}", sn))
+      io.println(format("Leqne_{}:", sn))
+      io.println("\tmov\tx0, #0")
+      io.println(format("Leqend_{}:", sn))
+      io.println("\tldp\tx29, x30, [sp], #32")
+      io.println("\tret")
+      si = si + 1
+    }
+  }
+  func fieldPtrAt(self: *Arm, sn: string, k: i32) -> bool {
+    var i = 0
+    while i < self.sfStruct.len {
+      if self.sfStruct[i] == sn && self.sfIndex[i] == k { return self.sfPtr[i] }
+      i = i + 1
+    }
+    return false
+  }
   func emitArcRuntime(self: *Arm, io: Console) {
     io.println("\t.section __DATA,__data")
     io.println("\t.p2align 3")
@@ -5818,6 +6155,7 @@ func newArm() -> Arm {
     loopId: 0, loopKind: 0, curStruct: "", fnName: "", fnTest: 0, lbl: 0,
     errs: List<string>{}, visNames: List<string>{}, visLam: 0, visBase: 0,
     arrNames: List<string>{}, optNames: List<string>{}, fnOpts: List<bool>{}, fnOwner: List<string>{}, okBig: List<i32>{},
+    scopePtr: List<bool>{}, fnPtrs: List<bool>{}, sfPtr: List<bool>{},
     fpOpt: List<bool>{}, sfOpt: List<bool>{}
   }
 }
@@ -5901,7 +6239,7 @@ func emitTwo(modSrc: string, mainSrc: string, io: Console) {
     toks.append(mt[i])
     i = i + 1
   }
-  var p = Parser{ toks: toks, pos: 0, nodes: List<Node>{}, nsl: false, lastTypeArg: "", lastOpt: false }
+  var p = Parser{ toks: toks, pos: 0, nodes: List<Node>{}, nsl: false, lastTypeArg: "", lastOpt: false, lastPtr: false }
   let root = p.program()
   let errs = checkProgram(&p, root, false, wantRunner(&p, root, false))
   if errs.len > 0 {
@@ -6073,7 +6411,7 @@ func main(ctx: Context) throws {
   var m = Merger{ seen: List<string>{}, toks: List<Token>{}, dir: dirOf(path) }
   for d in importsOf(src) { m.addModule(d, ctx) }
   m.addTokens(src, false, path)                  // the root keeps its main/tests
-  var p = Parser{ toks: m.toks, pos: 0, nodes: List<Node>{}, nsl: false, lastTypeArg: "", lastOpt: false }
+  var p = Parser{ toks: m.toks, pos: 0, nodes: List<Node>{}, nsl: false, lastTypeArg: "", lastOpt: false, lastPtr: false }
   let root = p.program()
   let errs = checkProgram(&p, root, wantFree, wantRunner(&p, root, wantTest))
   if errs.len > 0 {

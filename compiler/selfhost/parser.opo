@@ -23,6 +23,7 @@ pub struct Node {
   pub typ: string       // base type name for params/fields/fn-returns ("" if none)
   pub typ2: string      // its first type argument: List<Token> → "Token" ("" if none)
   pub opt: bool         // the declared type is optional, `T?` (typ is still T)
+  pub ptr: bool         // the declared type is a pointer, `*T` (typ is still T)
   pub first: i32
   pub next: i32
   pub file: string      // origin of the token this node starts at — diagnostics
@@ -102,6 +103,7 @@ pub struct Parser {
   pub nsl: bool          // "no struct literal": suppress `Name{…}` in control-flow headers
   pub lastTypeArg: string // first type argument of the most recent `<…>` (List<Node> → "Node")
   pub lastOpt: bool       // the type typeBase() just read ended in `?`
+  pub lastPtr: bool       // …and began with `*`: a pointer, which a copy does not follow
 
   // ---- token cursor ----
   func curText(self: *Parser) -> string {
@@ -143,7 +145,7 @@ pub struct Parser {
     return ""
   }
   func mk(self: *Parser, k: NK, text: string) -> i32 {
-    self.nodes.append(Node{ kind: k, text: text, typ: "", typ2: "", opt: false, first: -1, next: -1,
+    self.nodes.append(Node{ kind: k, text: text, typ: "", typ2: "", opt: false, ptr: false, first: -1, next: -1,
                             file: self.curFile(), line: self.curLine(), col: self.curCol() })
     return i32(self.nodes.len) - 1
   }
@@ -156,7 +158,11 @@ pub struct Parser {
   // on lastTypeArg ("T?"), which no backend takes for a type it knows.
   func typeBase(self: *Parser) -> string {
     self.lastOpt = false
-    while self.curText() == "*" { self.advance() }
+    self.lastPtr = false
+    while self.curText() == "*" {
+      self.advance()
+      self.lastPtr = true
+    }
     if self.curText() == "[" {
       self.advance()
       while self.curText() != "]" && self.curText() != "" { self.advance() }  // [N] length
@@ -229,6 +235,7 @@ pub struct Parser {
         self.nodes[pn].typ = self.typeBase()
         self.nodes[pn].typ2 = self.lastTypeArg
         self.nodes[pn].opt = self.lastOpt
+        self.nodes[pn].ptr = self.lastPtr
       }
       self.addKid(lam, pn)
       if self.curText() == "," { self.advance() }
@@ -555,6 +562,7 @@ pub struct Parser {
         self.nodes[n].typ = self.typeBase()
         self.nodes[n].typ2 = self.lastTypeArg
         self.nodes[n].opt = self.lastOpt
+        self.nodes[n].ptr = self.lastPtr
       }
       self.advance()                       // '='
       self.addKid(n, self.expr(1))
@@ -743,6 +751,7 @@ pub struct Parser {
         self.nodes[pn].typ = self.typeBase()   // capture the param's base type
         self.nodes[pn].typ2 = self.lastTypeArg // …and its type argument (List<T> → T)
         self.nodes[pn].opt = self.lastOpt
+        self.nodes[pn].ptr = self.lastPtr
       }
       self.addKid(f, pn)
       if self.curText() == "=" {
@@ -765,6 +774,7 @@ pub struct Parser {
       self.nodes[f].typ = self.typeBase()  // capture the return base type
       self.nodes[f].typ2 = self.lastTypeArg
       self.nodes[f].opt = self.lastOpt
+      self.nodes[f].ptr = self.lastPtr
     }
     // `throws`, `requires <expr>`, `ensures <expr>` sit between the signature and
     // the body. A `requires` clause becomes an entry assertion, exactly as
@@ -811,6 +821,7 @@ pub struct Parser {
           self.nodes[fn2].typ = self.typeBase()   // capture the field's base type
           self.nodes[fn2].typ2 = self.lastTypeArg
           self.nodes[fn2].opt = self.lastOpt
+          self.nodes[fn2].ptr = self.lastPtr
         }
         self.addKid(s, fn2)
         // `struct P { x: i64, y: i64 }`: the comma separates fields. Left in
@@ -845,6 +856,7 @@ pub struct Parser {
               let up = self.mk(NK.param, format("_{}", pk))
               self.nodes[up].typ = self.typeBase()
               self.nodes[up].opt = self.lastOpt
+              self.nodes[up].ptr = self.lastPtr
               self.addKid(v, up)
               pk = pk + 1
               if self.curText() == "," { self.advance() }
@@ -857,6 +869,7 @@ pub struct Parser {
               self.advance()
               self.nodes[fp].typ = self.typeBase()
               self.nodes[fp].opt = self.lastOpt
+              self.nodes[fp].ptr = self.lastPtr
             }
             self.addKid(v, fp)
             if self.curText() == "," { self.advance() }
@@ -991,7 +1004,7 @@ pub struct Parser {
 }
 
 pub func newParser(src: string) -> Parser {
-  return Parser{ toks: lex(src), pos: 0, nodes: List<Node>{}, nsl: false, lastTypeArg: "", lastOpt: false }
+  return Parser{ toks: lex(src), pos: 0, nodes: List<Node>{}, nsl: false, lastTypeArg: "", lastOpt: false, lastPtr: false }
 }
 
 func main(ctx: Context) {
@@ -1147,7 +1160,7 @@ test "parses a switch expression with arms" {
 
 test "AST nodes carry a source position, and skipped top-level decls are recorded" {
   var p = Parser{ toks: lexIn("profile app\n\nfunc f() -> i32 {\n  return 7\n}\n", "a.opo"),
-                  pos: 0, nodes: List<Node>{}, nsl: false, lastTypeArg: "", lastOpt: false }
+                  pos: 0, nodes: List<Node>{}, nsl: false, lastTypeArg: "", lastOpt: false, lastPtr: false }
   let root = p.program()
   let fn = p.kid(root, 0)
   assert(p.nodes[fn].file == "a.opo" && p.nodes[fn].line == 3 && p.nodes[fn].col == 7)
