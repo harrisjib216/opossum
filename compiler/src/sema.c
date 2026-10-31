@@ -5222,7 +5222,7 @@ static int comp_if_declares(Node *n, Token t, int depth) {
 
 static void check_name_declared(Ctx *c, Token t) {
   if (scope_lookup(c->scope, t) || is_builtin_fn(t) || is_builtin_type_value(t) ||
-      name_is(t, "_") || name_is(t, "result") || is_tvar_type(c, (Type){T_NAMED, 0, t}) ||
+      name_is(t, "_") || is_tvar_type(c, (Type){T_NAMED, 0, t}) ||
       comp_if_declares(c->t->root, t, 0))
     return;
   for (int i = 0; i < c->t->nenums; i++)
@@ -5442,6 +5442,11 @@ static void check(Ctx *c, Node *n) {
       check_mut_call(c, n);
       check_call_types(c, n); /* F29: each argument has its parameter's type */
       check_print_args(c, n);
+      /* `assert(c)` (§17) takes a `bool`: no truthiness, so `assert(n)` on an
+       * integer is not "n is nonzero" */
+      if (n->kids[0]->kind == ND_IDENT && n->kids[0]->tok.kind == TOK_KW_ASSERT &&
+          n->nkids == 2 && n->kids[1]->kind == ND_ARG)
+        need_bool(c, arg_value(n->kids[1]), SEMA_E_NONBOOL_COND, "`assert` condition");
       /* a spliced-in default was checked where it is declared, in its own
        * module; read here it could only produce false errors (a private enum
        * named by a `pub` function's default, say) */
@@ -5767,6 +5772,57 @@ static void check(Ctx *c, Node *n) {
   }
 }
 
+/* does `n` name `result` (outside a member name)? */
+static int mentions_result(Node *n) {
+  if (!n) return 0;
+  if (n->kind == ND_IDENT && name_is(n->tok, "result")) return 1;
+  for (int i = 0; i < n->nkids; i++)
+    if (mentions_result(n->kids[i])) return 1;
+  return 0;
+}
+
+/* `requires c` / `ensures c` (§17): the condition is a `bool`, and in an
+ * `ensures` of a function that returns a value, `result` is that value, of
+ * the declared return type (it hides a parameter of the same name). A
+ * `requires` runs before there is a result, and a function that returns
+ * nothing has none: E0072 (the backends handed clang an undeclared `result`).
+ * Anywhere else `result` is an ordinary name, so an undeclared one is E0070. */
+static void check_contract(Ctx *c, Node *fn, Node *clause) {
+  Node *cond = clause->nkids ? clause->kids[0] : NULL;
+  if (!cond) return;
+  Node *ret = find_kid_kind(fn, ND_RET);
+  Node *rt = ret && ret->nkids ? ret->kids[0] : NULL;
+  Scope s;
+  scope_init(&s, c->scope);
+  Ctx cc = *c;
+  cc.scope = &s;
+  if (clause->kind == ND_ENSURES && rt) {
+    Token r = clause->tok;
+    r.kind = TOK_IDENT;
+    r.start = "result";
+    r.len = 6;
+    scope_add(&s, r, F_LET, type_of_typenode(rt), rt);
+  } else if (mentions_result(cond) &&
+             !scope_lookup(c->scope, (Token){.start = "result", .len = 6})) {
+    if (clause->kind == ND_REQUIRES)
+      ERR(c, SEMA_E_RESULT, clause->tok,
+          "`result` is the value `%.*s` returns; a `requires` clause is checked "
+          "before there is one",
+          fn->tok.len, fn->tok.start);
+    else
+      ERR(c, SEMA_E_RESULT, clause->tok,
+          "`result` is the value a function returns, and `%.*s` returns nothing",
+          fn->tok.len, fn->tok.start);
+    /* said once: not again as an undeclared name (E0070) */
+    scope_add(&s, (Token){.kind = TOK_IDENT, .start = "result", .len = 6}, F_LET,
+              t_of(T_UNKNOWN), NULL);
+  }
+  check(&cc, cond);
+  need_bool(&cc, cond, SEMA_E_NONBOOL_COND,
+            clause->kind == ND_REQUIRES ? "`requires` condition" : "`ensures` condition");
+  scope_free(&s);
+}
+
 static void check_func(Ctx *c, Node *fn) {
   Scope s;
   scope_init(&s, c->scope);
@@ -5815,8 +5871,8 @@ static void check_func(Ctx *c, Node *fn) {
 
   for (int i = 0; i < fn->nkids; i++) {
     NodeKind k = fn->kids[i]->kind;
-    if (k == ND_REQUIRES || k == ND_ENSURES || k == ND_BLOCK)
-      check(&fc, fn->kids[i]);
+    if (k == ND_REQUIRES || k == ND_ENSURES) check_contract(&fc, fn, fn->kids[i]);
+    else if (k == ND_BLOCK) check(&fc, fn->kids[i]);
   }
   check_fn_end(&fc, fn);
   scope_free(&s);

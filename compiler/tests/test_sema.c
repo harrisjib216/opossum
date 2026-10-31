@@ -148,6 +148,26 @@ int main(void) {
   expect("logical operand non-bool",
          "func f(a: i32, b: bool) { if a && b { } }", SEMA_E_NONBOOL_OP);
   expect("bang non-bool", "func f(n: i32) { if !n { } }", SEMA_E_NONBOOL_OP);
+  /* §17: assert and contract conditions are bools too; `result` is the value
+   * an `ensures` clause's function returns, of its return type */
+  expect("assert non-bool", "func f(n: i32) { assert(n) }", SEMA_E_NONBOOL_COND);
+  expect("assert bool ok", "func f(n: i32) { assert(n > 0) }", 0);
+  expect("requires non-bool", "func f(n: i32) -> i32\n requires n\n{ return n }",
+         SEMA_E_NONBOOL_COND);
+  expect("ensures non-bool", "func f(n: i32) -> i32\n ensures result + 1\n{ return n }",
+         SEMA_E_NONBOOL_COND);
+  expect("ensures result is the return type",
+         "func f(n: i32) -> i32\n ensures result == n\n{ return n }", 0);
+  expect("ensures result of another type",
+         "func f(n: i32) -> i32\n ensures result == true\n{ return n }", SEMA_E_NUM_MIX);
+  expect("result in a requires", "func f(n: i32) -> i32\n requires result > 0\n{ return n }",
+         SEMA_E_RESULT);
+  expect("result in a void function's ensures", "func f(n: i32)\n ensures result > 0\n{ }",
+         SEMA_E_RESULT);
+  expect("result outside an ensures is an ordinary name",
+         "func f(n: i32) -> i32 { return result }", SEMA_E_UNKNOWN_FN);
+  expect("ensures without result in a void function ok", "func f(n: i32)\n ensures n > 0\n{ }",
+         0);
 
   /* slice 2: no implicit numeric coercion */
   expect("mix i32 i64",

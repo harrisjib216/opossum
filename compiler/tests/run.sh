@@ -218,6 +218,77 @@ else
 fi
 
 echo
+echo "== §17 contracts: requires / ensures / assert =="
+# A contract condition is a bool, as an `if` condition is: `requires n` and
+# `assert(n)` on an integer passed `opo check`, and C read them as "n is
+# nonzero". `result` is the value an `ensures` clause's function returns, of
+# its return type; a `requires`, or the `ensures` of a function that returns
+# nothing, has no result to name: E0072 (the backends handed clang an
+# undeclared `result`). Outside an `ensures`, `result` is an ordinary name.
+contract_rejects() {  # $1 = label, $2 = line:col, $3 = code, $4 = text, $5 = program
+  printf '%s\n' "$5" > $SCRATCH/opo_ctr.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_ctr.opo > $SCRATCH/ctr.txt 2>&1; crc=$?
+  set -e
+  if [ "$crc" != "0" ] && grep -qF "opo_ctr.opo:$2: error[$3]: $4" $SCRATCH/ctr.txt &&
+     grep -q ': 1 error(s)' $SCRATCH/ctr.txt; then
+    printf "  ok    %s is error[%s] at %s\n" "$1" "$3" "$2"
+  else
+    printf "  FAIL  %s: expected only error[%s] at %s, got (rc %s): %s\n" "$1" "$3" "$2" "$crc" \
+           "$(tr '\n' ' ' < $SCRATCH/ctr.txt)"; status=1
+  fi
+}
+contract_rejects "requires on an integer" 3:12 E0009 '`requires` condition must be `bool`' \
+'profile app
+func f(n: i64) -> i64
+  requires n
+{ return n }
+func main(ctx: Context) { ctx.io.println(format("{}", f(1))) }'
+contract_rejects "ensures on an integer" 3:18 E0009 '`ensures` condition must be `bool`' \
+'profile app
+func f(n: i64) -> i64
+  ensures result + 1
+{ return n }
+func main(ctx: Context) { ctx.io.println(format("{}", f(1))) }'
+contract_rejects "assert on an integer" 3:12 E0009 '`assert` condition must be `bool`' \
+'profile app
+func f(n: i64) {
+  assert(n - 1)
+}
+func main(ctx: Context) { f(2) }'
+contract_rejects "result in a requires" 3:3 E0072 '`result` is the value `f` returns; a `requires` clause is checked before there is one' \
+'profile app
+func f(n: i64) -> i64
+  requires result > 0
+{ return n }
+func main(ctx: Context) { ctx.io.println(format("{}", f(1))) }'
+contract_rejects "result in the ensures of a function returning nothing" 3:3 E0072 '`result` is the value a function returns, and `f` returns nothing' \
+'profile app
+func f(n: i64)
+  ensures result > 0
+{ }
+func main(ctx: Context) { f(1) }'
+contract_rejects "result read in a body, outside any ensures" 3:10 E0070 '`result` is not declared: no binding, function, import or built-in has this name' \
+'profile app
+func f(n: i64) -> i64 {
+  return result
+}
+func main(ctx: Context) { ctx.io.println(format("{}", f(1))) }'
+contract_rejects "result of the wrong type" 3:18 E0011 'operator needs numeric operands' \
+'profile app
+func f(n: i64) -> i64
+  ensures result == "x"
+{ return n }
+func main(ctx: Context) { ctx.io.println(format("{}", f(1))) }'
+printf 'profile app\nfunc f(n: i64, ok: bool) -> bool\n  requires n >= 0 && ok\n  ensures result == (n > 2)\n{ return n > 2 }\nfunc main(ctx: Context) {\n  assert(f(3, true))\n  ctx.io.println(format("{}", f(1, true)))\n}\n' > $SCRATCH/opo_ctr_ok.opo
+if ./build/opo check $SCRATCH/opo_ctr_ok.opo >/dev/null 2>&1; then
+  printf "  ok    bool contracts, a bool result and assert of a bool call pass opo check\n"
+else
+  printf "  FAIL  well-typed contracts were refused: %s\n" \
+         "$(./build/opo check $SCRATCH/opo_ctr_ok.opo 2>&1 | tr '\n' ' ')"; status=1
+fi
+
+echo
 echo "== native aarch64 backend (opo native) =="
 nhello=$(./build/opo native ../examples/hello.opo 2>/dev/null)
 if [ "$nhello" = "hello from opossum 🐀" ]; then

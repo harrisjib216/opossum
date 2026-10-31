@@ -86,6 +86,9 @@ enum {
   SEMA_E_ATTR = 69,           /* `@x` names no attribute (§15) */
   SEMA_E_UNKNOWN_FN = 70,     /* a name nothing declares, called (`f(…)`) or read */
   SEMA_E_ARRAY_LEN = 71,      /* `[n]T` where `n` is a runtime binding, no constant (§5) */
+  /* contracts (§17) */
+  SEMA_E_RESULT = 72,         /* `result` with no return value to name: in a `requires`,
+                               * or the `ensures` of a function that returns nothing */
 };
 
 #endif /* OPO_SEMA_H */
