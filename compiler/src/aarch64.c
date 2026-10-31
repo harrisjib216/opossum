@@ -4877,6 +4877,8 @@ char *codegen_asm(Node *root, Diagnostics *out) {
 
   /* i128 / u128 / f16 have no 64-bit representation: refuse, never guess */
   if (codegen_reject_wide_numerics(root, out)) { free(a); return NULL; }
+  /* an attribute or `packed` this backend would ignore, `@export` included (F4) */
+  if (codegen_reject_attrs(root, out, "native backend", 0)) { free(a); return NULL; }
 
   for (int i = 0; i < root->nkids; i++)
     if (root->kids[i]->kind == ND_ENUM) {

@@ -30,6 +30,12 @@ int codegen_reject_wide_numerics(Node *root, Diagnostics *out);
  * program, which a call reaches by its own symbol (F34). Both backends ask. */
 int codegen_is_extern_decl(Node *fn);
 
+/* Report each attribute (and `packed struct`) the backend would ignore (F4):
+ * every one but `@extern`, `@inline`, `@noreturn` on a `never` function, and
+ * — when `exports` is set — `@export("sym")` on a function. `who` names the
+ * backend in the message. Returns how many; the caller emits nothing then. */
+int codegen_reject_attrs(Node *root, Diagnostics *out, const char *who, int exports);
+
 enum { CODEGEN_E_UNSUPPORTED = 9001 };
 
 #endif /* OPO_CODEGEN_H */

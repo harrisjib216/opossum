@@ -422,6 +422,73 @@ int codegen_is_extern_decl(Node *fn) {
   return ext;
 }
 
+/* F4: the attributes a backend acts on. `@extern` is lowered by both, an
+ * `@inline` is a hint either may ignore, and `@noreturn` on a function whose
+ * result is `never` only says what sema already checks. `@export("sym")` is
+ * lowered where `exports` is set (the C backend gives the function that
+ * symbol). Every other attribute was parsed and ignored: `@align(4096)` did
+ * not align, `@section` placed nothing, `@naked` kept the prologue and
+ * `@interrupt` returned with a plain `ret`. And a `packed struct` got the
+ * ordinary padded layout, so the spec's PageEntry segfaulted. Each is
+ * reported (`who` says which backend) at the attribute, or at the struct,
+ * until it is implemented; returns how many. */
+static int attr_is(Node *a, const char *name) {
+  return a->kind == ND_ATTR && name_is(a->tok, name);
+}
+/* the symbol of `@export("sym")`, or {0} when the argument is not one string
+ * literal spelling a plain symbol name */
+static Token export_symbol(Node *attr) {
+  Token none = {0};
+  if (attr->nkids != 1 || attr->kids[0]->kind != ND_RAW) return none;
+  Token t = attr->kids[0]->tok;
+  if (t.kind != TOK_STRING || t.len < 3) return none;
+  for (int i = 1; i < t.len - 1; i++) {
+    char c = t.start[i];
+    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+          c == '_' || c == '.' || c == '$'))
+      return none;
+  }
+  t.start += 1;
+  t.len -= 2;
+  return t;
+}
+static int returns_never(Node *fn) {
+  for (int i = 0; i < fn->nkids; i++)
+    if (fn->kids[i]->kind == ND_RET && fn->kids[i]->nkids &&
+        fn->kids[i]->kids[0]->kind == ND_TYPE_NAME && name_is(fn->kids[i]->kids[0]->tok, "never"))
+      return 1;
+  return 0;
+}
+int codegen_reject_attrs(Node *root, Diagnostics *out, const char *who, int exports) {
+  int bad = 0;
+  for (int i = 0; i < root->nkids; i++) {
+    Node *it = root->kids[i];
+    if (it->kind == ND_STRUCT && (it->flags & F_PACKED)) {
+      diag_add(out, DIAG_ERROR, CODEGEN_E_UNSUPPORTED, it->tok,
+               "%s does not support a `packed struct` yet (its fields would get the "
+               "ordinary, padded layout)", who);
+      bad++;
+    }
+    for (int k = 0; k < it->nkids; k++) {
+      Node *a = it->kids[k];
+      if (a->kind != ND_ATTR) continue;
+      if (attr_is(a, "extern") || attr_is(a, "inline")) continue;
+      if (attr_is(a, "noreturn") && it->kind == ND_FUNC && returns_never(it)) continue;
+      if (attr_is(a, "export") && exports && it->kind == ND_FUNC && !name_is(it->tok, "main") &&
+          export_symbol(a).len)
+        continue;
+      diag_add(out, DIAG_ERROR, CODEGEN_E_UNSUPPORTED, a->tok,
+               "%s does not support the `@%.*s` attribute%s yet", who, a->tok.len, a->tok.start,
+               attr_is(a, "noreturn") ? " on a function whose result is not `never`"
+               : attr_is(a, "export") && exports ? " here (only `@export(\"symbol\")` on a "
+                                                   "function other than main)"
+               : "");
+      bad++;
+    }
+  }
+  return bad;
+}
+
 /* §5 lists i128, u128 and f16, but no backend can represent one: the emitted C
  * computes every sized integer through uint64_t and printf has no conversion
  * for a 128-bit value, and the native backend holds every integer in a 64-bit
@@ -7675,6 +7742,8 @@ static const char *RUNTIME =
        is read and written as a 64-bit word */
     "#define OPO_VOLATILE_PTR(p) _Generic((p), void *: (volatile long long *)(p), \\\n"
     "  default: (__typeof__(*(p)) volatile *)(p))\n"
+    /* a symbol named in the source (`@extern`, `@export`) as an asm label */
+    "#define OPO_XSTR2(x) #x\n#define OPO_XSTR(x) OPO_XSTR2(x)\n"
     "typedef struct { void *ptr; size_t len; } OpoSlice;\n"
     /* a `[N]T` returned from a function outlives the callee's frame: hand back
        a heap copy (never freed yet, like strings) instead of a view of it */
@@ -8211,6 +8280,8 @@ char *codegen_c(Node *root, Diagnostics *out) {
 
   /* i128 / u128 / f16 would be computed in 64 bits: refuse before emitting */
   if (codegen_reject_wide_numerics(root, out)) { free(g); return NULL; }
+  /* an attribute or `packed` this backend would ignore (F4) */
+  if (codegen_reject_attrs(root, out, "code generation", 1)) { free(g); return NULL; }
 
   /* profile: `profile app` turns ARC on (§11a); default to app if unset */
   g->profile_app = 1;
@@ -8440,6 +8511,13 @@ char *codegen_c(Node *root, Diagnostics *out) {
     Node *it = root->kids[i];
     if (it->kind == ND_FUNC && !name_is(it->tok, "main") && !codegen_is_extern_decl(it)) {
       gen_func_sig(g, it);
+      for (int k = 0; k < it->nkids; k++) /* `@export("sym")`: the symbol is sym */
+        if (attr_is(it->kids[k], "export")) {
+          Token sym = export_symbol(it->kids[k]);
+          bemit(&g->out, " __asm__(OPO_XSTR(__USER_LABEL_PREFIX__) \"");
+          bemit_tok(&g->out, sym);
+          bemit(&g->out, "\")");
+        }
       bemit(&g->out, ";\n");
     } else if (it->kind == ND_STRUCT || it->kind == ND_EXTEND) {
       for (int j = 0; j < it->nkids; j++)

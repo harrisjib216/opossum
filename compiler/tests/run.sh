@@ -11286,6 +11286,118 @@ else
 fi
 
 echo
+echo "== F4: an attribute a backend would ignore is E9001; @export names the C symbol =="
+# Every attribute but @extern was parsed and ignored: @align(4096) aligned
+# nothing, @section placed nothing, @naked kept its prologue, @interrupt
+# returned with a plain ret, @export("kfoo") kept the symbol foo, and a
+# packed struct got the ordinary padded layout (the spec's PageEntry passed
+# check and the C binary segfaulted). Each is E9001 at the attribute (or the
+# struct) in every backend that would ignore it, until it is implemented.
+# @inline is a hint and stays accepted; @noreturn on a `-> never` function
+# says what sema already checks. The C backend implements
+# @export("sym"): the function's symbol is sym.
+cat > $SCRATCH/opo_f4exp.opo <<'PROG'
+profile app
+@export("kfoo")
+func foo() -> i64 {
+  return 42
+}
+@inline
+func fast() -> i64 {
+  return 1
+}
+@noreturn
+func stop() -> never {
+  unreachable
+}
+func main(ctx: Context) {
+  ctx.io.println(foo() + fast())
+}
+PROG
+if ./build/opo build $SCRATCH/opo_f4exp.opo -o $SCRATCH/opo_f4exp >/dev/null 2>&1; then
+  f4o=$($SCRATCH/opo_f4exp 2>&1 || true)
+  f4k=$(nm $SCRATCH/opo_f4exp 2>/dev/null | grep -c ' T _kfoo$' || true)
+  f4f=$(nm $SCRATCH/opo_f4exp 2>/dev/null | grep -c ' T _foo$' || true)
+  if [ "$f4o" = "43" ] && [ "$f4k" = "1" ] && [ "$f4f" = "0" ]; then
+    printf "  ok    C: @export(\"kfoo\") defines the symbol _kfoo (nm), not _foo; @inline and @noreturn build\n"
+  else
+    printf "  FAIL  C @export: output %s, _kfoo %s, _foo %s\n" "$f4o" "$f4k" "$f4f"; status=1
+  fi
+else
+  printf "  FAIL  C: the @export program did not build\n"; status=1
+fi
+cat > $SCRATCH/opo_f4attr.opo <<'PROG'
+profile app
+packed struct H {
+  a: u8
+  b: u32
+  c: u16
+}
+@naked
+func n1() {
+}
+@interrupt
+func irq() {
+}
+@align(4096)
+var page: [4]i64 = [1, 2, 3, 4]
+@section(".boot")
+func early() -> i64 {
+  return 1
+}
+@noreturn
+func notnever() -> i64 {
+  return 3
+}
+@export
+func plain() -> i64 {
+  return 2
+}
+func main(ctx: Context) {
+  ctx.io.println(early() + plain() + notnever())
+}
+PROG
+f4want="2:15=packed 7:2=@naked 10:2=@interrupt 13:2=@align 15:2=@section 19:2=@noreturn 23:2=@export"
+for b in run native; do
+  set +e; ./build/opo $b $SCRATCH/opo_f4attr.opo >$SCRATCH/f4attr.txt 2>&1; f4x=$?; set -e
+  f4ok=1
+  for f4p in $f4want; do
+    grep -q "opo_f4attr.opo:${f4p%%=*}: error\[E9001\].*${f4p#*=}" $SCRATCH/f4attr.txt || f4ok=0
+  done
+  if [ "$f4x" -ne 0 ] && [ "$f4ok" = 1 ] && grep -q ': 7 error(s)' $SCRATCH/f4attr.txt; then
+    printf "  ok    %s: packed, @naked, @interrupt, @align, @section, @noreturn (not never) and @export are located E9001s\n" "$b"
+  else
+    printf "  FAIL  %s attributes: exit %s, %s\n" "$b" "$f4x" "$(tr '\n' ' ' < $SCRATCH/f4attr.txt)"; status=1
+  fi
+done
+set +e; ./build/opo native $SCRATCH/opo_f4exp.opo >$SCRATCH/f4nexp.txt 2>&1; f4x=$?; set -e
+if [ "$f4x" -ne 0 ] && grep -q 'opo_f4exp.opo:2:2: error\[E9001\].*`@export` attribute' $SCRATCH/f4nexp.txt &&
+   grep -q ': 1 error(s)' $SCRATCH/f4nexp.txt; then
+  printf "  ok    native: @export is E9001 (only C lowers it); @inline and @noreturn on never pass\n"
+else
+  printf "  FAIL  native @export: exit %s, %s\n" "$f4x" "$(tr '\n' ' ' < $SCRATCH/f4nexp.txt)"; status=1
+fi
+# the kernel examples still pass `opo check`, and now stop with E9001 instead
+# of reaching clang as invalid C
+for b in run native; do
+  set +e; ./build/opo $b ../examples/kernel/uart.opo >$SCRATCH/f4uart.txt 2>&1; f4x=$?; set -e
+  if [ "$f4x" -ne 0 ] && grep -q 'uart.opo:7:15: error\[E9001\].*`packed struct`' $SCRATCH/f4uart.txt &&
+     ! grep -q 'clang\|C backend compilation failed' $SCRATCH/f4uart.txt; then
+    printf "  ok    %s: kernel/uart.opo stops at its packed struct with E9001\n" "$b"
+  else
+    printf "  FAIL  %s kernel/uart.opo: exit %s, %s\n" "$b" "$f4x" "$(tr '\n' ' ' < $SCRATCH/f4uart.txt)"; status=1
+  fi
+  set +e; ./build/opo $b ../examples/kernel/boot.opo >$SCRATCH/f4boot.txt 2>&1; f4x=$?; set -e
+  if [ "$f4x" -ne 0 ] && grep -q 'boot.opo:11:2: error\[E9001\].*`@naked`' $SCRATCH/f4boot.txt &&
+     grep -q 'boot.opo:41:2: error\[E9001\].*`@interrupt`' $SCRATCH/f4boot.txt &&
+     ! grep -q 'C backend compilation failed' $SCRATCH/f4boot.txt; then
+    printf "  ok    %s: kernel/boot.opo stops at @naked and @interrupt with E9001\n" "$b"
+  else
+    printf "  FAIL  %s kernel/boot.opo: exit %s, %s\n" "$b" "$f4x" "$(tr '\n' ' ' < $SCRATCH/f4boot.txt)"; status=1
+  fi
+done
+
+echo
 echo "== F37: a top-level name a built-in type already has is an error =="
 # `func byte(b: i64) -> i64 { return b * 2 }` passed `opo check`, and `byte(21)`
 # printed 21 in both backends: the call was taken as the `u8` conversion, so
