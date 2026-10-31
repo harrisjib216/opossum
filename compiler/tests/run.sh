@@ -280,6 +280,20 @@ func f(n: i64) -> i64
   ensures result == "x"
 { return n }
 func main(ctx: Context) { ctx.io.println(format("{}", f(1))) }'
+# a clause on a function with no body here was dropped unchecked by both
+# backends: `@extern func labs(n: i64) -> i64 requires n > 0` ran labs(-5)
+contract_rejects "requires on an @extern function" 3:3 E0073 'a `requires` clause on `labs` would never be checked: a clause is checked in its function'"'"'s body, and `labs` has none here (an `@extern` function or a protocol requirement)' \
+'profile app
+@extern func labs(n: i64) -> i64
+  requires n > 0
+func main(ctx: Context) { ctx.io.println(format("{}", labs(0 - 5))) }'
+contract_rejects "ensures on a protocol requirement" 4:5 E0073 'an `ensures` clause on `area` would never be checked: a clause is checked in its function'"'"'s body, and `area` has none here (an `@extern` function or a protocol requirement)' \
+'profile app
+protocol Shape {
+  func area(self) -> f64
+    ensures result >= 0.0
+}
+func main(ctx: Context) { ctx.io.println("x") }'
 printf 'profile app\nfunc f(n: i64, ok: bool) -> bool\n  requires n >= 0 && ok\n  ensures result == (n > 2)\n{ return n > 2 }\nfunc main(ctx: Context) {\n  assert(f(3, true))\n  ctx.io.println(format("{}", f(1, true)))\n}\n' > $SCRATCH/opo_ctr_ok.opo
 if ./build/opo check $SCRATCH/opo_ctr_ok.opo >/dev/null 2>&1; then
   printf "  ok    bool contracts, a bool result and assert of a bool call pass opo check\n"

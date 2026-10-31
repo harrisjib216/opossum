@@ -89,6 +89,8 @@ enum {
   /* contracts (§17) */
   SEMA_E_RESULT = 72,         /* `result` with no return value to name: in a `requires`,
                                * or the `ensures` of a function that returns nothing */
+  SEMA_E_CONTRACT_NO_BODY = 73, /* a `requires`/`ensures` on a function with no body here
+                                 * (`@extern`, a protocol requirement): nothing checks it */
 };
 
 #endif /* OPO_SEMA_H */

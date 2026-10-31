@@ -5869,10 +5869,23 @@ static void check_func(Ctx *c, Node *fn) {
         if (fn->kids[i]->kids[j]->kind == ND_PARAM)
           check_param_default(c, fn, owner, fn->kids[i]->kids[j]);
 
+  int has_body = find_kid_kind(fn, ND_BLOCK) != NULL;
   for (int i = 0; i < fn->nkids; i++) {
     NodeKind k = fn->kids[i]->kind;
-    if (k == ND_REQUIRES || k == ND_ENSURES) check_contract(&fc, fn, fn->kids[i]);
-    else if (k == ND_BLOCK) check(&fc, fn->kids[i]);
+    if (k == ND_REQUIRES || k == ND_ENSURES) {
+      /* the backends check a clause in the body they emit; with none here (an
+       * `@extern` function, a protocol requirement) it was dropped unchecked */
+      if (!has_body)
+        ERR(c, SEMA_E_CONTRACT_NO_BODY, fn->kids[i]->tok,
+            "%s clause on `%.*s` would never be checked: a clause is checked in its "
+            "function's body, and `%.*s` has none here (an `@extern` function or a "
+            "protocol requirement)",
+            k == ND_REQUIRES ? "a `requires`" : "an `ensures`", fn->tok.len, fn->tok.start,
+            fn->tok.len, fn->tok.start);
+      check_contract(&fc, fn, fn->kids[i]);
+    } else if (k == ND_BLOCK) {
+      check(&fc, fn->kids[i]);
+    }
   }
   check_fn_end(&fc, fn);
   scope_free(&s);

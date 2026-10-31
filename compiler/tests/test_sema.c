@@ -168,6 +168,11 @@ int main(void) {
          "func f(n: i32) -> i32 { return result }", SEMA_E_UNKNOWN_FN);
   expect("ensures without result in a void function ok", "func f(n: i32)\n ensures n > 0\n{ }",
          0);
+  expect("requires on an @extern function", "@extern func labs(n: i64) -> i64\n requires n > 0",
+         SEMA_E_CONTRACT_NO_BODY);
+  expect("ensures on a protocol requirement",
+         "protocol P {\n func area(self) -> f64\n  ensures result >= 0.0\n}",
+         SEMA_E_CONTRACT_NO_BODY);
 
   /* slice 2: no implicit numeric coercion */
   expect("mix i32 i64",
