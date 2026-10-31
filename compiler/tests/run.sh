@@ -287,10 +287,10 @@ else
   printf "  FAIL  well-typed contracts were refused: %s\n" \
          "$(./build/opo check $SCRATCH/opo_ctr_ok.opo 2>&1 | tr '\n' ' ')"; status=1
 fi
-# A failed `requires` named the generated C file (`opo_gen_<pid>.c:<line>`),
-# not the opossum source, and said only "assertion failed"; on `main` it was
-# not checked at all. It names its kind and the .opo file:line:col of the
-# clause now (an imported function's clause, its own module).
+# A failed `requires`, `assert` or `unreachable` named the generated C file
+# (`opo_gen_<pid>.c:<line>`), not the opossum source; a `requires` said only
+# "assertion failed". Each now names its kind and the .opo file:line:col — an
+# imported function's clause its own module.
 ctrap() {  # $1 = backend (run|native), $2 = label, $3 = stdout before the trap, $4 = stderr line, $5 = program
   printf '%s\n' "$5" > $SCRATCH/opo_ctrap.opo
   set +e
@@ -304,8 +304,7 @@ ctrap() {  # $1 = backend (run|native), $2 = label, $3 = stdout before the trap,
            "$tout" "$(tr '\n' ' ' < $SCRATCH/ctrap.err)" "$3" "$4"; status=1
   fi
 }
-ctrap run "a violated requires" "5 " "opossum: requires failed at $SCRATCH/opo_ctrap.opo:3:3" \
-'profile app
+req_prog='profile app
 func clampTo(x: i64, lo: i64, hi: i64) -> i64
   requires lo <= hi
 {
@@ -318,26 +317,31 @@ func main(ctx: Context) {
   ctx.io.println(format("{}", clampTo(5, 10, 0)))
   ctx.io.println("never")
 }'
+req_main_prog='profile app
+const LIMIT = 3
+func main(ctx: Context)
+  requires LIMIT > 5
+{ ctx.io.println("never") }'
 mkdir -p $SCRATCH/ctrmod
 printf 'profile app\npub func halve(a: i64) -> i64\n  requires a >= 0\n{\n  return a / 2\n}\n' > $SCRATCH/ctrmod/cmod.opo
 printf 'profile app\nimport { halve } from cmod\nfunc main(ctx: Context) {\n  ctx.io.println(format("{}", halve(8)))\n  ctx.io.println(format("{}", halve(0 - 2)))\n}\n' > $SCRATCH/ctrmod/cmain.opo
 opo_bin=$(pwd)/build/opo
-set +e
-{ (cd $SCRATCH/ctrmod && "$opo_bin" run cmain.opo > out.txt 2> err.txt); mrc=$?; } 2>/dev/null
-set -e
-if [ "$mrc" != "0" ] && [ "$(cat $SCRATCH/ctrmod/out.txt)" = "4" ] &&
-   grep -qxF "opossum: requires failed at ./cmod.opo:3:3" $SCRATCH/ctrmod/err.txt; then
-  printf "  ok    a requires in an imported module names that module: ./cmod.opo:3:3\n"
-else
-  printf "  FAIL  imported requires: rc %s out '%s' err '%s'\n" "$mrc" \
-         "$(tr '\n' ' ' < $SCRATCH/ctrmod/out.txt)" "$(tr '\n' ' ' < $SCRATCH/ctrmod/err.txt)"; status=1
-fi
-ctrap run "a violated requires on main" "" "opossum: requires failed at $SCRATCH/opo_ctrap.opo:4:3" \
-'profile app
-var ready = false
-func main(ctx: Context)
-  requires ready
-{ ctx.io.println("never") }'
+req_all() {  # $1 = backend
+  ctrap "$1" "a violated requires" "5 " "opossum: requires failed at $SCRATCH/opo_ctrap.opo:3:3" "$req_prog"
+  ctrap "$1" "a violated requires on main" "" "opossum: requires failed at $SCRATCH/opo_ctrap.opo:4:3" \
+        "$req_main_prog"
+  set +e
+  { (cd $SCRATCH/ctrmod && "$opo_bin" "$1" cmain.opo > out.txt 2> err.txt); mrc=$?; } 2>/dev/null
+  set -e
+  if [ "$mrc" != "0" ] && [ "$(cat $SCRATCH/ctrmod/out.txt)" = "4" ] &&
+     grep -qxF "opossum: requires failed at ./cmod.opo:3:3" $SCRATCH/ctrmod/err.txt; then
+    printf "  ok    %s: a requires in an imported module names that module: ./cmod.opo:3:3\n" "$1"
+  else
+    printf "  FAIL  %s: imported requires: rc %s out '%s' err '%s'\n" "$1" "$mrc" \
+           "$(tr '\n' ' ' < $SCRATCH/ctrmod/out.txt)" "$(tr '\n' ' ' < $SCRATCH/ctrmod/err.txt)"; status=1
+  fi
+}
+req_all run
 # `ensures` was dropped everywhere: `half(7)` with `ensures result * 2 == a`
 # returned 3. Each clause is now checked on every normal return, with `result`
 # the value being returned, after the body's defers have run (the clause sees
@@ -347,7 +351,6 @@ func main(ctx: Context)
 cat > $SCRATCH/opo_ens_base.opo <<'PROG'
 profile app
 error E { Neg }
-var hits: i64 = 0
 struct Acc {
   total: i64
   func add(self: *Acc, n: i64) -> i64
@@ -358,9 +361,17 @@ struct Acc {
     if n == 7 { return 0 }
     return self.total
   }
+  func bump(self: *Acc, k: i64) -> i64
+    ensures self.total == 5
+  {
+    defer { self.total = k }
+    self.total = 1
+    return 7
+  }
 }
-struct P { x: i64  y: i64 }
-extend P {
+struct P {
+  x: i64
+  y: i64
   func sum(self) -> i64
     ensures result == self.x + self.y
   {
@@ -381,7 +392,7 @@ func name(n: i64) -> string
   return format("n{}", n)
 }
 func find(n: i64) -> i64?
-  ensures result != null
+  ensures (result orelse 0) > 0
 {
   if n > 0 { return n }
   return null
@@ -410,22 +421,9 @@ func biggest<T>(a: T, b: T, wrong: bool) -> T
 func check(b: bool) -> bool
   ensures result
 { return b }
-func origin(k: i64) -> P
-  ensures result.x == k
-{
-  if k == 3 { return P{ x: 0, y: 0 } }
-  return P{ x: k, y: 0 }
-}
-func bump(k: i64) -> i64
-  ensures hits == 5
-{
-  defer { hits = k }
-  hits = 1
-  return hits
-}
 PROG
 ens_main() {  # $1 = main's body -> $SCRATCH/opo_ens.opo
-  { cat $SCRATCH/opo_ens_base.opo; printf 'func main(ctx: Context) {\n  var acc = Acc{ total: 1 }\n%s\n}\n' "$1"; } \
+  { cat $SCRATCH/opo_ens_base.opo; printf 'func main(ctx: Context) {\n  var acc = Acc{ total: 1 }\n  let nine = P{ x: 9, y: 1 }\n%s\n}\n' "$1"; } \
     > $SCRATCH/opo_ens.opo
 }
 ens_ok() {  # $1 = backend, $2 = expected stdout (lines joined by spaces)
@@ -436,7 +434,7 @@ ens_ok() {  # $1 = backend, $2 = expected stdout (lines joined by spaces)
   setTo(0 - 13) catch {}
   setTo(4) catch {}
   ctx.io.println(format("{} {} {} {}", ratio(3.0), biggest(1, 2, false), biggest(2.5, 0.5, false), check(true)))
-  ctx.io.println(format("{} {} {}", origin(4).x, bump(5), hits))'
+  ctx.io.println(format("{} {}", acc.bump(5), acc.total))'
   set +e
   { ./build/opo "$1" $SCRATCH/opo_ens.opo > $SCRATCH/ens.out 2> $SCRATCH/ens.err; erc=$?; } 2>/dev/null
   set -e
@@ -465,25 +463,24 @@ ens_trap() {  # $1 = backend, $2 = the call, $3 = the clause's line:col
   fi
 }
 ens_all() {  # $1 = backend
-  ens_ok "$1" "3 2 3 n3 7 2 5 -1 1.5 2 2.5 true 4 1 5 "
-  ens_trap "$1" "half(7)" 25:3
-  ens_trap "$1" "acc.add(7)" 8:5
-  ens_trap "$1" "P{ x: 9, y: 1 }.sum()" 18:5
-  ens_trap "$1" "name(0)" 31:3
-  ens_trap "$1" "find(0) orelse 0" 37:3
-  ens_trap "$1" "parse(0) catch 0" 43:3
-  ens_trap "$1" "ratio(30.0)" 54:3
-  ens_trap "$1" "biggest(500, 2, true)" 57:3
-  ens_trap "$1" "check(false)" 64:3
-  ens_trap "$1" "origin(3).x" 67:3
-  ens_trap "$1" "bump(4)" 73:3
+  ens_ok "$1" "3 2 3 n3 7 2 5 -1 1.5 2 2.5 true 7 5 "
+  ens_trap "$1" "half(7)" 32:3
+  ens_trap "$1" "acc.add(7)" 7:5
+  ens_trap "$1" "nine.sum()" 25:5
+  ens_trap "$1" "name(0)" 38:3
+  ens_trap "$1" "find(0) orelse 0" 44:3
+  ens_trap "$1" "parse(0) catch 0" 50:3
+  ens_trap "$1" "ratio(30.0)" 61:3
+  ens_trap "$1" "biggest(500, 2, true)" 64:3
+  ens_trap "$1" "check(false)" 71:3
+  ens_trap "$1" "acc.bump(4)" 14:5
   ens_main '  setTo(13) catch {}
   ctx.io.println("never")'
   set +e
   { ./build/opo "$1" $SCRATCH/opo_ens.opo > $SCRATCH/ens.out 2> $SCRATCH/ens.err; erc=$?; } 2>/dev/null
   set -e
   if [ "$erc" != "0" ] && [ ! -s $SCRATCH/ens.out ] &&
-     grep -qxF "opossum: ensures failed at $SCRATCH/opo_ens.opo:49:3" $SCRATCH/ens.err; then
+     grep -qxF "opossum: ensures failed at $SCRATCH/opo_ens.opo:56:3" $SCRATCH/ens.err; then
     printf "  ok    %s: a throws-void function's ensures is checked when it returns\n" "$1"
   else
     printf "  FAIL  %s: setTo(13): rc %s, out '%s', err '%s'\n" "$1" "$erc" \
@@ -491,6 +488,47 @@ ens_all() {  # $1 = backend
   fi
 }
 ens_all run
+# a struct result and an `extend` method, in C (native has neither yet)
+ens_c_extra() {  # $1 = main's body
+  ens_main "$1"
+  cat >> $SCRATCH/opo_ens.opo <<'PROG'
+func origin(k: i64) -> P
+  ensures result.x == k
+{
+  if k == 3 { return P{ x: 0, y: 0 } }
+  return P{ x: k, y: 0 }
+}
+extend Acc {
+  func twice(self) -> i64
+    ensures result == self.total * 2
+  {
+    if self.total == 9 { return 0 }
+    return self.total * 2
+  }
+}
+PROG
+  set +e
+  { ./build/opo run $SCRATCH/opo_ens.opo > $SCRATCH/ens.out 2> $SCRATCH/ens.err; erc=$?; } 2>/dev/null
+  set -e
+}
+ens_c_extra '  ctx.io.println(format("{} {}", origin(4).x, acc.twice()))
+  ctx.io.println(format("{}", origin(3).x))'
+if [ "$erc" != "0" ] && [ "$(tr '\n' ' ' < $SCRATCH/ens.out)" = "4 2 " ] &&
+   grep -qxF "opossum: ensures failed at $SCRATCH/opo_ens.opo:80:3" $SCRATCH/ens.err; then
+  printf "  ok    run: an ensures on a struct result is checked: origin(3) traps\n"
+else
+  printf "  FAIL  run: struct result: rc %s, out '%s', err '%s'\n" "$erc" \
+         "$(tr '\n' ' ' < $SCRATCH/ens.out)" "$(tr '\n' ' ' < $SCRATCH/ens.err)"; status=1
+fi
+ens_c_extra '  acc.total = 9
+  ctx.io.println(format("{}", acc.twice()))'
+if [ "$erc" != "0" ] && [ ! -s $SCRATCH/ens.out ] &&
+   grep -qxF "opossum: ensures failed at $SCRATCH/opo_ens.opo:87:5" $SCRATCH/ens.err; then
+  printf "  ok    run: an ensures on an extend method is checked\n"
+else
+  printf "  FAIL  run: extend method: rc %s, out '%s', err '%s'\n" "$erc" \
+         "$(tr '\n' ' ' < $SCRATCH/ens.out)" "$(tr '\n' ' ' < $SCRATCH/ens.err)"; status=1
+fi
 # shapes the wrapper cannot express yet are refused, not run unchecked
 ens_refuses() {  # $1 = backend, $2 = label, $3 = line:col, $4 = program
   printf '%s\n' "$4" > $SCRATCH/opo_ensr.opo
@@ -518,6 +556,63 @@ ens_refuses run "ensures on main" 2:6 'profile app
 func main(ctx: Context)
   ensures true
 { ctx.io.println("ran") }'
+# Natively `requires` was dropped too, and so was `ensures`: the same checks,
+# with the same messages, under opo native and through our own Mach-O
+# encoder (opo obj). A struct result is E9001 there, as returning one is.
+req_all native
+ens_all native
+ens_refuses native "ensures on a [N]T result" 2:6 'profile app
+func three(k: i64) -> [3]i64
+  ensures result.len == 3
+{ return [k, k, k] }
+func main(ctx: Context) { let a = three(1)
+ ctx.io.println(format("{}", a[0])) }'
+ens_refuses native "a parameter named result" 2:8 'profile app
+func f(result: i64) -> i64
+  ensures result > 0
+{ return result }
+func main(ctx: Context) { ctx.io.println(format("{}", f(1))) }'
+ens_refuses native "ensures on main" 2:6 'profile app
+func main(ctx: Context)
+  ensures true
+{ ctx.io.println("ran") }'
+ens_refuses native "ensures on a struct result" 3:6 'profile app
+struct P { x: i64 }
+func mk(k: i64) -> P
+  ensures result.x == k
+{ return P{ x: k } }
+func main(ctx: Context) { ctx.io.println(format("{}", mk(1).x)) }'
+# a string a clause makes is freed natively as the body's are: the count of
+# live strings is what it is with the clauses taken out
+cat > $SCRATCH/opo_ctrstr.opo <<'PROG'
+profile app
+func tag(n: i64) -> string
+  requires format("{}", n) != "13"
+  ensures result == format("t{}", n) && result.len > 1
+{
+  return format("t{}", n)
+}
+func main(ctx: Context) {
+  var i = 0
+  while i < 3 {
+    ctx.io.println(tag(i))
+    i += 1
+  }
+  ctx.io.println(format("live {}", strLive()))
+}
+PROG
+sed -e '/requires/d' -e '/ensures/d' $SCRATCH/opo_ctrstr.opo > $SCRATCH/opo_ctrstr2.opo
+cs1=$(./build/opo native $SCRATCH/opo_ctrstr.opo 2>&1 | tr '\n' ' ')
+cs2=$(./build/opo native $SCRATCH/opo_ctrstr2.opo 2>&1 | tr '\n' ' ')
+if [ "$cs1" = "$cs2" ] && [ "$cs1" = "t0 t1 t2 live 1 " ]; then
+  printf "  ok    native: strings a contract makes are freed: %s\n" "$cs1"
+else
+  printf "  FAIL  native: contract strings: '%s' (without the clauses '%s')\n" "$cs1" "$cs2"; status=1
+fi
+ctrap obj "a violated requires" "5 " "opossum: requires failed at $SCRATCH/opo_ctrap.opo:3:3" "$req_prog"
+ens_ok obj "3 2 3 n3 7 2 5 -1 1.5 2 2.5 true 7 5 "
+ens_trap obj "half(7)" 32:3
+ens_trap obj "parse(0) catch 0" 50:3
 
 echo
 echo "== native aarch64 backend (opo native) =="

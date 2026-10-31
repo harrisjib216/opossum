@@ -2607,6 +2607,15 @@ static void nstr_arg(Asm *a, Node *v) {
   nstr_park(a, v);
 }
 
+/* a trap reporting `what` at node `n`'s place in the .opo source (an
+ * imported function's, its own module) — the C backend's message */
+static void emit_trap_at(Asm *a, const char *what, Node *n) {
+  const char *f = n->file ? n->file : (a->d && a->d->path) ? a->d->path : "<input>";
+  char *msg = afmt("opossum: %s at %s:%d:%d", what, f, n->tok.line, n->tok.col);
+  emit_trap_msg(a, msg);
+  free(msg);
+}
+
 static void gen_expr_node(Asm *a, Node *n) {
   switch (n->kind) {
     case ND_INT: {
@@ -4230,6 +4239,108 @@ static void legalize_frame_offsets(Asm *a, size_t from) {
   free(out.s);
 }
 
+/* --- contracts (§17) -------------------------------------------------- */
+
+static int has_clause(Node *fn, NodeKind k) {
+  for (int i = 0; i < fn->nkids; i++)
+    if (fn->kids[i]->kind == k) return 1;
+  return 0;
+}
+
+/* one `requires`/`ensures` clause: its condition, or a trap naming the
+ * clause's kind and its place in the .opo source (an imported function's
+ * clause, its own module) — the C backend's message, word for word */
+static void emit_contract_check(Asm *a, Node *clause) {
+  int ok = a->label++;
+  gen_expr(a, clause->kids[0]);
+  bfmt(&a->text, "\tcbnz\tx0, Lctr%d\n", ok);
+  emit_trap_at(a, clause->kind == ND_REQUIRES ? "requires failed" : "ensures failed", clause);
+  bfmt(&a->text, "Lctr%d:\n", ok);
+}
+
+/* The hidden local an `ensures` clause reads as `result`: the value being
+ * returned, stored from the return registers at the return label. Returns
+ * its index, -1 when the function returns nothing, or -2 for a result this
+ * backend cannot bind (refused, as the C backend refuses the same shapes). */
+static int ensures_result_local(Asm *a, Node *fn, int is_main) {
+  Node *params = find_kid(fn, ND_PARAMS);
+  for (int i = 0; params && i < params->nkids; i++)
+    if (name_is(params->kids[i]->tok, "result")) {
+      unsupported(a, params->kids[i]->tok,
+                  "a parameter named `result` in a function with `ensures` (`result` "
+                  "is the value it returns there)");
+      return -2;
+    }
+  if (is_main) { unsupported(a, fn->tok, "`ensures` on `main`"); return -2; }
+  Node *rt = a->cur_ret_type;
+  if (!rt) return -1;
+  if (a->cur_sret > 0) {
+    unsupported(a, fn->tok, "`ensures` on a function returning a fixed-size array");
+    return -2;
+  }
+  if (a->cur_throws && rt->kind != ND_TYPE_NAME) {
+    unsupported(a, fn->tok, "`ensures` on a throwing function with this return type");
+    return -2;
+  }
+  if (rt->kind == ND_TYPE_NAME && is_agg_type(a, rt->tok)) {
+    unsupported(a, fn->tok, "`ensures` on a function returning a struct");
+    return -2;
+  }
+  Token r = tok_lit("result");
+  int li;
+  if (type_is_optional(rt)) {
+    li = decl_add(a, fn, r, 2, (Token){0}, 0); /* {has, val} */
+    if (li < 0) return -2;
+    a->lopt[li] = 1;
+    a->loptn[li] = opt_payload_nty(rt);
+    a->loptt[li] = rt->nkids ? rt->kids[0] : NULL;
+  } else if (type_is_slice(rt)) {
+    li = decl_add(a, fn, r, 2, (Token){0}, 0); /* {ptr, len} */
+    if (li < 0) return -2;
+    Node *et = slice_elem_type(rt);
+    a->lslice[li] = 1;
+    a->lelemf[li] = type_is_float(et);
+    a->lelemn[li] = type_nty(et);
+    a->lelems[li] = type_is_string(et);
+  } else {
+    li = decl_add(a, fn, r, 1, (Token){0}, 0);
+    if (li < 0) return -2;
+    a->lfloat[li] = type_is_float(rt);
+    a->lstr[li] = type_is_string(rt);
+    a->lbool[li] = type_is_bool(rt);
+    a->lnty[li] = type_nty(rt);
+  }
+  return li;
+}
+
+/* At the return label, after the body's defers have run (every return path
+ * comes through it): bind `result` to the value in the return registers and
+ * check each `ensures` clause, keeping x0/x1/d0 for the caller. A `throws`
+ * function's clauses are checked only on a normal return (x0 = 0); an error
+ * return promises nothing. */
+static void emit_ensures(Asm *a, Node *fn, int li) {
+  int skip = a->label++;
+  bput(&a->text, "\tstp\tx0, x1, [sp, #-16]!\n\tstr\td0, [sp, #-16]!\n");
+  if (a->cur_throws) bfmt(&a->text, "\tcbnz\tx0, Lens%d\n", skip);
+  if (li >= 0) {
+    int off = a->offs[li];
+    if (a->lopt[li] || a->lslice[li]) {
+      bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n\tstr\tx1, [x29, #%d]\n", off, off + 8);
+    } else if (a->lfloat[li]) {
+      bfmt(&a->text, "\tstr\td0, [x29, #%d]\n", off);
+    } else {
+      bfmt(&a->text, "\tstr\tx%d, [x29, #%d]\n", a->cur_throws ? 1 : 0, off);
+    }
+  }
+  int nvis = a->nvis;
+  vis_push(a, li);
+  for (int i = 0; i < fn->nkids; i++)
+    if (fn->kids[i]->kind == ND_ENSURES) emit_contract_check(a, fn->kids[i]);
+  a->nvis = nvis;
+  bfmt(&a->text, "Lens%d:\n", skip);
+  bput(&a->text, "\tldr\td0, [sp], #16\n\tldp\tx0, x1, [sp], #16\n");
+}
+
 /* emit a function (free function if `sname` is empty, else a method
  * `_Struct_method` with `self` bound as a pointer to the struct) */
 static void gen_function(Asm *a, Node *fn, Token sname) {
@@ -4292,6 +4403,20 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
   }
   Node *body = find_kid(fn, ND_BLOCK);
   collect_locals(a, body); /* leaves only the parameters in scope */
+  /* `ensures` (§17) reads the result from a slot of its own */
+  int ens = has_clause(fn, ND_ENSURES);
+  int ens_li = ens ? ensures_result_local(a, fn, is_main) : -1;
+  /* a fresh string a clause makes waits in a slot of its own, as one the
+   * body makes does, and goes on return (without one it was never freed) */
+  {
+    int sv = a->nvis;
+    for (int i = 0; i < fn->nkids; i++)
+      if (fn->kids[i]->kind == ND_REQUIRES) collect_locals(a, fn->kids[i]->kids[0]);
+    vis_push(a, ens_li);
+    for (int i = 0; i < fn->nkids; i++)
+      if (fn->kids[i]->kind == ND_ENSURES) collect_locals(a, fn->kids[i]->kids[0]);
+    a->nvis = sv;
+  }
 
   int frame = (a->cursor + 15) & ~15; /* 16-align */
   if (frame < 16) frame = 16;
@@ -4369,12 +4494,21 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
     mov_imm(a, "x1", a->larr[li]);
     bfmt(&a->text, "\tstr\tx1, [x29, #%d]\n", off + 8);
   }
+  /* `requires` (§17) is checked on entry, before the body runs */
+  for (int i = 0; i < fn->nkids; i++)
+    if (fn->kids[i]->kind == ND_REQUIRES) emit_contract_check(a, fn->kids[i]);
   if (body) gen_block(a, body);
   emit_defers(a, 0); /* defers run on fall-through (success) exit */
   /* a throwing function that falls off the end succeeded: say so in x0, or the
    * caller's `catch` reads whatever the last statement left there and runs its
    * handler after a call that never threw */
   if (a->cur_throws) bput(&a->text, "\tmov\tx0, #0\n");
+  /* every return comes to the return label: `ensures` is checked there */
+  if (ens && ens_li > -2) {
+    bfmt(&a->text, "%s:\n", retlbl);
+    emit_ensures(a, fn, ens_li);
+  }
+  int own_lbl = !(ens && ens_li > -2); /* the label is still to place */
 
   /* ARC: every return comes through here, so this is where each owning slot
    * gives up its string — keeping the result in x0/x1/d0 */
@@ -4382,7 +4516,7 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
   for (int li = 0; li < a->nlocals; li++) if (a->lown[li]) own_rel = 1;
   if (own_rel) {
     a->used_strrt = 1;
-    bfmt(&a->text, "%s:\n", retlbl);
+    if (own_lbl) bfmt(&a->text, "%s:\n", retlbl);
     bput(&a->text, "\tstp\tx0, x1, [sp, #-16]!\n\tstr\td0, [sp, #-16]!\n");
     for (int li = 0; li < a->nlocals; li++) {
       int off = a->offs[li];
@@ -4435,7 +4569,7 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
   }
 
   /* epilogue */
-  if (!own_rel) bfmt(&a->text, "%s:\n", retlbl);
+  if (!own_rel && own_lbl) bfmt(&a->text, "%s:\n", retlbl);
   if (is_main) bput(&a->text, "\tmov\tw0, #0\n"); /* exit code */
   bput(&a->text, "\tmov\tsp, x29\n");
   if (frame <= 504) {
