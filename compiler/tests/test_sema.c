@@ -697,6 +697,19 @@ int main(void) {
          0);
 #undef T8
 
+  /* a `Context` has the members §12 gives it, and `args` and `cancel` */
+  expect("ctx.bogus", "func main(ctx: Context) { println(ctx.bogus) }", SEMA_E_CTX_MEMBER);
+  expect("ctx.bogus.println", "func main(ctx: Context) { ctx.bogus.println(\"hi\") }",
+         SEMA_E_CTX_MEMBER);
+  expect("a Context field's member",
+         "struct H { c: Context }\nfunc f(h: H) { h.c.zz.println(\"hi\") }", SEMA_E_CTX_MEMBER);
+  expect("ctx's members ok",
+         "func main(ctx: Context) { ctx.io.println(\"a\")\n let p = ctx.args.get(1) orelse \"\"\n"
+         " let f = ctx.fs\n let n = ctx.net\n let k = ctx.cancel }",
+         0);
+  expect("a Context the program declares is its own struct",
+         "struct Context { n: i64 }\nfunc f(ctx: Context) -> i64 { return ctx.n }", 0);
+
   if (failures == 0) {
     printf("  all sema unit tests passed\n");
     return 0;

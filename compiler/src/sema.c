@@ -4262,6 +4262,31 @@ static void check_member_visible(Ctx *c, Node *n) {
     }
 }
 
+/* What a `Context` holds (§12: `alloc`, `fs`, `net`, `clock`, `rand`, `io`),
+ * and what the backends give it besides: the program's arguments and the
+ * channel that says it was cancelled. */
+static int is_ctx_member(Token name) {
+  static const char *const m[] = {"io", "fs", "net", "clock", "rand", "alloc", "args", "cancel"};
+  for (size_t i = 0; i < sizeof m / sizeof m[0]; i++)
+    if (name_is(name, m[i])) return 1;
+  return 0;
+}
+
+/* `ctx.x` on the built-in `Context` (one the program does not declare itself):
+ * `x` has to be one of its members. `ctx.bogus` passed, C printed `(null)`
+ * for it, and `ctx.bogus.println("hi")` printed `hi` in both backends. */
+static void check_ctx_member(Ctx *c, Node *n) {
+  if (!n->nkids || is_ctx_member(n->tok)) return;
+  Type t = quiet_type(c, n->kids[0]);
+  if (t.kind != T_NAMED || !name_is(t.name, "Context") || nominal_decl(c, t.name) ||
+      struct_lookup(c, t.name))
+    return;
+  ERR(c, SEMA_E_CTX_MEMBER, n->tok,
+      "`Context` has no member `%.*s` (§12: it holds `io`, `fs`, `net`, `clock`, `rand`, "
+      "`alloc`, `args` and `cancel`)",
+      n->tok.len, n->tok.start);
+}
+
 /* the leftmost token of an expression (a call's callee, a binary's lhs) */
 static Token first_tok(Node *n) {
   while ((n->kind == ND_CALL || n->kind == ND_BINARY || n->kind == ND_MEMBER ||
@@ -4991,6 +5016,7 @@ static void check(Ctx *c, Node *n) {
     case ND_OPTMEMBER:
       check_kids(c, n);
       check_member_visible(c, n);
+      check_ctx_member(c, n);
       /* `E.bad` for a case of `error E { bad }`: an error value is spelled
        * `error.bad` (§10), and the backends had no `E` to emit */
       if (n->nkids && n->kids[0]->kind == ND_IDENT &&

@@ -14591,6 +14591,39 @@ else
 fi
 
 echo
+echo "== a Context has only its own members =="
+# `ctx.<anything>` passed sema: C printed `(null)` for `println(ctx.bogus)`, and
+# `ctx.bogus.println("hi")` printed `hi` in both backends. A `Context` holds what
+# §12 gives it (`io`, `fs`, `net`, `clock`, `rand`, `alloc`) and the program's
+# `args` and its `cancel` channel; any other member is E0067.
+ctx_rejects() {  # $1 = label, $2 = line:col, $3 = a line of main
+  printf 'profile app\nstruct Holder { c: Context }\nfunc main(ctx: Context) {\n  let h = Holder{ c: ctx }\n  let p = ctx.args.get(1) orelse "none"\n  ctx.io.println(p)\n  h.c.io.println("held")\n%s\n}\n' "$3" > $SCRATCH/opo_ctx.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_ctx.opo >$SCRATCH/ctx.txt 2>&1; xc=$?
+  ./build/opo run $SCRATCH/opo_ctx.opo >$SCRATCH/ctx_r.txt 2>&1; xr=$?
+  ./build/opo native $SCRATCH/opo_ctx.opo >$SCRATCH/ctx_n.txt 2>&1; xn=$?
+  set -e
+  if [ "$xc" -eq 0 ] || [ "$xr" -eq 0 ] || [ "$xn" -eq 0 ]; then
+    printf "  FAIL  %s was accepted (check %s, run %s, native %s)\n" "$1" "$xc" "$xr" "$xn"; status=1
+  elif grep -q "opo_ctx.opo:$2: error\[E0067\]" $SCRATCH/ctx.txt && grep -q ': 1 error(s)' $SCRATCH/ctx.txt &&
+       grep -q "opo_ctx.opo:$2: error\[E0067\]" $SCRATCH/ctx_r.txt &&
+       grep -q "opo_ctx.opo:$2: error\[E0067\]" $SCRATCH/ctx_n.txt; then
+    printf "  ok    %s is error[E0067] at %s, in both backends\n" "$1" "$2"
+  else
+    printf "  FAIL  %s: expected only error[E0067] at %s, got: %s\n" "$1" "$2" "$(tr '\n' ' ' < $SCRATCH/ctx.txt)"; status=1
+  fi
+}
+ctx_rejects "println(ctx.bogus)" 8:22 '  ctx.io.println(ctx.bogus)'
+ctx_rejects 'ctx.bogus.println("hi")' 8:7 '  ctx.bogus.println("hi")'
+ctx_rejects "a member of a Context field" 8:7 '  h.c.zz.println("hi")'
+ctxok=$(printf 'profile app\nstruct Holder { c: Context }\nfunc main(ctx: Context) {\n  let h = Holder{ c: ctx }\n  let p = ctx.args.get(1) orelse "none"\n  ctx.io.println(p)\n  h.c.io.println("held")\n}\n' > $SCRATCH/opo_ctxok.opo; ./build/opo run $SCRATCH/opo_ctxok.opo 2>&1 | tr '\n' ' ') || true
+if [ "$ctxok" = "none held " ]; then
+  printf "  ok    ctx.args, ctx.io and a held Context's io still work\n"
+else
+  printf "  FAIL  ctx members gave '%s', want 'none held '\n" "$ctxok"; status=1
+fi
+
+echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
 else

@@ -79,6 +79,8 @@ enum {
   SEMA_E_PRIVATE_MEMBER = 47, /* a non-`pub` field or method of another module's
                                * struct (also in a struct literal, §17) */
   SEMA_E_WRAPTRUNC = 48,      /* `wrapTruncate(T, x)` used with a non-integer T or bad arity */
+  /* capabilities (§12) */
+  SEMA_E_CTX_MEMBER = 67,     /* `ctx.x` names no member of the built-in `Context` */
 };
 
 #endif /* OPO_SEMA_H */
