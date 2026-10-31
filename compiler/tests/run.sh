@@ -3598,6 +3598,58 @@ if [ "$nbl" = "$blexp" ]; then
 else
   printf "  FAIL  bool native output was: %s\n" "$nbl"; status=1
 fi
+# F21: natively a bool read from an array or slice element, a `for` variable
+# over a [N]bool and a value built from an element printed 1/0
+cat > $SCRATCH/opo_f21.opo <<'PROG'
+profile app
+func flags(n: i64) -> [3]bool {
+  let r: [3]bool = [n > 0, n > 1, n > 2]
+  return r
+}
+func firstOf(xs: []bool) -> bool {
+  return xs[0]
+}
+func main(ctx: Context) {
+  let a: [2]bool = [true, false]
+  ctx.io.println(a[0])
+  ctx.io.println(a[1])
+  ctx.io.println(format("{} {}", a[0], a[1]))
+  for x in a {
+    ctx.io.println(x)
+  }
+  let b = [false, true]
+  ctx.io.println(b[1])
+  let e = b[0]
+  ctx.io.println(e)
+  let sub = a[0..<1]
+  ctx.io.println(sub[0])
+  for y in sub {
+    ctx.io.println(format("sub {}", y))
+  }
+  var i: i64 = 0
+  let v = loop {
+    i = i + 1
+    if i > 1 { break a[1] }
+  }
+  ctx.io.println(v)
+  let fs = flags(2)
+  ctx.io.println(fs[1])
+  ctx.io.println(fs[2])
+  ctx.io.println(flags(1)[0])
+  ctx.io.println(firstOf(a))
+  let ws: []bool = a[0..<2]
+  ctx.io.println(ws[0])
+}
+PROG
+f21exp="true|false|true false|true|false|true|false|true|sub true|false|true|false|true|true|true|"
+for b in run native obj; do
+  f21o=$(./build/opo $b $SCRATCH/opo_f21.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$f21o" = "$f21exp" ]; then
+    printf "  ok    %s: a bool element, a for variable over [N]bool and a value built from one print true/false\n" "$b"
+  else
+    printf "  FAIL  %s bool elements: %s (want %s)\n" "$b" "$f21o" "$f21exp"; status=1
+  fi
+done
 
 echo
 echo "== C and native accept the same surface language =="

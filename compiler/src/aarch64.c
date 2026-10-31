@@ -181,6 +181,7 @@ typedef struct {
   int lslice[MAXLOCAL];    /* 1 if the local is a slice ({ptr,len}, 2 slots) */
   int lelemf[MAXLOCAL];    /* 1 if the slice's element is a float */
   int lelems[MAXLOCAL];    /* 1 if the slice's element is a string */
+  int lelemb[MAXLOCAL];    /* 1 if the slice's element is a bool */
   Token lnty[MAXLOCAL];    /* the local's sized numeric type ({0} if untyped) */
   Token lelemn[MAXLOCAL];  /* the slice element's sized numeric type */
   Token loptn[MAXLOCAL];   /* an optional local's payload numeric type */
@@ -301,6 +302,7 @@ static int decl_add(Asm *a, Node *decl, Token name, int slots, Token stype, int 
   a->lslice[a->nlocals] = 0;
   a->lelemf[a->nlocals] = 0;
   a->lelems[a->nlocals] = 0;
+  a->lelemb[a->nlocals] = 0;
   a->lnty[a->nlocals] = (Token){0};
   a->lelemn[a->nlocals] = (Token){0};
   a->loptn[a->nlocals] = (Token){0};
@@ -1081,6 +1083,24 @@ static int is_str_expr(Asm *a, Node *n) {
   return 0;
 }
 
+/* are a slice/array expression's elements bools (F21)? An element read, a
+ * `for` variable over it and a value built from one then print true/false;
+ * they printed 1/0. */
+static int is_bool_expr(Asm *a, Node *n);
+static int slice_elem_bool(Asm *a, Node *n) {
+  if (n->kind == ND_IDENT) {
+    int i = local_idx(a, n->tok);
+    return i >= 0 && a->lslice[i] && a->lelemb[i];
+  }
+  if (n->kind == ND_ARRAYLIT) return n->nkids > 0 && is_bool_expr(a, n->kids[0]);
+  if (n->kind == ND_INDEX && n->nkids > 1 && n->kids[1]->kind == ND_RANGE)
+    return slice_elem_bool(a, n->kids[0]);
+  if (n->kind == ND_CALL) {
+    Node *rt = n->kids[0]->kind == ND_IDENT ? func_ret_type(a, n) : method_ret_type(a, n);
+    return type_is_slice(rt) && type_is_bool(slice_elem_type(rt));
+  }
+  return 0;
+}
 /* the sized numeric type of a slice/array expression's elements, or len 0 */
 static Token slice_elem_nty(Asm *a, Node *n) {
   if (n->kind == ND_IDENT) {
@@ -1882,6 +1902,8 @@ static int is_bool_expr(Asm *a, Node *n) {
   if (n->kind == ND_CALL && n->kids[0]->kind == ND_MEMBER)
     return method_returns_bool(a, expr_struct(a, n->kids[0]->kids[0]), n->kids[0]->tok);
   if (n->kind == ND_IDENT) { int i = local_idx(a, n->tok); return i >= 0 ? a->lbool[i] : 0; }
+  if (n->kind == ND_INDEX && n->nkids > 1 && n->kids[1]->kind != ND_RANGE)
+    return slice_elem_bool(a, n->kids[0]); /* an element of a []bool */
   if (n->kind == ND_MEMBER) { /* a bool field of a struct local */
     Token st = expr_struct(a, n->kids[0]);
     StructI *s = st.len ? struct_find(a, st) : NULL;
@@ -3761,6 +3783,7 @@ static void collect_vardecl(Asm *a, Node *n) {
     a->lelems[li] = type_is_string(et) ||
                     (init && init->kind == ND_ARRAYLIT && init->nkids > 0 &&
                      is_str_expr(a, init->kids[0]));
+    a->lelemb[li] = et ? type_is_bool(et) : (init && slice_elem_bool(a, init));
     if (init && init->kind == ND_ARRAYLIT && init->nkids > 0)
       a->lelemf[li] = a->lelemf[li] || expr_type(a, init->kids[0]) == T_FLOAT;
     /* untyped `let sl = xs[1..<3]` inherits the source slice's element class */
@@ -3919,6 +3942,7 @@ static void collect_locals(Asm *a, Node *n) {
             is_slice_expr(a, iter, &ef, &es);
             a->lfloat[li] = ef;
             a->lstr[li] = es;
+            a->lbool[li] = slice_elem_bool(a, iter); /* `for b in [N]bool` binds a bool */
             a->lnty[li] = slice_elem_nty(a, iter); /* `for x in []u8` binds a u8 */
             if (a->arc && es) a->lown[li] = OWN_STR; /* a retained element */
           }
@@ -4161,6 +4185,7 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
         a->lelemf[li] = type_is_float(et);
         a->lelemn[li] = type_nty(et);
         a->lelems[li] = type_is_string(et);
+        a->lelemb[li] = type_is_bool(et);
       }
     } else {
       li = decl_add(a, p, p->tok, 1, (Token){0}, 0);
