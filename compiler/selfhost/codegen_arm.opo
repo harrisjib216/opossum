@@ -72,6 +72,13 @@ struct Arm {
   fnPtrs: List<bool>         // parallel to fnNames: it returns a pointer `*T`
   sfPtr: List<bool>          // parallel to sfStruct: the field is a pointer `*T`
   visMut: List<i32>          // verify: parallel to visNames: 0 = immutable, 1 = `var`, 2 = a parameter
+  fnFile: List<string>       // parallel to fnNames: the file (module) that declares it
+  fnPub: List<bool>          // …and whether it is `pub`
+  sfPub: List<bool>          // parallel to sfStruct: the field is `pub`
+  sfFile: List<string>       // …and the file its struct is declared in
+  tdName: List<string>       // top-level declarations (functions, structs, enums, error
+  tdFile: List<string>       // sets): name, file and `pub`, for an import's check
+  tdPub: List<bool>
   fixedArr: List<string>     // lets/vars initialized with an array literal (a value, not a view)
   mmStruct: List<string>     // mutating methods (a `self: *T` receiver): (struct, name)
   mmName: List<string>
@@ -3646,6 +3653,8 @@ struct Arm {
           }
           ev = p.nodes[ev].next
         }
+      } else if n.kind == NK.unsup && n.text == "import" {
+        self.vImport(p, c)
       } else if n.kind == NK.unsup && n.text == "fuzz" {
         // a fuzz target is no test: a test run must not report "all N tests
         // passed" over it. (Outside a test run it is dead code, as a test is.)
@@ -3908,6 +3917,60 @@ struct Arm {
     else if how == 1 { self.semaErr(p, r, "E0002", format("cannot assign through {} {}", who, fix)) }
     else if how == 2 { self.semaErr(p, r, "E0016", format("cannot call mutating method `{}` on {} {}", mn, who, fix)) }
     else if !par { self.semaErr(p, r, "E0017", format("cannot take a mutable pointer to {} (declare it with `var`, or take `*const T`)", who)) }
+  }
+  // ---- §14: only `pub` crosses a module boundary ----------------------------
+  // Every module is merged into one token stream here, and nothing was
+  // private: importing or calling another module's non-pub function worked.
+  // A node's file says which module it is in; the messages are the bootstrap's.
+  func vImport(self: *Arm, p: *Parser, im: i32) {
+    var c = p.nodes[im].first
+    while c != -1 {
+      let nm = p.nodes[c].text
+      var other = ""
+      var anyPub = false
+      var k = 0
+      while k < self.tdName.len {
+        if self.tdName[k] == nm && self.tdFile[k] != p.nodes[im].file {
+          other = self.tdFile[k]
+          if self.tdPub[k] { anyPub = true }
+        }
+        k = k + 1
+      }
+      if other != "" && !anyPub {
+        self.semaErr(p, c, "E0046", format("`{}` is private to module `{}`; mark the declaration `pub` to import it", nm, other))
+      }
+      c = p.nodes[c].next
+    }
+  }
+  // a call at node `at` to function (owner "") or method `name`
+  func vVisibleFn(self: *Arm, p: *Parser, at: i32, owner: string, name: string) {
+    var k = 0
+    while k < self.fnNames.len {
+      if self.fnNames[k] == name && self.fnOwner[k] == owner {
+        if !self.fnPub[k] && self.fnFile[k] != p.nodes[at].file {
+          if owner == "" {
+            self.semaErr(p, at, "E0046", format("`{}` is private to module `{}`; mark the function `pub` to use it from another module", name, self.fnFile[k]))
+          } else {
+            self.semaErr(p, at, "E0047", format("`{}.{}` is private to module `{}`; mark the method `pub` to use it from another module", owner, name, self.fnFile[k]))
+          }
+        }
+        return
+      }
+      k = k + 1
+    }
+  }
+  // field `f` of struct st, named at node `at`
+  func vVisibleField(self: *Arm, p: *Parser, at: i32, st: string, f: string) {
+    var k = 0
+    while k < self.sfStruct.len {
+      if self.sfStruct[k] == st && self.sfField[k] == f {
+        if !self.sfPub[k] && self.sfFile[k] != p.nodes[at].file {
+          self.semaErr(p, at, "E0047", format("`{}.{}` is private to module `{}`; mark the field `pub` to use it from another module", st, f, self.sfFile[k]))
+        }
+        return
+      }
+      k = k + 1
+    }
   }
   // the Map runtime finds a key with strcmp: any other key type would be read
   // as a string pointer (the C backend refuses it too)
@@ -4417,6 +4480,8 @@ struct Arm {
         self.bad(p, i, format("assigning to field `{}` of a value of type `{}`", n.text, st))
       } else if !self.hasField(st, n.text) {
         self.bad(p, i, format("the field `{}`, which struct `{}` does not declare", n.text, st))
+      } else {
+        self.vVisibleField(p, i, st, n.text)
       }
     } else if n.kind == NK.index {
       let base = p.kid(i, 0)
@@ -4549,6 +4614,8 @@ struct Arm {
         while fc != -1 {
           if !self.hasField(n.text, p.nodes[fc].text) {
             self.bad(p, fc, format("the field `{}`, which struct `{}` does not declare", p.nodes[fc].text, n.text))
+          } else {
+            self.vVisibleField(p, fc, n.text, p.nodes[fc].text)
           }
           if p.nodes[fc].first != -1 && self.hasField(n.text, p.nodes[fc].text) {
             self.vInto(p, p.nodes[fc].first, self.fieldType(n.text, p.nodes[fc].text))
@@ -4651,6 +4718,8 @@ struct Arm {
       self.bad(p, i, format("reading field `{}` off a value of type `{}`", n.text, bt))
     } else if !self.hasField(bt, n.text) {
       self.bad(p, i, format("the field `{}`, which struct `{}` does not declare", n.text, bt))
+    } else {
+      self.vVisibleField(p, i, bt, n.text)
     }
   }
   func vCatch(self: *Arm, p: *Parser, i: i32) {
@@ -4863,6 +4932,7 @@ struct Arm {
       if !self.isDeclaredFn(n.text) && !self.isBuiltinFn(n.text) && self.localType(n.text) != "fn" {
         self.bad(p, i, format("a call to `{}`, which is defined nowhere", n.text))
       }
+      if self.localType(n.text) != "fn" { self.vVisibleFn(p, i, "", n.text) }
       if self.optShapeClash(n.text) {
         self.bad(p, i, format("a call to `{}`, which two declarations make optional in different places (calls are matched by name here)", n.text))
       }
@@ -4910,6 +4980,7 @@ struct Arm {
     }
     if p.nodes[recv].kind == NK.name && self.isStructName(p.nodes[recv].text) &&
        self.isStaticMethod(p.nodes[recv].text, mname) {
+      self.vVisibleFn(p, callee, p.nodes[recv].text, mname)
       let nsm = self.vArgsOf(p, a0, mname, 0)   // Type.method(args): no receiver
       if nsm > 8 { self.bad(p, i, format("a call whose arguments need {} registers (only 8 fit; a `T?` takes two)", nsm)) }
       return
@@ -4953,6 +5024,7 @@ struct Arm {
       return
     }
     self.vExpr(p, recv)
+    if self.isStructName(st) { self.vVisibleFn(p, callee, st, mname) }
     let margc = self.vArgsOf(p, a0, mname, 1) + 1  // +1 for the implicit self
     if margc > 8 { self.bad(p, i, format("a call whose arguments need {} registers (only 8 fit; a `T?` takes two)", margc)) }
     if !self.isStructName(st) {
@@ -5352,6 +5424,11 @@ struct Arm {
     var c = p.nodes[root].first
     while c != -1 {
       let n = p.nodes[c]
+      if n.kind == NK.fn || n.kind == NK.structd || n.kind == NK.enumd || n.kind == NK.errd {
+        self.tdName.append(n.text)
+        self.tdFile.append(n.file)
+        self.tdPub.append(n.isPub)
+      }
       if n.kind == NK.fn {
         self.fnNames.append(n.text)
         self.fnOwner.append("")
@@ -5359,6 +5436,8 @@ struct Arm {
         self.fnElems.append(n.typ2)
         self.fnOpts.append(n.opt)
         self.fnPtrs.append(n.ptr)
+        self.fnFile.append(n.file)
+        self.fnPub.append(n.isPub)
         self.noteParams(p, c, n.text)
       } else if n.kind == NK.structd {
         self.structNames.append(n.text)
@@ -5373,6 +5452,8 @@ struct Arm {
             self.sfIndex.append(fidx)
             self.sfOpt.append(p.nodes[m].opt)
             self.sfPtr.append(p.nodes[m].ptr)
+            self.sfPub.append(p.nodes[m].isPub)
+            self.sfFile.append(n.file)
             fidx = fidx + 1
           } else if p.nodes[m].kind == NK.fn {
             self.fnNames.append(p.nodes[m].text)   // method name (stable); return type
@@ -5381,6 +5462,8 @@ struct Arm {
             self.fnElems.append(p.nodes[m].typ2)
             self.fnOpts.append(p.nodes[m].opt)
             self.fnPtrs.append(p.nodes[m].ptr)
+            self.fnFile.append(p.nodes[m].file)
+            self.fnPub.append(p.nodes[m].isPub)
             self.noteParams(p, m, p.nodes[m].text)
             // `func from(v: i32) -> T?` inside a struct has no `self`: it is a
             // STATIC method, called as Type.from(v) with no receiver at all
@@ -6335,6 +6418,8 @@ func newArm() -> Arm {
     arrNames: List<string>{}, optNames: List<string>{}, fnOpts: List<bool>{}, fnOwner: List<string>{}, okBig: List<i32>{},
     scopePtr: List<bool>{}, fnPtrs: List<bool>{}, sfPtr: List<bool>{},
     visMut: List<i32>{}, mmStruct: List<string>{}, mmName: List<string>{}, fixedArr: List<string>{},
+    fnFile: List<string>{}, fnPub: List<bool>{}, sfPub: List<bool>{}, sfFile: List<string>{},
+    tdName: List<string>{}, tdFile: List<string>{}, tdPub: List<bool>{},
     fpOpt: List<bool>{}, sfOpt: List<bool>{}
   }
 }

@@ -16350,6 +16350,63 @@ PROG
 sh_runs mutok '2 5 3|'
 sh_same mutok
 
+# only `pub` crosses a module boundary (§14): importing or calling another
+# module's non-pub function, and naming its non-pub field or method, are the
+# bootstrap's E0046 / E0047, at the same place in the same words. Everything
+# was visible: the modules are merged into one program here.
+mkdir -p $SCRATCH/f28vis
+printf 'profile app\npub func helper(x: i32) -> i32 { return x * 10 }\nfunc secret(x: i32) -> i32 { return x + 1 }\npub func viaSecret(x: i32) -> i32 { return secret(x) }\n' > $SCRATCH/f28vis/vmod.opo
+printf 'profile app\npub struct Counter {\n  n: i32\n  pub func make(v: i32) -> Counter { return Counter{ n: v } }\n  pub func get(self) -> i32 { return self.n }\n  func bump(self) -> i32 { return self.n + 1 }\n}\n' > $SCRATCH/f28vis/vstr.opo
+sh_vis() {   # $1 = probe, $2 = code, $3 = line:col, $4 = message, $5 = program
+  printf 'profile app\n%s\n' "$5" > "$SCRATCH/f28vis/$1.opo"
+  set +e
+  (cd $SCRATCH/f28vis && "$OLDPWD/build/opo" run "$OLDPWD/selfhost/codegen_arm.opo" "$1.opo" > "$1.s" 2> "$1.err")
+  vsrc=$?
+  (cd $SCRATCH/f28vis && "$OLDPWD/build/opo" check "$1.opo" > "$1.cerr" 2>&1)
+  set -e
+  if [ "$vsrc" != "0" ] && [ ! -s "$SCRATCH/f28vis/$1.s" ] && \
+     grep -qF "$1.opo:$3: error[$2]: $4" "$SCRATCH/f28vis/$1.err" && \
+     grep -qF "$1.opo:$3: error[$2]: $4" "$SCRATCH/f28vis/$1.cerr"; then
+    printf "  ok    self-hosted %s: %s at %s, as the bootstrap says it\n" "$1" "$2" "$3"
+  else
+    printf "  FAIL  self-hosted %s: rc %s, '%s' (C: '%s')\n" "$1" "$vsrc" "$(tr '\n' ' ' < "$SCRATCH/f28vis/$1.err")" \
+      "$(tr '\n' ' ' < "$SCRATCH/f28vis/$1.cerr")"; status=1
+  fi
+}
+sh_vis visimp E0046 2:10 '`secret` is private to module `./vmod.opo`; mark the declaration `pub` to import it' 'import { secret } from vmod
+func main(ctx: Context) {
+  println(secret(4))
+}'
+sh_vis viscall E0046 4:11 '`secret` is private to module `./vmod.opo`; mark the function `pub` to use it from another module' 'import { helper } from vmod
+func main(ctx: Context) {
+  println(secret(4) + helper(1))
+}'
+sh_vis vislit E0047 4:20 '`Counter.n` is private to module `./vstr.opo`; mark the field `pub` to use it from another module' 'import { Counter } from vstr
+func main(ctx: Context) {
+  let c = Counter{ n: 3 }
+  println(c.get())
+}'
+sh_vis visfield E0047 3:41 '`Counter.n` is private to module `./vstr.opo`; mark the field `pub` to use it from another module' 'import { Counter } from vstr
+func peek(c: Counter) -> i32 { return c.n }
+func main(ctx: Context) {
+  println(peek(Counter.make(3)))
+}'
+sh_vis vismeth E0047 3:41 '`Counter.bump` is private to module `./vstr.opo`; mark the method `pub` to use it from another module' 'import { Counter } from vstr
+func peek(c: Counter) -> i32 { return c.bump() }
+func main(ctx: Context) {
+  println(peek(Counter.make(3)))
+}'
+printf 'profile app\nimport { viaSecret } from vmod\nimport { Counter } from vstr\nfunc main(ctx: Context) {\n  println(format("{} {}", viaSecret(1), Counter.make(5).get()))\n}\n' > $SCRATCH/f28vis/visok.opo
+set +e
+(cd $SCRATCH/f28vis && "$OLDPWD/build/opo" run "$OLDPWD/selfhost/codegen_arm.opo" visok.opo > visok.s 2> visok.err)
+set -e
+visok=$( clang $SCRATCH/f28vis/visok.s -o $SCRATCH/f28vis/visok.bin 2>/dev/null && $SCRATCH/f28vis/visok.bin || true)
+if [ "$visok" = "2 5" ]; then
+  printf "  ok    a pub function (calling its module's private helper) and pub methods cross the boundary\n"
+else
+  printf "  FAIL  pub across modules printed '%s' (%s)\n" "$visok" "$(tr '\n' ' ' < $SCRATCH/f28vis/visok.err)"; status=1
+fi
+
 echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"

@@ -25,6 +25,7 @@ pub struct Node {
   pub opt: bool         // the declared type is optional, `T?` (typ is still T)
   pub ptr: bool         // the declared type is a pointer, `*T` (typ is still T)
   pub isVar: bool       // a `var` binding (a `let` is immutable)
+  pub isPub: bool       // a `pub` declaration or member: visible from another module (§14)
   pub first: i32
   pub next: i32
   pub file: string      // origin of the token this node starts at — diagnostics
@@ -146,7 +147,7 @@ pub struct Parser {
     return ""
   }
   func mk(self: *Parser, k: NK, text: string) -> i32 {
-    self.nodes.append(Node{ kind: k, text: text, typ: "", typ2: "", opt: false, ptr: false, isVar: false, first: -1, next: -1,
+    self.nodes.append(Node{ kind: k, text: text, typ: "", typ2: "", opt: false, ptr: false, isVar: false, isPub: false, first: -1, next: -1,
                             file: self.curFile(), line: self.curLine(), col: self.curCol() })
     return i32(self.nodes.len) - 1
   }
@@ -811,12 +812,19 @@ pub struct Parser {
     while self.curText() != "{" && self.curText() != "" { self.advance() }  // skip <T>/conforms
     self.advance()                         // '{'
     while self.curText() != "}" && self.curText() != "" {
-      if self.curText() == "pub" { self.advance() }   // §14: `pub` on a member
+      var mpub = false
+      if self.curText() == "pub" {         // §14: `pub` on a member
+        self.advance()
+        mpub = true
+      }
       if self.curText() == "func" {
-        self.addKid(s, self.fnDecl())      // a method
+        let md = self.fnDecl()             // a method
+        self.nodes[md].isPub = mpub
+        self.addKid(s, md)
       } else {
         if self.curText() == "weak" { self.advance() }   // field modifier
         let fn2 = self.mk(NK.field, self.curText())
+        self.nodes[fn2].isPub = mpub
         self.advance()                     // field name
         if self.curText() == ":" {
           self.advance()                   // ':'
@@ -955,7 +963,37 @@ pub struct Parser {
       } else if t == "test" {
         self.skipBraced()                  // `test { … }` with no name: not a test
       } else if t == "pub" && (self.peekText(1) == "func" || self.peekText(1) == "struct" || self.peekText(1) == "enum") {
-        self.advance()                     // `pub` on a top-level decl
+        self.advance()                     // `pub` on a top-level decl: it may be imported
+        var pd: i32 = 0 - 1
+        if self.curText() == "func" { pd = self.fnDecl() }
+        else if self.curText() == "struct" { pd = self.structDecl() }
+        else { pd = self.enumDecl() }
+        self.nodes[pd].isPub = true
+        self.addKid(prog, pd)
+      } else if t == "import" && self.peekText(1) == "{" {
+        // `import { a, b } from m.n`: recorded (as unsupported-kind "import",
+        // its kids the names, typ the module) so a backend can check that
+        // each name is `pub` there; the module itself is merged in elsewhere
+        let im = self.mk(NK.unsup, "import")
+        self.advance()                     // `import`
+        self.advance()                     // `{`
+        while self.curText() != "}" && self.curText() != "" {
+          if self.curText() != "," { self.addKid(im, self.mk(NK.name, self.curText())) }
+          self.advance()
+        }
+        self.advance()                     // `}`
+        if self.curText() == "from" {
+          self.advance()
+          var rel = self.curText()
+          self.advance()
+          while self.curText() == "." && self.peekKind(1) == TokKind.ident {
+            rel = format("{}/{}", rel, self.peekText(1))
+            self.advance()
+            self.advance()
+          }
+          self.nodes[im].typ = rel
+        }
+        self.addKid(prog, im)
       } else if t == "union" || t == "extend" || t == "protocol" || t == "comp" {
         // recorded, not silently dropped: a backend that cannot lower these
         // must say so instead of emitting a program that does nothing
