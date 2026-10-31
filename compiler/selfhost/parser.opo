@@ -383,8 +383,10 @@ pub struct Parser {
         self.advance()                     // ')'
         e = c
       } else if t == "[" {
+        let openAt = self.pos
         self.advance()
         let ix = self.mk(NK.index, "")
+        self.stamp(ix, openAt)               // a bounds trap names the `[`
         self.addKid(ix, e)
         let lo = self.expr(1)
         if self.curText() == "..<" || self.curText() == "..=" {

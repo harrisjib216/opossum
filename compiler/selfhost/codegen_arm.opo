@@ -220,26 +220,46 @@ struct Arm {
       io.println("\tbl\t_abort")
     }
   }
+  // A caller of _opo_list_get/_opo_list_addr passes, in x2, the message its
+  // index traps with: "opossum: index %lld out of bounds for length %lld at
+  // <file>:<line>:<col>", which _opo_trapfmt fills in. It used to be one fixed
+  // "opossum: index out of bounds" on STDOUT, with neither number, then exit
+  // status 101; it is now the C backend's wording, on stderr, then abort.
   func idxCheck(self: *Arm, io: Console) {
+    io.println("\tldr\tx4, [x0, #8]")          // len
     io.println("\tcmp\tx1, #0")
     io.println("\tb.lt\tLidxbad")
-    io.println("\tldr\tx4, [x0, #8]")          // len
     io.println("\tcmp\tx1, x4")
     io.println("\tb.ge\tLidxbad")
   }
-  // the trap target, emitted once alongside the runtime
+  // the trap targets, emitted once alongside the runtime: x1 = the index,
+  // x4 = the length, x2 = the message (a slice: x1/x2 = lo/hi, x3 the message)
   func idxTrap(self: *Arm, io: Console) {
     io.println("\t.p2align 2")
     io.println("Lidxbad:")
     if self.freestanding {
       io.println("\tb\tLidxbad")               // no libc to report with: halt
-    } else {
-      io.println("\tadrp\tx0, Lidxmsg@PAGE")
-      io.println("\tadd\tx0, x0, Lidxmsg@PAGEOFF")
-      io.println("\tbl\t_printf")
-      io.println("\tmov\tx0, #101")
-      io.println("\tbl\t_exit")
+      return
     }
+    io.println("\tmov\tx0, x2")
+    io.println("\tmov\tx2, x4")
+    io.println("\tbl\t_opo_trapfmt")
+    io.println("Lslicebad:")
+    io.println("\tmov\tx0, x3")
+    io.println("\tmov\tx3, x4")
+    io.println("\tbl\t_opo_trapfmt")
+  }
+  // the message an index (or a slice) at node i traps with, its address in
+  // register `reg`
+  func idxMsg(self: *Arm, p: *Parser, i: i32, slice: bool, reg: string, io: Console) {
+    let k = self.nextLbl()
+    var what = "index %lld out of bounds for length %lld"
+    if slice { what = "slice [%lld..%lld] out of bounds for length %lld" }
+    io.println("\t.section __TEXT,__cstring,cstring_literals")
+    io.println(format("Lixmsg{}:\t.asciz \"opossum: {} at {}\"", k, what, self.cstr(self.locOf(p, i), true)))
+    io.println("\t.text")
+    io.println(format("\tadrp\t{}, Lixmsg{}@PAGE", reg, k))
+    io.println(format("\tadd\t{}, {}, Lixmsg{}@PAGEOFF", reg, reg, k))
   }
   func elemSize(self: *Arm, t: string) -> i32 {
     if self.isStructName(t) {
@@ -1674,6 +1694,7 @@ struct Arm {
         io.println("\tmov\tx2, x0")
         io.println("\tldr\tx1, [sp], #16")
         io.println("\tldr\tx0, [sp], #16")
+        self.idxMsg(p, i, true, "x3", io)
         io.println("\tbl\t_opo_list_slice")
       } else if p.nodes[idx].kind == NK.range {
         // string substring s[lo..<hi] (..= → hi+1) via _opo_str_slice(s, lo, hi)
@@ -1700,6 +1721,7 @@ struct Arm {
         self.genExpr(p, idx, io)                    // index
         io.println("\tmov\tx1, x0")
         io.println("\tldr\tx0, [sp], #16")
+        self.idxMsg(p, i, false, "x2", io)
         io.println("\tbl\t_opo_list_get")           // x0 = list[i]
       }
     } else if n.kind == NK.unop {
@@ -2159,6 +2181,7 @@ struct Arm {
           self.genExpr(p, p.nodes[callee].next, io)
           io.println("\tmov\tx1, x0")
           io.println("\tldr\tx0, [sp], #16")
+          self.idxMsg(p, i, false, "x2", io)
           io.println("\tbl\t_opo_list_get")
           return
         }
@@ -2206,6 +2229,7 @@ struct Arm {
       self.genExpr(p, p.kid(i, 1), io)                     // index
       io.println("\tmov\tx1, x0")
       io.println("\tldr\tx0, [sp], #16")
+      self.idxMsg(p, i, false, "x2", io)
       io.println("\tbl\t_opo_list_addr")                 // data + i*esz
     }
   }
@@ -2960,11 +2984,11 @@ struct Arm {
     io.println("\tmov\tx29, sp")
     io.println("\tldr\tx4, [x0, #8]")           // len
     io.println("\tcmp\tx1, #0")
-    io.println("\tb.lt\tLidxbad")
+    io.println("\tb.lt\tLslicebad")
     io.println("\tcmp\tx2, x4")
-    io.println("\tb.gt\tLidxbad")
+    io.println("\tb.gt\tLslicebad")
     io.println("\tcmp\tx2, x1")
-    io.println("\tb.lt\tLidxbad")
+    io.println("\tb.lt\tLslicebad")
     io.println("\tstr\tx0, [x29, #16]")         // src
     io.println("\tstr\tx1, [x29, #24]")         // k = lo
     io.println("\tstr\tx2, [x29, #32]")         // hi
@@ -2990,12 +3014,6 @@ struct Arm {
     io.println("\tldr\tx0, [x29, #40]")
     io.println("\tldp\tx29, x30, [sp], #64")
     io.println("\tret")
-    if !self.freestanding {
-      io.println("\t.section __TEXT,__cstring,cstring_literals")
-      io.println("Lidxmsg:")
-      io.println("\t.asciz \"opossum: index out of bounds\\n\"")
-      io.println("\t.text")
-    }
     self.idxTrap(io)
     self.emitMapRuntime(io)
     self.emitErrRuntime(io)
@@ -3173,8 +3191,8 @@ struct Arm {
     io.println("Leputs_done:")
     io.println("\tldp\tx29, x30, [sp], #32")
     io.println("\tret")
-    // a trap whose message shows runtime values: (x0 = a printf format, x1
-    // and x2 its %lld arguments) → the message on stderr, then abort
+    // a trap whose message shows runtime values: (x0 = a printf format, x1,
+    // x2 and x3 its %lld arguments) → the message on stderr, then abort
     io.println("\t.section __DATA,__data")
     io.println("\t.p2align 3")
     io.println("_opo_trapbuf:\t.space 512")
@@ -3183,16 +3201,17 @@ struct Arm {
     io.println("_opo_trapfmt:")
     io.println("\tstp\tx29, x30, [sp, #-32]!")
     io.println("\tmov\tx29, sp")
-    io.println("\tmov\tx3, x0")
-    io.println("\tsub\tsp, sp, #16")
+    io.println("\tmov\tx9, x0")
+    io.println("\tsub\tsp, sp, #32")
     io.println("\tstr\tx1, [sp]")                // darwin: variadic arguments on the stack
     io.println("\tstr\tx2, [sp, #8]")
+    io.println("\tstr\tx3, [sp, #16]")
     io.println("\tadrp\tx0, _opo_trapbuf@PAGE")
     io.println("\tadd\tx0, x0, _opo_trapbuf@PAGEOFF")
     io.println("\tmov\tx1, #512")
-    io.println("\tmov\tx2, x3")
+    io.println("\tmov\tx2, x9")
     io.println("\tbl\t_snprintf")
-    io.println("\tadd\tsp, sp, #16")
+    io.println("\tadd\tsp, sp, #32")
     io.println("\tadrp\tx0, _opo_trapbuf@PAGE")
     io.println("\tadd\tx0, x0, _opo_trapbuf@PAGEOFF")
     io.println("\tmov\tx1, #1")

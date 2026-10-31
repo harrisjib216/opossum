@@ -15935,8 +15935,9 @@ sh_traps() {
   shrc=$?
   ./build/opo run "$SCRATCH/f28_$1.opo" > /dev/null 2> "$SCRATCH/f28_$1.ceout"
   set -e
+  # $3 = nocmp: the C backend's location is its generated file (Tier 3)
   if [ "$shrc" = "134" ] && [ "$(cat "$SCRATCH/f28_$1.eout")" = "opossum: $2" ] && \
-     cmp -s "$SCRATCH/f28_$1.eout" "$SCRATCH/f28_$1.ceout"; then
+     { [ "${3:-}" = "nocmp" ] || cmp -s "$SCRATCH/f28_$1.eout" "$SCRATCH/f28_$1.ceout"; }; then
     printf "  ok    self-hosted %s traps like the C backend: %s\n" "$1" "$2"
   else
     printf "  FAIL  self-hosted %s: rc %s, stderr '%s' (C: '%s'), want 'opossum: %s' %s\n" "$1" "$shrc" \
@@ -16025,6 +16026,36 @@ func main(ctx: Context) {
 PROG
 sh_runs ints '144|250|7|2|2147483648|2147483648|2147483647|2147483648|'
 sh_same ints
+
+# an index or slice out of range traps with the C backend's wording, the
+# index and the length, on stderr, then aborts (it printed a bare "opossum:
+# index out of bounds" on stdout and exited 101). The C backend still names
+# its generated file and line, so only the wording is compared with it.
+cat > $SCRATCH/f28_bounds.opo <<'PROG'
+profile app
+func main(ctx: Context) {
+  var xs = List<i64>{}
+  xs.append(1)
+  xs.append(2)
+  var k = 5
+  println(xs[k])
+}
+PROG
+sh_traps bounds "index 5 out of bounds for length 2 at $SCRATCH/f28_bounds.opo:7:13" nocmp
+if grep -q "^opossum: index 5 out of bounds for length 2 at " "$SCRATCH/f28_bounds.ceout"; then
+  printf "  ok    …in the C backend's words\n"
+else
+  printf "  FAIL  the C backend's bounds trap reads '%s'\n" "$(cat "$SCRATCH/f28_bounds.ceout")"; status=1
+fi
+sh_trapprog boundw '  var xs = [1, 2, 3]
+  var k = -1
+  xs[k] = 4'
+sh_traps boundw "index -1 out of bounds for length 3 at $SCRATCH/f28_boundw.opo:5:5" nocmp
+sh_trapprog bslice '  let xs = [1, 2, 3]
+  var k = 5
+  let s = xs[1..<k]
+  println(s.len)'
+sh_traps bslice "slice [1..5] out of bounds for length 3 at $SCRATCH/f28_bslice.opo:5:13" nocmp
 
 echo
 if [ "$status" -eq 0 ]; then
