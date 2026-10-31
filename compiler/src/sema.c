@@ -176,6 +176,11 @@ typedef struct {
   Diagnostics *main_d;
   Node **drop;
   int ndrop, capdrop;
+  /* the type an unannotated `let xs = [200, 300]` got from its elements, to
+   * be written into the declaration as its annotation when sema is done
+   * (F49): pairs of (ND_VARDECL, type node) */
+  Node **annot;
+  int nannot, capannot;
 } SemaTables;
 
 /* one enclosing loop, for labels and `loop` as a value (§8) */
@@ -1261,12 +1266,20 @@ static void define_arm_payloads(Ctx *c, Node *sw, Node *arm);
 static Type quiet_type(Ctx *c, Node *e);
 static void check_value_type_v(Ctx *c, Node *tn, Node *expr, const char *what,
                                const char *verb);
+static Node *lit_arr_tnode(Ctx *c, Node *lit, int dflt, int depth);
+static Node *lit_elem_tnode(Ctx *c, Node *lit, int dflt, int depth);
+static int check_lit_elems(Ctx *c, Node *tn, Node *lit);
+static Node *got_tnode(Ctx *c, Node *e);
+static int known_shape(Ctx *c, Node *tn);
+static int is_tvar_tnode(Ctx *c, Node *tn);
+static Node *clone_type(Node *n, int depth);
+static Node *keep_made(Ctx *c, Node *n);
 
 /* Does `base` (of type `bt`) have the built-in `.len`: a string, a `[N]T`, a
  * `[]T`, or a `List`, `Map` or `Channel` that no struct of that name shadows? */
 static int has_builtin_len(Ctx *c, Node *base, Type bt) {
   if (bt.kind == T_STRING) return 1;
-  Node *tn = value_tnode(c, base, 0);
+  Node *tn = got_tnode(c, base);
   if (!tn) return 0;
   if (tn->kind == ND_TYPE_SLICE || tn->kind == ND_TYPE_ARRAY) return 1;
   return tn->kind == ND_TYPE_NAME && !struct_lookup(c, tn->tok) &&
@@ -1333,7 +1346,7 @@ static void check_index_value(Ctx *c, Node *ix) {
  * Map's key is no index */
 static void check_index_type(Ctx *c, Node *n, Type bt) {
   if (n->nkids < 2) return;
-  if (bt.kind != T_STRING && !elem_tnode(c, value_tnode(c, n->kids[0], 0))) return;
+  if (bt.kind != T_STRING && !elem_tnode(c, got_tnode(c, n->kids[0]))) return;
   Node *ix = n->kids[1];
   if (ix->kind != ND_RANGE) {
     check_index_value(c, ix);
@@ -2422,12 +2435,13 @@ static void check_value_type_v(Ctx *c, Node *tn, Node *expr, const char *what,
   if (in->kind == ND_TYPE_NAME && is_int_name(in->tok) && is_float_const(c, expr, 0))
     return;
   if (check_branch_values(c, tn, expr, what, verb)) return;
+  if (check_lit_elems(c, tn, expr)) return; /* `[a, b]` where `[]T` is declared */
   Type v = quiet_type(c, expr);
   if (value_fits(c, tn, v, 0)) {
     /* what a slice, an array, a collection or an optional holds, and where a
      * pointer points, is never converted: `[]i64` read as a `[]i32` reads the
      * wrong bytes, and `&n` is no `i32` */
-    Node *got = value_tnode(c, expr, 0);
+    Node *got = got_tnode(c, expr);
     if (!got || tnode_fits(c, tn, got)) return;
     char want[120], have[120];
     tnode_spell(tn, want, sizeof want, 0);
@@ -3244,7 +3258,9 @@ static Node *value_tnode(Ctx *c, Node *e, int depth) {
     }
     case ND_INDEX: {
       if (e->nkids < 2) return NULL;
-      Node *bt = value_tnode(c, e->kids[0], depth + 1);
+      /* `[200, 300][0]`: a literal nothing declares a type for has its own */
+      Node *bt = e->kids[0]->kind == ND_ARRAYLIT ? lit_arr_tnode(c, e->kids[0], 1, depth + 1)
+                                                 : value_tnode(c, e->kids[0], depth + 1);
       if (e->kids[1]->kind != ND_RANGE) return elem_tnode(c, bt);
       /* `xs[a..<b]` is a slice of what `xs` holds */
       if (bt && bt->kind == ND_TYPE_SLICE) return bt;
@@ -3318,9 +3334,81 @@ static Node *value_tnode(Ctx *c, Node *e, int depth) {
       return NULL;
     case ND_LOOP:
       return value_tnode(c, ast_loop_break_value(e), depth + 1);
+    case ND_ARRAYLIT: /* `[n, 20]` with `n: i8` is a `[2]i8` */
+      return lit_arr_tnode(c, e, 0, depth + 1);
     default:
       return NULL;
   }
+}
+
+/* ---- the type of an array literal (§11d, F49) ---------------------------- */
+
+/* The element type of the array literal `lit`, as its elements decide it: the
+ * first element that has a type of its own, which every other one then has to
+ * have. Constants alone adapt to the type the literal is used at; with
+ * `dflt`, for a literal nothing declares a type for, they decide too: `i64`,
+ * or `f64` with a float among them, as a `let` of one constant is an `i64`
+ * (§3, §6). NULL when an element is one sema cannot type (a call it does not
+ * know, a type variable), and for `[]`. */
+static Node *lit_elem_tnode(Ctx *c, Node *lit, int dflt, int depth) {
+  static const char t_i64[] = "i64", t_f64[] = "f64";
+  if (!lit || lit->kind != ND_ARRAYLIT || !lit->nkids || depth > 8) return NULL;
+  Node *el = NULL;
+  int consts = 0, flt = 0;
+  for (int i = 0; i < lit->nkids; i++) {
+    Node *e = lit->kids[i];
+    if (is_untyped_const(c, e, 0)) {
+      consts++;
+      if (is_float_const(c, e, 0)) flt = 1;
+      continue;
+    }
+    Node *tn = e->kind == ND_ARRAYLIT ? lit_arr_tnode(c, e, dflt, depth + 1)
+                                      : value_tnode(c, e, depth + 1);
+    if (!tn) tn = type_tnode(c, quiet_type(c, e), first_tok(e));
+    if (!tn || !known_shape(c, tn)) return NULL;
+    if (!el) el = tn;
+  }
+  if (el) return el;
+  if (!dflt || !consts) return NULL;
+  return keep_made(c, node_new(ND_TYPE_NAME, named_type(T_INT, flt ? t_f64 : t_i64,
+                                                        first_tok(lit)).name));
+}
+
+/* ...and the literal's own type, `[N]T` */
+static Node *lit_arr_tnode(Ctx *c, Node *lit, int dflt, int depth) {
+  Node *el = lit_elem_tnode(c, lit, dflt, depth);
+  if (!el) return NULL;
+  char n[24];
+  snprintf(n, sizeof n, "%d", lit->nkids);
+  Token at = first_tok(lit);
+  at.kind = TOK_INT;
+  Node *arr = keep_made(c, node_new(ND_TYPE_ARRAY, lit->tok));
+  node_add(arr, node_new(ND_INT, owned_tok(at, n)));
+  node_add(arr, clone_type(el, 0));
+  return arr;
+}
+
+/* Each element of the array literal `lit`, where `tn` — a `[N]T` or a `[]T`,
+ * or an optional one — is declared, has to be a `T`: `let a: []i8 = [m, n]`
+ * with `n: i64` truncated `n`, as `[m, n]` with no type did. 1 when `lit` is
+ * such a literal and it was checked. (A constant's range is check_const_range's.) */
+static int check_lit_elems(Ctx *c, Node *tn, Node *lit) {
+  if (!lit || lit->kind != ND_ARRAYLIT || !tn) return 0;
+  if (tn->kind == ND_TYPE_OPTIONAL) tn = opt_payload(tn);
+  if (!tn || (tn->kind != ND_TYPE_ARRAY && tn->kind != ND_TYPE_SLICE)) return 0;
+  Node *el = elem_tnode(c, tn);
+  if (!el || is_tvar_tnode(c, el)) return 1;
+  for (int i = 0; i < lit->nkids; i++)
+    check_value_type_v(c, el, lit->kids[i], "an element of this array", "is");
+  return 1;
+}
+
+/* the type node of a value `e` handed somewhere: value_tnode's, and an array
+ * literal of constants alone has its default type there, which is what the
+ * backends build (`let x: i64 = [1, 2]` is a `[2]i64`) */
+static Node *got_tnode(Ctx *c, Node *e) {
+  if (e && e->kind == ND_ARRAYLIT) return lit_arr_tnode(c, e, 1, 0);
+  return value_tnode(c, e, 0);
 }
 
 /* the first `return v` of a lambda's block body (not of a nested lambda) */
@@ -4712,6 +4800,70 @@ static void drop_later(Ctx *c, Node *decl) {
   t->drop[t->ndrop++] = decl;
 }
 
+/* ---- an array literal nothing declares a type for (F49) ----------------- */
+
+/* The constants of such a literal: each has the type its elements decided,
+ * and alone they take the default, which they have to fit (`[1 << 63]`). */
+static void check_lit_consts(Ctx *c, Node *lit) {
+  Node *el = lit_elem_tnode(c, lit, 1, 0);
+  if (el && (lit_elem_tnode(c, lit, 0, 0) || !name_is(el->tok, "i64"))) {
+    /* `[n, 300]` with `n: i8`, or `[1 << 70, 2.5]` as `f64`s */
+    for (int i = 0; i < lit->nkids; i++)
+      if (is_untyped_const(c, lit->kids[i], 0)) check_const_range(c, el, lit->kids[i]);
+    return;
+  }
+  for (int i = 0; i < lit->nkids; i++)
+    if (is_untyped_const(c, lit->kids[i], 0)) default_fits(c, lit->kids[i], "");
+}
+
+/* Does a type node sema spelled mention a type variable of the function or
+ * the generic struct being checked? */
+static int tnode_has_tvar(Ctx *c, Node *tn) {
+  if (mentions_tvar(tn, c->fn_gens, 0)) return 1;
+  Node *st = c->self_type.len ? top_decl(c, ND_STRUCT, c->self_type) : NULL;
+  return st && mentions_tvar(tn, find_kid_kind(st, ND_GENERICS), 0);
+}
+
+/* `for x in [200, 300]`, `let xs = [1, 2.5]`: the literal's type, `[N]T`, as
+ * its elements decide it (lit_elem_tnode), each element checked against `T`.
+ * A backend types such a literal by its first element, so a leading constant
+ * that would not be a `T` there (`[1, 2.5]` read as `i64`s and printed 1 and
+ * 2; `[20, n]` with `n: i8` as `i64`s that never overflow an `i8`) is written
+ * back as `T(c)`. NULL when sema cannot tell. */
+static Node *untyped_lit(Ctx *c, Node *lit) {
+  Node *arr = lit_arr_tnode(c, lit, 1, 0);
+  if (!arr) return NULL;
+  Node *el = arr->kids[1];
+  check_lit_elems(c, arr, lit);
+  check_lit_consts(c, lit);
+  Node *e0 = lit->kids[0];
+  if (el->kind == ND_TYPE_NAME && !el->nkids && is_untyped_const(c, e0, 0) &&
+      (is_int_name(el->tok) || is_float_name(el->tok)) &&
+      !name_is(el->tok, is_float_const(c, e0, 0) ? "f64" : "i64") && c->t->inst_depth == 0)
+    fold_later(c, e0, ND_CALL, 0, tok_text(el->tok));
+  return arr;
+}
+
+/* The type an unannotated `let`/`var` bound to an array literal has: `let xs
+ * = [200, 300]` is a `[2]i64`, so `takes8(xs[0])`, `xs[true]` and a `.len`
+ * are checked as for `let xs: [2]i64` (F49). The type is written into the
+ * declaration when sema is done, so the backends build what sema checked. */
+static Node *binding_lit_tnode(Ctx *c, Node *n, Node *typenode, Node *init, int report) {
+  if (typenode || !init || init->kind != ND_ARRAYLIT || (n->flags & F_CONST)) return NULL;
+  Node *arr = report ? untyped_lit(c, init) : lit_arr_tnode(c, init, 1, 0);
+  if (!arr || !report || c->t->inst_depth > 0 || tnode_has_tvar(c, arr)) return arr;
+  SemaTables *t = c->t;
+  for (int i = 0; i < t->nannot; i += 2)
+    if (t->annot[i] == n) return arr;
+  if (t->nannot + 2 > t->capannot) {
+    t->capannot = t->capannot ? t->capannot * 2 : 16;
+    t->annot = realloc(t->annot, (size_t)t->capannot * sizeof *t->annot);
+  }
+  t->annot[t->nannot++] = n;
+  t->annot[t->nannot++] = clone_type(arr, 0); /* the tree's from then on */
+  return arr;
+}
+
 /* An unannotated binding of an untyped constant (§3, §6). A `let`/`var` takes
  * the default type, which the value has to fit: `let big =
  * 18446744073709551615` is no `i64`, and printed -1. A `const` has no type of
@@ -4755,10 +4907,9 @@ static void check_untyped_binding(Ctx *c, Node *n, Node *typenode, Node *init, T
     int_fits(c, init->kids[0], name, 0, "");
     return;
   }
-  /* `let a = [1 << 63]`: each element takes the default type */
-  if (init->kind == ND_ARRAYLIT)
-    for (int i = 0; i < init->nkids; i++)
-      if (is_untyped_const(c, init->kids[i], 0)) default_fits(c, init->kids[i], "");
+  /* `let a = [1 << 63, f()]`: each constant takes the default type (a literal
+   * sema can type is checked whole, by binding_lit_tnode) */
+  if (init->kind == ND_ARRAYLIT && !lit_arr_tnode(c, init, 1, 0)) check_lit_consts(c, init);
 }
 
 /* An initializer against the binding's annotation, `ity` being its type. */
@@ -4771,9 +4922,14 @@ static void check_binding_init(Ctx *c, Node *n, Node *typenode, Node *init, Type
     check_const_range(c, typenode, init);
     return;
   }
+  /* `let a: []i8 = [m, n]`: each element is an `i8` (F49) */
+  if (check_lit_elems(c, typenode, init)) {
+    check_const_range(c, typenode, init);
+    return;
+  }
   /* `value_fits` adds what `assignable` waves through: the payload of a `T?`
    * (`let x: u8? = n` with `n: i64`) and a struct or enum of another name (F29) */
-  Node *got = typenode->kind == ND_TYPE_FUNC ? NULL : value_tnode(c, init, 0);
+  Node *got = typenode->kind == ND_TYPE_FUNC ? NULL : got_tnode(c, init);
   if (!assignable(type_of_typenode(typenode), ity) || !value_fits(c, typenode, ity, 0)) {
     ERR(c, SEMA_E_ASSIGN_TYPE, n->tok,
         "cannot initialize `%.*s` with a value of a different type", n->tok.len,
@@ -4885,8 +5041,10 @@ static void check(Ctx *c, Node *n) {
         ity = branches_type(c, init, 1);
       check_binding_init(c, n, typenode, init, ity);
       check_untyped_binding(c, n, typenode, init, ity);
+      /* `let xs = [200, 300]` is a `[2]i64` (F49) */
+      Node *littn = binding_lit_tnode(c, n, typenode, init, 1);
       define_full(c, n->tok, n->flags, SEMA_E_DUP, binding_type(c, n, typenode, init, ity),
-                  typenode);
+                  typenode ? typenode : littn);
       if ((n->flags & F_CONST) && init) {
         Sym *cs = scope_find_local(c->scope, n->tok);
         if (cs && !cs->cinit) cs->cinit = init;
@@ -4954,8 +5112,9 @@ static void check(Ctx *c, Node *n) {
               n->kids[0]->tok.len, n->kids[0]->tok.start);
         } else if (s && n->tok.kind == TOK_EQ && n->nkids > 1 && s->tnode &&
                    s->tnode->kind != ND_TYPE_FUNC) {
-          /* `p = o` with `p: i32?` and `o: i64?` */
-          Node *got = value_tnode(c, n->kids[1], 0);
+          /* `p = o` with `p: i32?` and `o: i64?`; `xs = [m, n]`, each element */
+          Node *got = check_lit_elems(c, s->tnode, n->kids[1]) ? NULL
+                                                               : got_tnode(c, n->kids[1]);
           if (got && !tnode_fits(c, s->tnode, got)) {
             char want[120], have[120];
             tnode_spell(s->tnode, want, sizeof want, 0);
@@ -5066,7 +5225,9 @@ static void check(Ctx *c, Node *n) {
         if (quiet_type(c, iter).kind == T_STRING) {
           vt = named_type(T_INT, "u8", iter->tok);
         } else {
-          vtn = elem_tnode(c, value_tnode(c, iter, 0));
+          /* `for x in [200, 300]`: the literal's elements decide (F49) */
+          vtn = elem_tnode(c, iter->kind == ND_ARRAYLIT ? untyped_lit(c, iter)
+                                                        : value_tnode(c, iter, 0));
           vt = tn_type(c, vtn);
         }
       }
@@ -5078,7 +5239,10 @@ static void check(Ctx *c, Node *n) {
         int isenum = pat->nkids == 2 && iter->kind == ND_CALL && iter->nkids &&
                      iter->kids[0]->kind == ND_MEMBER &&
                      name_is(iter->kids[0]->tok, "enumerate") && iter->kids[0]->nkids;
-        if (isenum) en = elem_tnode(c, value_tnode(c, iter->kids[0]->kids[0], 0));
+        if (isenum) {
+          Node *b = iter->kids[0]->kids[0];
+          en = elem_tnode(c, b->kind == ND_ARRAYLIT ? untyped_lit(c, b) : value_tnode(c, b, 0));
+        }
         for (int i = 0; i < pat->nkids; i++) {
           if (i == 1 && en)
             define_full(c, pat->kids[i]->tok, F_LET, SEMA_E_DUP, tn_type(c, en), en);
@@ -5452,7 +5616,8 @@ static void type_toplevel_bindings(Ctx *c, Node *root) {
     const char *saved_file = c->cur_file;
     if (item->file) c->cur_file = item->file;
     s->type = binding_type(c, item, NULL, init, quiet_type(c, init));
-    s->tnode = value_tnode(c, init, 0);
+    s->tnode = binding_lit_tnode(c, item, NULL, init, 0);
+    if (!s->tnode) s->tnode = value_tnode(c, init, 0);
     c->cur_file = saved_file;
   }
 }
@@ -5467,6 +5632,7 @@ static void check_toplevel_binding(Ctx *c, Node *item) {
   Type ity = infer(c, init);
   check_binding_init(c, item, typenode, init, ity);
   check_untyped_binding(c, item, typenode, init, ity);
+  binding_lit_tnode(c, item, typenode, init, 1); /* `let xs = [200, 300]` (F49) */
   check_mut_borrow(c, typenode, init);
 }
 
@@ -5546,8 +5712,22 @@ static void drop_decls(SemaTables *t, Node *n, int depth) {
  * a `u64` becomes `9223372036854775808`, a negative value `-` over one. The
  * literal keeps the place the expression had, for a backend's diagnostics. */
 static void apply_folds(SemaTables *t) {
+  /* an unannotated `let xs = [200, 300]` gets the type sema gave it (F49) */
+  for (int i = 0; i + 1 < t->nannot; i += 2) {
+    Node *d = t->annot[i], *tn = t->annot[i + 1];
+    node_add(d, tn);
+    if (d->nkids >= 2) { /* `name: T = init`, as the parser builds it */
+      d->kids[d->nkids - 1] = d->kids[d->nkids - 2];
+      d->kids[d->nkids - 2] = tn;
+    }
+  }
+  free(t->annot);
+  /* a value first, then the conversion around it: a constant that becomes a
+   * literal and also takes a type (`10 + 10` → `20` → `i8(20)`) */
+  for (int pass = 0; pass < 2; pass++)
   for (int i = 0; i < t->nfolds; i++) {
     Fold *f = &t->folds[i];
+    if ((f->kind == ND_CALL) != pass) continue;
     Node *n = f->n;
     Token lit = f->at;
     lit.start = f->text; /* owned by the tree from here on */

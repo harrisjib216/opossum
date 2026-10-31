@@ -262,9 +262,11 @@ else
   printf "  FAIL  native fp output was: %s\n" "$nfp"
   status=1
 fi
-# slices: array literals, .len, indexing, for-over-slice, slice fn args
+# slices: array literals, .len, indexing, for-over-slice, slice fn args. (`[10,
+# 20, 30, 40]` is a `[4]i64` (F49): handed to a `[]i32` it is E0012, and C summed
+# its i64s read as i32s to 30.)
 cat > $SCRATCH/opo_slice_test.opo <<'SLEOF'
-func sumSlice(xs: []i32) -> i32 { var s: i32 = 0; for v in xs { s += v } return s }
+func sumSlice(xs: []i64) -> i64 { var s: i64 = 0; for v in xs { s += v } return s }
 func main(ctx: Context) {
   let xs = [10, 20, 30, 40]
   ctx.io.println(xs.len)
@@ -14524,6 +14526,68 @@ if ./build/opo check $SCRATCH/opo_copstr.opo 2>&1 | grep -qF 'opo_copstr.opo:2:2
   printf "  ok    a generic a + b with T = string is error[E0011] at the call\n"
 else
   printf "  FAIL  a generic a + b with T = string: %s\n" "$(./build/opo check $SCRATCH/opo_copstr.opo 2>&1 | tr '\n' ' ')"; status=1
+fi
+
+echo
+echo "== an array literal with no declared type has its elements' type (F49) =="
+# `let xs = [200, 300]` left xs untyped in sema, so with `func takes8(x: i8)`
+# `takes8(xs[0])` printed -56, `ys[Color.blue]` printed 30 and `ys[true]` 20, in
+# both backends; `let zs = [1, 2.5]` was an i64 array in C (zs[1] printed 2).
+# The elements decide, as Go's defaults do: constants alone make it `[N]i64`, or
+# `[N]f64` with a float among them; a typed element gives it its type, and the
+# others have to have it (E0012), a constant fit it (E0044, E0045).
+lit_rejects() {  # $1 = label, $2 = code, $3 = line:col, $4 = a line of main
+  printf 'profile app\nenum Color { red, green, blue }\nfunc takes8(x: i8) -> i8 { return x }\nfunc main(ctx: Context) {\n  let xs = [200, 300]\n  let ys = [10, 20, 30]\n  let n8: i8 = 100\n  let n: i64 = 5\n  let ss = ["a", "bc"]\n  let fs = [1, 2.5]\n  ctx.io.println(format("{} {} {} {} {} {}", xs[0], ys[2], ss[1], fs[0], fs[1], xs.len))\n%s\n}\n' "$4" > $SCRATCH/opo_lit.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_lit.opo >$SCRATCH/lit.txt 2>&1; lc=$?
+  ./build/opo run $SCRATCH/opo_lit.opo >$SCRATCH/lit_r.txt 2>&1; lr=$?
+  ./build/opo native $SCRATCH/opo_lit.opo >$SCRATCH/lit_n.txt 2>&1; ln=$?
+  set -e
+  if [ "$lc" -eq 0 ] || [ "$lr" -eq 0 ] || [ "$ln" -eq 0 ]; then
+    printf "  FAIL  %s was accepted (check %s, run %s, native %s)\n" "$1" "$lc" "$lr" "$ln"; status=1
+  elif grep -q "opo_lit.opo:$3: error\[$2\]" $SCRATCH/lit.txt && grep -q ': 1 error(s)' $SCRATCH/lit.txt &&
+       grep -q "opo_lit.opo:$3: error\[$2\]" $SCRATCH/lit_r.txt &&
+       grep -q "opo_lit.opo:$3: error\[$2\]" $SCRATCH/lit_n.txt; then
+    printf "  ok    %s is error[%s] at %s, in both backends\n" "$1" "$2" "$3"
+  else
+    printf "  FAIL  %s: expected only error[%s] at %s, got: %s\n" "$1" "$2" "$3" "$(tr '\n' ' ' < $SCRATCH/lit.txt)"; status=1
+  fi
+}
+lit_rejects "takes8(xs[0]) of [200, 300]" E0012 12:25 '  ctx.io.println(takes8(xs[0]))'
+lit_rejects "ys[Color.blue]" E0012 12:21 '  ctx.io.println(ys[Color.blue])'
+lit_rejects "ys[true]" E0012 12:21 '  ctx.io.println(ys[true])'
+lit_rejects "takes8(xs.len)" E0012 12:25 '  ctx.io.println(takes8(xs.len))'
+lit_rejects "takes8 of a sub-slice's element" E0012 12:25 '  ctx.io.println(takes8(xs[0..<1][0]))'
+lit_rejects "takes8 of a string array's element" E0012 12:25 '  ctx.io.println(takes8(ss[1]))'
+lit_rejects "an f64 array's element at an i32" E0012 12:7 '  let k: i32 = fs[0]'
+lit_rejects "[n8, 300]: 300 at the i8 n8 decided" E0044 12:18 '  let bad = [n8, 300]'
+lit_rejects "[n, 2.5]: 2.5 at the i64 n decided" E0045 12:17 '  let bad = [n, 2.5]'
+lit_rejects "[n8, n]: an i64 among i8s" E0012 12:18 '  let bad = [n8, n]'
+lit_rejects '[1, "a"]: an integer among strings' E0012 12:14 '  let bad = [1, "a"]'
+lit_rejects "a typed []i8 of [n8, n]" E0012 12:24 '  let bad: []i8 = [n8, n]'
+lit_rejects "[1 << 63], past the default i64" E0044 12:14 '  let bad = [1 << 63]'
+lit_rejects "for x in [200, 300], takes8(x)" E0012 12:47 '  for x in [200, 300] { ctx.io.println(takes8(x)) }'
+lit_rejects "an element of a let array written" E0002 12:3 '  ys[0] = 5'
+# ...and what they print: an i8 array overflows as an i8, an f64 one keeps 2.5
+printf 'profile app\nfunc main(ctx: Context) {\n  let m: i8 = 100\n  let ws = [20, m]\n  let zs = [1, 2.5]\n  ctx.io.println(format("{} {} {}", zs[0], zs[1], ws[0]))\n  ctx.io.println(ws[1] + 28)\n}\n' > $SCRATCH/opo_litok.opo
+litr=$(./build/opo run $SCRATCH/opo_litok.opo 2>$SCRATCH/litok_r.txt) || true
+litn=$(./build/opo native $SCRATCH/opo_litok.opo 2>$SCRATCH/litok_n.txt) || true
+trap_at='integer overflow in `+` on i8 at '"$SCRATCH"'/opo_litok.opo:7:24'
+if [ "$litr" = "1 2.5 20" ] && [ "$litn" = "1 2.5 20" ] &&
+   grep -qF "$trap_at" $SCRATCH/litok_r.txt && grep -qF "$trap_at" $SCRATCH/litok_n.txt; then
+  printf "  ok    [1, 2.5] holds f64s and [20, m] with m: i8 overflows as an i8, in both backends\n"
+else
+  printf "  FAIL  untyped array literals gave '%s' (C) and '%s' (native), stderr: %s\n" "$litr" "$litn" "$(cat $SCRATCH/litok_r.txt $SCRATCH/litok_n.txt | tr '\n' ' ')"; status=1
+fi
+# a literal looped over directly: C types it by its first element, which sema now
+# writes as the element type when it is a constant (natively such a loop is E9001)
+printf 'profile app\nfunc main(ctx: Context) {\n  let m: i8 = 100\n  for y in [1, 2.5] { ctx.io.println(y) }\n  for w in [20, m] { ctx.io.println(w + 28) }\n}\n' > $SCRATCH/opo_litfor.opo
+litf=$(./build/opo run $SCRATCH/opo_litfor.opo 2>$SCRATCH/litfor_r.txt | tr '\n' ' ') || true
+if [ "$litf" = "1 2.5 48 " ] &&
+   grep -qF 'integer overflow in `+` on i8 at '"$SCRATCH"'/opo_litfor.opo:5:39' $SCRATCH/litfor_r.txt; then
+  printf "  ok    C: for y in [1, 2.5] gives 1 and 2.5, and for w in [20, m] overflows as an i8\n"
+else
+  printf "  FAIL  C: for over untyped literals gave '%s', stderr: %s\n" "$litf" "$(tr '\n' ' ' < $SCRATCH/litfor_r.txt)"; status=1
 fi
 
 echo

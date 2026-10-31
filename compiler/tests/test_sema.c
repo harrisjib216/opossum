@@ -653,6 +653,50 @@ int main(void) {
          "func add<T>(a: T, b: T) -> T { return a + b }\nfunc f() { let s = add(\"a\", \"b\") }",
          SEMA_E_NUM_MIX);
 
+  /* an array literal with no declared type has its elements' type (F49) */
+#define T8 "enum Color { red, blue }\nfunc t8(x: i8) -> i8 { return x }\n"
+  expect("[200, 300] is i64s", T8 "func f() { let xs = [200, 300]\n t8(xs[0]) }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("indexed by an enum case", T8 "func f() -> i64 { let ys = [1, 2]\n return ys[Color.blue] }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("indexed by a bool", T8 "func f() -> i64 { let ys = [1, 2]\n return ys[true] }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("its .len is an i64", T8 "func f() { let xs = [1, 2]\n t8(xs.len) }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("a sub-slice's element", T8 "func f() { let xs = [1, 2]\n t8(xs[0..<1][0]) }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("a string array's element", T8 "func f() { let xs = [\"a\"]\n t8(xs[0]) }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("a float among constants makes f64s",
+         "func f() { let xs = [1, 2.5]\n let k: i64 = xs[0] }", SEMA_E_ASSIGN_TYPE);
+  expect("a typed element decides; a constant must fit it",
+         "func f(n: i8) { let xs = [n, 300] }", SEMA_E_INT_RANGE);
+  expect("a float at the i64 an element decided", "func f(n: i64) { let xs = [n, 2.5] }",
+         SEMA_E_FLOAT_AT_INT);
+  expect("an i64 among i8s", "func f(n: i8, m: i64) { let xs = [n, m] }", SEMA_E_ASSIGN_TYPE);
+  expect("an i64 in a typed []i8", "func f(n: i8, m: i64) { let xs: []i8 = [n, m] }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("a loop over [200, 300]", T8 "func f() { for x in [200, 300] { t8(x) } }",
+         SEMA_E_ASSIGN_TYPE);
+  expect("a literal indexed directly", T8 "func f() { t8([200, 300][0]) }", SEMA_E_ASSIGN_TYPE);
+  expect("an element of a let array written", "func f() { let xs = [1, 2]\n xs[0] = 5 }",
+         SEMA_E_IMMUTABLE);
+  expect("an i8 array at an []i64 parameter",
+         "func g(xs: []i64) {}\nfunc f(n: i8) { let xs = [n, 2]\n g(xs) }", SEMA_E_ASSIGN_TYPE);
+  expect("untyped and typed literals used right ok",
+         T8 "func g(xs: []i64) {}\nfunc h(xs: []i8) {}\n"
+         "func f(n: i8) -> i8 { var xs = [1, 2]\n xs[0] = 5\n g(xs)\n g([1, 2])\n h([n, 2])\n"
+         " let ys: []i8 = [1, 2]\n let fs = [1, 2.5]\n let z: f64 = fs[0] + xs.len\n"
+         " let ws = [n, 20]\n return t8(ws[1]) }",
+         SEMA_E_NUM_MIX); /* f64 + i64: the only error */
+  expect("untyped and typed literals used right ok, really",
+         T8 "func g(xs: []i64) {}\nfunc h(xs: []i8) {}\n"
+         "func f(n: i8) -> i8 { var xs = [1, 2]\n xs[0] = 5\n g(xs)\n g([1, 2])\n h([n, 2])\n"
+         " let ys: []i8 = [1, 2]\n let fs = [1, 2.5]\n let z: f64 = fs[0] + 1.0\n"
+         " let ws = [n, 20]\n return t8(ws[1]) }",
+         0);
+#undef T8
+
   if (failures == 0) {
     printf("  all sema unit tests passed\n");
     return 0;
