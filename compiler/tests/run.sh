@@ -12240,6 +12240,68 @@ for b in run native obj; do
 done
 
 echo
+echo "== a tagged arm of several patterns (C, native, obj) =="
+# Natively only an arm's first variant was tested, so `square(s), tri(s) => 2`
+# trapped "no switch arm matched" for a tri. Such an arm binds no payload (in
+# C either), so a body that reads one read an outer local of that name: with
+# `let s = 100`, `square(s), tri(s) => s` printed 100 for tri(3). That is
+# E9001 in both backends now.
+cat > $SCRATCH/opo_swmulti.opo <<'PROG'
+profile app
+enum Shape {
+  circle(f64)
+  square(i64)
+  tri(i64)
+}
+func main(ctx: Context) {
+  let sh = Shape.tri(3)
+  let a = switch sh {
+    circle(r) => 1
+    square(s), tri(s) => 2
+  }
+  ctx.io.println(a)
+  switch sh {
+    circle(r) => ctx.io.println("circle")
+    square(_), tri(_) => ctx.io.println("square or tri")
+  }
+}
+PROG
+for b in run native obj; do
+  smo=$(./build/opo $b $SCRATCH/opo_swmulti.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$smo" = "2|square or tri|" ]; then
+    printf "  ok    %s: a tagged arm matches any of its variants\n" "$b"
+  else
+    printf "  FAIL  %s tagged arm of several variants: %s (want 2|square or tri|)\n" "$b" "$smo"; status=1
+  fi
+done
+cat > $SCRATCH/opo_swmbind.opo <<'PROG'
+profile app
+enum Shape {
+  circle(f64)
+  square(i64)
+  tri(i64)
+}
+func main(ctx: Context) {
+  let s: i64 = 100
+  let sh = Shape.tri(3)
+  let a = switch sh {
+    circle(r) => 1
+    square(s), tri(s) => s
+  }
+  ctx.io.println(a)
+}
+PROG
+for b in run native; do
+  set +e; ./build/opo $b $SCRATCH/opo_swmbind.opo >$SCRATCH/swmbind.txt 2>&1; smb=$?; set -e
+  if [ "$smb" -ne 0 ] && grep -q 'opo_swmbind.opo:12:12: error\[E9001\].*a payload binding in an arm with several patterns' $SCRATCH/swmbind.txt &&
+     ! grep -q '^100$' $SCRATCH/swmbind.txt; then
+    printf "  ok    %s: reading a payload an arm of several patterns binds is E9001 at 12:12\n" "$b"
+  else
+    printf "  FAIL  %s multi-pattern binding: exit %s, %s\n" "$b" "$smb" "$(tr '\n' ' ' < $SCRATCH/swmbind.txt)"; status=1
+  fi
+done
+
+echo
 echo "== a \`break\` value names the innermost binding (C, native) =="
 # A value loop was typed by its `break` value against the names outside the
 # loop, before the body's own names were bindings: under an outer `x: i64`,

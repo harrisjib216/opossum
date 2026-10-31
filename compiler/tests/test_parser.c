@@ -78,6 +78,32 @@ static void test_switch_and_optionals(void) {
   node_free(r.root);
 }
 
+/* ast_multi_arm_binding_used: an arm of several tagged patterns binds no
+ * payload in either backend, so one its body reads is found (and refused) */
+static void test_multi_arm_binding(void) {
+  ParseResult r = parse("t",
+      "func f(sh: Shape) -> i64 {\n"
+      "  return switch sh {\n"
+      "    circle(r) => r\n"
+      "    square(s), tri(s) => 2\n"
+      "    dot(_), line(w) => w + 1\n"
+      "    a, b => 3\n"
+      "  }\n"
+      "}\n");
+  CHECK(r.error_count == 0, "multi-arm: no errors");
+  const Node *sw = find_first(r.root, ND_SWITCH);
+  CHECK(sw && sw->nkids == 5, "multi-arm: subject and four arms");
+  if (sw && sw->nkids == 5) {
+    CHECK(ast_multi_arm_binding_used(sw->kids[1]) == NULL, "multi-arm: one pattern binds");
+    CHECK(ast_multi_arm_binding_used(sw->kids[2]) == NULL, "multi-arm: unread bindings");
+    Node *w = ast_multi_arm_binding_used(sw->kids[3]);
+    CHECK(w && w->tok.len == 1 && w->tok.start[0] == 'w' && w->tok.line == 5,
+          "multi-arm: a read binding is found");
+    CHECK(ast_multi_arm_binding_used(sw->kids[4]) == NULL, "multi-arm: no payloads");
+  }
+  node_free(r.root);
+}
+
 static void test_pointer_optional_precedence(void) {
   /* *Node? must parse as (*Node)? — optional outermost */
   ParseResult r = parse("t", "struct N { next: *Node? }\n");
@@ -100,6 +126,7 @@ int main(void) {
   test_function();
   test_struct_and_methods();
   test_switch_and_optionals();
+  test_multi_arm_binding();
   test_pointer_optional_precedence();
   test_error_recovery();
 

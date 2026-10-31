@@ -1779,7 +1779,7 @@ static void gen_arm_stmt(Asm *a, Node *body);
 static void emit_tagged_arm(Asm *a, TaggedI *t, Node *subj, Node *arm, int stmt) {
   Node *pat = arm->kids[0];
   int sv = a->nvis; /* the payload names are in scope in this arm only */
-  if (pat->kind == ND_CALL) {
+  if (pat->kind == ND_CALL && arm->nkids - 1 == 1) {
     int vidx = tagged_variant_idx(t, pat->kids[0]->tok);
     int p = 0;
     for (int j = 1; j < pat->nkids; j++) {
@@ -1819,13 +1819,27 @@ static void gen_tagged_switch_k(Asm *a, Node *sw, TaggedI *t, int stmt) {
   Node *fallback = elsearm;
   int end = a->label++;
   for (int k = 0; k < nconds; k++) {
-    Node *pat = arms[k]->kids[0];
-    Token vname = pat->kind == ND_CALL ? pat->kids[0]->tok : pat->tok;
-    int vidx = tagged_variant_idx(t, vname);
-    int next = a->label++;
-    load_struct_addr(a, subj);
-    bput(&a->text, "\tldr\tx1, [x0]\n"); /* tag */
-    bfmt(&a->text, "\tcmp\tx1, #%d\n\tb.ne\tLts%d\n", vidx, next);
+    /* an arm of several variants (`square(s), tri(s) =>`) matches any of
+     * them: only its first was tested, so the others trapped as unmatched.
+     * Such an arm binds no payload (as in C), so a body that reads one is
+     * refused rather than handed an outer local of that name. */
+    int npat = arms[k]->nkids - 1;
+    Node *used = ast_multi_arm_binding_used(arms[k]);
+    if (used) {
+      unsupported(a, used->tok, "a payload binding in an arm with several patterns");
+      return;
+    }
+    int hit = a->label++, next = a->label++;
+    for (int p = 0; p < npat; p++) {
+      Node *pat = arms[k]->kids[p];
+      Token vname = pat->kind == ND_CALL ? pat->kids[0]->tok : pat->tok;
+      int vidx = tagged_variant_idx(t, vname);
+      load_struct_addr(a, subj);
+      bput(&a->text, "\tldr\tx1, [x0]\n"); /* tag */
+      bfmt(&a->text, "\tcmp\tx1, #%d\n\tb.eq\tLts%d\n", vidx, hit);
+    }
+    bfmt(&a->text, "\tb\tLts%d\n", next);
+    bfmt(&a->text, "Lts%d:\n", hit);
     emit_tagged_arm(a, t, subj, arms[k], stmt);
     bfmt(&a->text, "\tb\tLts%d\n", end);
     bfmt(&a->text, "Lts%d:\n", next);

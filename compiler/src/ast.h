@@ -138,4 +138,12 @@ int ast_scope_path(Node *root, Node *target, Node **out, int max);
  * may run a handler block that ends without a value only where it is not. */
 int ast_catch_value_read(Node *root, Node *c);
 
+/* ---- switch arms --------------------------------------------------------- */
+
+/* For a tagged-switch arm of several patterns (`square(s), tri(s) => …`),
+ * which binds no payload names, the payload binding its body mentions anyway
+ * (a backend refuses it: the name would read an outer local, or nothing), or
+ * NULL. NULL for an arm of one pattern. */
+Node *ast_multi_arm_binding_used(Node *arm);
+
 #endif /* OPO_AST_H */

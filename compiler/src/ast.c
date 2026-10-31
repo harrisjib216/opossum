@@ -224,6 +224,27 @@ static int mentions(Node *n, Token name) {
   return 0;
 }
 
+/* A tagged-switch arm of several patterns (`square(s), tri(s) => …`) binds
+ * no payload names in either backend; the payload binding that its body
+ * mentions anyway, or NULL. */
+Node *ast_multi_arm_binding_used(Node *arm) {
+  if (!arm || arm->kind != ND_ARM || arm->nkids - 1 < 2) return NULL;
+  Node *body = arm->kids[arm->nkids - 1];
+  for (int p = 0; p + 1 < arm->nkids; p++) {
+    Node *pat = arm->kids[p];
+    if (pat->kind != ND_CALL) continue;
+    for (int j = 1; j < pat->nkids; j++) {
+      Node *a = pat->kids[j];
+      if (a->kind != ND_ARG || a->nkids == 0) continue;
+      Node *b = a->kids[a->nkids - 1];
+      if (b->kind == ND_IDENT && !(b->tok.len == 1 && b->tok.start[0] == '_') &&
+          mentions(body, b->tok))
+        return b;
+    }
+  }
+  return NULL;
+}
+
 /* find the statement `c` belongs to; 1 once found, with *read set */
 static int catch_context(Node *n, Node *c, int *read) {
   if (!n) return 0;

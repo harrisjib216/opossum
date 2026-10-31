@@ -6359,8 +6359,12 @@ static void emit_tagged_bindings(Gen *g, Node *subj, TaggedInfo *ti, Node *pat) 
   }
 }
 
-/* condition matching any of an arm's variant patterns: (s.tag==A || s.tag==B) */
+/* condition matching any of an arm's variant patterns: (s.tag==A || s.tag==B).
+ * An arm of several patterns binds no payload, so a body that reads one is
+ * refused: the name read an outer local of that name, or did not compile. */
 static void emit_tagged_cond(Gen *g, Node *subj, TaggedInfo *ti, Node *arm) {
+  Node *used = ast_multi_arm_binding_used(arm);
+  if (used) unsupported(g, used->tok, "a payload binding in an arm with several patterns");
   int npat = arm->nkids - 1;
   bemit(&g->out, "(");
   for (int j = 0; j < npat; j++) {
