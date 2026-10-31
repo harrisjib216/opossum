@@ -2618,6 +2618,9 @@ static void emit_trap_at(Asm *a, const char *what, Node *n) {
 
 static void gen_expr_node(Asm *a, Node *n) {
   switch (n->kind) {
+    case ND_UNREACHABLE: /* §17: reaching it is a bug, so it traps */
+      emit_trap_at(a, "reached unreachable code", n);
+      return;
     case ND_INT: {
       uint64_t v;
       if (!num_lit_u64(n->tok.start, n->tok.len, &v)) {
@@ -2953,6 +2956,18 @@ static void gen_expr_node(Asm *a, Node *n) {
       return;
     }
     case ND_CALL:
+      /* assert(c) (§17): a bug trap, naming the .opo file:line:col of the
+       * `assert` as the C backend does. It lowered to `bl _assert`, which no
+       * library defines, so a program with one did not link. */
+      if (n->kids[0]->kind == ND_IDENT && n->kids[0]->tok.kind == TOK_KW_ASSERT &&
+          call_argc(n) == 1) {
+        int ok = a->label++;
+        gen_expr(a, call_arg_n(n, 0));
+        bfmt(&a->text, "\tcbnz\tx0, Lasrt%d\n", ok);
+        emit_trap_at(a, "assertion failed", n->kids[0]);
+        bfmt(&a->text, "Lasrt%d:\n", ok);
+        return;
+      }
       /* bare metal prints over the UART in gen_print: it used to be caught
        * here and every value written as a string, so println(42), (true) and
        * (1.5) each read their bits as a pointer and printed an empty line */

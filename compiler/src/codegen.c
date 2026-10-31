@@ -2329,8 +2329,10 @@ static void gen_call(Gen *g, Node *n) {
     Node *arg = NULL;
     for (int i = 1; i < n->nkids; i++)
       if (n->kids[i]->kind == ND_ARG) { arg = arg_value(n->kids[i]); break; }
-    bemit(&g->out, "opo_assert(");
+    bemit(&g->out, "opo_assert_at(");
     gen_expr(g, arg);
+    bemit(&g->out, ", ");
+    emit_trap_loc(g, callee->tok);
     bemit(&g->out, ")");
     return;
   }
@@ -3288,6 +3290,14 @@ static void emit_cast_operand(Gen *g, const char *ct, Node *x, const char *raw) 
   bemit(&g->out, "("); bemit(&g->out, ct); bemit(&g->out, ")(");
   emit_operand(g, x, raw);
   bemit(&g->out, ")");
+}
+/* `unreachable` reached: a trap naming where, then `tail` (`;` for a
+ * statement, `,` before the value an expression still has to yield) */
+static void gen_unreachable(Gen *g, Node *n, const char *tail) {
+  bemit(&g->out, "opo_fail_at(\"reached unreachable code\", ");
+  emit_trap_loc(g, n->tok);
+  bemit(&g->out, ")");
+  bemit(&g->out, tail);
 }
 /* `, <bits>, "<type>", "<file:line:col>")` — the trailing arguments every
  * trapping helper takes */
@@ -4247,7 +4257,7 @@ static void gen_expr_node(Gen *g, Node *n) {
         bemit(&g->out, "; ");
         if (diverts) {
           bemit(&g->out, "if (!"); bemit(&g->out, o); bemit(&g->out, ".has) { ");
-          if (def->kind == ND_UNREACHABLE) bemit(&g->out, "opo_unreachable();");
+          if (def->kind == ND_UNREACHABLE) gen_unreachable(g, def, ";");
           else gen_stmt(g, def);
           bemit(&g->out, " } ");
           bemit(&g->out, ofresh ? "" : "opo_str_retain(");
@@ -4273,7 +4283,7 @@ static void gen_expr_node(Gen *g, Node *n) {
         bemit(&g->out, "if (!");
         bemit(&g->out, o);
         bemit(&g->out, ".has) { ");
-        if (def->kind == ND_UNREACHABLE) bemit(&g->out, "opo_unreachable();");
+        if (def->kind == ND_UNREACHABLE) gen_unreachable(g, def, ";");
         else gen_stmt(g, def);
         bemit(&g->out, " } ");
         bemit(&g->out, o);
@@ -4352,7 +4362,9 @@ static void gen_expr_node(Gen *g, Node *n) {
     }
     case ND_UNREACHABLE:
       /* as a value (`x orelse unreachable`): trap, then yield 0 so C typechecks */
-      bemit(&g->out, "(opo_unreachable(), 0)");
+      bemit(&g->out, "(");
+      gen_unreachable(g, n, ",");
+      bemit(&g->out, " 0)");
       return;
     case ND_NULLLIT:
       unsupported(g, n->tok, "a bare null here (use it in an optional binding or `orelse`)");
@@ -8124,13 +8136,12 @@ static const char *RUNTIME =
     "static void opo_fail(const char *what, const char *file, int line){\n"
     "  fprintf(stderr, \"opossum: %s at %s:%d\\n\", what, file, line);\n"
     "  abort();\n}\n"
-    "#define opo_assert(c) do { if (!(c)) opo_fail(\"assertion failed\", __FILE__, __LINE__); } while (0)\n"
-    "#define opo_unreachable() opo_fail(\"reached unreachable code\", __FILE__, __LINE__)\n"
-    /* the same, naming the opossum file:line:col the trap is for (a
-       `requires` or `ensures` clause) */
+    /* the same, naming the opossum file:line:col the trap is for (an assert,
+       an `unreachable`, a `requires` or `ensures` clause) */
     "static _Noreturn void opo_fail_at(const char *what, const char *at){\n"
     "  fprintf(stderr, \"opossum: %s at %s\\n\", what, at);\n"
     "  abort();\n}\n"
+    "#define opo_assert_at(c, at) do { if (!(c)) opo_fail_at(\"assertion failed\", at); } while (0)\n"
     /* --- bounds checks: an out-of-range index is a bug, so trap rather than
        hand back memory outside the backing store (SYNTAX.md 11d). `at` is the
        opossum file:line:col of the `[`. --- */

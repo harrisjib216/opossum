@@ -613,6 +613,45 @@ ctrap obj "a violated requires" "5 " "opossum: requires failed at $SCRATCH/opo_c
 ens_ok obj "3 2 3 n3 7 2 5 -1 1.5 2 2.5 true 7 5 "
 ens_trap obj "half(7)" 32:3
 ens_trap obj "parse(0) catch 0" 50:3
+# `assert` and `unreachable` named the generated C file too; they name the
+# .opo file:line:col of the `assert` or `unreachable` now. Natively `assert`
+# lowered to `bl _assert`, which nothing defines (the program did not link),
+# and `unreachable` was E9001; both trap with the same message now.
+asrt_prog='profile app
+func check(n: i64) {
+  assert(n > 99)
+}
+func main(ctx: Context) {
+  ctx.io.println("before")
+  check(500)
+  check(5)
+  ctx.io.println("never")
+}'
+unr_prog='profile app
+func sign(x: i64) -> i64 {
+  if x > 0 { return 1 }
+  unreachable
+}
+func main(ctx: Context) {
+  ctx.io.println(format("{}", sign(2)))
+  ctx.io.println(format("{}", sign(0)))
+}'
+unr_or_prog='profile app
+func find(k: i64) -> string? {
+  if k > 0 { return "s" }
+  return null
+}
+func main(ctx: Context) {
+  ctx.io.println(find(1) orelse unreachable)
+  ctx.io.println(find(0) orelse unreachable)
+}'
+for be in run native obj; do
+  ctrap $be "a failed assert" "before " "opossum: assertion failed at $SCRATCH/opo_ctrap.opo:3:3" "$asrt_prog"
+  ctrap $be "unreachable as a statement" "1 " \
+        "opossum: reached unreachable code at $SCRATCH/opo_ctrap.opo:4:3" "$unr_prog"
+  ctrap $be "orelse unreachable" "s " \
+        "opossum: reached unreachable code at $SCRATCH/opo_ctrap.opo:8:33" "$unr_or_prog"
+done
 
 echo
 echo "== native aarch64 backend (opo native) =="
