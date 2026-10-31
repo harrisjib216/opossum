@@ -2837,7 +2837,9 @@ PROG
   else
     printf "  FAIL  self-hosted aarch64 capabilities end-to-end: got '%s'\n" "$capout"; status=1
   fi
-  # native ARC surface (Box) + arena (thin/leak-based)
+  # native ARC surface (Box) + arena (thin/leak-based). A box is never
+  # released here, so arcLive() and rcOf() would report the wrong count:
+  # they are refused (F28), and Box.new/get still run
   cat > $SCRATCH/opo_arm_arc.opo <<'PROG'
 profile app
 func run() -> i32 {
@@ -2846,16 +2848,23 @@ func run() -> i32 {
   var ar = Arena.init(0)
   let buf = ar.alloc(i32, 4)
   ar.deinit()
-  return a.get() + b.get() + rcOf(a) + arcLive()
+  return a.get() + b.get() + i32(buf.len)
 }
 PROG
   ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_arc.opo > $SCRATCH/opo_arm_arc.s 2>/dev/null || true
   clang $SCRATCH/opo_arm_arc.s -o $SCRATCH/opo_arm_arcbin 2>/dev/null
   set +e; $SCRATCH/opo_arm_arcbin; arcrc=$?; set -e
-  if [ "$arcrc" = "33" ]; then
-    printf "  ok    self-hosted aarch64 ARC/arena surface runs natively (Box 10+20 + rc 1 + live 2 = 33)\n"
+  printf 'profile app\nfunc run() -> i32 {\n  let a = Box.new(10)\n  return rcOf(a) + arcLive()\n}\n' > $SCRATCH/opo_arm_arcl.opo
+  set +e
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_arcl.opo > $SCRATCH/opo_arm_arcl.s 2> $SCRATCH/opo_arm_arcl.err
+  arclrc=$?
+  set -e
+  if [ "$arcrc" = "34" ] && [ "$arclrc" != "0" ] && [ ! -s $SCRATCH/opo_arm_arcl.s ] && \
+     [ "$(grep -c 'error\[E9001\]' $SCRATCH/opo_arm_arcl.err || true)" = "2" ]; then
+    printf "  ok    self-hosted aarch64 Box/arena run natively (10+20+4 = 34); rcOf/arcLive are E9001\n"
   else
-    printf "  FAIL  self-hosted aarch64 ARC end-to-end: exit %s (expected 33)\n" "$arcrc"; status=1
+    printf "  FAIL  self-hosted aarch64 ARC surface: exit %s (expected 34), refusal rc %s: %s\n" "$arcrc" "$arclrc" \
+      "$(tr '\n' ' ' < $SCRATCH/opo_arm_arcl.err)"; status=1
   fi
   # native closures (non-capturing): hoisted lambdas + fn-pointer calls
   cat > $SCRATCH/opo_arm_lam.opo <<'PROG'
@@ -16202,6 +16211,19 @@ sh_runs sliceview '9|70|30 2|'
 sh_same sliceview
 printf 'profile app\nfunc main(ctx: Context) {\n  var l = List<i64>{}\n  l.append(1)\n  l.append(2)\n  l.append(3)\n  var t = l[1..<3]\n  t.append(9)\n  t[0] = 5\n  println(format("{} {} {} {}", t.len, l.len, l[1], t[2]))\n}\n' > $SCRATCH/f28_sliceapp.opo
 sh_runs sliceapp '3 3 2 9|'
+
+# no box is ever released here, so examples/lib/arc.opo printed `live boxes =
+# 2` (C: 0) and exited 0: arcLive() and rcOf() are refused instead
+set +e
+./build/opo run selfhost/codegen_arm.opo ../examples/lib/arc.opo > $SCRATCH/f28_arc.s 2> $SCRATCH/f28_arc.err
+arcexrc=$?
+set -e
+if [ "$arcexrc" != "0" ] && [ ! -s $SCRATCH/f28_arc.s ] && \
+   grep -q "arc.opo:[0-9]*:[0-9]*: error\[E9001\]: self-hosted backend does not support \`arcLive()\`" $SCRATCH/f28_arc.err; then
+  printf "  ok    examples/lib/arc.opo is E9001 (arcLive), not a wrong count\n"
+else
+  printf "  FAIL  examples/lib/arc.opo self-hosted: rc %s %s\n" "$arcexrc" "$(head -2 $SCRATCH/f28_arc.err | tr '\n' ' ')"; status=1
+fi
 
 echo
 if [ "$status" -eq 0 ]; then

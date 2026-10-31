@@ -4727,9 +4727,11 @@ struct Arm {
       }
       return
     }
-    if n.text == "arcLive" { return }
-    if n.text == "rcOf" {
-      self.vExpr(p, n.first)
+    if n.text == "arcLive" || n.text == "rcOf" {
+      // a box here is never released (there is no ARC release), so a live
+      // count or a reference count would be the wrong number: examples/lib/
+      // arc.opo printed `live boxes = 2` where the C backend has 0
+      self.bad(p, i, format("`{}()` (this backend never releases a box, so the count would be wrong)", n.text))
       return
     }
     if n.text.len > 0 {
@@ -6638,13 +6640,17 @@ test "emits capabilities: argv access, file read, main entry" {
   assert(io.out.contains("_opo_readall:"))       // runtime emitted
 }
 
-test "emits ARC surface (Box.new/get, rcOf, arcLive) + arena" {
+test "emits Box.new/get and an arena; arcLive and rcOf are E9001 (nothing is released)" {
   var io = FakeConsole{}
-  emitAsm("func run() -> i32 { let a = Box.new(7)\n var ar = Arena.init(0)\n let b = ar.alloc(i32, 4)\n ar.deinit()\n return a.get() + rcOf(a) + arcLive() }", io)
+  emitAsm("func run() -> i32 { let a = Box.new(7)\n var ar = Arena.init(0)\n let b = ar.alloc(i32, 4)\n ar.deinit()\n return a.get() }", io)
   assert(io.out.contains("bl\t_opo_box_new"))    // Box.new
   assert(io.out.contains("ldr\tx0, [x0, #8]"))   // .get value at offset 8
-  assert(io.out.contains("bl\t_opo_arc_live"))   // arcLive()
   assert(io.out.contains("_opo_box_new:"))       // runtime emitted
+  var p = newParser("func run() -> i32 { let a = Box.new(7)\n return rcOf(a) + arcLive() }")
+  let root = p.program()
+  let errs = checkProgram(&p, root, false, false)
+  assert(errs.len == 2)
+  assert(errs[0].contains("`rcOf()`"))
 }
 
 test "emits closures (hoisted lambda + function-pointer local + blr)" {
