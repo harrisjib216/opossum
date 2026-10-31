@@ -15951,7 +15951,8 @@ sh_traps() {
   # $3 = nocmp: the C backend's location is its generated file (Tier 3)
   if [ "$shrc" = "134" ] && [ "$(cat "$SCRATCH/f28_$1.eout")" = "opossum: $2" ] && \
      { [ "${3:-}" = "nocmp" ] || cmp -s "$SCRATCH/f28_$1.eout" "$SCRATCH/f28_$1.ceout"; }; then
-    printf "  ok    self-hosted %s traps like the C backend: %s\n" "$1" "$2"
+    if [ "${3:-}" = "nocmp" ]; then printf "  ok    self-hosted %s traps: %s\n" "$1" "$2"
+    else printf "  ok    self-hosted %s traps like the C backend: %s\n" "$1" "$2"; fi
   else
     printf "  FAIL  self-hosted %s: rc %s, stderr '%s' (C: '%s'), want 'opossum: %s' %s\n" "$1" "$shrc" \
       "$(cat "$SCRATCH/f28_$1.eout")" "$(cat "$SCRATCH/f28_$1.ceout")" "$2" "$(head -1 "$SCRATCH/f28_$1.err")"; status=1
@@ -16224,6 +16225,29 @@ if [ "$arcexrc" != "0" ] && [ ! -s $SCRATCH/f28_arc.s ] && \
 else
   printf "  FAIL  examples/lib/arc.opo self-hosted: rc %s %s\n" "$arcexrc" "$(head -2 $SCRATCH/f28_arc.err | tr '\n' ' ')"; status=1
 fi
+
+# `ensures` is checked on every value-returning exit, with `result` bound to
+# the value; a failed one traps as a failed `requires` does (it was dropped:
+# a clamp that returned 50 for hi = 10 exited 0)
+cat > $SCRATCH/f28_ensures.opo <<'PROG'
+profile app
+func clampTo(x: i64, lo: i64, hi: i64) -> i64
+  requires lo <= hi
+  ensures result >= lo && result <= hi
+{
+  if x < lo { return lo }
+  if x > hi { return x }
+  return x
+}
+func main(ctx: Context) {
+  println(clampTo(5, 0, 10))
+  println(clampTo(-5, 0, 10))
+  println(clampTo(50, 0, 10))
+}
+PROG
+sh_traps ensures "assertion failed at $SCRATCH/f28_ensures.opo:4" nocmp
+sed 's/if x > hi { return x }/if x > hi { return hi }/' $SCRATCH/f28_ensures.opo > $SCRATCH/f28_ensok.opo
+sh_runs ensok '5|0|10|'
 
 echo
 if [ "$status" -eq 0 ]; then

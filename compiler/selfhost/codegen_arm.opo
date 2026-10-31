@@ -1440,9 +1440,28 @@ struct Arm {
     }
     return true
   }
+  // does function i declare an `ensures` clause?
+  func hasEnsures(self: *Arm, p: *Parser, i: i32) -> bool {
+    var c = p.nodes[i].first
+    while c != -1 {
+      if p.nodes[c].kind == NK.reqd && p.nodes[c].text == "ensures" { return true }
+      c = p.nodes[c].next
+    }
+    return false
+  }
   // gather params/lets/for-vars of a function into fixed 8-byte frame slots
   func collect(self: *Arm, p: *Parser, i: i32) {
     let n = p.nodes[i]
+    if n.kind == NK.fn && self.hasEnsures(p, i) && self.off("result") < 0 {
+      // `ensures` reads the result by this name (see genFunc)
+      self.scopeNames.append("result")
+      self.scopeOffs.append(self.cursor)
+      self.scopeTypes.append(if n.typ != "" { n.typ } else { "i32" })
+      if self.isStructName(n.typ) { self.scopeKinds.append(2) } else { self.scopeKinds.append(0) }
+      self.scopeElem.append(n.typ2)
+      self.scopePtr.append(n.ptr)
+      self.cursor = self.cursor + 8
+    }
     // a `let`'s initializer first: its switch payload bindings and block-arm
     // locals must be known before the `let`'s own type is read off it
     var initDone: i32 = 0 - 1
@@ -3866,7 +3885,10 @@ struct Arm {
       } else if p.nodes[g].kind == NK.unsup {
         self.bad(p, g, format("{} in `{}` (calls here pass every argument)", p.nodes[g].text, n.text))
       }
-      if p.nodes[g].kind == NK.reqd { self.vExpr(p, p.kid(g, 0)) }   // `requires <cond>`
+      if p.nodes[g].kind == NK.reqd { self.vExpr(p, p.kid(g, 0)) }   // `requires`/`ensures <cond>`
+      if p.nodes[g].kind == NK.reqd && p.nodes[g].text == "ensures" && n.opt {
+        self.bad(p, g, format("`ensures` on `{}`, whose result is an optional (two words, `result` holds one)", n.text))
+      }
       g = p.nodes[g].next
     }
     let body = p.kid(i, p.kidCount(i) - 1)
@@ -4970,7 +4992,7 @@ struct Arm {
     // gives it in the C backend. (`ensures` is parsed and dropped in both.)
     var rq = n.first
     while rq != -1 {
-      if p.nodes[rq].kind == NK.reqd {
+      if p.nodes[rq].kind == NK.reqd && p.nodes[rq].text == "" {
         let rok = self.nextLbl()
         self.genExpr(p, p.kid(rq, 0), io)
         io.println(format("\tcbnz\tx0, Lasrt{}", rok))
@@ -4982,6 +5004,29 @@ struct Arm {
     let body = p.kid(i, p.kidCount(i) - 1)
     if body >= 0 && p.nodes[body].kind == NK.block { self.genBlock(p, body, io) }
     io.println(format("{}:", self.retLbl()))
+    // `ensures <cond>`: checked on every return that returns a value (not on
+    // an error path), with `result` bound to it, and trapping as a failed
+    // `requires` does
+    if self.hasEnsures(p, i) {
+      let ek = self.nextLbl()
+      let ro = self.off("result")
+      io.println(format("\tstr\tx0, [x29, #{}]", ro))
+      self.loadErr(io)
+      io.println(format("\tcbnz\tx1, Lens{}", ek))
+      var eq = n.first
+      while eq != -1 {
+        if p.nodes[eq].kind == NK.reqd && p.nodes[eq].text == "ensures" {
+          let eok = self.nextLbl()
+          self.genExpr(p, p.kid(eq, 0), io)
+          io.println(format("\tcbnz\tx0, Lasrt{}", eok))
+          self.genTrap(p, eq, "assertion failed", io)
+          io.println(format("Lasrt{}:", eok))
+        }
+        eq = p.nodes[eq].next
+      }
+      io.println(format("Lens{}:", ek))
+      io.println(format("\tldr\tx0, [x29, #{}]", ro))
+    }
     // every exit funnels through here, so the armed defers run once, in reverse
     // (LIFO) order, around the return value
     let keepOpt = self.fnIsOpt(self.fnName)      // a T? result is x0 and x1

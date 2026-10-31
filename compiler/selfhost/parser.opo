@@ -778,8 +778,9 @@ pub struct Parser {
     }
     // `throws`, `requires <expr>`, `ensures <expr>` sit between the signature and
     // the body. A `requires` clause becomes an entry assertion, exactly as
-    // emit_requires() lowers it in the C backend; `ensures` (which names
-    // `result`) is parsed and dropped there too, so it is dropped here.
+    // emit_requires() lowers it in the C backend; an `ensures` clause (which
+    // names `result`) is kept too, marked "ensures": it was dropped, so a
+    // postcondition that failed passed in silence.
     while self.curText() != "{" && self.curText() != "" {
       if self.curText() == "requires" || self.curText() == "ensures" {
         let isReq = self.curText() == "requires"
@@ -789,10 +790,9 @@ pub struct Parser {
         self.nsl = true                    // the body's `{` is not a struct literal
         let cond = self.expr(1)
         self.nsl = save
-        if isReq {
-          self.addKid(rq, cond)
-          self.addKid(f, rq)
-        }
+        if !isReq { self.nodes[rq].text = "ensures" }
+        self.addKid(rq, cond)
+        self.addKid(f, rq)
       } else {
         self.advance()
       }
