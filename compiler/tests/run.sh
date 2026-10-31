@@ -613,6 +613,48 @@ ctrap obj "a violated requires" "5 " "opossum: requires failed at $SCRATCH/opo_c
 ens_ok obj "3 2 3 n3 7 2 5 -1 1.5 2 2.5 true 7 5 "
 ens_trap obj "half(7)" 32:3
 ens_trap obj "parse(0) catch 0" 50:3
+# `comp` evaluated a contracted function past its contract: `comp half(7)`
+# folded to 3, so C printed 3 where native trapped. A call folds only when
+# each clause holds; otherwise it is left to run, and its check traps (a
+# top-level const that cannot fold is E9001).
+cat > $SCRATCH/opo_ctcomp.opo <<'PROG'
+profile app
+func half(a: i64) -> i64
+  requires a >= 0
+  ensures result * 2 == a
+{
+  return a / 2
+}
+func main(ctx: Context) {
+  let L = comp half(10)
+  ctx.io.println(format("{}", L))
+  let M = comp half(7)
+  ctx.io.println(format("{}", M))
+}
+PROG
+for be in run native; do
+  set +e
+  { ./build/opo $be $SCRATCH/opo_ctcomp.opo > $SCRATCH/ctcomp.out 2> $SCRATCH/ctcomp.err; ccrc=$?; } 2>/dev/null
+  set -e
+  if [ "$ccrc" != "0" ] && [ "$(tr '\n' ' ' < $SCRATCH/ctcomp.out)" = "5 " ] &&
+     grep -qxF "opossum: ensures failed at $SCRATCH/opo_ctcomp.opo:4:3" $SCRATCH/ctcomp.err; then
+    printf "  ok    %s: comp folds a call whose contract holds, and leaves a broken one to trap\n" "$be"
+  else
+    printf "  FAIL  %s: comp and contracts: rc %s out '%s' err '%s'\n" "$be" "$ccrc" \
+           "$(tr '\n' ' ' < $SCRATCH/ctcomp.out)" "$(tr '\n' ' ' < $SCRATCH/ctcomp.err)"; status=1
+  fi
+done
+printf 'profile app\nfunc half(a: i64) -> i64\n  requires a >= 0\n{\n  return a / 2\n}\nconst H = comp half(8)\nfunc main(ctx: Context) { ctx.io.println(format("{}", H)) }\n' > $SCRATCH/opo_ctcomp2.opo
+cc1=$(./build/opo run $SCRATCH/opo_ctcomp2.opo 2>&1 || true)
+sed -i.bak 's/comp half(8)/comp half(0 - 2)/' $SCRATCH/opo_ctcomp2.opo
+set +e
+./build/opo run $SCRATCH/opo_ctcomp2.opo > $SCRATCH/ctcomp2.txt 2>&1; cc2rc=$?
+set -e
+if [ "$cc1" = "4" ] && [ "$cc2rc" != "0" ] && grep -q "opo_ctcomp2.opo:7:7: error\[E9001\]" $SCRATCH/ctcomp2.txt; then
+  printf "  ok    run: a top-level comp call folds when its requires holds (4), is E9001 when not\n"
+else
+  printf "  FAIL  top-level comp past a requires: rc %s: %s\n" "$cc2rc" "$(tr '\n' ' ' < $SCRATCH/ctcomp2.txt)"; status=1
+fi
 # `assert` and `unreachable` named the generated C file too; they name the
 # .opo file:line:col of the `assert` or `unreachable` now. Natively `assert`
 # lowered to `bl _assert`, which nothing defines (the program did not link),

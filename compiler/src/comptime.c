@@ -187,9 +187,32 @@ static int ct_call(Node *root, Node *fn, CTVal *args, int nargs, int *budget, CT
   if (nargs != np) return 0; /* only exact-arity pure calls fold */
   for (int i = 0; i < np; i++)
     if (!ctenv_set(&env, params->kids[i]->tok, args[i])) return 0;
+  /* §17: a call folds only when its contract holds — each `requires` for
+   * these arguments, each `ensures` for the value computed, with `result`
+   * bound to it. `comp half(7)` folded to 3 past `ensures result * 2 == a`,
+   * and `comp clampTo(5, 10, 0)` past `requires lo <= hi`. A clause that
+   * fails, or that this interpreter cannot decide, leaves the call unfolded:
+   * at run time its check traps on it (a top-level `const` is then E9001). */
+  for (int i = 0; i < fn->nkids; i++)
+    if (fn->kids[i]->kind == ND_REQUIRES) {
+      CTVal c = ct_expr(root, fn->kids[i]->kids[0], &env, budget);
+      if (!c.ok || !c.v) return 0;
+    }
   CTVal ret = {0, 0, 0};
   int s = ct_exec(root, body, &env, budget, &ret);
   if (s != 1) return 0; /* must have returned a value */
+  CTEnv post = {0}; /* the parameters as passed (the body may shadow them) */
+  for (int i = 0; i < np; i++)
+    if (!ctenv_set(&post, params->kids[i]->tok, args[i])) return 0;
+  Token rt = fn->tok;
+  rt.start = "result";
+  rt.len = 6;
+  if (!ctenv_set(&post, rt, ret)) return 0;
+  for (int i = 0; i < fn->nkids; i++)
+    if (fn->kids[i]->kind == ND_ENSURES) {
+      CTVal c = ct_expr(root, fn->kids[i]->kids[0], &post, budget);
+      if (!c.ok || !c.v) return 0;
+    }
   *out = ret;
   return 1;
 }
