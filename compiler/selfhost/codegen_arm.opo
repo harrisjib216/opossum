@@ -3058,6 +3058,8 @@ struct Arm {
     io.println("\tstr\tx1, [x29, #24]")         // val / src address
     io.println("\tldr\tx2, [x0, #8]")           // len
     io.println("\tldr\tx3, [x0, #16]")          // cap
+    io.println("\tcmp\tx3, #0")
+    io.println("\tb.lt\tLappview")              // a view: copy it out first
     io.println("\tcmp\tx2, x3")
     io.println("\tb.ne\tLappstore")
     io.println("\tcmp\tx3, #0")                 // grow: newcap = cap? cap*2 : 4
@@ -3077,6 +3079,29 @@ struct Arm {
     io.println("\tstr\tx0, [x1]")               // data = new
     io.println("\tldr\tx3, [x29, #32]")
     io.println("\tstr\tx3, [x1, #16]")          // cap = newcap
+    io.println("\tb\tLappstore")
+    io.println("Lappview:")                     // newcap = len*2 (at least 4)
+    io.println("\tlsl\tx3, x2, #1")
+    io.println("\tcmp\tx3, #4")
+    io.println("\tb.ge\tLappvcap")
+    io.println("\tmov\tx3, #4")
+    io.println("Lappvcap:")
+    io.println("\tstr\tx3, [x29, #32]")
+    io.println("\tldr\tx4, [x0, #24]")          // esz
+    io.println("\tmul\tx0, x3, x4")
+    io.println("\tbl\t_malloc")
+    io.println("\tstr\tx0, [x29, #40]")         // the new buffer
+    io.println("\tldr\tx1, [x29, #16]")
+    io.println("\tldr\tx2, [x1, #8]")
+    io.println("\tldr\tx4, [x1, #24]")
+    io.println("\tmul\tx2, x2, x4")             // len*esz bytes
+    io.println("\tldr\tx1, [x1]")
+    io.println("\tbl\t_memcpy")
+    io.println("\tldr\tx1, [x29, #16]")
+    io.println("\tldr\tx0, [x29, #40]")
+    io.println("\tstr\tx0, [x1]")
+    io.println("\tldr\tx3, [x29, #32]")
+    io.println("\tstr\tx3, [x1, #16]")
     io.println("Lappstore:")
     io.println("\tldr\tx1, [x29, #16]")         // list
     io.println("\tldr\tx0, [x1]")               // data
@@ -3162,29 +3187,27 @@ struct Arm {
     io.println("\tb.gt\tLslicebad")
     io.println("\tcmp\tx2, x1")
     io.println("\tb.lt\tLslicebad")
+    // a VIEW of [lo, hi): a header of its own over the same elements, so a
+    // write through it reaches the list (§11d). It used to copy them, and a
+    // write through `s = xs[1..<3]` was lost. Its capacity is -1: appending to
+    // a view first copies it into a buffer of its own (see _opo_list_append).
     io.println("\tstr\tx0, [x29, #16]")         // src
-    io.println("\tstr\tx1, [x29, #24]")         // k = lo
+    io.println("\tstr\tx1, [x29, #24]")         // lo
     io.println("\tstr\tx2, [x29, #32]")         // hi
-    io.println("\tldr\tx0, [x0, #24]")          // esz
-    io.println("\tbl\t_opo_list_new")
-    io.println("\tstr\tx0, [x29, #40]")         // dst
-    io.println("Lslice_cp:")
-    io.println("\tldr\tx5, [x29, #24]")
-    io.println("\tldr\tx6, [x29, #32]")
-    io.println("\tcmp\tx5, x6")
-    io.println("\tb.ge\tLslice_cpd")
-    io.println("\tldr\tx0, [x29, #16]")
-    io.println("\tmov\tx1, x5")
-    io.println("\tbl\t_opo_list_get")
-    io.println("\tmov\tx1, x0")
-    io.println("\tldr\tx0, [x29, #40]")
-    io.println("\tbl\t_opo_list_append")
-    io.println("\tldr\tx5, [x29, #24]")
-    io.println("\tadd\tx5, x5, #1")
-    io.println("\tstr\tx5, [x29, #24]")
-    io.println("\tb\tLslice_cp")
-    io.println("Lslice_cpd:")
-    io.println("\tldr\tx0, [x29, #40]")
+    io.println("\tmov\tx0, #32")
+    io.println("\tbl\t_malloc")
+    io.println("\tldr\tx9, [x29, #16]")
+    io.println("\tldr\tx10, [x9, #24]")          // esz
+    io.println("\tldr\tx11, [x9]")               // data
+    io.println("\tldr\tx1, [x29, #24]")
+    io.println("\tmadd\tx11, x1, x10, x11")      // data + lo*esz
+    io.println("\tstr\tx11, [x0]")
+    io.println("\tldr\tx2, [x29, #32]")
+    io.println("\tsub\tx2, x2, x1")
+    io.println("\tstr\tx2, [x0, #8]")            // len = hi - lo
+    io.println("\tmvn\tx3, xzr")
+    io.println("\tstr\tx3, [x0, #16]")           // cap = -1: a view
+    io.println("\tstr\tx10, [x0, #24]")
     io.println("\tldp\tx29, x30, [sp], #64")
     io.println("\tret")
     self.idxTrap(io)

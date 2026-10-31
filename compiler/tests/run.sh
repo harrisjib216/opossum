@@ -16174,6 +16174,35 @@ func main(ctx: Context) {
 PROG
 f28_rejects structarr 'which holds the array field `cells`'
 
+# a sub-slice is a view of the same elements (§11d): a write through it
+# reaches the array or List it was cut from (it was a copy, and the write was
+# lost). Appending to a view gives it a buffer of its own first.
+cat > $SCRATCH/f28_sliceview.opo <<'PROG'
+profile app
+func fill(s: []i64) {
+  s[0] = 70
+}
+func main(ctx: Context) {
+  var xs = [1, 2, 3, 4]
+  var s = xs[1..<3]
+  s[0] = 9
+  println(xs[1])
+  fill(xs[2..=3])
+  println(xs[2])
+  var l = List<i64>{}
+  l.append(1)
+  l.append(2)
+  l.append(3)
+  var t = l[1..<3]
+  t[1] = 30
+  println(format("{} {}", l[2], t.len))
+}
+PROG
+sh_runs sliceview '9|70|30 2|'
+sh_same sliceview
+printf 'profile app\nfunc main(ctx: Context) {\n  var l = List<i64>{}\n  l.append(1)\n  l.append(2)\n  l.append(3)\n  var t = l[1..<3]\n  t.append(9)\n  t[0] = 5\n  println(format("{} {} {} {}", t.len, l.len, l[1], t[2]))\n}\n' > $SCRATCH/f28_sliceapp.opo
+sh_runs sliceapp '3 3 2 9|'
+
 echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
