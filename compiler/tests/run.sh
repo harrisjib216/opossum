@@ -3723,6 +3723,60 @@ if [ "${vol:-0}" -ge 2 ]; then
 else
   printf "  FAIL  emitted C has %s volatile qualifiers\n" "$vol"; status=1
 fi
+# F2: a `*volatile T` local or parameter lost `volatile` in the C, so at -O2
+# two stores through it folded into one; and volatileStore/volatileLoad were
+# always 64-bit, so a store to a u32 overwrote the next field and a load read
+# it too (`99 0 30 40` and `99 2621470` below)
+cat > $SCRATCH/opo_f2vol.opo <<'PTEOF'
+profile app
+struct Regs {
+  ctrl: u32
+  data: u32
+  tail: u16
+  flag: u8
+}
+func poke(p: *volatile u32) {
+  *p = 1
+  *p = 2
+}
+func main(ctx: Context) {
+  var r = Regs{ ctrl: 10, data: 20, tail: 30, flag: 40 }
+  volatileStore(&r.ctrl, 99)
+  volatileStore(&r.tail, 7)
+  ctx.io.println(format("{} {} {} {}", r.ctrl, r.data, r.tail, r.flag))
+  ctx.io.println(format("{} {}", volatileLoad(&r.ctrl), volatileLoad(&r.tail)))
+  var regs: [4]u32 = [10, 20, 30, 40]
+  volatileStore(&regs[1], 99)
+  ctx.io.println(format("{} {} {} {} {}", regs[0], regs[1], regs[2], regs[3], volatileLoad(&regs[2])))
+  var cell: u32 = 0
+  poke(&cell)
+  let q: *volatile u32 = &cell
+  *q = 7
+  *q = 8
+  ctx.io.println(cell)
+  var big: i64 = 5
+  volatileStore(&big, 4294967296 * 3)
+  ctx.io.println(volatileLoad(&big))
+}
+PTEOF
+f2o=$(OPO_TMP_PREFIX=$SCRATCH/f2vol ./build/opo run $SCRATCH/opo_f2vol.opo 2>&1 | tr '\n' '|' || true)
+if [ "$f2o" = "99 20 7 40|99 7|10 99 30 40 30|8|12884901888|" ]; then
+  printf "  ok    C: volatileStore/volatileLoad access the pointee's own width (a u32 neighbour survives)\n"
+else
+  printf "  FAIL  C volatile widths: %s (want 99 20 7 40|99 7|10 99 30 40 30|8|12884901888|)\n" "$f2o"; status=1
+fi
+# both stores through the *volatile u32 parameter are still there at -O2
+if [ -s $SCRATCH/f2vol.c ] && clang -std=c11 -O2 -fwrapv -Wno-parentheses-equality -S \
+     -o $SCRATCH/f2vol_O2.s $SCRATCH/f2vol.c >/dev/null 2>&1; then
+  f2st=$(awk '/^_poke:/{on=1;next} on&&/^[[:space:]]*ret/{exit} on&&/^[[:space:]]*str/' $SCRATCH/f2vol_O2.s | grep -c str || true)
+  if grep -q 'poke(uint32_t volatile\* p)' $SCRATCH/f2vol.c && [ "${f2st:-0}" -eq 2 ]; then
+    printf "  ok    C: a *volatile u32 parameter keeps volatile, so both stores survive -O2\n"
+  else
+    printf "  FAIL  C: *volatile parameter: %s store(s) in poke at -O2\n" "$f2st"; status=1
+  fi
+else
+  printf "  FAIL  C: the volatile program's C did not compile at -O2\n"; status=1
+fi
 
 echo
 echo "== self-hosted backend: arrays and slices =="

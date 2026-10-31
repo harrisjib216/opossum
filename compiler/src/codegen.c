@@ -702,6 +702,10 @@ static void emit_ctype(Gen *g, Node *type) {
   }
   if (type->kind == ND_TYPE_PTR) {
     emit_ctype(g, type->kids[0]);
+    /* `*volatile T` keeps its qualifier (F2): without it two stores through
+     * the pointer folded into one at -O2. Written after the pointee, so it
+     * qualifies that pointee whatever it is (`T volatile*`). */
+    if (type->flags & F_VOLATILE) bemit(&g->out, " volatile");
     bemit(&g->out, "*");
     return;
   }
@@ -2240,12 +2244,16 @@ static void gen_call(Gen *g, Node *n) {
       bemit(&g->out, "(long long)(uintptr_t)("); gen_expr(g, a0); bemit(&g->out, ")");
       return;
     }
+    /* the access has the pointee's width (F2): it was always 64-bit, so a
+     * store to a `u32` overwrote the next four bytes too, and a load read
+     * them. A pointer with no pointee type (`void*`, an unannotated
+     * ptrFromInt) keeps the old 64-bit access. */
     if (name_is(callee->tok, "volatileLoad") && a0) {
-      bemit(&g->out, "(*(volatile long long*)("); gen_expr(g, a0); bemit(&g->out, "))");
+      bemit(&g->out, "(*OPO_VOLATILE_PTR("); gen_expr(g, a0); bemit(&g->out, "))");
       return;
     }
     if (name_is(callee->tok, "volatileStore") && a0 && a1) {
-      bemit(&g->out, "(*(volatile long long*)("); gen_expr(g, a0);
+      bemit(&g->out, "(*OPO_VOLATILE_PTR("); gen_expr(g, a0);
       bemit(&g->out, ") = ("); gen_expr(g, a1); bemit(&g->out, "))");
       return;
     }
@@ -7662,6 +7670,11 @@ static const char *RUNTIME =
     "#include <pthread.h>\n"
     "#include <stdatomic.h>\n"
     "#include <unistd.h>\n\n"
+    /* volatileLoad/volatileStore (§15) access the pointee at its own width
+       through a volatile lvalue; a pointer with no pointee type (`void *`)
+       is read and written as a 64-bit word */
+    "#define OPO_VOLATILE_PTR(p) _Generic((p), void *: (volatile long long *)(p), \\\n"
+    "  default: (__typeof__(*(p)) volatile *)(p))\n"
     "typedef struct { void *ptr; size_t len; } OpoSlice;\n"
     /* a `[N]T` returned from a function outlives the callee's frame: hand back
        a heap copy (never freed yet, like strings) instead of a view of it */
