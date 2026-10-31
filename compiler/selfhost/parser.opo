@@ -707,8 +707,14 @@ pub struct Parser {
         }
       }
       self.advance()                       // '=>'
-      if self.curText() == "{" {
+      let bt = self.curText()
+      if bt == "{" {
         self.addKid(arm, self.block())
+      } else if bt == "break" || bt == "continue" || bt == "return" || bt == "throw" {
+        // a statement arm, `0 => break :rows`: read as an expression, the
+        // `break` became a name and the label threw the parser off for the
+        // rest of the file (loops.opo got 27 errors naming `(` and `format`)
+        self.addKid(arm, self.stmt())
       } else {
         self.addKid(arm, self.expr(1))
       }

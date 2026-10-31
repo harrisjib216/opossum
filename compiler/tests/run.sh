@@ -16439,6 +16439,24 @@ sh_same fielddef
 printf 'profile app\nstruct G {\n  cells: [4]i64\n  n: i64\n}\nfunc main(ctx: Context) {\n  let g = G{ n: 1 }\n  println(g.cells.len)\n}\n' > $SCRATCH/f28_fieldarr.opo
 f28_rejects fieldarr 'leaving out the array field `cells`'
 
+# an E9001 names the real cause: `0 => break :rows` in a switch arm is read as
+# a statement (as an expression, its label threw the parser off, and
+# loops.opo got 27 errors naming tokens such as `(` and `format`), and a
+# lambda that reads an enclosing local says it captures it (it said "the name
+# `k`")
+set +e
+./build/opo run selfhost/codegen_arm.opo ../examples/loops.opo > $SCRATCH/f28_loops.s 2> $SCRATCH/f28_loops.err
+set -e
+lpn=$(grep -c 'error\[E9001\]' $SCRATCH/f28_loops.err || true)
+lpl=$(grep -c "error\[E9001\]: self-hosted backend does not support \`a labeled loop\` here\|error\[E9001\]: self-hosted backend does not support \`loop\` as a value yet" $SCRATCH/f28_loops.err || true)
+if [ "$lpn" = "6" ] && [ "$lpl" = "6" ] && [ ! -s $SCRATCH/f28_loops.s ]; then
+  printf "  ok    loops.opo: 6 E9001s, each a labeled loop or a loop value\n"
+else
+  printf "  FAIL  loops.opo: %s E9001s (%s about loops): %s\n" "$lpn" "$lpl" "$(head -3 $SCRATCH/f28_loops.err | tr '\n' ' ')"; status=1
+fi
+printf 'profile app\nfunc main(ctx: Context) {\n  let k = 3\n  let add = (x: i64) => x + k\n  println(add(1))\n}\n' > $SCRATCH/f28_capture.opo
+f28_rejects capture 'a lambda that captures `k` from the enclosing function'
+
 echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"

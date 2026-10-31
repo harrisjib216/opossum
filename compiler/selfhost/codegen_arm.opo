@@ -72,6 +72,7 @@ struct Arm {
   fnPtrs: List<bool>         // parallel to fnNames: it returns a pointer `*T`
   sfPtr: List<bool>          // parallel to sfStruct: the field is a pointer `*T`
   visMut: List<i32>          // verify: parallel to visNames: 0 = immutable, 1 = `var`, 2 = a parameter
+  capNames: List<string>     // verify: enclosing locals a lambda body names (it cannot capture)
   fnFile: List<string>       // parallel to fnNames: the file (module) that declares it
   fnPub: List<bool>          // …and whether it is `pub`
   sfPub: List<bool>          // parallel to sfStruct: the field is `pub`
@@ -2694,7 +2695,9 @@ struct Arm {
       }
       let body = p.kid(arm, p.kidCount(arm) - 1)
       if body >= 0 {
-        if p.nodes[body].kind == NK.block { self.genBlock(p, body, io) } else { self.genExpr(p, body, io) }
+        if p.nodes[body].kind == NK.block { self.genBlock(p, body, io) }
+        else if self.isStmtArm(p, body) { self.genStmt(p, body, io) }
+        else { self.genExpr(p, body, io) }
       }
       io.println(format("\tb\tLswend{}", id))
       a = a + 1
@@ -4340,6 +4343,13 @@ struct Arm {
       self.visTrunc(k)
       return
     }
+    // a name a lambda's body reads from the enclosing function: the lambda is
+    // hoisted into a frame of its own, so it cannot see it (see vExpr)
+    if n.kind == NK.name && self.visLam > 0 && !self.visHas(n.text) {
+      var ck = self.visBase - 1
+      while ck >= 0 && self.visNames[ck] != n.text { ck = ck - 1 }
+      if ck >= 0 { self.capNames.append(n.text) }
+    }
     // a write to a binding, or a mutating method or `&` on one: as the
     // bootstrap's sema says it (see vMutable), at the binding in scope here
     if n.kind == NK.assign {
@@ -4630,9 +4640,17 @@ struct Arm {
     a = 1
     while a < nk {
       let arm = p.kid(i, a)
-      self.vBlockOrExpr(p, p.kid(arm, p.kidCount(arm) - 1))
+      let ab = p.kid(arm, p.kidCount(arm) - 1)
+      if self.isStmtArm(p, ab) { self.vStmt(p, ab) } else { self.vBlockOrExpr(p, ab) }
       a = a + 1
     }
+  }
+  // a switch arm whose body is a statement (`0 => break`), not a value
+  func isStmtArm(self: *Arm, p: *Parser, b: i32) -> bool {
+    if b < 0 { return false }
+    let k: NK = p.nodes[b].kind
+    return k == NK.brk || k == NK.cont || k == NK.ret || k == NK.throwst ||
+           (k == NK.unsup && p.nodes[b].text == "a labeled `break`/`continue`")
   }
   // mirrors genFor: integer ranges and Lists — anything else emitted NO loop
   func vFor(self: *Arm, p: *Parser, i: i32) {
@@ -4656,7 +4674,9 @@ struct Arm {
   func vExpr(self: *Arm, p: *Parser, i: i32) {
     if i < 0 { return }
     let n = p.nodes[i]
-    if n.kind == NK.unsup {
+    if n.kind == NK.unsup && n.text == "`loop` as a value" {
+      self.bad(p, i, n.text)
+    } else if n.kind == NK.unsup {
       self.bad(p, i, format("`{}` in expression position (only `!` `-` `&` `~` are prefix operators)", n.text))
     } else if n.kind == NK.num || n.kind == NK.str_ {
       // integer, char and float literals are all lowered — except a u64 one of
@@ -4673,6 +4693,9 @@ struct Arm {
       }
     } else if n.kind == NK.name {
       if n.text != "true" && n.text != "false" && n.text != "null" &&
+         n.text != "unreachable" && self.off(n.text) < 0 && self.hasName(self.capNames, n.text) {
+        self.bad(p, i, format("a lambda that captures `{}` from the enclosing function (a lambda here has a frame of its own)", n.text))
+      } else if n.text != "true" && n.text != "false" && n.text != "null" &&
          n.text != "unreachable" && self.off(n.text) < 0 {
         self.bad(p, i, format("the name `{}` (no parameter or local of that name; module-level `var`/`let` has no storage here)", n.text))
       } else if self.isOptName(n.text) {
@@ -6503,7 +6526,7 @@ func newArm() -> Arm {
     errs: List<string>{}, visNames: List<string>{}, visLam: 0, visBase: 0,
     arrNames: List<string>{}, optNames: List<string>{}, fnOpts: List<bool>{}, fnOwner: List<string>{}, okBig: List<i32>{},
     scopePtr: List<bool>{}, fnPtrs: List<bool>{}, sfPtr: List<bool>{},
-    visMut: List<i32>{}, mmStruct: List<string>{}, mmName: List<string>{}, fixedArr: List<string>{},
+    visMut: List<i32>{}, capNames: List<string>{}, mmStruct: List<string>{}, mmName: List<string>{}, fixedArr: List<string>{},
     fnFile: List<string>{}, fnPub: List<bool>{}, sfPub: List<bool>{}, sfFile: List<string>{}, sfDef: List<i32>{},
     tdName: List<string>{}, tdFile: List<string>{}, tdPub: List<bool>{},
     fpOpt: List<bool>{}, sfOpt: List<bool>{}
