@@ -14446,7 +14446,7 @@ f45r=$(grep -c "error\[E9001\]" $SCRATCH/opo_f45r.err || true)
 f45rm=0
 for f45pat in "3:3: error\[E9001\]: self-hosted backend does not support the optional field \`n: i64?\`" \
               "17:10: error\[E9001\]: self-hosted backend does not support \`xs\`, a container of optionals" \
-              "19:21: error\[E9001\]: self-hosted backend does not support a presence test on a \`i64\` value that is not a declared optional" \
+              "19:13: error\[E9001\]: self-hosted backend does not support a presence test on a \`i64\` value that is not a declared optional" \
               "21:13: error\[E9001\]: self-hosted backend does not support reading the optional \`k\` as a plain value" \
               "24:11: error\[E9001\]: self-hosted backend does not support using an optional result as a plain value" \
               "26:17: error\[E9001\]: self-hosted backend does not support a call to \`put\`, which two declarations make optional in different places"; do
@@ -15793,6 +15793,81 @@ if [ "$lio" = "20 2.5 bc 3 " ] && grep -q 'index 5 out of bounds for length 3 at
 else
   printf "  FAIL  C: an indexed literal gave '%s', stderr: %s\n" "$lio" "$(tr '\n' ' ' < $SCRATCH/litidx_err.txt)"; status=1
 fi
+
+echo
+echo "== F28: the self-hosted backend answers right or refuses, never wrong =="
+# Each probe below used to compile under selfhost/codegen_arm.opo into a
+# program that exited 0 with the wrong answer. It must now print the right
+# answer (asserted literally, and against the C backend where that runs), trap
+# with the C backend's message, or be refused with a located E9001.
+# sh_runs <probe> <want>: compile $SCRATCH/f28_<probe>.opo, run it, and compare
+# its stdout (newlines as |) with <want>, exit 0
+sh_runs() {
+  set +e
+  ./build/opo run selfhost/codegen_arm.opo "$SCRATCH/f28_$1.opo" > "$SCRATCH/f28_$1.s" 2> "$SCRATCH/f28_$1.err"
+  clang "$SCRATCH/f28_$1.s" -o "$SCRATCH/f28_$1.bin" 2>/dev/null
+  "$SCRATCH/f28_$1.bin" > "$SCRATCH/f28_$1.out" 2>&1
+  shrc=$?
+  set -e
+  shgot=$(tr '\n' '|' < "$SCRATCH/f28_$1.out")
+  if [ "$shrc" = "0" ] && [ "$shgot" = "$2" ]; then
+    printf "  ok    self-hosted %s prints %s\n" "$1" "$2"
+  else
+    printf "  FAIL  self-hosted %s printed '%s' (rc %s), want '%s' (%s)\n" "$1" "$shgot" "$shrc" "$2" \
+           "$(head -2 "$SCRATCH/f28_$1.err" | tr '\n' ' ')"; status=1
+  fi
+}
+# sh_same <probe>: the C backend prints the same thing
+sh_same() {
+  set +e
+  ./build/opo run "$SCRATCH/f28_$1.opo" > "$SCRATCH/f28_$1.cout" 2>&1
+  set -e
+  if diff -q "$SCRATCH/f28_$1.out" "$SCRATCH/f28_$1.cout" >/dev/null 2>&1; then
+    printf "  ok    …and %s matches the C backend\n" "$1"
+  else
+    printf "  FAIL  %s: the C backend printed '%s'\n" "$1" "$(tr '\n' '|' < "$SCRATCH/f28_$1.cout")"; status=1
+  fi
+}
+
+# strings: < <= > >= order by content (they compared the two pointers), and
+# arithmetic on a string is refused (`a + b` crashed with SIGBUS, `s += "b"`
+# added the pointers). A Map's value type is its second type argument: a
+# Map<string, i64> read its values as strings and crashed printing one.
+cat > $SCRATCH/f28_strord.opo <<'PROG'
+profile app
+func main(ctx: Context) {
+  let a = "pear"
+  let b = "apple"
+  println(a < b)
+  println(b < a)
+  println(a >= "pear")
+  println(b > a)
+}
+PROG
+sh_runs strord 'false|true|true|false|'
+sh_same strord
+printf 'profile app\nfunc main(ctx: Context) {\n  let s = "x"\n  let t = "y"\n  println(s + t)\n}\n' > $SCRATCH/f28_strplus.opo
+f28_rejects strplus 'the `+` operator on a string'
+if grep -q 'f28_strplus.opo:5:13: error' $SCRATCH/f28_strplus.err; then
+  printf "  ok    …located at the operator, 5:13, as the C backend locates its E0011\n"
+else
+  printf "  FAIL  the string + refusal is not at 5:13: %s\n" "$(cat $SCRATCH/f28_strplus.err)"; status=1
+fi
+printf 'profile app\nfunc main(ctx: Context) {\n  var s = "x"\n  s += "y"\n  println(s)\n}\n' > $SCRATCH/f28_strpluseq.opo
+f28_rejects strpluseq 'the `+=` operator on a string'
+cat > $SCRATCH/f28_mapval.opo <<'PROG'
+profile app
+func main(ctx: Context) {
+  var m = Map<string, i64>{}
+  m.set("a", 5)
+  let v = m.get("a") orelse 0
+  println(v)
+  println(format("{} {}", m.get("a") orelse 1, m.get("zz") orelse 7))
+}
+PROG
+sh_runs mapval '5|5 7|'
+printf 'profile app\nfunc main(ctx: Context) {\n  var m = Map<i64, string>{}\n  m.set(1, "a")\n  println(m.len)\n}\n' > $SCRATCH/f28_mapkey.opo
+f28_rejects mapkey 'a Map whose keys are not strings'
 
 echo
 if [ "$status" -eq 0 ]; then

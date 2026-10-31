@@ -177,6 +177,14 @@ pub struct Parser {
     }
     return base
   }
+  // give node n the position of token k (an operator, say, rather than
+  // whatever token follows the operand parsed last)
+  func stamp(self: *Parser, n: i32, k: i32) {
+    if k < 0 || k >= i32(self.toks.len) { return }
+    self.nodes[n].file = self.toks[k].file
+    self.nodes[n].line = self.toks[k].line
+    self.nodes[n].col = self.toks[k].col
+  }
   func addKid(self: *Parser, parent: i32, child: i32) {
     if parent < 0 || child < 0 { return }
     if self.nodes[parent].first == -1 {
@@ -302,16 +310,23 @@ pub struct Parser {
     return self.mk(NK.name, t)
   }
   // consume a balanced `< … >` type-argument list; false if it isn't one.
-  // (`>>` is a single token, so it closes two levels.)
+  // (`>>` is a single token, so it closes two levels.) The first type argument
+  // is remembered; a second one is joined to it with a comma, so a
+  // `Map<string, i64>` records "string,i64": its key AND its value type.
   func skipTypeArgs(self: *Parser) -> bool {
     self.advance()                         // '<'
     var depth = 1
     var anyOpt = false                     // `List<T?>`: a container of optionals
+    var nargs = 0
     self.lastTypeArg = ""
     while depth > 0 && self.curText() != "" {
       let t = self.curText()
+      if depth == 1 && t == "," { nargs = nargs + 1 }
       if depth == 1 && self.lastTypeArg == "" && t != ">" && t != ">>" {
         self.lastTypeArg = t                // remember the first type argument
+      } else if depth == 1 && nargs == 1 && self.curKind() != TokKind.op {
+        self.lastTypeArg = format("{},{}", self.lastTypeArg, t)
+        nargs = 2
       }
       if t == "?" { anyOpt = true }
       if t == "<" { depth = depth + 1 }
@@ -435,6 +450,7 @@ pub struct Parser {
       // `log(e) - 1`. `catch` may still start a line, as in parse_expr.
       if op != "catch" && self.pos > 0 && self.pos < i32(self.toks.len) &&
          self.toks[self.pos].line > self.toks[self.pos - 1].line { break }
+      let opAt = self.pos                    // a diagnostic names the operator
       self.advance()
       if op == "catch" && self.curText() == "(" {
         self.advance()                       // '('
@@ -457,6 +473,7 @@ pub struct Parser {
       } else {
         let right = self.expr(p + 1)
         let n = self.mk(NK.binop, op)
+        self.stamp(n, opAt)
         self.addKid(n, left)
         self.addKid(n, right)
         left = n
@@ -542,8 +559,10 @@ pub struct Parser {
     let op = self.curText()
     if op == "=" || op == "+=" || op == "-=" || op == "*=" || op == "/=" || op == "%=" ||
        op == "&=" || op == "|=" || op == "^=" || op == "<<=" || op == ">>=" {
+      let opAt = self.pos
       self.advance()
       let n = self.mk(NK.assign, op)
+      self.stamp(n, opAt)
       self.addKid(n, e)                    // lvalue
       self.addKid(n, self.expr(1))         // right-hand side
       return n

@@ -121,9 +121,31 @@ struct Arm {
     }
     return ""
   }
+  // A Map's type arguments are recorded as "K,V" (the parser joins them): its
+  // element type here is V, what `m.get(k)` yields. The key used to be taken
+  // for the value, so a Map<string, i64> read its values as strings.
+  func valOf(self: *Arm, s: string) -> string {
+    var k = 0
+    while k < s.len {
+      if s[k] == ',' { return s[k + 1..<s.len] }
+      k = k + 1
+    }
+    return s
+  }
+  func keyOf(self: *Arm, s: string) -> string {
+    var k = 0
+    while k < s.len {
+      if s[k] == ',' { return s[0..<k] }
+      k = k + 1
+    }
+    return ""
+  }
   // the element/value type of ANY container-valued expression: a local, a struct
   // field (self.nodes), a call result (lex(src)), or a literal (List<T>{}).
   func elemType(self: *Arm, p: *Parser, i: i32) -> string {
+    return self.valOf(self.elemRaw(p, i))
+  }
+  func elemRaw(self: *Arm, p: *Parser, i: i32) -> string {
     let n = p.nodes[i]
     if n.kind == NK.name { return self.localElem(n.text) }
     if n.kind == NK.structlit { return n.typ }
@@ -1375,6 +1397,24 @@ struct Arm {
         io.println("\tbl\t_strcmp")             // x0 = 0 iff equal
         io.println("\tcmp\tx0, #0")
         if n.text == "==" { io.println("\tcset\tx0, eq") } else { io.println("\tcset\tx0, ne") }
+        return
+      }
+      if (n.text == "<" || n.text == "<=" || n.text == ">" || n.text == ">=") &&
+         self.exprType(p, p.kid(i, 0)) == "string" {
+        // strings order by their bytes, as strcmp orders them (§6); comparing
+        // the two pointers answered by where each happened to be allocated
+        self.genExpr(p, p.kid(i, 0), io)
+        io.println("\tstr\tx0, [sp, #-16]!")
+        self.genExpr(p, p.kid(i, 1), io)
+        io.println("\tmov\tx1, x0")
+        io.println("\tldr\tx0, [sp], #16")
+        io.println("\tbl\t_strcmp")             // an int: its sign is the order
+        io.println("\tsxtw\tx0, w0")
+        io.println("\tcmp\tx0, #0")
+        if n.text == "<" { io.println("\tcset\tx0, lt") }
+        else if n.text == "<=" { io.println("\tcset\tx0, le") }
+        else if n.text == ">" { io.println("\tcset\tx0, gt") }
+        else { io.println("\tcset\tx0, ge") }
         return
       }
       if n.text == "&&" || n.text == "||" {
@@ -2902,6 +2942,7 @@ struct Arm {
             // a field is one word: only a reference can say null (as 0) there
             self.bad(p, m, format("the optional field `{}: {}?` (a field is one word here; only a reference type can hold null in it)", p.nodes[m].text, p.nodes[m].typ))
           }
+          if p.nodes[m].kind == NK.field { self.vMapType(p, m, p.nodes[m].typ, p.nodes[m].typ2) }
           if p.nodes[m].kind == NK.field && p.nodes[m].typ2.contains("?") {
             self.bad(p, m, format("the field `{}`, a container of optionals (an element is one word here, with no presence flag)", p.nodes[m].text))
           }
@@ -2961,6 +3002,13 @@ struct Arm {
   // the frame genFunc will reserve for what collect() just laid out. Past 4 KB a
   // local's address (`add x0, x29, #off`) no longer fits its 12-bit immediate,
   // and the prologue's single `sub sp` would not either, so say so instead.
+  // the Map runtime finds a key with strcmp: any other key type would be read
+  // as a string pointer (the C backend refuses it too)
+  func vMapType(self: *Arm, p: *Parser, at: i32, ty: string, args: string) {
+    if ty == "Map" && self.keyOf(args) != "string" {
+      self.bad(p, at, format("a Map whose keys are not strings (`Map<{}>`; keys are compared as strings here)", args))
+    }
+  }
   func vFrame(self: *Arm, p: *Parser, i: i32) {
     let frame = (self.cursor + 15) / 16 * 16
     if frame > 4080 {
@@ -2981,6 +3029,7 @@ struct Arm {
     var c = n.first
     while c != -1 {
       if p.nodes[c].kind == NK.param {
+        self.vMapType(p, c, p.nodes[c].typ, p.nodes[c].typ2)
         np = np + 1
         nr = nr + 1
         if p.nodes[c].opt { nr = nr + 1 }
@@ -3314,6 +3363,10 @@ struct Arm {
       if n.text != "=" && !self.isAugOp(n.text) {
         self.bad(p, i, format("the `{}` assignment operator", n.text))
       }
+      if n.text != "=" && (self.exprType(p, lv) == "string" || self.exprType(p, p.kid(i, 1)) == "string") {
+        // `s += "b"` added the two pointers (F50): the C backend says E0011
+        self.bad(p, i, format("the `{}` operator on a string (build one with format())", n.text))
+      }
       if n.text == "=" && p.nodes[lv].kind == NK.name && self.isArrName(p.nodes[lv].text) {
         self.vArrayCopy(p, p.kid(i, 1))
       }
@@ -3519,6 +3572,7 @@ struct Arm {
         el = p.nodes[el].next
       }
     } else if n.kind == NK.structlit {
+      if n.text == "Map" { self.vMapType(p, i, n.text, n.typ) }
       if n.text == "List" || n.text == "Map" {
         // container literals take no field initialisers
       } else if self.isStructName(n.text) {
@@ -3688,12 +3742,15 @@ struct Arm {
       }
       return
     }
-    // a string LITERAL in arithmetic is unambiguously wrong (binOp would emit
-    // `add` on two char pointers). Inferred string-ness is not trusted here:
-    // a Map's value type is currently read as its key type, so `m.get(k) + 1`
-    // looks like string arithmetic when it is not.
-    if p.nodes[p.kid(i, 0)].kind == NK.str_ || p.nodes[p.kid(i, 1)].kind == NK.str_ {
-      self.bad(p, i, format("the `{}` operator on a string literal (only `==` and `!=`)", op))
+    // a string in arithmetic is wrong (binOp would emit `add` on two char
+    // pointers, and `a + b` crashed with SIGBUS): the C backend says E0011.
+    // Only == != < <= > >= compare two strings.
+    if lt == "string" || rt == "string" || p.nodes[p.kid(i, 0)].kind == NK.str_ ||
+       p.nodes[p.kid(i, 1)].kind == NK.str_ {
+      let ord = op == "<" || op == "<=" || op == ">" || op == ">="
+      if !ord || lt != rt {
+        self.bad(p, i, format("the `{}` operator on a string (only == != < <= > >= compare two strings; build one with format())", op))
+      }
       return
     }
     if self.isWrapOp(op) {
