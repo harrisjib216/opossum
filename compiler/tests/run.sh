@@ -712,6 +712,19 @@ else
          "$(tr '\n' '|' < $SCRATCH/tiso_r.out)"; status=1
 fi
 
+# A file with no tests failed to link (no `main` for the runner); it says so.
+printf 'profile app\npub func twice(n: i64) -> i64 { return n * 2 }\n' > $SCRATCH/opo_tnone.opo
+printf 'profile app\nfunc main(ctx: Context) { ctx.io.println("main") }\n' > $SCRATCH/opo_tnone2.opo
+set +e
+tn1=$(./build/opo test $SCRATCH/opo_tnone.opo 2>&1); tn1rc=$?
+tn2=$(./build/opo test $SCRATCH/opo_tnone2.opo 2>&1); tn2rc=$?
+set -e
+if [ "$tn1" = "no tests to run" ] && [ "$tn1rc" = "0" ] && [ "$tn2" = "no tests to run" ] && [ "$tn2rc" = "0" ]; then
+  printf "  ok    opo test of a file with no tests: \"no tests to run\", exit 0 (library or program)\n"
+else
+  printf "  FAIL  no tests: '%s' rc %s, '%s' rc %s\n" "$tn1" "$tn1rc" "$tn2" "$tn2rc"; status=1
+fi
+
 echo
 echo "== native aarch64 backend (opo native) =="
 nhello=$(./build/opo native ../examples/hello.opo 2>/dev/null)

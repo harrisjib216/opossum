@@ -8790,6 +8790,9 @@ char *codegen_c(Node *root, Diagnostics *out) {
       if (root->kids[i]->kind == ND_FUNC && name_is(root->kids[i]->tok, "main"))
         gen_free_func(g, root->kids[i]);
 
+  /* `opo test` of a file with no tests says so (it failed to link: no main) */
+  if (g_test_mode && ntests == 0)
+    bemit(&g->out, "int main(void) {\n  printf(\"no tests to run\\n\");\n  return 0;\n}\n");
   /* synthesize a test runner when there's no user main, or in test mode */
   if ((g_test_mode || !has_main) && ntests > 0) {
     bemit(&g->out, k_test_runtime);
