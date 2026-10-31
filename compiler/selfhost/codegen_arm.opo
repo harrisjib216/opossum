@@ -3638,6 +3638,12 @@ struct Arm {
           }
           ev = p.nodes[ev].next
         }
+      } else if n.kind == NK.unsup && n.text == "fuzz" {
+        // a fuzz target is no test: a test run must not report "all N tests
+        // passed" over it. (Outside a test run it is dead code, as a test is.)
+        if self.testMode {
+          self.bad(p, c, "a `fuzz` target in a test run (there is no fuzzer here, and skipping it would pass in silence)")
+        }
       } else if n.kind == NK.unsup {
         self.bad(p, c, format("a top-level `{}` declaration", n.text))
       } else if n.kind != NK.enumd && n.kind != NK.errd {

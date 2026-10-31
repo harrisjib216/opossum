@@ -944,6 +944,12 @@ pub struct Parser {
         self.advance()                     // the name literal
         self.addKid(td, self.block())
         self.addKid(prog, td)
+      } else if t == "fuzz" && self.peekKind(1) == TokKind.strlit {
+        // a `fuzz "…" (input: []byte) { … }` target: recorded, so a test run
+        // can refuse it rather than skip it (its body was read as top-level
+        // declarations, `let` and all)
+        self.addKid(prog, self.mk(NK.unsup, "fuzz"))
+        self.skipBraced()
       } else if t == "test" {
         self.skipBraced()                  // `test { … }` with no name: not a test
       } else if t == "pub" && (self.peekText(1) == "func" || self.peekText(1) == "struct" || self.peekText(1) == "enum") {

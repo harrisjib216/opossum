@@ -16249,6 +16249,33 @@ sh_traps ensures "assertion failed at $SCRATCH/f28_ensures.opo:4" nocmp
 sed 's/if x > hi { return x }/if x > hi { return hi }/' $SCRATCH/f28_ensures.opo > $SCRATCH/f28_ensok.opo
 sh_runs ensok '5|0|10|'
 
+# a fuzz target is never skipped in silence: in a test run (--test, or a file
+# with tests and no main) it is E9001; its body used to be read as top-level
+# declarations. A file with a main still compiles: there a fuzz target, like a
+# test, is not part of the program.
+cat > $SCRATCH/f28_fuzz.opo <<'PROG'
+profile app
+func parse(s: string) -> i64 { return s.len }
+test "parses" {
+  assert(parse("ab") == 2)
+}
+fuzz "never traps" (input: []byte) {
+  let n = parse("x")
+}
+PROG
+set +e
+./build/opo run selfhost/codegen_arm.opo --test $SCRATCH/f28_fuzz.opo > $SCRATCH/f28_fuzz.s 2> $SCRATCH/f28_fuzz.err
+fzrc=$?
+set -e
+printf 'func main(ctx: Context) {\n  println(parse("abc"))\n}\n' | cat $SCRATCH/f28_fuzz.opo - > $SCRATCH/f28_fuzzmain.opo
+if [ "$fzrc" != "0" ] && [ ! -s $SCRATCH/f28_fuzz.s ] && \
+   grep -q "f28_fuzz.opo:6:1: error\[E9001\]: self-hosted backend does not support a \`fuzz\` target in a test run" $SCRATCH/f28_fuzz.err; then
+  printf "  ok    a fuzz target in a self-hosted test run is E9001 at 6:1, not skipped\n"
+else
+  printf "  FAIL  self-hosted fuzz target: rc %s %s\n" "$fzrc" "$(tr '\n' ' ' < $SCRATCH/f28_fuzz.err)"; status=1
+fi
+sh_runs fuzzmain '3|'
+
 echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"
