@@ -11377,6 +11377,16 @@ if [ "$f4x" -ne 0 ] && grep -q 'opo_f4exp.opo:2:2: error\[E9001\].*`@export` att
 else
   printf "  FAIL  native @export: exit %s, %s\n" "$f4x" "$(tr '\n' ' ' < $SCRATCH/f4nexp.txt)"; status=1
 fi
+set +e; ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_f4attr.opo >/dev/null 2>$SCRATCH/f4sh.txt; set -e
+f4ok=1
+for f4p in 2:1=packed 7:2=@naked 10:2=@interrupt 13:2=@align 15:2=@section 19:2=@noreturn 23:2=@export; do
+  grep -q "opo_f4attr.opo:${f4p%%=*}: error\[E9001\].*${f4p#*=}" $SCRATCH/f4sh.txt || f4ok=0
+done
+if [ "$f4ok" = 1 ]; then
+  printf "  ok    self-hosted: packed and every attribute but @inline are located E9001s\n"
+else
+  printf "  FAIL  self-hosted attributes: %s\n" "$(tr '\n' ' ' < $SCRATCH/f4sh.txt)"; status=1
+fi
 # the kernel examples still pass `opo check`, and now stop with E9001 instead
 # of reaching clang as invalid C
 for b in run native; do

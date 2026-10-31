@@ -897,6 +897,27 @@ pub struct Parser {
                                 self.peekKind(1) == TokKind.ident) {
         self.addKid(prog, self.mk(NK.unsup, t))   // a top-level (global) binding
         self.skipLine()
+      } else if t == "@" {
+        // an attribute (F4): this backend acts on none, so each one but the
+        // `@inline` hint is recorded and refused rather than skipped
+        self.advance()                     // `@`
+        if self.curText() != "inline" {
+          self.addKid(prog, self.mk(NK.unsup, format("@{}", self.curText())))
+        }
+        self.advance()                     // its name
+        if self.curText() == "(" {         // and its arguments, `@export("kmain")`
+          var depth = 0
+          while self.curText() != "" {
+            if self.curText() == "(" { depth = depth + 1 }
+            if self.curText() == ")" { depth = depth - 1 }
+            self.advance()
+            if depth == 0 { break }
+          }
+        }
+      } else if t == "packed" {
+        // a packed struct would get the ordinary padded layout here (F4)
+        self.addKid(prog, self.mk(NK.unsup, "packed struct"))
+        self.advance()
       } else {
         self.advance()                     // skip `profile`, `import`, etc.
       }
