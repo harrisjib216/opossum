@@ -6523,11 +6523,9 @@ static const char *tagged_result_ctype(Gen *g, Node *sw) {
  * `else` over a non-enum), so this is defence in depth: never fall into the
  * last arm's value. */
 static void emit_switch_fail(Gen *g, Node *sw) {
-  char buf[128];
-  snprintf(buf, sizeof(buf),
-           "opo_fail(\"no switch arm matched (switch at line %d:%d)\", __FILE__, __LINE__)",
-           sw->tok.line, sw->tok.col);
-  bemit(&g->out, buf);
+  bemit(&g->out, "opo_fail_at(\"no switch arm matched\", ");
+  emit_trap_loc(g, sw->tok);
+  bemit(&g->out, ")");
 }
 
 /* tagged switch as a statement-expression `({ ... })` (so arms can bind payloads) */
@@ -8251,12 +8249,9 @@ static const char *RUNTIME =
     "static void opo_print_f64(double v){ char b[32]; fputs(opo_g(b, v), stdout); }\n"
     "static void opo_println_bool(bool v){ printf(\"%s\\n\", v?\"true\":\"false\"); }\n"
     "static void opo_print_bool(bool v){ fputs(v?\"true\":\"false\", stdout); }\n"
-    /* --- traps: a failed assert/unreachable is a bug, not a recoverable error --- */
-    "static void opo_fail(const char *what, const char *file, int line){\n"
-    "  fprintf(stderr, \"opossum: %s at %s:%d\\n\", what, file, line);\n"
-    "  abort();\n}\n"
-    /* the same, naming the opossum file:line:col the trap is for (an assert,
-       an `unreachable`, a `requires` or `ensures` clause) */
+    /* --- traps: a failed assert, a reached `unreachable`, a broken `requires`
+       or `ensures`, a switch no arm matched — each a bug, not a recoverable
+       error — naming the opossum file:line:col it is for --- */
     "static _Noreturn void opo_fail_at(const char *what, const char *at){\n"
     "  fprintf(stderr, \"opossum: %s at %s\\n\", what, at);\n"
     "  abort();\n}\n"

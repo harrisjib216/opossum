@@ -1353,10 +1353,11 @@ static void trap_loc(Asm *a, Token at, char *out, size_t n) {
  * switch expression that can fall through, so this is defence in depth: never
  * fall into the last arm. */
 static void emit_switch_trap(Asm *a, Node *sw) {
-  char msg[96];
-  snprintf(msg, sizeof(msg), "opossum: no switch arm matched (switch at line %d:%d)",
-           sw->tok.line, sw->tok.col);
+  char loc[512];
+  trap_loc(a, sw->tok, loc, sizeof(loc));
+  char *msg = afmt("opossum: no switch arm matched at %s", loc);
   emit_trap_msg(a, msg);
+  free(msg);
 }
 
 /* a `=>` arm body in value position: a block runs its statements, then
@@ -2610,8 +2611,9 @@ static void nstr_arg(Asm *a, Node *v) {
 /* a trap reporting `what` at node `n`'s place in the .opo source (an
  * imported function's, its own module) — the C backend's message */
 static void emit_trap_at(Asm *a, const char *what, Node *n) {
-  const char *f = n->file ? n->file : (a->d && a->d->path) ? a->d->path : "<input>";
-  char *msg = afmt("opossum: %s at %s:%d:%d", what, f, n->tok.line, n->tok.col);
+  char loc[512];
+  trap_loc(a, n->tok, loc, sizeof(loc));
+  char *msg = afmt("opossum: %s at %s", what, loc);
   emit_trap_msg(a, msg);
   free(msg);
 }

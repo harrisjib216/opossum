@@ -5360,9 +5360,13 @@ fi
 # defence in depth: a switch expression with no `else` traps when no arm
 # matched instead of falling into its last arm. Sema cannot pin the subject's
 # enum here (bare patterns both enums declare), so the backend trap must fire.
+# It names the .opo file:line:col of the switch (in C it named the generated
+# file, natively no file at all); a valid program cannot reach it, so the
+# check reads the emitted C and assembly.
 OPO_TMP_PREFIX=$GEN ./build/opo run ../examples/colors.opo >/dev/null 2>&1
 OPO_TMP_PREFIX=$GEN ./build/opo native ../examples/colors.opo >/dev/null 2>&1
-if grep -q "no switch arm matched (switch at line 8:10)" $GEN.c && grep -q "no switch arm matched (switch at line 8:10)" $GEN.s; then
+if grep -qF '"no switch arm matched", "../examples/colors.opo:8:10"' $GEN.c &&
+   grep -qF "no switch arm matched at ../examples/colors.opo:8:10" $GEN.s; then
   printf "  ok    an exhaustive switch expression without else still carries a no-match trap (C + native)\n"
 else
   printf "  FAIL  no no-match trap emitted for colors.opo nameOf\n"; status=1
