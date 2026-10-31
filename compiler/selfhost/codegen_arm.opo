@@ -67,6 +67,7 @@ struct Arm {
   optNames: List<string>     // locals/params declared T?: two slots, the payload then presence
   fnOpts: List<bool>         // parallel to fnNames: it returns T? (x0 payload, x1 presence)
   fnOwner: List<string>      // parallel to fnNames: the struct a method belongs to ("" = free)
+  okBig: List<i32>           // literals of 2^63 or more that meet a u64 (see vFits)
   fpOpt: List<bool>          // parallel to fpFn: the parameter is T? (two registers)
   sfOpt: List<bool>          // parallel to sfStruct: the field is T? (one word, a reference)
 
@@ -3456,6 +3457,144 @@ struct Arm {
   // the frame genFunc will reserve for what collect() just laid out. Past 4 KB a
   // local's address (`add x0, x29, #off`) no longer fits its 12-bit immediate,
   // and the prologue's single `sub sp` would not either, so say so instead.
+  // ---- §6: a constant fits the type it meets, and a value has its type -----
+  // The bootstrap's sema does this (E0044, E0012, E0011) and this backend has
+  // no sema of its own: `let d: u8 = 256` compiled and printed 256, and a u8
+  // handed an i64 kept the i64's value. The messages are the bootstrap's.
+  func semaErr(self: *Arm, p: *Parser, at: i32, code: string, msg: string) {
+    var f = "<input>"
+    var ln: i32 = 0
+    var cl: i32 = 0
+    if at >= 0 {
+      if p.nodes[at].file.len > 0 { f = p.nodes[at].file }
+      ln = p.nodes[at].line
+      cl = p.nodes[at].col
+    }
+    self.errs.append(format("{}:{}:{}: error[{}]: {}", f, ln, cl, code, msg))
+  }
+  func normInt(self: *Arm, t: string) -> string {
+    if t == "byte" { return "u8" }
+    return t
+  }
+  // an untyped integer constant this checker folds: a literal (a char one
+  // too), its negation, or + - * of two such within ±2^31
+  func isConstInt(self: *Arm, p: *Parser, i: i32) -> bool {
+    let n = p.nodes[i]
+    if n.kind == NK.num { return !self.isFloatLit(n.text) && intLitChunks(n.text)[4] == 0 }
+    if n.kind == NK.unop && n.text == "-" { return self.isConstInt(p, p.kid(i, 0)) }
+    if n.kind == NK.binop && (n.text == "+" || n.text == "-" || n.text == "*") {
+      if !self.isConstInt(p, p.kid(i, 0)) || !self.isConstInt(p, p.kid(i, 1)) { return false }
+      if self.bigConst(p, p.kid(i, 0)) || self.bigConst(p, p.kid(i, 1)) { return false }
+      let a = self.constInt(p, p.kid(i, 0))
+      let b = self.constInt(p, p.kid(i, 1))
+      return a > 0 - 2147483648 && a < 2147483648 && b > 0 - 2147483648 && b < 2147483648
+    }
+    return false
+  }
+  // a literal of 2^63 or more (its value is then its bits), other than the
+  // one whose negation is the i64 minimum
+  func bigConst(self: *Arm, p: *Parser, i: i32) -> bool {
+    let n = p.nodes[i]
+    if n.kind == NK.num && n.text[0] != '\'' { return intLitChunks(n.text)[3] >= 32768 }
+    if n.kind == NK.unop && n.text == "-" { return self.bigConst(p, p.kid(i, 0)) && !self.isMinLit(p, p.kid(i, 0)) }
+    return false
+  }
+  func isMinLit(self: *Arm, p: *Parser, i: i32) -> bool {
+    if p.nodes[i].kind != NK.num || p.nodes[i].text[0] == '\'' { return false }
+    let ch = intLitChunks(p.nodes[i].text)
+    return ch[3] == 32768 && ch[2] == 0 && ch[1] == 0 && ch[0] == 0
+  }
+  func constInt(self: *Arm, p: *Parser, i: i32) -> i64 {
+    let n = p.nodes[i]
+    if n.kind == NK.num {
+      if n.text[0] == '\'' { return charOrd(n.text) }
+      let ch = intLitChunks(n.text)
+      if ch[3] >= 32768 { return 0 - 1 }          // big: see bigConst
+      return ((ch[3] * 65536 + ch[2]) * 65536 + ch[1]) * 65536 + ch[0]
+    }
+    if n.kind == NK.unop {
+      if self.isMinLit(p, p.kid(i, 0)) { return 0 - 9223372036854775807 - 1 }
+      return 0 - self.constInt(p, p.kid(i, 0))
+    }
+    let a = self.constInt(p, p.kid(i, 0))
+    let b = self.constInt(p, p.kid(i, 1))
+    if n.text == "+" { return a + b }
+    if n.text == "-" { return a - b }
+    return a * b
+  }
+  func rangeText(self: *Arm, t: string) -> string {
+    if t == "i8" { return "-128 to 127" }
+    if t == "i16" { return "-32768 to 32767" }
+    if t == "i32" { return "-2147483648 to 2147483647" }
+    if t == "u8" || t == "byte" { return "0 to 255" }
+    if t == "u16" { return "0 to 65535" }
+    if t == "u32" { return "0 to 4294967295" }
+    if self.isU64(t) { return "0 to 18446744073709551615" }
+    return "-9223372036854775808 to 9223372036854775807"
+  }
+  func constFits(self: *Arm, v: i64, t: string) -> bool {
+    if t == "i8" { return v >= 0 - 128 && v <= 127 }
+    if t == "i16" { return v >= 0 - 32768 && v <= 32767 }
+    if t == "i32" { return v >= 0 - 2147483648 && v <= 2147483647 }
+    if t == "u8" || t == "byte" { return v >= 0 && v <= 255 }
+    if t == "u16" { return v >= 0 && v <= 65535 }
+    if t == "u32" { return v >= 0 && v <= 4294967295 }
+    if self.isU64(t) { return v >= 0 }
+    return true
+  }
+  // constant c meets integer type t: E0044 unless it fits. A literal of 2^63
+  // or more fits only a u64, which now prints and compares unsigned.
+  func vFits(self: *Arm, p: *Parser, c: i32, t: string) -> bool {
+    if self.bigConst(p, c) {
+      if self.isU64(t) {
+        var lit = c
+        if p.nodes[lit].kind == NK.unop { lit = p.kid(lit, 0) }
+        self.okBig.append(lit)
+        return true
+      }
+      return false
+    }
+    return self.constFits(self.constInt(p, c), t)
+  }
+  func vConstIn(self: *Arm, p: *Parser, c: i32, t: string) {
+    if !self.isIntName(t) || t == "char" || !self.isConstInt(p, c) { return }
+    if self.vFits(p, c, t) { return }
+    var txt = format("{}", self.constInt(p, c))
+    if self.bigConst(p, c) { txt = p.nodes[c].text }
+    self.semaErr(p, c, "E0044", format("{} does not fit in `{}` (range {})", txt, t, self.rangeText(t)))
+  }
+  func isOkBig(self: *Arm, i: i32) -> bool {
+    var k = 0
+    while k < self.okBig.len {
+      if self.okBig[k] == i { return true }
+      k = k + 1
+    }
+    return false
+  }
+  // the declared type of parameter idx of every function or method called
+  // `fn`, or "" if two of them disagree (calls are matched by name here)
+  func paramTypeSure(self: *Arm, fn: string, idx: i32) -> string {
+    var t = ""
+    var seen = false
+    var k = 0
+    while k < self.fpFn.len {
+      if self.fpFn[k] == fn && self.fpIdx[k] == idx {
+        if seen && self.fpType[k] != t { return "" }
+        t = self.fpType[k]
+        seen = true
+      }
+      k = k + 1
+    }
+    return t
+  }
+  // constant v is handed to integer type t (an initializer, an assignment,
+  // an argument, a result, a field): E0044 unless it fits. (A typed value of
+  // another integer type is E0012 in the bootstrap; this backend does not
+  // judge that, since its inferred types are not always the bootstrap's.)
+  func vInto(self: *Arm, p: *Parser, v: i32, t: string) {
+    if v < 0 || !self.isIntName(t) || t == "char" { return }
+    if self.isConstInt(p, v) { self.vConstIn(p, v, t) }
+  }
   // the Map runtime finds a key with strcmp: any other key type would be read
   // as a string pointer (the C backend refuses it too)
   func vMapType(self: *Arm, p: *Parser, at: i32, ty: string, args: string) {
@@ -3808,6 +3947,7 @@ struct Arm {
     if n.kind == NK.letd {
       if self.off(n.text) < 0 { self.bad(p, i, format("the binding `{}`", n.text)) }
       let init = p.kid(i, 0)                   // a catch's value: see vBlock
+      if n.typ != "" { self.vInto(p, init, n.typ) }
       if self.isValuelessCatch(p, init) { self.vCatch(p, init) }
       else if self.isOptName(n.text) { self.vOpt(p, init) }
       else { self.vExpr(p, init) }
@@ -3842,8 +3982,23 @@ struct Arm {
       if optLv && n.text != "=" {
         self.bad(p, i, format("the `{}` operator on an optional", n.text))
       }
+      var lvt = ""
+      if p.nodes[lv].kind == NK.name {
+        lvt = self.localType(p.nodes[lv].text)
+      } else if p.nodes[lv].kind == NK.member {
+        let lbt = self.exprType(p, p.kid(lv, 0))
+        if self.hasField(lbt, p.nodes[lv].text) { lvt = self.fieldType(lbt, p.nodes[lv].text) }
+      } else if p.nodes[lv].kind == NK.index && p.nodes[p.kid(lv, 1)].kind != NK.range {
+        lvt = self.elemType(p, p.kid(lv, 0))
+      }
+      if n.text != "<<=" && n.text != ">>=" {
+        self.vInto(p, p.kid(i, 1), lvt)       // `a += b` is `a = a + b`
+      }
       if optLv { self.vOpt(p, p.kid(i, 1)) } else { self.vExpr(p, p.kid(i, 1)) }
     } else if n.kind == NK.ret {
+      if p.kidCount(i) > 0 && self.fnTest == 0 && self.fnName != "" {
+        self.vInto(p, p.kid(i, 0), self.methodRet(self.curStruct, self.fnName))
+      }
       if p.kidCount(i) > 0 && self.fnIsOpt(self.fnName) { self.vOpt(p, p.kid(i, 0)) }
       else if p.kidCount(i) > 0 { self.vExpr(p, p.kid(i, 0)) }
     } else if n.kind == NK.ifst {
@@ -4008,8 +4163,8 @@ struct Arm {
         let ch = intLitChunks(n.text)
         if ch[4] != 0 {
           self.bad(p, i, format("the integer literal `{}` (wider than 64 bits)", n.text))
-        } else if ch[3] >= 32768 {
-          self.bad(p, i, format("the integer literal `{}` (2^63 or more: a u64 this large would read as negative here)", n.text))
+        } else if ch[3] >= 32768 && !self.isOkBig(i) {
+          self.bad(p, i, format("the integer literal `{}` (2^63 or more, where no u64 is wanted)", n.text))
         }
       }
     } else if n.kind == NK.name {
@@ -4038,6 +4193,9 @@ struct Arm {
         while fc != -1 {
           if !self.hasField(n.text, p.nodes[fc].text) {
             self.bad(p, fc, format("the field `{}`, which struct `{}` does not declare", p.nodes[fc].text, n.text))
+          }
+          if p.nodes[fc].first != -1 && self.hasField(n.text, p.nodes[fc].text) {
+            self.vInto(p, p.nodes[fc].first, self.fieldType(n.text, p.nodes[fc].text))
           }
           if p.nodes[fc].first != -1 && self.fieldIsOpt(n.text, p.nodes[fc].text) {
             self.vOpt(p, p.nodes[fc].first)       // a reference field: 0 is null
@@ -4190,6 +4348,14 @@ struct Arm {
       self.vOpt(p, o)
       return
     }
+    if op != "<<" && op != ">>" && op != "&&" && op != "||" {
+      // a constant fits the other side's integer type (checked before vExpr:
+      // a u64 literal is fine here)
+      let l0 = p.kid(i, 0)
+      let r0 = p.kid(i, 1)
+      if self.isConstInt(p, r0) { self.vConstIn(p, r0, self.numType(p, l0)) }
+      else if self.isConstInt(p, l0) { self.vConstIn(p, l0, self.numType(p, r0)) }
+    }
     self.vExpr(p, p.kid(i, 0))
     self.vExpr(p, p.kid(i, 1))
     let lt = self.exprType(p, p.kid(i, 0))
@@ -4268,6 +4434,7 @@ struct Arm {
         self.bad(p, i, format("`{}(…)` with {} arguments (a conversion takes one value)", n.text, p.kidCount(i)))
         return
       }
+      if self.isU64(n.text) && self.isConstInt(p, p.kid(i, 0)) { let ub = self.vFits(p, p.kid(i, 0), n.text) }
       self.vExpr(p, p.kid(i, 0))
       let ct = self.exprType(p, p.kid(i, 0))
       if ct == "string" || self.isStructName(ct) || self.isEnumName(ct) {
@@ -4431,6 +4598,8 @@ struct Arm {
   // one argument to parameter `idx` of `fn`: a T? parameter reads it whole,
   // in two registers. Returns the registers it takes.
   func vArg(self: *Arm, p: *Parser, a: i32, fn: string, idx: i32) -> i32 {
+    let pt = self.paramTypeSure(fn, idx)
+    if pt != "" { self.vInto(p, a, pt) }
     if self.paramIsOpt(fn, idx) {
       self.vOpt(p, a)
       return 2
@@ -5648,7 +5817,7 @@ func newArm() -> Arm {
     freestanding: false, testMode: false,
     loopId: 0, loopKind: 0, curStruct: "", fnName: "", fnTest: 0, lbl: 0,
     errs: List<string>{}, visNames: List<string>{}, visLam: 0, visBase: 0,
-    arrNames: List<string>{}, optNames: List<string>{}, fnOpts: List<bool>{}, fnOwner: List<string>{},
+    arrNames: List<string>{}, optNames: List<string>{}, fnOpts: List<bool>{}, fnOwner: List<string>{}, okBig: List<i32>{},
     fpOpt: List<bool>{}, sfOpt: List<bool>{}
   }
 }

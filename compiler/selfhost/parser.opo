@@ -254,13 +254,21 @@ pub struct Parser {
       self.addKid(u, self.block())
       return u
     }
+    // a literal or a name is located at its own token (mk() stamps the
+    // cursor, which has moved past it by then: a diagnostic named the token
+    // AFTER the literal)
+    let at = self.pos
     if k == TokKind.intlit || k == TokKind.floatlit || k == TokKind.charlit {
       self.advance()
-      return self.mk(NK.num, t)   // a char literal keeps its raw 'x' text; codegen takes its ordinal
+      let lit = self.mk(NK.num, t)   // a char literal keeps its raw 'x' text; codegen takes its ordinal
+      self.stamp(lit, at)
+      return lit
     }
     if k == TokKind.strlit {
       self.advance()
-      return self.mk(NK.str_, t)
+      let sl = self.mk(NK.str_, t)
+      self.stamp(sl, at)
+      return sl
     }
     if t == "[" {                          // array literal: [a, b, c]
       self.advance()
@@ -297,7 +305,9 @@ pub struct Parser {
         }
         self.pos = savePos                 // it was a comparison — backtrack
       }
-      return self.mk(NK.name, t)
+      let nm = self.mk(NK.name, t)
+      self.stamp(nm, at)
+      return nm
     }
     // an operator where a value belongs (`*p`, `?`): not a name — record it as
     // unsupported so a backend reports it instead of reading a bogus local

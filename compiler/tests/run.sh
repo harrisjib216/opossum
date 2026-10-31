@@ -9500,10 +9500,9 @@ else
          "$(./build/opo check $SCRATCH/opo_conv_const.opo 2>&1 | tr '\n' ' ')"; status=1
 fi
 # the self-hosted aarch64 backend checks T(x) the same way (F28): each case
-# above that it can compile traps with the C backend's exact message, file:line:col
-# and exit status. The two whose source is a u64 literal of 2^63 or more are
-# E9001 there instead -- it computes in signed 64 bits, so such a literal would
-# read as negative -- and never a truncated number.
+# above traps with the C backend's exact message, file:line:col and exit
+# status, the two whose source is a u64 literal of 2^63 or more too (a u64 is
+# unsigned there now; they were E9001)
 ./build/opo build selfhost/codegen_arm.opo -o $SCRATCH/opo_cg_bin >/dev/null 2>&1 || true
 cvss=0; cvse=0
 while IFS='|' read -r cvdecl cvexpr; do
@@ -9536,10 +9535,10 @@ while IFS='|' read -r cvdecl cvexpr; do
     printf "  FAIL  self-hosted %s did not assemble\n" "$cvexpr"; status=1
   fi
 done < $SCRATCH/opo_conv_cases.txt
-if [ "$cvss" = "16" ] && [ "$cvse" = "2" ]; then
-  printf "  ok    self-hosted: 16 out-of-range T(x) trap exactly as in C (message, file:line:col, exit); 2 u64-literal cases are E9001\n"
+if [ "$cvss" = "18" ] && [ "$cvse" = "0" ]; then
+  printf "  ok    self-hosted: 18 out-of-range T(x) trap exactly as in C (message, file:line:col, exit)\n"
 else
-  printf "  FAIL  self-hosted checked conversions: %s/16 identical traps, %s/2 E9001\n" "$cvss" "$cvse"; status=1
+  printf "  FAIL  self-hosted checked conversions: %s/18 identical traps, %s refused\n" "$cvss" "$cvse"; status=1
 fi
 # …and a conversion that fits, or an explicit wrapTruncate, prints what C prints
 cat > $SCRATCH/opo_conv_sin.opo <<'CVEOF'
@@ -10491,19 +10490,24 @@ PROG
   else
     printf "  --    skipped the wide-literal byte comparison (no otool)\n"
   fi
-  # a u64 literal of 2^63 or more loads its bits, but this backend prints and
-  # compares in signed 64 bits: it would read as negative, so it is refused
+  # a u64 literal of 2^63 or more loads its bits, and a u64 prints and compares
+  # unsigned, so where a u64 is wanted it is that number; where none is (an
+  # untyped constant is an i64) it is refused, never printed as -1
   printf 'profile app\nfunc main(ctx: Context) {\n  let u: u64 = 18446744073709551615\n  ctx.io.println(format("{}", u))\n}\n' \
     > $SCRATCH/wl_u64.opo
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/wl_u64.opo > $SCRATCH/wl_u64.s 2> $SCRATCH/wl_u64.err || true
+  wuout=$( clang $SCRATCH/wl_u64.s -o $SCRATCH/wl_u64_bin 2>/dev/null && $SCRATCH/wl_u64_bin || true)
+  printf 'profile app\nfunc main(ctx: Context) {\n  ctx.io.println(format("{}", 18446744073709551615))\n}\n' \
+    > $SCRATCH/wl_i64.opo
   set +e
-  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/wl_u64.opo > $SCRATCH/wl_u64.s 2> $SCRATCH/wl_u64.err
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/wl_i64.opo > $SCRATCH/wl_i64.s 2> $SCRATCH/wl_i64.err
   wurc=$?
   set -e
-  if [ "$wurc" != "0" ] && [ ! -s $SCRATCH/wl_u64.s ] && \
-     grep -q "wl_u64.opo:[0-9]*:[0-9]*: error\[E9001\]: .*18446744073709551615" $SCRATCH/wl_u64.err; then
-    printf "  ok    a u64 literal of 2^63 or more is E9001, never printed as -1\n"
+  if [ "$wuout" = "18446744073709551615" ] && [ "$wurc" != "0" ] && [ ! -s $SCRATCH/wl_i64.s ] && \
+     grep -q "wl_i64.opo:[0-9]*:[0-9]*: error\[E9001\]: .*18446744073709551615" $SCRATCH/wl_i64.err; then
+    printf "  ok    a u64 literal of 2^63 or more prints as itself where a u64 is wanted, and is E9001 elsewhere\n"
   else
-    printf "  FAIL  u64 max literal: rc %s (%s)\n" "$wurc" "$(tr '\n' ' ' < $SCRATCH/wl_u64.err)"; status=1
+    printf "  FAIL  u64 max literal: printed '%s'; untyped: rc %s (%s)\n" "$wuout" "$wurc" "$(tr '\n' ' ' < $SCRATCH/wl_i64.err)"; status=1
   fi
 else
   printf "  skip  clang not installed — wide literals not exercised\n"
@@ -14460,7 +14464,7 @@ f45rm=0
 for f45pat in "3:3: error\[E9001\]: self-hosted backend does not support the optional field \`n: i64?\`" \
               "17:10: error\[E9001\]: self-hosted backend does not support \`xs\`, a container of optionals" \
               "19:13: error\[E9001\]: self-hosted backend does not support a presence test on a \`i64\` value that is not a declared optional" \
-              "21:13: error\[E9001\]: self-hosted backend does not support reading the optional \`k\` as a plain value" \
+              "21:11: error\[E9001\]: self-hosted backend does not support reading the optional \`k\` as a plain value" \
               "24:11: error\[E9001\]: self-hosted backend does not support using an optional result as a plain value" \
               "26:17: error\[E9001\]: self-hosted backend does not support a call to \`put\`, which two declarations make optional in different places"; do
   if grep -q "opo_f45r.opo:$f45pat" $SCRATCH/opo_f45r.err; then f45rm=$((f45rm + 1)); fi
@@ -16056,6 +16060,49 @@ sh_trapprog bslice '  let xs = [1, 2, 3]
   let s = xs[1..<k]
   println(s.len)'
 sh_traps bslice "slice [1..5] out of bounds for length 3 at $SCRATCH/f28_bslice.opo:5:13" nocmp
+
+# a constant handed to an integer type must fit it (E0044, as the bootstrap's
+# sema says it, at the constant): `let d: u8 = 256` compiled and printed 256.
+# A literal of 2^63 or more is fine where a u64 is wanted, and only there.
+sh_e0044() {   # $1 = probe, $2 = line:col, $3 = message, $4 = main's body
+  printf 'profile app\nfunc f(x: u8) -> u8 { return x }\nstruct S { x: u8 }\nfunc main(ctx: Context) {\n%s\n}\n' "$4" > "$SCRATCH/f28_$1.opo"
+  set +e
+  ./build/opo run selfhost/codegen_arm.opo "$SCRATCH/f28_$1.opo" > "$SCRATCH/f28_$1.s" 2> "$SCRATCH/f28_$1.err"
+  e44rc=$?
+  ./build/opo check "$SCRATCH/f28_$1.opo" > "$SCRATCH/f28_$1.cerr" 2>&1
+  set -e
+  if [ "$e44rc" != "0" ] && [ ! -s "$SCRATCH/f28_$1.s" ] && \
+     grep -qF "f28_$1.opo:$2: error[E0044]: $3" "$SCRATCH/f28_$1.err" && \
+     grep -qF "f28_$1.opo:$2: error[E0044]: $3" "$SCRATCH/f28_$1.cerr"; then
+    printf "  ok    self-hosted %s: E0044 at %s, as the bootstrap says it\n" "$1" "$2"
+  else
+    printf "  FAIL  self-hosted %s: rc %s, '%s' (C: '%s')\n" "$1" "$e44rc" "$(tr '\n' ' ' < "$SCRATCH/f28_$1.err")" \
+      "$(tr '\n' ' ' < "$SCRATCH/f28_$1.cerr")"; status=1
+  fi
+}
+sh_e0044 litlet 5:15 '256 does not fit in `u8` (range 0 to 255)' '  let d: u8 = 256
+  println(d)'
+sh_e0044 litneg 5:15 '-129 does not fit in `i8` (range -128 to 127)' '  var a: i8 = -129
+  println(a)'
+sh_e0044 litarg 5:13 '300 does not fit in `u8` (range 0 to 255)' '  println(f(300))'
+sh_e0044 litfield 5:17 '256 does not fit in `u8` (range 0 to 255)' '  let s = S{ x: 256 }
+  println(s.x)'
+sh_e0044 litset 6:7 '256 does not fit in `u8` (range 0 to 255)' '  var a: u8 = 5
+  a = 256
+  println(a)'
+sh_e0044 litcmp 6:15 '300 does not fit in `u8` (range 0 to 255)' '  var a: u8 = 5
+  println(a < 300)'
+cat > $SCRATCH/f28_bigu64.opo <<'PROG'
+profile app
+func main(ctx: Context) {
+  let a: u64 = 18446744073709551615
+  println(a)
+  println(a == 18446744073709551615)
+  println(u64(18446744073709551614))
+}
+PROG
+sh_runs bigu64 '18446744073709551615|true|18446744073709551614|'
+sh_same bigu64
 
 echo
 if [ "$status" -eq 0 ]; then
