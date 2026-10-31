@@ -422,9 +422,11 @@ int codegen_is_extern_decl(Node *fn) {
   return ext;
 }
 
-/* F4: the attributes a backend acts on. `@extern` is lowered by both, an
- * `@inline` is a hint either may ignore, and `@noreturn` on a function whose
- * result is `never` only says what sema already checks. `@export("sym")` is
+/* F4: the attributes a backend acts on. `@extern` on a body-less function is
+ * lowered by both, `@inline` on a function is a hint either may ignore, and
+ * `@noreturn` on a function whose result is `never` only says what sema
+ * already checks (`@extern var`, or `@extern` on a function with a body, was
+ * ignored like the rest). `@export("sym")` is
  * lowered where `exports` is set (the C backend gives the function that
  * symbol). Every other attribute was parsed and ignored: `@align(4096)` did
  * not align, `@section` placed nothing, `@naked` kept the prologue and
@@ -472,7 +474,8 @@ int codegen_reject_attrs(Node *root, Diagnostics *out, const char *who, int expo
     for (int k = 0; k < it->nkids; k++) {
       Node *a = it->kids[k];
       if (a->kind != ND_ATTR) continue;
-      if (attr_is(a, "extern") || attr_is(a, "inline")) continue;
+      if (attr_is(a, "extern") && codegen_is_extern_decl(it)) continue; /* body-less */
+      if (attr_is(a, "inline") && it->kind == ND_FUNC) continue;
       if (attr_is(a, "noreturn") && it->kind == ND_FUNC && returns_never(it)) continue;
       if (attr_is(a, "export") && exports && it->kind == ND_FUNC && !name_is(it->tok, "main") &&
           export_symbol(a).len)
@@ -482,6 +485,8 @@ int codegen_reject_attrs(Node *root, Diagnostics *out, const char *who, int expo
                attr_is(a, "noreturn") ? " on a function whose result is not `never`"
                : attr_is(a, "export") && exports ? " here (only `@export(\"symbol\")` on a "
                                                    "function other than main)"
+               : attr_is(a, "extern") ? " here (only on a function declared without a body)"
+               : attr_is(a, "inline") ? " here (only on a function)"
                : "");
       bad++;
     }

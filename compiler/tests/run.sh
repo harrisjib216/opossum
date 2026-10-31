@@ -11417,6 +11417,19 @@ for b in run native; do
     printf "  FAIL  %s attributes: exit %s, %s\n" "$b" "$f4x" "$(tr '\n' ' ' < $SCRATCH/f4attr.txt)"; status=1
   fi
 done
+# @extern means a body-less function defined outside, and @inline a function:
+# `@extern var` and `@extern func` with a body were ignored like the rest
+printf 'profile app\n@extern var myx: i64 = 3\n@inline\nstruct P { x: i64 }\n@extern func myabs(n: i64) -> i64 {\n  return 99\n}\nfunc main(ctx: Context) {\n  ctx.io.println(myx + myabs(-5))\n}\n' > $SCRATCH/opo_f4misc.opo
+for b in run native; do
+  set +e; ./build/opo $b $SCRATCH/opo_f4misc.opo >$SCRATCH/f4misc.txt 2>&1; f4x=$?; set -e
+  if [ "$f4x" -ne 0 ] && grep -q 'opo_f4misc.opo:2:2: error\[E9001\].*`@extern` attribute here' $SCRATCH/f4misc.txt &&
+     grep -q 'opo_f4misc.opo:3:2: error\[E9001\].*`@inline` attribute here' $SCRATCH/f4misc.txt &&
+     grep -q 'opo_f4misc.opo:5:2: error\[E9001\].*`@extern` attribute here' $SCRATCH/f4misc.txt; then
+    printf "  ok    %s: @extern on a var or a function with a body, and @inline on a struct, are E9001\n" "$b"
+  else
+    printf "  FAIL  %s misplaced @extern/@inline: exit %s, %s\n" "$b" "$f4x" "$(tr '\n' ' ' < $SCRATCH/f4misc.txt)"; status=1
+  fi
+done
 set +e; ./build/opo native $SCRATCH/opo_f4exp.opo >$SCRATCH/f4nexp.txt 2>&1; f4x=$?; set -e
 if [ "$f4x" -ne 0 ] && grep -q 'opo_f4exp.opo:2:2: error\[E9001\].*`@export` attribute' $SCRATCH/f4nexp.txt &&
    grep -q ': 1 error(s)' $SCRATCH/f4nexp.txt; then
