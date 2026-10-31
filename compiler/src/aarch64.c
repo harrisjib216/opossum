@@ -2823,7 +2823,9 @@ static void gen_expr_node(Asm *a, Node *n) {
       long long ev;
       if (is_error_ref(n)) { mov_imm(a, "x0", err_code(a, n->tok)); return; }
       if (enum_value(a, n, &ev)) { mov_imm(a, "x0", ev); return; }
-      /* .len on a slice (its length slot) or a string (strlen) */
+      /* .len on a slice (its length slot) or a string: under ARC its header's
+       * byte count (_opo_str_blen), as the C backend reads it, so a loop to
+       * s.len costs no strlen a turn; a core string is a bare literal */
       if (name_is(n->tok, "len")) {
         if (is_slice_expr(a, n->kids[0], NULL, NULL)) {
           gen_slice(a, n->kids[0]); /* x1 = len */
@@ -2832,7 +2834,8 @@ static void gen_expr_node(Asm *a, Node *n) {
         }
         if (is_str_expr(a, n->kids[0])) {
           gen_borrow(a, n->kids[0]);
-          bput(&a->text, "\tbl\t_strlen\n");
+          if (a->arc) a->used_strrt = 1;
+          bput(&a->text, a->arc ? "\tbl\t_opo_str_blen\n" : "\tbl\t_strlen\n");
           return;
         }
       }
@@ -5385,6 +5388,19 @@ static void emit_str_runtime(Asm *a) {
                  "\tldr\tx4, [x3]\n\tadd\tx4, x4, #1\n\tstr\tx4, [x3]\n"
                  "\tadd\tx0, x0, #24\n"
                  "\tldp\tx29, x30, [sp], #32\n\tret\n");
+  /* x0 = a string → its byte count: the header's length when it has one
+   * (a literal or a heap string), else strlen (a string from C); 0 for NULL */
+  bput(&a->text, "\t.p2align 2\n\t.globl\t_opo_str_blen\n_opo_str_blen:\n"
+                 "\tcbz\tx0, Lopo_sbl_out\n\tsub\tx9, x0, #24\n\tldr\tx10, [x9, #16]\n"
+                 "\tand\tx10, x10, #4294967295\n");
+  bput(&a->text, magic);
+  bput(&a->text, "\tcmp\tx10, x11\n\tb.ne\tLopo_sbl_c\n"
+                 "\tldr\tx0, [x9, #8]\n"
+                 "Lopo_sbl_out:\n\tret\n"
+                 "Lopo_sbl_c:\n"
+                 "\tstp\tx29, x30, [sp, #-16]!\n\tmov\tx29, sp\n"
+                 "\tbl\t_strlen\n"
+                 "\tldp\tx29, x30, [sp], #16\n\tret\n");
   /* x0 = a C string (or NULL) → a fresh copy of it */
   bput(&a->text, "\t.p2align 2\n\t.globl\t_opo_str_from_c\n_opo_str_from_c:\n"
                  "\tcbz\tx0, Lopo_sfc_out\n"

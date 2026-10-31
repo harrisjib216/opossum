@@ -3016,9 +3016,11 @@ static void gen_member(Gen *g, Node *n) {
     bemit_tok(&g->out, n->tok);
     return;
   }
-  /* string.len → strlen (strings are const char*, not a {ptr,len} struct) */
+  /* string.len → its byte count (§5: a string is bytes), from the header a
+   * literal or a runtime-made string carries, so it costs no strlen and
+   * agrees with the bounds of `s[i]` and `s[lo..<hi]` when a byte is 0 */
   if (name_is(n->tok, "len") && is_string(g, base)) {
-    bemit(&g->out, "opo_strlen(");
+    bemit(&g->out, "opo_str_blen(");
     gen_borrow(g, base);
     bemit(&g->out, ")");
     return;
@@ -6115,7 +6117,7 @@ static void gen_for(Gen *g, Node *n, int fi) {
       bemit(&g->out, " = ");
       gen_borrow(g, iter); /* read while the loop runs: the statement's temporary */
       bemit(&g->out, ";\nsize_t ");
-      bemit(&g->out, nv); bemit(&g->out, " = strlen("); bemit(&g->out, sv);
+      bemit(&g->out, nv); bemit(&g->out, " = (size_t)opo_str_blen("); bemit(&g->out, sv);
       bemit(&g->out, ");\nfor (size_t ");
       bemit(&g->out, iv); bemit(&g->out, " = 0; ");
       bemit(&g->out, iv); bemit(&g->out, " < "); bemit(&g->out, nv); bemit(&g->out, "; ");
@@ -8292,7 +8294,6 @@ static const char *RUNTIME =
     "    abort(); }\n}\n"
     /* --- strings (NUL-terminated; methods return fresh heap copies) --- */
     "static bool opo_streq(const char *a, const char *b){ return strcmp(a,b)==0; }\n"
-    "static long long opo_strlen(const char *s){ return (long long)strlen(s); }\n"
     "static char *opo_str_dup_n(const char *s, size_t n){\n"
     "  char *r = opo_str_alloc(n); memcpy(r,s,n); return r; }\n"
     "static const char *opo_str_trim(const char *s){\n"
@@ -8305,9 +8306,10 @@ static const char *RUNTIME =
     "static bool opo_str_contains(const char *s, const char *p){ return strstr(s,p)!=NULL; }\n"
     "static const char *opo_str_drop_prefix(const char *s, const char *p){\n"
     "  size_t n = strlen(p); if (opo_str_starts(s,p)) s += n; return opo_str_dup_n(s, strlen(s)); }\n"
-    /* a string's byte count for a bounds check: its header's, which every
-       literal and every runtime-made string carries, so `s[i]` in a loop
-       costs no strlen; a string from outside (no header) is measured */
+    /* a string's byte count, for `.len`, a bounds check and a `for` over its
+       bytes: its header's, which every literal and every runtime-made string
+       carries, so none costs a strlen and a 0 byte inside the string counts;
+       a string from outside (no header) is measured */
     "static long long opo_str_blen(const char *s){\n"
     "  if (!s) return 0;\n"
     "  const OpoStrHdr *h = (const OpoStrHdr *)(const void *)s - 1;\n"

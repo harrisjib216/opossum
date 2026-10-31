@@ -4614,6 +4614,109 @@ if [ "$sbok" = "97 101 abc bcde 0 0" ]; then
 else
   printf "  FAIL  in-bounds string indexing/slicing printed: %s\n" "$sbok"; status=1
 fi
+# A string is bytes (§5), and `.len` counts them. It was strlen, so a 0 byte
+# inside a string — from bytes or from a file — cut `.len` short while `s[i]`
+# and `s[lo..<hi]` were bounded by the header's length: "h\0i!" had length 1
+# yet s[2] was in bounds, and its slice [1..<4] had length 0. `.len`, a `for`
+# over the bytes, an index and a slice now all read the header.
+printf 'ab\000cd' > $SCRATCH/opo_strnul.bin
+cat > $SCRATCH/opo_strnul.opo <<SNEOF
+profile app
+func main(ctx: Context) {
+  var a: [4]u8 = [104, 0, 105, 33]
+  let s = string.fromBytesLossy(a[0..<4])
+  var n = 0
+  var sum: i64 = 0
+  for b in s {
+    n = n + 1
+    sum = sum + i64(b)
+  }
+  var w = 0
+  while w < s.len { w = w + 1 }
+  let t = s[1..<4]
+  println(format("{} {} {} {} {} {} {}", s.len, n, sum, w, s[2], t.len, t[2]))
+  let f = ctx.fs.readAll("$SCRATCH/opo_strnul.bin") catch { return }
+  println(format("{} {} {}", f.len, f[3], f[1..<5].len))
+  println(s[s.len])
+}
+SNEOF
+set +e
+./build/opo run $SCRATCH/opo_strnul.opo > $SCRATCH/opo_strnul.out 2> $SCRATCH/opo_strnul.err
+snrc=$?
+set -e
+if [ "$snrc" != 0 ] && [ "$(cat $SCRATCH/opo_strnul.out)" = "4 4 242 4 105 3 33
+5 99 4" ] && [ "$(cat $SCRATCH/opo_strnul.err)" = \
+     "opossum: index 4 out of bounds for length 4 at $SCRATCH/opo_strnul.opo:17:12" ]; then
+  printf "  ok    a string holding a 0 byte: .len, for, s[i] and s[lo..<hi] agree on its 4 bytes\n"
+else
+  printf "  FAIL  a string holding a 0 byte (rc %s): %s %s\n" "$snrc" "$(tr '\n' '|' < $SCRATCH/opo_strnul.out)" \
+    "$(cat $SCRATCH/opo_strnul.err)"; status=1
+fi
+# …and `.len` reads the header in O(1): a `while i < s.len` loop that cannot
+# hoist the strlen (it appends to a List) took 64 s over 2 MB; over 4 MB it is
+# well under a second. The C emitted for `.len` calls no strlen, nor does the
+# native backend's under ARC (a `profile core` literal has no header).
+cat > $SCRATCH/opo_strlenq.opo <<'SLEOF'
+profile app
+func main(ctx: Context) {
+  let s = "abcdefgh".repeat(524288)
+  var xs = List<u8>{}
+  var i = 0
+  while i < s.len {
+    if s[i] == 97 { xs.append(s[i]) }
+    i = i + 1
+  }
+  println(format("{} {}", s.len, xs.len))
+}
+SLEOF
+set +e
+OPO_TMP_PREFIX=$GEN.strlenq ./build/opo build $SCRATCH/opo_strlenq.opo -o $SCRATCH/opo_strlenq >/dev/null 2>&1
+( $SCRATCH/opo_strlenq > $SCRATCH/opo_strlenq.out 2>&1 ) &
+slqpid=$!
+slqt=0
+while kill -0 $slqpid 2>/dev/null && [ $slqt -lt 20 ]; do sleep 1; slqt=$((slqt + 1)); done
+kill $slqpid >/dev/null 2>&1; wait $slqpid 2>/dev/null
+set -e
+if [ "$(cat $SCRATCH/opo_strlenq.out)" = "4194304 524288" ] && grep -q 'while ((i < opo_str_blen(s)))' $GEN.strlenq.c; then
+  printf "  ok    while i < s.len over a 4 MB string reads the header, not strlen: done in %ss (limit 20)\n" "$slqt"
+else
+  printf "  FAIL  the 4 MB .len loop printed '%s' after %ss\n" "$(cat $SCRATCH/opo_strlenq.out)" "$slqt"; status=1
+fi
+cat > $SCRATCH/opo_strlenn.opo <<'SLNEOF'
+profile app
+func main(ctx: Context) {
+  let s = "hello"
+  let t = format("{}-{}", s, 42)
+  var i = 0
+  var n = 0
+  while i < t.len {
+    n = n + 1
+    i = i + 1
+  }
+  println(format("{} {} {} {}", s.len, t.len, n, "".len))
+}
+SLNEOF
+for slb in run native obj; do
+  slo=$(OPO_TMP_PREFIX=$GEN.strlenn ./build/opo $slb $SCRATCH/opo_strlenn.opo 2>&1 | tr '\n' ' ')
+  if [ "$slo" = "5 8 8 0 " ]; then
+    printf "  ok    a literal's and a heap string's .len under opo %s\n" "$slb"
+  else
+    printf "  FAIL  .len under opo %s printed: %s\n" "$slb" "$slo"; status=1
+  fi
+done
+# (the one strlen left is the runtime's own, for a string with no header)
+if grep -q 'bl	_opo_str_blen' $GEN.strlenn.s && ! sed '/^_opo_str_blen:/,$d' $GEN.strlenn.s | grep -q 'bl	_strlen'; then
+  printf "  ok    native .len under ARC reads the header (_opo_str_blen), no strlen\n"
+else
+  printf "  FAIL  native .len under ARC still calls strlen\n"; status=1
+fi
+printf 'profile core\nfunc main() {\n  let s = "hello"\n  println(s.len)\n}\n' > $SCRATCH/opo_strlenc.opo
+slc=$(./build/opo native $SCRATCH/opo_strlenc.opo 2>&1)
+if [ "$slc" = "5" ]; then
+  printf "  ok    a profile core literal (no header) measures its .len\n"
+else
+  printf "  FAIL  profile core .len printed: %s\n" "$slc"; status=1
+fi
 # A trap inside an imported module names the module's file, not the
 # importer's file with the module's line:col (both backends).
 mkdir -p $SCRATCH/btl/lib
