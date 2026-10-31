@@ -768,6 +768,24 @@ int main(void) {
          " return switch s { circle(r) => r  dot => 0.0 } }",
          0);
 
+  /* a comparison's operands have an order, or an equality */
+#define CMPS "enum Shape { circle(f64), dot }\nstruct P { x: i64 }\n"
+  expect("arrays ordered", CMPS "func f(a: []i64, b: []i64) -> bool { return a < b }",
+         SEMA_E_NUM_MIX);
+  expect("arrays compared", CMPS "func f(a: [2]i64, b: [2]i64) -> bool { return a == b }",
+         SEMA_E_STRUCT_EQ);
+  expect("Lists compared", CMPS "func f(a: List<i64>, b: List<i64>) -> bool { return a == b }",
+         SEMA_E_STRUCT_EQ);
+  expect("tagged enum values compared",
+         CMPS "func f(s: Shape) -> bool { return s == Shape.dot }", SEMA_E_STRUCT_EQ);
+  expect("structs ordered", CMPS "func f(p: P, q: P) -> bool { return p < q }", SEMA_E_NUM_MIX);
+  expect("what compares, ok",
+         CMPS "enum Color { red, blue }\n"
+         "func f(p: P, q: P, a: []i64, c: Color, o: i64?, s: string) -> bool {\n"
+         " return p == q && a[0] < a[1] && c < Color.blue && o == null && s < \"b\" && a.len > 0 }",
+         0);
+#undef CMPS
+
   if (failures == 0) {
     printf("  all sema unit tests passed\n");
     return 0;

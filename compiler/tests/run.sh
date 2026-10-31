@@ -14727,6 +14727,18 @@ if [ "$attrok" = "6" ]; then
 else
   printf "  FAIL  @inline gave '%s', want 6\n" "$attrok"; status=1
 fi
+# a method's attributes reached no backend: the parser dropped them, so
+# `@export("k")` on a method was ignored everywhere. Kept now, an unknown one is
+# E0069 as above, and one no backend lowers on a method is E9001 in both.
+printf 'profile app\nstruct S {\n  n: i64\n  @export("k") func m(self) -> i64 { return self.n }\n}\nfunc main(ctx: Context) {\n  let s = S{ n: 4 }\n  ctx.io.println(s.m())\n}\n' > $SCRATCH/opo_mattr.opo
+mattr_ok=1
+for drv in run native; do
+  set +e; ./build/opo $drv $SCRATCH/opo_mattr.opo > $SCRATCH/mattr.txt 2>&1; mrc=$?; set -e
+  if [ "$mrc" -eq 0 ] || ! grep -q 'opo_mattr.opo:4:4: error\[E9001\]: .* the `@export` attribute on a method' $SCRATCH/mattr.txt; then
+    printf "  FAIL  opo %s of @export on a method: rc %s: %s\n" "$drv" "$mrc" "$(tr '\n' ' ' < $SCRATCH/mattr.txt)"; status=1; mattr_ok=0
+  fi
+done
+[ "$mattr_ok" = 1 ] && printf "  ok    @export on a method is E9001 at 4:4, in both backends, not ignored\n"
 
 echo
 echo "== §17: a refinement type is built only by its own module =="
@@ -14797,18 +14809,6 @@ if [ "$zpok" = "12" ]; then
 else
   printf "  FAIL  NonZero.from / Pair default gave '%s', want 12\n" "$zpok"; status=1
 fi
-# a method's attributes reached no backend: the parser dropped them, so
-# `@export("k")` on a method was ignored everywhere. Kept now, an unknown one is
-# E0069 as above, and one no backend lowers on a method is E9001 in both.
-printf 'profile app\nstruct S {\n  n: i64\n  @export("k") func m(self) -> i64 { return self.n }\n}\nfunc main(ctx: Context) {\n  let s = S{ n: 4 }\n  ctx.io.println(s.m())\n}\n' > $SCRATCH/opo_mattr.opo
-mattr_ok=1
-for drv in run native; do
-  set +e; ./build/opo $drv $SCRATCH/opo_mattr.opo > $SCRATCH/mattr.txt 2>&1; mrc=$?; set -e
-  if [ "$mrc" -eq 0 ] || ! grep -q 'opo_mattr.opo:4:4: error\[E9001\]: .* the `@export` attribute on a method' $SCRATCH/mattr.txt; then
-    printf "  FAIL  opo %s of @export on a method: rc %s: %s\n" "$drv" "$mrc" "$(tr '\n' ' ' < $SCRATCH/mattr.txt)"; status=1; mattr_ok=0
-  fi
-done
-[ "$mattr_ok" = 1 ] && printf "  ok    @export on a method is E9001 at 4:4, in both backends, not ignored\n"
 
 echo
 echo "== a call names something declared =="
@@ -14824,6 +14824,42 @@ for drv in check run native; do
   fi
 done
 [ "$ufn_ok" = 1 ] && printf "  ok    a call to an undeclared foo123 is error[E0070] at 3:11, in check, run and native\n"
+
+echo
+echo "== a comparison's operands have an order, or an equality =="
+# `xs < ys` and `xs == ys` on arrays, `p < q` on structs, `l == m` on Lists and
+# `s == Shape.dot` on an enum whose cases carry payloads all passed sema: C
+# refused each in clang, and natively `xs < ys` printed true, `xs == ys` false
+# and `p < p` false. Ordering one is E0011, and `==` on one with no equality
+# E0014, as `==` on a struct with such a field already was.
+cmp_rejects() {  # $1 = label, $2 = code, $3 = line:col, $4 = a line of main
+  printf 'profile app\nenum Shape { circle(f64), dot }\nstruct P { x: i64 }\nfunc main(ctx: Context) {\n  let xs = [1, 2]\n  let ys = [1, 3]\n  var l = List<i64>{}\n  l.append(1)\n  let s = Shape.dot\n  let p = P{ x: 1 }\n  ctx.io.println(xs[0] < ys[1] && p == p && l.len == 1)\n%s\n}\n' "$4" > $SCRATCH/opo_cmp.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_cmp.opo >$SCRATCH/cmp.txt 2>&1; cc=$?
+  ./build/opo run $SCRATCH/opo_cmp.opo >$SCRATCH/cmp_r.txt 2>&1; cr=$?
+  ./build/opo native $SCRATCH/opo_cmp.opo >$SCRATCH/cmp_n.txt 2>&1; cn=$?
+  set -e
+  if [ "$cc" -eq 0 ] || [ "$cr" -eq 0 ] || [ "$cn" -eq 0 ]; then
+    printf "  FAIL  %s was accepted (check %s, run %s, native %s)\n" "$1" "$cc" "$cr" "$cn"; status=1
+  elif grep -q "opo_cmp.opo:$3: error\[$2\]" $SCRATCH/cmp.txt && grep -q ': 1 error(s)' $SCRATCH/cmp.txt &&
+       grep -q "opo_cmp.opo:$3: error\[$2\]" $SCRATCH/cmp_r.txt &&
+       grep -q "opo_cmp.opo:$3: error\[$2\]" $SCRATCH/cmp_n.txt; then
+    printf "  ok    %s is error[%s] at %s, in both backends\n" "$1" "$2" "$3"
+  else
+    printf "  FAIL  %s: expected only error[%s] at %s, got: %s\n" "$1" "$2" "$3" "$(tr '\n' ' ' < $SCRATCH/cmp.txt)"; status=1
+  fi
+}
+cmp_rejects "xs < ys on arrays" E0011 12:21 '  ctx.io.println(xs < ys)'
+cmp_rejects "xs == ys on arrays" E0014 12:21 '  ctx.io.println(xs == ys)'
+cmp_rejects "l == l on a List" E0014 12:20 '  ctx.io.println(l == l)'
+cmp_rejects "s == Shape.dot, a payload enum" E0014 12:20 '  ctx.io.println(s == Shape.dot)'
+cmp_rejects "p < p on structs" E0011 12:20 '  ctx.io.println(p < p)'
+cmpok=$(printf 'profile app\nenum Shape { circle(f64), dot }\nstruct P { x: i64 }\nfunc main(ctx: Context) {\n  let xs = [1, 2]\n  let ys = [1, 3]\n  var l = List<i64>{}\n  l.append(1)\n  let s = Shape.dot\n  let p = P{ x: 1 }\n  ctx.io.println(xs[0] < ys[1] && p == p && l.len == 1)\n}\n' > $SCRATCH/opo_cmpok.opo; ./build/opo run $SCRATCH/opo_cmpok.opo 2>&1) || true
+if [ "$cmpok" = "true" ]; then
+  printf "  ok    elements, a struct's == and a .len still compare: true\n"
+else
+  printf "  FAIL  comparisons gave '%s', want true\n" "$cmpok"; status=1
+fi
 
 echo
 if [ "$status" -eq 0 ]; then

@@ -1355,6 +1355,47 @@ static void check_index_type(Ctx *c, Node *n, Type bt) {
   for (int i = 0; i < ix->nkids; i++) check_index_value(c, ix->kids[i]);
 }
 
+/* Why the operand `e` (of type `t`) of a comparison has no `==` (`eq`) or no
+ * order: an array, a slice or a collection has neither, a value of an enum
+ * whose cases carry payloads has neither, and a struct has no order (its
+ * `==` is check_struct_eq's). NULL when it has what `op` needs, or sema
+ * cannot tell. C refused each in clang; natively `xs < ys` and `p < q`
+ * compared addresses or nothing and printed `true` or `false`. */
+static const char *no_compare(Ctx *c, Node *e, Type t, int eq) {
+  Node *tn = got_tnode(c, e);
+  if (tn && (tn->kind == ND_TYPE_ARRAY || tn->kind == ND_TYPE_SLICE)) return "an array or a slice";
+  if (tn && tn->kind == ND_TYPE_NAME && !struct_lookup(c, tn->tok) &&
+      find_kid_kind(tn, ND_TYPE_ARGS)) {
+    if (name_is(tn->tok, "List")) return "a `List`";
+    if (name_is(tn->tok, "Map")) return "a `Map`";
+  }
+  if (t.kind != T_NAMED || is_tvar_type(c, t)) return NULL;
+  Node *en = top_decl(c, ND_ENUM, t.name);
+  for (int i = 0; en && i < en->nkids; i++) {
+    Node *v = en->kids[i];
+    for (int j = 0; v->kind == ND_VARIANT && j < v->nkids; j++)
+      if (is_type_kind(v->kids[j]->kind)) return "a value of an enum whose cases carry payloads";
+  }
+  if (!eq && (top_decl(c, ND_STRUCT, t.name) || top_decl(c, ND_UNION, t.name)))
+    return "a struct value";
+  return NULL;
+}
+/* 1 (and reported) when a comparison's operands cannot be compared so */
+static int check_comparable(Ctx *c, Node *n, Type a, Type b) {
+  int eq = n->tok.kind == TOK_EQEQ || n->tok.kind == TOK_BANGEQ;
+  for (int i = 0; i < 2; i++) {
+    const char *why = no_compare(c, n->kids[i], i ? b : a, eq);
+    if (!why) continue;
+    if (eq)
+      ERR(c, SEMA_E_STRUCT_EQ, n->tok, "`%.*s` cannot compare %s: it has no equality",
+          n->tok.len, n->tok.start, why);
+    else
+      ERR(c, SEMA_E_NUM_MIX, n->tok, "`%.*s` cannot order %s", n->tok.len, n->tok.start, why);
+    return 1;
+  }
+  return 0;
+}
+
 /* infer a type for an expression, checking it (and its children) as we go */
 static Type infer(Ctx *c, Node *n) {
   if (!n) return t_of(T_UNKNOWN);
@@ -1385,6 +1426,8 @@ static Type infer(Ctx *c, Node *n) {
         return t_of(T_BOOL);
       }
       if (is_compare(op)) {
+        /* `xs < ys`, `p < q` on structs, `l == m` on Lists (§6, §9) */
+        if (check_comparable(c, n, a, b)) return t_of(T_BOOL);
         if (op == TOK_EQEQ || op == TOK_BANGEQ) check_struct_eq(c, n, a, b);
         /* `opt == 8080` compares the payload when there is one (the backends
          * do), so the value has the payload's type: `opt_u8 == 300` never
