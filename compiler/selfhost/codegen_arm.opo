@@ -1921,6 +1921,7 @@ struct Arm {
         io.println("\tmov\tx2, x0")                 // hi
         io.println("\tldr\tx1, [sp], #16")          // lo
         io.println("\tldr\tx0, [sp], #16")          // s
+        self.idxMsg(p, i, true, "x3", io)           // a slice past the end traps
         io.println("\tbl\t_opo_str_slice")
       } else if self.exprType(p, base) == "string" {
         self.genExpr(p, base, io)                   // char* s
@@ -1928,7 +1929,14 @@ struct Arm {
         self.genExpr(p, idx, io)                    // i
         io.println("\tmov\tx1, x0")
         io.println("\tldr\tx0, [sp], #16")
-        io.println("\tldrb\tw0, [x0, x1]")          // s[i] byte (0-255)
+        if self.freestanding {
+          io.println("\tldrb\tw0, [x0, x1]")        // s[i] byte (0-255), unchecked
+        } else {
+          // checked as the C backend checks it (F20): an index past the end
+          // read the bytes after the string and exited 0
+          self.idxMsg(p, i, false, "x2", io)
+          io.println("\tbl\t_opo_str_at")
+        }
       } else {
         self.genExpr(p, base, io)                   // list ptr
         io.println("\tstr\tx0, [sp, #-16]!")
@@ -3284,11 +3292,29 @@ struct Arm {
     self.emitWriteRuntime(io)
     self.emitStderrRuntime(io)
     self.emitStrRuntime(io)
+    self.emitStrBounds(io)
     // substring: (x0=s, x1=lo, x2=hi) -> malloc'd nul-terminated s[lo,hi)
     io.println("\t.p2align 2")
     io.println("_opo_str_slice:")
     io.println("\tstp\tx29, x30, [sp, #-64]!")
     io.println("\tmov\tx29, sp")
+    // bounds first (x3 = the trap's message): [lo, hi) within the length
+    io.println("\tstr\tx0, [x29, #16]")
+    io.println("\tstr\tx1, [x29, #24]")
+    io.println("\tstr\tx2, [x29, #32]")
+    io.println("\tstr\tx3, [x29, #40]")
+    io.println("\tbl\t_opo_str_len")
+    io.println("\tmov\tx4, x0")
+    io.println("\tldr\tx0, [x29, #16]")
+    io.println("\tldr\tx1, [x29, #24]")
+    io.println("\tldr\tx2, [x29, #32]")
+    io.println("\tldr\tx3, [x29, #40]")
+    io.println("\tcmp\tx1, #0")
+    io.println("\tb.lt\tLslicebad")
+    io.println("\tcmp\tx2, x4")
+    io.println("\tb.gt\tLslicebad")
+    io.println("\tcmp\tx2, x1")
+    io.println("\tb.lt\tLslicebad")
     io.println("\tstr\tx0, [x29, #16]")         // s
     io.println("\tstr\tx1, [x29, #24]")         // lo
     io.println("\tsub\tx3, x2, x1")             // n = hi-lo
@@ -3318,6 +3344,62 @@ struct Arm {
     io.println("\tret")
   }
 
+  // A string's length, for its bounds checks: strings here carry no header,
+  // so it is measured, and remembered in an 8-entry cache keyed by address
+  // (a string is never written or freed once made, so its length at an
+  // address never changes): a loop over one string measures it once.
+  // _opo_str_at (x0 = s, x1 = i, x2 = the trap's message) → s[i]
+  func emitStrBounds(self: *Arm, io: Console) {
+    io.println("\t.section __DATA,__data")
+    io.println("\t.p2align 3")
+    io.println("_opo_slcache:\t.space 128")
+    io.println("\t.text")
+    io.println("\t.p2align 2")
+    io.println("_opo_str_len:")
+    io.println("\tmov\tx10, #4")
+    io.println("\tlsr\tx9, x0, x10")
+    io.println("\tand\tx9, x9, #7")
+    io.println("\tlsl\tx9, x9, #4")
+    io.println("\tadrp\tx10, _opo_slcache@PAGE")
+    io.println("\tadd\tx10, x10, _opo_slcache@PAGEOFF")
+    io.println("\tadd\tx10, x10, x9")
+    io.println("\tldr\tx11, [x10]")
+    io.println("\tcmp\tx11, x0")
+    io.println("\tb.ne\tLsl_miss")
+    io.println("\tldr\tx0, [x10, #8]")
+    io.println("\tret")
+    io.println("Lsl_miss:")
+    io.println("\tstp\tx29, x30, [sp, #-32]!")
+    io.println("\tmov\tx29, sp")
+    io.println("\tstr\tx0, [x29, #16]")
+    io.println("\tstr\tx10, [x29, #24]")
+    io.println("\tbl\t_strlen")
+    io.println("\tldr\tx10, [x29, #24]")
+    io.println("\tldr\tx11, [x29, #16]")
+    io.println("\tstr\tx11, [x10]")
+    io.println("\tstr\tx0, [x10, #8]")
+    io.println("\tldp\tx29, x30, [sp], #32")
+    io.println("\tret")
+    io.println("\t.p2align 2")
+    io.println("_opo_str_at:")
+    io.println("\tstp\tx29, x30, [sp, #-48]!")
+    io.println("\tmov\tx29, sp")
+    io.println("\tstr\tx0, [x29, #16]")
+    io.println("\tstr\tx1, [x29, #24]")
+    io.println("\tstr\tx2, [x29, #32]")
+    io.println("\tbl\t_opo_str_len")
+    io.println("\tmov\tx4, x0")
+    io.println("\tldr\tx1, [x29, #24]")
+    io.println("\tldr\tx2, [x29, #32]")
+    io.println("\tcmp\tx1, #0")
+    io.println("\tb.lt\tLidxbad")
+    io.println("\tcmp\tx1, x4")
+    io.println("\tb.ge\tLidxbad")
+    io.println("\tldr\tx0, [x29, #16]")
+    io.println("\tldrb\tw0, [x0, x1]")
+    io.println("\tldp\tx29, x30, [sp], #48")
+    io.println("\tret")
+  }
   // eprint/eprintln: write(2, s, strlen(s)) and, for the ln form, a newline.
   // Deliberately write(2) and not fprintf(stderr, …): it needs no new operand
   // form (no @GOTPAGE), so selfhost/assembler.opo still encodes every word.

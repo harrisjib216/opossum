@@ -16055,7 +16055,7 @@ func main(ctx: Context) {
   println(xs[k])
 }
 PROG
-sh_traps bounds "index 5 out of bounds for length 2 at $SCRATCH/f28_bounds.opo:7:13" nocmp
+sh_traps bounds "index 5 out of bounds for length 2 at $SCRATCH/f28_bounds.opo:7:13"
 if grep -q "^opossum: index 5 out of bounds for length 2 at " "$SCRATCH/f28_bounds.ceout"; then
   printf "  ok    …in the C backend's words\n"
 else
@@ -16064,12 +16064,12 @@ fi
 sh_trapprog boundw '  var xs = [1, 2, 3]
   var k = -1
   xs[k] = 4'
-sh_traps boundw "index -1 out of bounds for length 3 at $SCRATCH/f28_boundw.opo:5:5" nocmp
+sh_traps boundw "index -1 out of bounds for length 3 at $SCRATCH/f28_boundw.opo:5:5"
 sh_trapprog bslice '  let xs = [1, 2, 3]
   var k = 5
   let s = xs[1..<k]
   println(s.len)'
-sh_traps bslice "slice [1..5] out of bounds for length 3 at $SCRATCH/f28_bslice.opo:5:13" nocmp
+sh_traps bslice "slice [1..5] out of bounds for length 3 at $SCRATCH/f28_bslice.opo:5:13"
 
 # a constant handed to an integer type must fit it (E0044, as the bootstrap's
 # sema says it, at the constant): `let d: u8 = 256` compiled and printed 256.
@@ -16456,6 +16456,20 @@ else
 fi
 printf 'profile app\nfunc main(ctx: Context) {\n  let k = 3\n  let add = (x: i64) => x + k\n  println(add(1))\n}\n' > $SCRATCH/f28_capture.opo
 f28_rejects capture 'a lambda that captures `k` from the enclosing function'
+
+# a string's index and slice are bounds-checked too, as the C backend now
+# checks them (F20): an index past the end read the bytes after the string
+sh_trapprog sidx '  let s = "abc"
+  var k = 5
+  println(s[k])'
+sh_traps sidx "index 5 out of bounds for length 3 at $SCRATCH/f28_sidx.opo:5:12"
+sh_trapprog sslice '  let s = "abc"
+  var k = 5
+  println(s[1..<k])'
+sh_traps sslice "slice [1..5] out of bounds for length 3 at $SCRATCH/f28_sslice.opo:5:12"
+printf 'profile app\nfunc main(ctx: Context) {\n  let s = "hello"\n  var n: i64 = 0\n  var i = 0\n  while i < s.len {\n    if s[i] == 108 { n = n + 1 }\n    i = i + 1\n  }\n  println(format("{} {} {}", n, s[1..<4], s[4]))\n}\n' > $SCRATCH/f28_sok.opo
+sh_runs sok '2 ell 111|'
+sh_same sok
 
 echo
 if [ "$status" -eq 0 ]; then
