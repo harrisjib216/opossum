@@ -822,8 +822,22 @@ pub struct Parser {
         if self.curText() == "(" {
           // an associated payload: circle(radius: f32) — each field is a param kid
           self.advance()
+          var pk = 0
           while self.curText() != ")" && self.curText() != "" {
+            if self.peekText(1) != ":" {
+              // an unnamed payload, `circle(f64)`: the token is its TYPE. Read
+              // as a field named `f64` of no type, a float payload came back
+              // as an integer's bits.
+              let up = self.mk(NK.param, format("_{}", pk))
+              self.nodes[up].typ = self.typeBase()
+              self.nodes[up].opt = self.lastOpt
+              self.addKid(v, up)
+              pk = pk + 1
+              if self.curText() == "," { self.advance() }
+              continue
+            }
             let fp = self.mk(NK.param, self.curText())
+            pk = pk + 1
             self.advance()                 // field name
             if self.curText() == ":" {
               self.advance()

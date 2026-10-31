@@ -15869,6 +15869,43 @@ sh_runs mapval '5|5 7|'
 printf 'profile app\nfunc main(ctx: Context) {\n  var m = Map<i64, string>{}\n  m.set(1, "a")\n  println(m.len)\n}\n' > $SCRATCH/f28_mapkey.opo
 f28_rejects mapkey 'a Map whose keys are not strings'
 
+# an unnamed payload, `circle(f64)`, has the type it names (it was read as a
+# field called f64 of no type, and a float payload came back as integer bits);
+# a payload-free case of such an enum is a value a switch can read; a char
+# literal is its scalar value ('\u{1F600}' was the letter u, 117)
+cat > $SCRATCH/f28_enumf.opo <<'PROG'
+profile app
+enum Shape { circle(f64), rect(w: f64, h: f64), dot }
+func area(s: Shape) -> f64 {
+  return switch s {
+    Shape.circle(r) => 3.0 * r * r
+    Shape.rect(w, h) => w * h
+    Shape.dot => 0.0
+  }
+}
+func main(ctx: Context) {
+  println(area(Shape.circle(2.0)))
+  println(area(Shape.rect(w: 2.0, h: 3.5)))
+  println(area(Shape.dot))
+}
+PROG
+sh_runs enumf '12|7|0|'
+sh_same enumf
+cat > $SCRATCH/f28_char.opo <<'PROG'
+profile app
+func main(ctx: Context) {
+  println('\u{1F600}')
+  println('é')
+  let c = 'a'
+  println(c + 1)
+  println('\n')
+}
+PROG
+sh_runs char '128512|233|98|10|'
+sh_same char
+printf 'profile app\nenum Shape { circle(f64), dot }\nfunc main(ctx: Context) {\n  let s = Shape.dot\n  println(s == Shape.dot)\n}\n' > $SCRATCH/f28_enumeq.opo
+f28_rejects enumeq 'an enum with payloads'
+
 echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"

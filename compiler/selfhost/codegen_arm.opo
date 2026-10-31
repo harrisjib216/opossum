@@ -1170,7 +1170,7 @@ struct Arm {
       io.println("\tldr\tx0, [x1]")
     } else if n.kind == NK.num {
       if n.text.len > 0 && n.text[0] == '\'' {
-        io.println(format("\tmov\tx0, #{}", charOrd(n.text)))   // 'a' → 97
+        self.loadLit(format("{}", charOrd(n.text)), io)   // 'a' → 97, '\u{1F600}' → 128512
       } else {
         self.loadLit(n.text, io)
       }
@@ -1199,6 +1199,15 @@ struct Arm {
       if p.nodes[base].kind == NK.name && p.nodes[base].text == "error" &&
          self.hasErrVariant(n.text) {
         io.println(format("\tmov\tx0, #{}", self.errCode(n.text)))      // error.Variant → its code
+      } else if p.nodes[base].kind == NK.name && self.isEnumName(p.nodes[base].text) &&
+                self.enumTagged(p.nodes[base].text) {
+        // a payload-free case of an enum with payloads is a block too, its
+        // tag alone: a switch reads the tag through it (the bare ordinal was
+        // dereferenced as an address and crashed)
+        io.println(format("\tmov\tx0, #{}", (self.enumWidth(p.nodes[base].text) + 1) * 8))
+        io.println("\tbl\t_malloc")
+        io.println(format("\tmov\tx1, #{}", self.variantOrd(n.text)))
+        io.println("\tstr\tx1, [x0]")
       } else if p.nodes[base].kind == NK.name && self.isEnumName(p.nodes[base].text) {
         io.println(format("\tmov\tx0, #{}", self.variantOrd(n.text)))   // Enum.Variant → ordinal
       } else if n.text == "len" && self.exprType(p, base) == "List" {
@@ -3740,6 +3749,10 @@ struct Arm {
       if self.isStructName(lt) && self.fieldCount(lt) == 0 {
         self.bad(p, i, format("comparing `{}` values (the struct has no fields to compare)", lt))
       }
+      if (self.isEnumName(lt) && self.enumTagged(lt)) || (self.isEnumName(rt) && self.enumTagged(rt)) {
+        // a value of an enum with payloads is a block: `==` compared addresses
+        self.bad(p, i, format("comparing values of `{}`, an enum with payloads (match it with a switch)", lt))
+      }
       return
     }
     // a string in arithmetic is wrong (binOp would emit `add` on two char
@@ -5063,17 +5076,47 @@ struct Arm {
 // its body pushes (16 per nested expression or List loop): see Arm.prologue
 func stackSlack() -> i32 { return 1024 }
 
-func charOrd(lit: string) -> u8 {
+func charOrd(lit: string) -> i64 {
   if lit.len >= 4 && lit[1] == '\\' {
     let e = lit[2]
     if e == 'n' { return 10 }
     if e == 't' { return 9 }
     if e == 'r' { return 13 }
     if e == '0' { return 0 }
-    return e                     // '\\', '\'', '"' … are themselves
+    if e == 'u' {
+      // '\u{1F600}': the scalar value, as the bootstrap's lex_escape reads it.
+      // It used to answer the letter `u`, 117.
+      var v: i64 = 0
+      var k = 4
+      while k < lit.len && lit[k] != '}' {
+        let c = lit[k]
+        var d: i64 = 0
+        if c >= '0' && c <= '9' { d = i64(c - '0') }
+        else if c >= 'a' && c <= 'f' { d = i64(c - 'a') + 10 }
+        else if c >= 'A' && c <= 'F' { d = i64(c - 'A') + 10 }
+        v = v * 16 + d
+        k = k + 1
+      }
+      return v
+    }
+    return i64(e)                // '\\', '\'', '"' … are themselves
   }
-  if lit.len >= 3 { return lit[1] }
-  return 0
+  if lit.len < 3 { return 0 }
+  // a character written as itself is UTF-8 in the source: decode it ('é' is
+  // 233, not its first byte 195)
+  let b0 = i64(lit[1])
+  if b0 < 128 { return b0 }
+  var n = 0
+  var v: i64 = 0
+  if b0 >= 240 { n = 3  v = b0 - 240 }
+  else if b0 >= 224 { n = 2  v = b0 - 224 }
+  else { n = 1  v = b0 - 192 }
+  var k = 0
+  while k < n && 2 + k < lit.len {
+    v = v * 64 + (i64(lit[2 + k]) - 128)
+    k = k + 1
+  }
+  return v
 }
 
 // The 64-bit pattern of an opossum integer literal as four 16-bit chunks,
