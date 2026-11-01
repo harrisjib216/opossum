@@ -7702,6 +7702,233 @@ strtrap "an inclusive slice to the u64 maximum" 'ctx.io.println(s[0..=u64(184467
 strtrap "a negative repeat count" 'ctx.io.println(s.repeat(k))' "repeat count -1 is out of range at $SCRATCH/opo_strtrap.opo:5:20"
 
 echo
+echo "== List<T> and Map<string, string> natively (F27, F8) (C, native, obj) =="
+# Natively every List and Map was E9001. A List is now the C backend's
+# OpoList by value, three words {p, len, cap} (a copy shares the elements, as
+# a copy of an OpoList does, so an append through one copy shows in the
+# other's storage); a Map<string, string> is the same header over {key,
+# value} pairs, put/get/len as in C. Elements: words (integers in their
+# width, floats, bools, strings), structs of word fields, and List<U>; a List
+# field in a struct is still E9001 (it needs a field wider than a word).
+# The C backend frees a fresh List or Map that never escapes at each return
+# and at the end of the body it is in scope at, its strings with it; native
+# frees the same ones, so strLive() and collLive() agree.
+cat > $SCRATCH/opo_nlist.opo <<'NLEOF'
+profile app
+struct P {
+  x: i64
+  name: string
+  w: f64
+}
+func names(n: i64) -> i64 {
+  var ss = List<string>{}
+  for i in 0..<n { ss.append(format("s{}", i)) }
+  ss[0] = format("first{}", n)
+  var t: i64 = 0
+  for s in ss { t += s.len }
+  return t + ss.join(",").len
+}
+func people() -> i64 {
+  var ps = List<P>{}
+  ps.append(P{ x: 1, name: format("p{}", 1), w: 0.5 })
+  ps.append(P{ name: "two", x: 2, w: 1.5 })
+  let q = P{ x: 3, name: format("p{}", 3), w: 2.5 }
+  ps.append(q)
+  ps[1].x = ps[1].x + 40
+  ps[2].name = format("renamed{}", 9)
+  var t: i64 = 0
+  for p in ps { t += p.x + p.name.len }
+  return t + ps.len * 1000 + i64(ps[0].w + ps[1].w + ps[2].w)
+}
+func nums() -> string {
+  var fs = List<f64>{}
+  fs.append(1.25)
+  fs.append(2)
+  fs[1] *= 3.0
+  var bs = List<bool>{}
+  bs.append(true)
+  bs.append(fs[0] > 2.0)
+  var us = List<u8>{}
+  us.append(250)
+  us[0] = us[0] + 5
+  var ns = List<i64>{}
+  for i in 0..<20 { ns.append(i * i) }
+  let mid = ns[3..<6]
+  var acc: i64 = 0
+  for v in mid { acc += v }
+  return format("{} {} {} {} {} {} {} {}", fs[0], fs[1], bs[0], bs[1], us[0], ns.len, acc, mid.len)
+}
+func sumAll(xs: List<i64>) -> i64 {
+  var t: i64 = 0
+  for x in xs { t += x }
+  return t
+}
+func evens(n: i64) -> List<i64> {
+  var r = List<i64>{}
+  for i in 0..<n { if i % 2 == 0 { r.append(i) } }
+  return r
+}
+func main(ctx: Context) {
+  let s0 = strLive()
+  let c0 = collLive()
+  let a = names(5)
+  let b = people()
+  let c = nums()
+  let s1 = strLive() - s0
+  let c1 = collLive() - c0
+  ctx.io.println(format("{} {} {}", a, b, c))
+  ctx.io.println(format("live {} {}", s1, c1))
+  let e = evens(10)
+  ctx.io.println(format("{} {} {}", e.len, sumAll(e), sumAll(evens(7))))
+  var xs: List<P>
+  xs.append(P{ x: 5, name: "lit", w: 0.0 })
+  ctx.io.println(format("{} {}", xs.len, xs[0].name))
+}
+NLEOF
+cat > $SCRATCH/opo_nlist2.opo <<'NLEOF'
+profile app
+func build(n: i64) -> List<List<i64>> {
+  var rows = List<List<i64>>{}
+  for r in 0..<n {
+    var row = List<i64>{}
+    for c in 0..<n {
+      row.append(r * n + c)
+    }
+    rows.append(row)
+  }
+  return rows
+}
+func trace(m: List<List<i64>>) -> i64 {
+  var t: i64 = 0
+  var i: i64 = 0
+  for row in m {
+    t += row[i]
+    i += 1
+  }
+  return t
+}
+func total(m: List<List<i64>>) -> i64 {
+  var t: i64 = 0
+  for row in m {
+    for x in row {
+      t += x
+    }
+  }
+  return t
+}
+func main(ctx: Context) {
+  let m = build(3)
+  ctx.io.println(format("rows {}, cols {}, m[2][1] = {}", m.len, m[0].len, m[2][1]))
+  ctx.io.println(format("trace {}, total {}, halved {}", trace(m), total(m), total(m) >> 1))
+  ctx.io.println(collLive())
+}
+NLEOF
+cat > $SCRATCH/opo_nlist3.opo <<'NLEOF'
+profile app
+struct P {
+  x: i64
+  name: string
+}
+func main(ctx: Context) {
+  var m = List<List<i64>>{}
+  var r = List<i64>{}
+  r.append(1)
+  m.append(r)
+  r.append(2)
+  ctx.io.println(format("{} {}", m[0].len, r.len))
+  m[0].append(9)
+  ctx.io.println(format("{} {} {}", m[0].len, m[0][1], r[1]))
+  var ss = List<string>{}
+  ss.append(format("a{}", 1))
+  let b = strLive()
+  ss[0] = format("b{}", 2)
+  ctx.io.println(format("{} {}", ss[0], strLive() - b))
+  var ps = List<P>{}
+  ps.append(P{ x: 1, name: "n" })
+  ps[0].x = 7
+  ps[0].name = format("m{}", 3)
+  ctx.io.println(format("{} {}", ps[0].x, ps[0].name))
+  var ns = List<i64>{}
+  ns.append(5)
+  ns[0] += 3
+  ctx.io.println(ns[0])
+}
+NLEOF
+cat > $SCRATCH/opo_nmap.opo <<'NLEOF'
+profile app
+func count(words: string) -> string {
+  var m = Map<string, string>{}
+  for w in words.split(" ") {
+    let old = m.get(w) orelse ""
+    m.put(w, format("{}+", old))
+  }
+  m.put(format("k{}", 1), "v")
+  let a = m.get("a") orelse "none"
+  let z = m.get("zz") orelse "none"
+  var hits = 0
+  if let b = m.get("b") { hits = b.len }
+  return format("{} {} {} {}", m.len, a, z, hits)
+}
+func main(ctx: Context) {
+  let s0 = strLive()
+  let c0 = collLive()
+  let r = count("a b a c b a")
+  let s1 = strLive() - s0
+  let c1 = collLive() - c0
+  ctx.io.println(r)
+  ctx.io.println(format("{} {}", s1, c1))
+}
+NLEOF
+nlcheck() {  # $1 = file, $2 = expected (lines joined by |), $3 = what it shows
+  for be in run native obj; do
+    nlg=$(./build/opo $be $SCRATCH/$1 2>&1 | tr '\n' '|' || true)
+    if [ "$nlg" = "$2" ]; then
+      printf "  ok    %s: %s\n" "$be" "$3"
+    else
+      printf "  FAIL  %s %s printed: %s (want %s)\n" "$be" "$1" "$nlg" "$2"; status=1
+    fi
+  done
+}
+nlcheck opo_nlist.opo "32 3063 1.25 6 true false 255 20 50 3|live 1 1|5 20 12|1 lit|" \
+  "List<string|struct|f64|bool|u8|i64>: append, index, store, op=, for, join, sub-slice, param, result; freed"
+nlcheck opo_nlist2.opo "rows 3, cols 3, m[2][1] = 7|trace 12, total 36, halved 18|4|" \
+  "List<List<i64>> built, returned, passed, indexed twice and iterated"
+nlcheck opo_nlist3.opo "1 2|2 9 9|b2 0|7 m3|8|" \
+  "a List is a header by value over shared storage; a stored string replaces the old one"
+nlcheck opo_nmap.opo "4 +++ none 2|7 0|" \
+  "Map<string, string>: put (replacing), get orelse, if let get, len; keys and values freed"
+# an index, a store and a sub-slice past the end trap with F20's text and place
+for body in 'ctx.io.println(xs[k])|index -1 out of bounds for length 2 at $SCRATCH/opo_nltrap.opo:7:20' \
+            'xs[2] = 1|index 2 out of bounds for length 2 at $SCRATCH/opo_nltrap.opo:7:5' \
+            'xs[k] += 1|index -1 out of bounds for length 2 at $SCRATCH/opo_nltrap.opo:7:5' \
+            'ctx.io.println(xs[1..<5].len)|slice [1..5] out of bounds for length 2 at $SCRATCH/opo_nltrap.opo:7:20'; do
+  printf 'profile app\nfunc main(ctx: Context) {\n  var xs = List<i64>{}\n  xs.append(1)\n  xs.append(2)\n  var k = 0 - 1\n  %s\n  ctx.io.println("after")\n}\n' "${body%%|*}" \
+    > $SCRATCH/opo_nltrap.opo
+  want=$(eval "printf '%s' \"${body#*|}\"")
+  for be in run native obj; do
+    set +e
+    ./build/opo $be $SCRATCH/opo_nltrap.opo >$SCRATCH/nltrap.out 2>$SCRATCH/nltrap.err
+    nlrc=$?
+    set -e
+    if [ "$nlrc" != "0" ] && grep -qxF "opossum: $want" $SCRATCH/nltrap.err && ! grep -q after $SCRATCH/nltrap.out; then
+      printf "  ok    %s: \`%s\` traps: %s\n" "$be" "${body%%|*}" "${want% at *}"
+    else
+      printf "  FAIL  %s \`%s\`: rc %s, stderr %s\n" "$be" "${body%%|*}" "$nlrc" "$(tr '\n' ' ' < $SCRATCH/nltrap.err)"; status=1
+    fi
+  done
+done
+# what stays E9001 natively says where: a List field, a Map that is not of strings
+printf 'profile app\nstruct G {\n  rows: List<i64>\n}\nfunc main(ctx: Context) {\n  var g = G{ rows: List<i64>{} }\n  g.rows.append(1)\n  ctx.io.println(g.rows.len)\n}\n' > $SCRATCH/opo_nlfield.opo
+printf 'profile app\nfunc main(ctx: Context) {\n  var m = Map<string, i64>{}\n  m.put("a", 1)\n  ctx.io.println(m.len)\n}\n' > $SCRATCH/opo_nlmapi.opo
+if ./build/opo native $SCRATCH/opo_nlfield.opo 2>&1 | grep -q "opo_nlfield.opo:6:.*error\[E9001\]" &&
+   ./build/opo native $SCRATCH/opo_nlmapi.opo 2>&1 | grep -q "opo_nlmapi.opo:4:5: error\[E9001\].*a Map whose keys or values are not strings"; then
+  printf "  ok    native: a List field and a Map<string, i64> are located E9001s, as the C one is\n"
+else
+  printf "  FAIL  native List field / Map<string, i64>: %s / %s\n" "$(./build/opo native $SCRATCH/opo_nlfield.opo 2>&1 | head -1)" \
+    "$(./build/opo native $SCRATCH/opo_nlmapi.opo 2>&1 | head -1)"; status=1
+fi
+
+echo
 echo "== try/catch in a printed position renders its value (C backend) =="
 # format("{}", f() catch 0) gave the catch expression no type, so format chose
 # %s and handed printf an integer as a pointer: the program died before its
@@ -13630,9 +13857,10 @@ if [ "$aurc" -eq 0 ] && [ "$(tr '\n' ' ' < $SCRATCH/argsu.txt)" = "2 " ]; then
 else
   printf "  FAIL  C: unresolved short call gave: %s\n" "$(tr '\n' ' ' < $SCRATCH/argsu.txt)"; status=1
 fi
+# natively a List<Acc> element is an Acc in place now, so the bound call runs
 set +e; ./build/opo native $SCRATCH/opo_args_unres.opo >$SCRATCH/argsu.txt 2>&1; aurc=$?; set -e
-if [ "$aurc" -ne 0 ] && grep -q "error\[E9001\]" $SCRATCH/argsu.txt; then
-  printf "  ok    native: the same call is E9001, not a read of stale registers\n"
+if [ "$aurc" -eq 0 ] && [ "$(tr '\n' ' ' < $SCRATCH/argsu.txt)" = "2 " ]; then
+  printf "  ok    native: the same call on a List element binds its default (prints 2)\n"
 else
   printf "  FAIL  native: unresolved short call gave: %s\n" "$(tr '\n' ' ' < $SCRATCH/argsu.txt)"; status=1
 fi
