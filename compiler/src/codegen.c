@@ -8835,6 +8835,34 @@ char *codegen_c(Node *root, Diagnostics *out) {
       unsupported(g, it->tok, "this many top-level declarations");
       continue;
     }
+    /* `const UART0: *volatile u32 = ptrFromInt(0x0900_0000)` (§15): an
+     * integer constant cast to a pointer is a C address constant, so the
+     * declaration needs no code at run time */
+    if (type && (type->kind == ND_TYPE_PTR || type->kind == ND_TYPE_MANYPTR) && type->nkids) {
+      Node *v = (init && init->kind == ND_CALL && init->kids[0]->kind == ND_IDENT &&
+                 name_is(init->kids[0]->tok, "ptrFromInt") && call_argc(init) == 1)
+                    ? call_arg_n(init, 0) : NULL;
+      CTVal addr = v ? cteval(g->root, v) : (CTVal){0, 0, 0};
+      if (init && !addr.ok) {
+        unsupported(g, it->tok, "a top-level pointer whose value is not `ptrFromInt` of a constant");
+        continue;
+      }
+      bemit(&g->out, "static ");
+      emit_ctype(g, type);
+      bemit(&g->out, mutable_global ? " " : " const ");
+      bemit_tok(&g->out, it->tok);
+      bemit(&g->out, " = (");
+      emit_ctype(g, type);
+      char nb[48];
+      snprintf(nb, sizeof(nb), ")(uintptr_t)%lluULL;\n", (unsigned long long)addr.v);
+      bemit(&g->out, nb);
+      Node *pte = type->kids[0];
+      int sp = type->kind == ND_TYPE_PTR && pte->kind == ND_TYPE_NAME &&
+               (struct_find(g, pte->tok) || tagged_find(g, pte->tok));
+      g->gbind[g->ngbind++] = (Binding){it->tok, TY_INT, sp ? pte->tok : (Token){0}, sp,
+                                        (Token){0}, (Token){0}, 0, (Token){0}, type, 0, 0, 0, {0}};
+      continue;
+    }
     /* a C static initializer runs no code: a call, a collection constructor or
      * a reference to another object's value cannot be one. An integer that only
      * names other consts is folded below; everything else is reported. */

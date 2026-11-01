@@ -1,5 +1,6 @@
 #include "aarch64.h"
 #include "codegen.h"
+#include "comptime.h"
 #include "lexer.h"
 #include "mono.h"
 #include "num.h"
@@ -974,6 +975,7 @@ static Node *place_tnode(Asm *a, Node *e) {
     default: return NULL;
   }
 }
+static Node *top_ptr_const(Asm *a, Token name, Node **init);
 /* the `*T` / `[*]T` type of a pointer-valued expression, or NULL (not a
  * pointer, or an untyped `ptrFromInt(n)`) */
 static Node *ptr_tnode(Asm *a, Node *p) {
@@ -981,7 +983,7 @@ static Node *ptr_tnode(Asm *a, Node *p) {
   switch (p->kind) {
     case ND_IDENT: {
       int li = local_idx(a, p->tok);
-      t = li >= 0 ? a->lptrt[li] : NULL;
+      t = li >= 0 ? a->lptrt[li] : top_ptr_const(a, p->tok, NULL);
       break;
     }
     case ND_MEMBER: case ND_INDEX: t = place_tnode(a, p); break;
@@ -2925,6 +2927,18 @@ static void emit_trap_at(Asm *a, const char *what, Node *n) {
 
 /* ---- pointer expressions (§11d, §15, F2) ---------------------------------- */
 
+/* a top-level `const P: *T = ptrFromInt(n)`: a constant address, no storage */
+static Node *top_ptr_const(Asm *a, Token name, Node **init) {
+  for (int i = 0; a->root && i < a->root->nkids; i++) {
+    Node *it = a->root->kids[i];
+    if (it->kind != ND_VARDECL || !(it->flags & F_CONST) || !tok_eq(it->tok, name)) continue;
+    Node *t = decl_type(it);
+    if (!type_is_ptr(t)) return NULL;
+    if (init) *init = vardecl_init(it);
+    return t;
+  }
+  return NULL;
+}
 /* `bitCast(v, T)`'s T, or NULL */
 static Node *bitcast_type(Node *n) {
   if (n->kind != ND_CALL || n->kids[0]->kind != ND_IDENT || !name_is(n->kids[0]->tok, "bitCast") ||
@@ -3207,9 +3221,11 @@ static int takes_agg_addr(Node *n, int depth) {
   return 0;
 }
 /* ...and so, in such a program, a pointer becomes an integer only when it
- * cannot point into one: an address from ptrFromInt, or `&x` of a variable */
+ * cannot point into one: an address from ptrFromInt, a pointer constant, or
+ * `&x` of a variable */
 static int addr_as_int_ok(Asm *a, Node *p, Token at) {
   if (!a->addr_in_agg || is_ptr_from_int(p) ||
+      (p->kind == ND_IDENT && local_idx(a, p->tok) < 0 && top_ptr_const(a, p->tok, NULL)) ||
       (p->kind == ND_UNARY && p->tok.kind == TOK_AMP && p->nkids &&
        (p->kids[0]->kind == ND_IDENT || p->kids[0]->kind == ND_SELF)))
     return 1;
@@ -3314,6 +3330,26 @@ static void gen_expr_node(Asm *a, Node *n) {
       return;
     case ND_IDENT: {
       int off = local_off(a, n->tok);
+      Node *pinit = NULL;
+      if (off < 0 && top_ptr_const(a, n->tok, &pinit)) {
+        /* `const UART0: *volatile u32 = ptrFromInt(0x0900_0000)` is its address */
+        Node *v = (pinit && pinit->kind == ND_CALL && pinit->kids[0]->kind == ND_IDENT &&
+                   name_is(pinit->kids[0]->tok, "ptrFromInt") && call_argc(pinit) == 1)
+                      ? call_arg_n(pinit, 0) : NULL;
+        Node *ct = top_ptr_const(a, n->tok, NULL);
+        if (!layout_is_c(a, ct->kids[0])) {
+          unsupported(a, n->tok, "a pointer to a struct made from an address (natively each "
+                                 "field is an 8-byte slot, not at C's offset)");
+          return;
+        }
+        CTVal addr = v ? comptime_eval(a->root, v) : (CTVal){0, 0, 0};
+        if (addr.ok && !addr.is_bool) {
+          mov_imm(a, "x0", addr.v);
+          return;
+        }
+        unsupported(a, n->tok, "a pointer constant whose value is not `ptrFromInt` of a constant");
+        return;
+      }
       if (off < 0) { unsupported(a, n->tok, "this variable"); return; }
       int oi = local_idx(a, n->tok);
       if (a->lopt[oi]) { /* {has, val}: as one word it read the presence flag */

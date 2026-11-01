@@ -5536,18 +5536,45 @@ if [ "$f2aic" = "4|2|" ] && [ "$f2aix" -ne 0 ] &&
 else
   printf "  FAIL  addresses as integers: C %s, native exit %s, %s\n" "$f2aic" "$f2aix" "$(tr '\n' ' ' < $SCRATCH/f2ai.txt)"; status=1
 fi
-# On bare metal (opo elf, QEMU virt): the UART written through a
-# `*volatile u32` from ptrFromInt(0x0900_0000) (each character one 32-bit
-# store) and through a `*volatile u8`; a `*Ring` and its fields; fence()
+# §15's own `const UART0: *volatile u32 = ptrFromInt(0x0900_0000)` was E9001
+# in C ("not a compile-time constant") and natively. It is a constant address:
+# a C address constant (no code runs to set it) and natively the literal
+cat > $SCRATCH/opo_f2top.opo <<'PTEOF'
+profile app
+const BASE: *u64 = ptrFromInt(0x0900_0000)
+const NEXT: *volatile u32 = ptrFromInt(0x0900_0000 + 0x18)
+func main(ctx: Context) {
+  println(intFromPtr(BASE))
+  println(intFromPtr(NEXT) - intFromPtr(BASE))
+  let p = BASE
+  println(intFromPtr(p) + 4096)
+}
+PTEOF
+for b in run native obj; do
+  f2to=$(OPO_TMP_PREFIX=$SCRATCH/f2top_$b ./build/opo $b $SCRATCH/opo_f2top.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$f2to" = "150994944|24|150999040|" ]; then
+    printf "  ok    %s: a top-level pointer constant is its address\n" "$b"
+  else
+    printf "  FAIL  %s top-level pointer constant: %s\n" "$b" "$f2to"; status=1
+  fi
+done
+if grep -q 'static uint32_t volatile\* const NEXT = (uint32_t volatile\*)(uintptr_t)150994968ULL;' $SCRATCH/f2top_run.c 2>/dev/null; then
+  printf "  ok    C: the pointer constant is a static address constant, set by no code\n"
+else
+  printf "  FAIL  C: the pointer constant was emitted as %s\n" "$(grep 'NEXT =' $SCRATCH/f2top_run.c 2>/dev/null)"; status=1
+fi
+# On bare metal (opo elf, QEMU virt): the UART written through §15's
+# `const UART0: *volatile u32 = ptrFromInt(0x0900_0000)` (each character one
+# 32-bit store) and through a `*volatile u8`; a `*Ring` and its fields; fence()
 cat > $SCRATCH/opo_f2elf.opo <<'PTEOF'
 profile core
+const UART0: *volatile u32 = ptrFromInt(0x0900_0000)
 struct Ring {
   head: u64
   tail: u64
 }
 func putc(c: byte) {
-  let uart: *volatile u32 = ptrFromInt(0x0900_0000)
-  *uart = u32(c)
+  *UART0 = u32(c)
 }
 func puts(s: string) {
   for c in s { putc(c) }
@@ -5558,7 +5585,7 @@ func main() {
   let b: *volatile u8 = ptrFromInt(0x0900_0000)
   volatileStore(b, u8(79))
   *b = u8(75)
-  volatileStore(b, u8(10))
+  volatileStore(UART0, u32(10))
   var r = Ring{ head: 1, tail: 2 }
   let rp = &r
   bump(&r.head, 40)
@@ -5566,6 +5593,7 @@ func main() {
   fence()
   println(r.head + r.tail)
   println(sizeOf(Ring) + alignOf(u32))
+  println(intFromPtr(UART0))
 }
 PTEOF
 if ./build/opo elf $SCRATCH/opo_f2elf.opo -o $SCRATCH/opo_f2elf.elf >$SCRATCH/f2elf_build.txt 2>&1; then
@@ -5575,9 +5603,9 @@ if ./build/opo elf $SCRATCH/opo_f2elf.opo -o $SCRATCH/opo_f2elf.elf >$SCRATCH/f2
     sleep 3
     kill "$f2qp" >/dev/null 2>&1; wait "$f2qp" 2>/dev/null
     grep -v '^qemu-system-aarch64: ' $SCRATCH/opo_f2elf_q.txt | tr -d '\r' > $SCRATCH/opo_f2elf_got.txt || true
-    printf 'mmio up\nOK\n83\n20\n' > $SCRATCH/opo_f2elf_want.txt
+    printf 'mmio up\nOK\n83\n20\n150994944\n' > $SCRATCH/opo_f2elf_want.txt
     if cmp -s $SCRATCH/opo_f2elf_got.txt $SCRATCH/opo_f2elf_want.txt; then
-      printf "  ok    opo elf: the UART through a *volatile u32 and a *volatile u8, a *Ring, under QEMU\n"
+      printf "  ok    opo elf: the UART through a const *volatile u32 and a *volatile u8, under QEMU\n"
     else
       printf "  FAIL  opo elf MMIO under QEMU printed: %s\n" "$(tr '\n' '|' < $SCRATCH/opo_f2elf_got.txt)"; status=1
     fi
