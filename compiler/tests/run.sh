@@ -2664,11 +2664,11 @@ if command -v clang >/dev/null 2>&1; then
   cat > $SCRATCH/opo_arm_prog.opo <<'PROG'
 profile app
 func gcd(a: i32, b: i32) -> i32 { if b == 0 { return a }  return gcd(b, a % b) }
-func run() -> i32 {
+func run() -> i64 {
   var total = 0
   var i = 1
   while i <= 10 { total += i  i += 1 }
-  return total + gcd(48, 60)
+  return total + i64(gcd(48, 60))
 }
 PROG
   ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_prog.opo > $SCRATCH/opo_arm.s 2>/dev/null || true
@@ -2727,7 +2727,7 @@ PROG
   # native for-in over integer ranges
   cat > $SCRATCH/opo_arm_for.opo <<'PROG'
 profile app
-func run() -> i32 {
+func run() -> i64 {
   var s = 0
   for i in 0..<5 { s += i }
   for j in 1..=4 { s += j }
@@ -2801,13 +2801,13 @@ PROG
   # native string ops: len / == / index / substring
   cat > $SCRATCH/opo_arm_str.opo <<'PROG'
 profile app
-func run() -> i32 {
+func run() -> i64 {
   let s = "abcdef"
   var acc = 0
   if s == "abcdef" { acc += 1 }
   if s[0..<3] == "abc" { acc += 1 }
   acc = acc + s.len
-  acc = acc + s[0]
+  acc = acc + i64(s[0])
   return acc
 }
 PROG
@@ -2920,9 +2920,9 @@ func run() -> i32 {
   ps.append(Pt{ x: 10, y: 20 })
   let a = ps[0]
   let b = ps[1]
-  var sum = 0
+  var sum: i32 = 0
   for q in ps { sum = sum + q.x + q.y }
-  return a.x + b.y + sum + ps.len
+  return a.x + b.y + sum + i32(ps.len)
 }
 PROG
   ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_los.opo > $SCRATCH/opo_arm_los.s 2>/dev/null || true
@@ -2969,7 +2969,7 @@ func run() -> i32 {
   }
   var t = 0
   if hits == 1 || xs.len == 99 { t = 40 }
-  return t + hits
+  return i32(t + hits)
 }
 PROG
   ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_sc.opo > $SCRATCH/opo_arm_sc.s 2>/dev/null || true
@@ -3102,7 +3102,7 @@ func run() -> i32 {
     if j == 6 { break }
     t = t + 10
   }
-  return t + i
+  return i32(t + i)
 }
 PROG
   ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_arm_bc.opo > $SCRATCH/opo_arm_bc.s 2>/dev/null || true
@@ -8910,7 +8910,7 @@ func run() -> i32 {
     if j == 5 { break }
     t = t + 10
   }
-  return t
+  return i32(t)
 }
 SBEOF
 ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_shbc.opo > $SCRATCH/opo_shbc.s 2>/dev/null
@@ -16847,6 +16847,110 @@ sh_sema mixset E0012 4:2 'cannot assign a value of a different type to `b`' 'fun
  var b: u8 = 2
  b = a
  println(b) }'
+
+# F53: two numbers of different types under one operator are the bootstrap's
+# E0011 (E0045 for a float constant against an integer), in its words and at
+# the operator: `var a: u8 = 5`, `var b: i64 = 3`, `println(a + b)` printed 8,
+# and `c * d` of an i32 and an i64 printed 35. A type the self-hosted backend
+# cannot be sure of is not judged, as the bootstrap judges nothing it cannot
+# type. E0012 now covers inferred types too: with `let a = 300`, `var b: u8 =
+# a` and `take(a)` for `func take(x: u8)` both printed 300.
+sh_sema mixadd E0011 5:13 'mixing `u8` and `i64` needs an explicit conversion (e.g. `i64(x)`)' 'func main(ctx: Context) {
+  var a: u8 = 5
+  var b: i64 = 3
+  println(a + b)
+}'
+sh_sema mixmul E0011 5:13 'mixing `i32` and `i64` needs an explicit conversion (e.g. `i64(x)`)' 'func main(ctx: Context) {
+  var c: i32 = 5
+  var d: i64 = 7
+  println(c * d)
+}'
+sh_sema mixcmp E0011 5:15 'mixing `i32` and `i64` needs an explicit conversion (e.g. `i64(x)`)' 'func f() -> i32 { return 3 }
+func main(ctx: Context) {
+  let x: i64 = 5
+  println(f() == x)
+}'
+sh_sema mixlen E0011 5:13 'mixing `i32` and `i64` needs an explicit conversion (e.g. `i64(x)`)' 'func main(ctx: Context) {
+  let s = "abc"
+  var a: i32 = 1
+  println(a + s.len)
+}'
+sh_sema mixbyte E0011 5:16 'mixing `u8` and `i32` needs an explicit conversion (e.g. `i32(x)`)' 'func main(ctx: Context) {
+  let s = "abc"
+  var a: i32 = 1
+  println(s[0] | a)
+}'
+sh_sema mixfield E0011 6:15 'mixing `u16` and `i64` needs an explicit conversion (e.g. `i64(x)`)' 'struct P { x: u16 }
+func main(ctx: Context) {
+  let p = P{ x: 4 }
+  let y: i64 = 5
+  println(p.x * y)
+}'
+sh_sema mixflt E0011 5:13 'mixing `f32` and `f64` needs an explicit conversion (e.g. `f64(x)`)' 'func main(ctx: Context) {
+  let a: f32 = 1.5
+  let b: f64 = 2.5
+  println(a + b)
+}'
+sh_sema mixflit E0045 4:13 'a float literal cannot be used where `i64` is required (§6: no silent narrowing — write an integer, or convert explicitly)' 'func main(ctx: Context) {
+  let a: i64 = 3
+  println(a + 1.5)
+}'
+sh_sema mixaug E0011 5:5 'mixing `i32` and `i64` needs an explicit conversion (e.g. `i64(x)`)' 'func main(ctx: Context) {
+  var t: i32 = 0
+  let b: i64 = 2
+  t += b
+  println(t)
+}'
+sh_sema mixfor E0011 5:34 'mixing `i64` and `i32` needs an explicit conversion (e.g. `i32(x)`)' 'func main(ctx: Context) {
+  let s = "abc"
+  let k: i32 = 1
+  for i in 0..<s.len { println(i + k) }
+}'
+sh_sema mixchar E0011 5:13 'mixing `char` and `i64` needs an explicit conversion (e.g. `i64(x)`)' 'func main(ctx: Context) {
+  let x: i64 = 5
+  let c: char = '"'"'b'"'"'
+  println(c == x)
+}'
+sh_sema infinit E0012 4:7 'cannot initialize `b` with a value of a different type' 'func main(ctx: Context) {
+  let a = 300
+  var b: u8 = a
+  println(b)
+}'
+sh_sema infarg E0012 5:16 'parameter `x` of `take` is `u8`, but this value is `i64` (§6: no implicit numeric conversion; convert it explicitly with `u8(…)`)' 'func take(x: u8) -> u8 { return x }
+func main(ctx: Context) {
+  let a = 300
+  println(take(a))
+}'
+sh_sema infset E0012 6:3 'cannot assign a value of a different type to `b`' 'func main(ctx: Context) {
+  let s = "abc"
+  let n = s.len
+  var b: u8 = 1
+  b = n
+  println(b)
+}'
+# …while what the bootstrap accepts still compiles: constants adapt to either
+# side (a char literal too), an i64 counter meets .len, a u8 meets a byte
+cat > $SCRATCH/f28_mixok.opo <<'PROG'
+profile app
+struct P { x: u16 }
+func half(v: f32) -> f32 { return v / 2 }
+func main(ctx: Context) {
+  let s = "hello"
+  let b: u8 = 104
+  let f: f32 = 3.0
+  let p = P{ x: 7 }
+  var i = 0
+  var n: i64 = 0
+  while i < s.len {
+    if s[i] == b || s[i] == 'l' { n = n + 1 }
+    i = i + 1
+  }
+  let w: u16 = p.x * 2 + 1
+  println(format("{} {} {} {} {}", n, half(f) + 1, w, s[0] - b, b + 'a' - 'a'))
+}
+PROG
+sh_runs mixok '3 2.5 15 0 104|'
+sh_same mixok
 
 echo
 if [ "$status" -eq 0 ]; then

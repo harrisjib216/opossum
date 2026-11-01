@@ -69,6 +69,8 @@ struct Arm {
   fnOwner: List<string>      // parallel to fnNames: the struct a method belongs to ("" = free)
   okBig: List<i32>           // literals of 2^63 or more that meet a u64 (see vFits)
   explNames: List<string>    // the current function's parameters and lets declared with a type
+  sureNames: List<string>    // the current function's locals whose number type is sure (numSure)
+  sureTypes: List<string>    // parallel to sureNames: that type
   scopePtr: List<bool>       // parallel to scopeNames: the local holds a pointer (`*T`, `&x`)
   fnPtrs: List<bool>         // parallel to fnNames: it returns a pointer `*T`
   sfPtr: List<bool>          // parallel to sfStruct: the field is a pointer `*T`
@@ -1576,6 +1578,7 @@ struct Arm {
       self.collect(p, initDone)
     }
     if n.kind == NK.param || n.kind == NK.letd || n.kind == NK.forst {
+      if n.text.len > 0 && self.off(n.text) >= 0 { self.resure(p, i) }
       if n.text.len > 0 && self.off(n.text) < 0 {
         var ty = "i32"
         var kind: i32 = 0
@@ -1623,6 +1626,11 @@ struct Arm {
           self.fixedArr.append(n.text)
         }
         if (n.kind == NK.param || n.kind == NK.letd) && n.typ != "" { self.explNames.append(n.text) }
+        let sty = self.declSure(p, i, isOpt, isPtr)
+        if sty != "" {
+          self.sureNames.append(n.text)
+          self.sureTypes.append(sty)
+        }
         self.cursor = self.cursor + size
         if n.typ == "[]" || (n.kind == NK.letd && n.typ == "" && n.first != -1 &&
                              p.nodes[p.kid(i, 0)].kind == NK.arraylit) {
@@ -3780,6 +3788,8 @@ struct Arm {
     self.scopePtr = List<bool>{}
     self.fixedArr = List<string>{}
     self.explNames = List<string>{}
+    self.sureNames = List<string>{}
+    self.sureTypes = List<string>{}
     self.tmpNodes = List<i32>{}
     self.tmpOffs = List<i32>{}
     self.defNodes = List<i32>{}
@@ -4000,11 +4010,289 @@ struct Arm {
     }
     return t
   }
-  // the integer type of v when it is DECLARED, not inferred: a parameter or a
-  // let/var written with its type, a struct field, a function's result, or a
-  // conversion T(x); "" otherwise. Where it is inferred this backend's types
-  // are not always the bootstrap's, so only a declared one is judged.
+  // ---- §6: no implicit numeric conversion -----------------------------------
+  // The number type the bootstrap's sema gives expression i, where this
+  // backend can be sure of it: "" for an untyped integer constant, "~f" for
+  // an untyped float constant, the type's name, or "?" when it cannot tell.
+  // numType() is what code is generated with; it says "i32" for anything it
+  // cannot type, so it cannot say when two operands differ. Where the
+  // bootstrap does not know a type, neither does this: a char literal, a
+  // field past a struct's 48th, a method past its 256th (src/sema.c's
+  // StructSig) — its checks pass there, and so do these.
+  func numSure(self: *Arm, p: *Parser, i: i32) -> string {
+    if i < 0 { return "?" }
+    let n = p.nodes[i]
+    if n.kind == NK.num {
+      if n.text.len > 0 && n.text[0] == '\'' { return "?" }   // untyped, and unjudged
+      if self.isFloatLit(n.text) { return "~f" }
+      return ""
+    }
+    if n.kind == NK.name {
+      let t = self.sureOf(n.text)
+      if self.isNumName(t) { return t }
+      return "?"
+    }
+    if n.kind == NK.unop {
+      if n.text == "-" || n.text == "~" { return self.numSure(p, p.kid(i, 0)) }
+      return "?"
+    }
+    if n.kind == NK.binop {
+      let op = n.text
+      if op == "<<" || op == ">>" { return self.numSure(p, p.kid(i, 0)) }   // the count does not type it
+      if !self.isMixOp(op) || self.isCmpOp(op) { return "?" }
+      return self.unifySure(self.numSure(p, p.kid(i, 0)), self.numSure(p, p.kid(i, 1)))
+    }
+    if n.kind == NK.member {
+      if self.isChain(p, i) || !self.typeKnown(p, p.kid(i, 0)) { return "?" }
+      let bt = self.exprType(p, p.kid(i, 0))
+      if n.text == "len" && (bt == "string" || bt == "List" || bt == "Map") { return "i64" }   // §11d
+      let ft = self.knownField(bt, n.text)
+      if self.isNumName(ft) && !self.fieldIsOpt(bt, n.text) && !self.fieldIsPtr(bt, n.text) { return ft }
+      return "?"
+    }
+    if n.kind == NK.index {
+      let base = p.kid(i, 0)
+      if p.nodes[p.kid(i, 1)].kind == NK.range || !self.typeKnown(p, base) { return "?" }
+      if self.exprType(p, base) == "string" { return "u8" }   // a string's byte (§5)
+      var et = ""
+      if p.nodes[base].kind == NK.name && self.hasName(self.explNames, p.nodes[base].text) {
+        et = self.localElem(p.nodes[base].text)     // `xs: []u8`, `List<i32>`, `[4]i64`
+      } else if p.nodes[base].kind == NK.member {
+        let mbt = self.exprType(p, p.kid(base, 0))
+        if self.knownField(mbt, p.nodes[base].text) != "" { et = self.fieldElem(mbt, p.nodes[base].text) }
+      }
+      if self.isNumName(et) { return et }
+      return "?"
+    }
+    if n.kind == NK.call {
+      if n.text.len > 0 {
+        if self.isPrimType(n.text) && p.kidCount(i) == 1 { return n.text }   // T(x)
+        if n.text == "wrapTruncate" && p.kidCount(i) == 2 && self.isPrimType(p.nodes[p.kid(i, 0)].text) {
+          return p.nodes[p.kid(i, 0)].text
+        }
+        if self.off(n.text) >= 0 { return "?" }      // a lambda held in a local
+        let fr = self.ownRet("", n.text)
+        if self.isNumName(fr) { return fr }
+        return "?"
+      }
+      let st = self.recvStruct(p, i)
+      let callee = n.first
+      if callee >= 0 && p.nodes[callee].kind == NK.member && p.nodes[callee].text == "toInt" &&
+         self.typeKnown(p, p.kid(callee, 0)) && self.exprType(p, p.kid(callee, 0)) == "string" { return "i64" }
+      if st != "" {
+        let mr = self.ownRet(st, p.nodes[callee].text)
+        if self.isNumName(mr) { return mr }
+      }
+      return "?"
+    }
+    if n.kind == NK.tryx { return self.numSure(p, p.kid(i, 0)) }
+    return "?"
+  }
+  // does the bootstrap's sema know the type of expression i (a number's,
+  // or any other)? Where it does not, it judges nothing built on it.
+  func typeKnown(self: *Arm, p: *Parser, i: i32) -> bool {
+    if i < 0 { return false }
+    let n = p.nodes[i]
+    if n.kind == NK.str_ || n.kind == NK.structlit || n.kind == NK.arraylit { return true }
+    if n.kind == NK.name { return self.off(n.text) >= 0 && self.sureOf(n.text) != "" }
+    if n.kind == NK.member {
+      if self.isChain(p, i) || !self.typeKnown(p, p.kid(i, 0)) { return false }
+      let bt = self.exprType(p, p.kid(i, 0))
+      if n.text == "len" && (bt == "string" || bt == "List" || bt == "Map") { return true }
+      return self.knownField(bt, n.text) != ""
+    }
+    if n.kind == NK.index { return self.typeKnown(p, p.kid(i, 0)) }
+    if n.kind == NK.call {
+      if n.text == "format" { return true }
+      if n.text.len > 0 && self.off(n.text) < 0 && !self.isPrimType(n.text) && n.text != "wrapTruncate" {
+        return self.ownRet("", n.text) != "?"
+      }
+      if n.text.len == 0 {
+        let st = self.recvStruct(p, i)
+        if st != "" { return self.ownRet(st, p.nodes[n.first].text) != "?" }
+      }
+    }
+    if n.kind == NK.binop && (self.isCmpOp(n.text) || n.text == "&&" || n.text == "||") { return true }
+    if n.kind == NK.unop && n.text == "!" { return true }
+    if n.kind == NK.tryx { return self.typeKnown(p, p.kid(i, 0)) }
+    return self.numSure(p, i) != "?"
+  }
+  // the struct whose method call i is, where the bootstrap knows it ("" if not)
+  func recvStruct(self: *Arm, p: *Parser, i: i32) -> string {
+    let callee = p.nodes[i].first
+    if callee < 0 || p.nodes[callee].kind != NK.member { return "" }
+    let recv = p.kid(callee, 0)
+    if p.nodes[recv].kind == NK.name && self.isStructName(p.nodes[recv].text) &&
+       self.off(p.nodes[recv].text) < 0 { return p.nodes[recv].text }   // a static method
+    if !self.typeKnown(p, recv) { return "" }
+    let st = self.exprType(p, recv)
+    if self.isStructName(st) { return st }
+    return ""
+  }
+  // the declared type of field f of struct st, where the bootstrap's sema
+  // knows it: it keeps a struct's first 48 fields
+  func knownField(self: *Arm, st: string, f: string) -> string {
+    if !self.isStructName(st) || !self.hasField(st, f) || self.fieldIndex(st, f) >= 48 { return "" }
+    return self.fieldType(st, f)
+  }
+  func sureOf(self: *Arm, name: string) -> string {
+    var k = 0
+    while k < self.sureNames.len {
+      if self.sureNames[k] == name { return self.sureTypes[k] }
+      k = k + 1
+    }
+    return ""
+  }
+  func isNumName(self: *Arm, t: string) -> bool { return self.isIntName(t) || self.isFloat(t) }
+  // a name declared again (a sibling block's `let x`, a second `for i`) shares
+  // the first one's frame slot; where its type is not the same one, neither
+  // is sure any more (sureOf is by name)
+  func resure(self: *Arm, p: *Parser, i: i32) {
+    let n = p.nodes[i]
+    var opt = n.opt
+    if n.kind == NK.letd { opt = self.letIsOpt(p, i) }
+    let ptr = n.ptr || (n.kind == NK.letd && n.typ == "" && n.first != -1 && self.isPtrExpr(p, p.kid(i, 0)))
+    let again = self.declSure(p, i, opt, ptr)
+    var k: i32 = 0
+    while k < i32(self.sureNames.len) {
+      if self.sureNames[k] == n.text && self.sureTypes[k] != again { self.sureTypes[k] = "" }
+      k = k + 1
+    }
+  }
+  // where the bootstrap locates a value: at its first token (an operator's
+  // left operand, a member's or an index's base)
+  func firstOf(self: *Arm, p: *Parser, v: i32) -> i32 {
+    let n = p.nodes[v]
+    if (n.kind == NK.binop || n.kind == NK.member || n.kind == NK.index) && p.kid(v, 0) >= 0 {
+      return self.firstOf(p, p.kid(v, 0))
+    }
+    if n.kind == NK.call && n.text.len == 0 && n.first >= 0 { return self.firstOf(p, n.first) }
+    return v
+  }
+  func isCmpOp(self: *Arm, op: string) -> bool {
+    return op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">="
+  }
+  // the operators whose two operands have one type (§6): arithmetic, bitwise
+  // (not a shift: its count may be any integer type), wrapping, comparisons
+  func isMixOp(self: *Arm, op: string) -> bool {
+    return op == "+" || op == "-" || op == "*" || op == "/" || op == "%" ||
+           op == "&" || op == "|" || op == "^" || self.isWrapOp(op) || self.isCmpOp(op)
+  }
+  // the type of `a op b` from its operands' sure types, as the bootstrap's
+  // unify_numeric: a constant adapts to the other side (an integer one to a
+  // float too); two types are one, or the result is unknown ("?")
+  func unifySure(self: *Arm, a: string, b: string) -> string {
+    if a == "?" || b == "?" { return "?" }
+    if a == "" && b == "" { return "" }
+    if (a == "" || a == "~f") && (b == "" || b == "~f") { return "~f" }
+    if a == "" { return b }
+    if b == "" { return a }
+    if a == "~f" {
+      if self.isFloat(b) { return b }
+      return "?"
+    }
+    if b == "~f" {
+      if self.isFloat(a) { return a }
+      return "?"
+    }
+    if self.normInt(a) == self.normInt(b) { return a }
+    return "?"
+  }
+  // the declared result of `owner`'s function `name` ("" = a free function)
+  // when it is a plain number, "+" for any other result; "?" where the
+  // bootstrap's sema does not know it: no such function, or a method past
+  // its struct's 256th
+  func ownRet(self: *Arm, owner: string, name: string) -> string {
+    var k = 0
+    var nth: i32 = 0
+    while k < self.fnNames.len {
+      if self.fnNames[k] == name && self.fnOwner[k] == owner {
+        if owner != "" && nth >= 256 { return "?" }
+        if self.fnOpts[k] || self.fnPtrs[k] || !self.isNumName(self.fnRets[k]) { return "+" }
+        return self.fnRets[k]
+      }
+      if owner != "" && self.fnOwner[k] == owner { nth = nth + 1 }
+      k = k + 1
+    }
+    return "?"
+  }
+  // the type of a parameter, a `let`/`var` or a `for` variable at node i, as
+  // the bootstrap's sema gives it: a number's name, "+" for any other type it
+  // knows (a string, a struct, a pointer, an optional), "" when it does not.
+  // An unannotated binding of a constant takes the default type, i64 or f64
+  // (§3).
+  func declSure(self: *Arm, p: *Parser, i: i32, opt: bool, ptr: bool) -> string {
+    let n = p.nodes[i]
+    if n.kind == NK.param || (n.kind == NK.letd && n.typ != "") {
+      if opt || ptr || !self.isNumName(n.typ) { return "+" }   // `self` too
+      return n.typ
+    }
+    if n.kind == NK.letd && n.first != -1 {
+      let init = p.kid(i, 0)
+      var t = "?"
+      if !opt && !ptr { t = self.numSure(p, init) }
+      if t == "~f" { return "f64" }
+      if t == "" && self.plainConst(p, init) { return "i64" }
+      if self.isNumName(t) { return t }
+      if t == "?" && self.typeKnown(p, init) { return "+" }
+      return ""
+    }
+    if n.kind == NK.forst {
+      let iter = p.kid(i, 0)
+      var t = ""
+      if p.nodes[iter].kind == NK.range {
+        let lo = p.kid(iter, 0)
+        let hi = p.kid(iter, 1)
+        t = self.unifySure(self.numSure(p, lo), self.numSure(p, hi))
+        if t == "" && self.plainConst(p, lo) && self.plainConst(p, hi) { t = "i64" }
+      } else if self.typeKnown(p, iter) && self.exprType(p, iter) == "string" {
+        t = "u8"                                   // a string's bytes (§5)
+      }
+      if self.isNumName(t) { return t }
+    }
+    return ""
+  }
+  // a constant the bootstrap gives the default type when a binding holds it:
+  // number literals (not a char one), - ~ and arithmetic of them, and a
+  // shift of one (`1 << n`)
+  func plainConst(self: *Arm, p: *Parser, i: i32) -> bool {
+    if i < 0 { return false }
+    let n = p.nodes[i]
+    if n.kind == NK.num { return n.text.len > 0 && n.text[0] != '\'' }
+    if n.kind == NK.unop && (n.text == "-" || n.text == "~") { return self.plainConst(p, p.kid(i, 0)) }
+    if n.kind == NK.binop && (n.text == "<<" || n.text == ">>") { return self.plainConst(p, p.kid(i, 0)) }
+    if n.kind == NK.binop && (n.text == "+" || n.text == "-" || n.text == "*" || n.text == "/" ||
+                              n.text == "%" || n.text == "&" || n.text == "|" || n.text == "^") {
+      return self.plainConst(p, p.kid(i, 0)) && self.plainConst(p, p.kid(i, 1))
+    }
+    return false
+  }
+  // two operands of one operator (at node `at`) with these sure types: the
+  // bootstrap's E0011 when they differ, and E0045 for a float constant
+  // against an integer, in its words, at the operator. `var a: u8 = 5`,
+  // `var b: i64 = 3`, `a + b` printed 8.
+  func vMix(self: *Arm, p: *Parser, at: i32, l: string, r: string) {
+    if l == "?" || r == "?" || l == "" || r == "" || (l == "~f" && r == "~f") { return }
+    if l == "~f" || r == "~f" {
+      var t = l
+      if l == "~f" { t = r }
+      if self.isIntName(t) {
+        self.semaErr(p, at, "E0045", format("a float literal cannot be used where `{}` is required (§6: no silent narrowing — write an integer, or convert explicitly)", t))
+      }
+      return
+    }
+    if self.normInt(l) != self.normInt(r) {
+      self.semaErr(p, at, "E0011", format("mixing `{}` and `{}` needs an explicit conversion (e.g. `{}(x)`)", l, r, r))
+    }
+  }
+  // the integer type of v: the one numSure() is sure of (a local inferred as
+  // the bootstrap infers it, `let a = 300` an i64, `.len`, `s[i]`, `a + b`),
+  // else one that is DECLARED — a parameter or a let/var written with its
+  // type, a struct field, a function's result, or a conversion T(x); ""
+  // otherwise. Where this backend's inference is not sure, nothing is judged.
   func declInt(self: *Arm, p: *Parser, v: i32) -> string {
+    let st = self.numSure(p, v)                 // inferred as the bootstrap infers it
+    if self.isIntName(st) && st != "char" { return st }
     let n = p.nodes[v]
     var t = ""
     if n.kind == NK.name && self.off(n.text) >= 0 && self.hasName(self.explNames, n.text) {
@@ -4031,8 +4319,8 @@ struct Arm {
     let hint = format("(§6: no implicit numeric conversion; convert it explicitly with `{}(…)`)", t)
     if kind == 0 { self.semaErr(p, at, "E0012", format("cannot initialize `{}` with a value of a different type", name)) }
     else if kind == 1 { self.semaErr(p, at, "E0012", format("cannot assign a value of a different type to `{}`", name)) }
-    else if kind == 2 { self.semaErr(p, v, "E0012", format("parameter `{}` of `{}` is `{}`, but this value is `{}` {}", name, owner, t, vt, hint)) }
-    else { self.semaErr(p, v, "E0012", format("the return type of `{}` is `{}`, but this value is `{}` {}", owner, t, vt, hint)) }
+    else if kind == 2 { self.semaErr(p, self.firstOf(p, v), "E0012", format("parameter `{}` of `{}` is `{}`, but this value is `{}` {}", name, owner, t, vt, hint)) }
+    else { self.semaErr(p, self.firstOf(p, v), "E0012", format("the return type of `{}` is `{}`, but this value is `{}` {}", owner, t, vt, hint)) }
   }
   // `fn` names free functions only, no method (arguments are matched by name)
   func freeOnly(self: *Arm, fn: string) -> bool {
@@ -4705,9 +4993,15 @@ struct Arm {
       if n.text != "<<=" && n.text != ">>=" {
         self.vInto(p, p.kid(i, 1), lvt)       // `a += b` is `a = a + b`
       }
-      if n.text == "=" && p.nodes[lv].kind == NK.name && !self.isOptName(p.nodes[lv].text) &&
-         self.hasName(self.explNames, p.nodes[lv].text) {
-        self.vTyped(p, p.kid(i, 1), lvt, lv, 1, p.nodes[lv].text, "")
+      if n.text == "=" && p.nodes[lv].kind == NK.name && !self.isOptName(p.nodes[lv].text) {
+        var tt = ""                            // the target's type: declared, or sure
+        if self.hasName(self.explNames, p.nodes[lv].text) { tt = lvt }
+        else if self.isIntName(self.numSure(p, lv)) { tt = self.numSure(p, lv) }
+        if tt != "" { self.vTyped(p, p.kid(i, 1), tt, lv, 1, p.nodes[lv].text, "") }
+      }
+      // `t op= v` is `t = t op v` (§6): one type, as for the operator
+      if self.isAugOp(n.text) && n.text != "<<=" && n.text != ">>=" && !optLv {
+        self.vMix(p, i, self.numSure(p, lv), self.numSure(p, p.kid(i, 1)))
       }
       if n.text == "=" { self.vStructCopy(p, i, self.structVal(p, lv)) }
 
@@ -5108,6 +5402,7 @@ struct Arm {
     }
     self.vExpr(p, p.kid(i, 0))
     self.vExpr(p, p.kid(i, 1))
+    if self.isMixOp(op) { self.vMix(p, i, self.numSure(p, p.kid(i, 0)), self.numSure(p, p.kid(i, 1))) }
     let lt = self.exprType(p, p.kid(i, 0))
     let rt = self.exprType(p, p.kid(i, 1))
     if op == "==" || op == "!=" {
@@ -5457,6 +5752,8 @@ struct Arm {
     self.scopePtr = List<bool>{}
     self.fixedArr = List<string>{}
     self.explNames = List<string>{}
+    self.sureNames = List<string>{}
+    self.sureTypes = List<string>{}
     self.tmpNodes = List<i32>{}
     self.tmpOffs = List<i32>{}
     self.defNodes = List<i32>{}
@@ -5741,6 +6038,8 @@ struct Arm {
     self.scopePtr = List<bool>{}
     self.fixedArr = List<string>{}
     self.explNames = List<string>{}
+    self.sureNames = List<string>{}
+    self.sureTypes = List<string>{}
     self.tmpNodes = List<i32>{}
     self.tmpOffs = List<i32>{}
     self.cursor = 16
@@ -6900,7 +7199,7 @@ func newArm() -> Arm {
     freestanding: false, testMode: false,
     loopId: 0, loopKind: 0, curStruct: "", fnName: "", fnTest: 0, lbl: 0,
     errs: List<string>{}, visNames: List<string>{}, visLam: 0, visBase: 0,
-    arrNames: List<string>{}, optNames: List<string>{}, fnOpts: List<bool>{}, fnOwner: List<string>{}, okBig: List<i32>{}, explNames: List<string>{},
+    arrNames: List<string>{}, optNames: List<string>{}, fnOpts: List<bool>{}, fnOwner: List<string>{}, okBig: List<i32>{}, explNames: List<string>{}, sureNames: List<string>{}, sureTypes: List<string>{},
     scopePtr: List<bool>{}, fnPtrs: List<bool>{}, sfPtr: List<bool>{},
     visMut: List<i32>{}, capNames: List<string>{}, mmStruct: List<string>{}, mmName: List<string>{}, fixedArr: List<string>{},
     fnFile: List<string>{}, fnPub: List<bool>{}, sfPub: List<bool>{}, sfFile: List<string>{}, sfDef: List<i32>{},
@@ -7310,7 +7609,7 @@ test "emits a switch with integer patterns and else" {
 
 test "emits a for-in integer range loop" {
   var io = FakeConsole{}
-  emitAsm("func run() -> i32 { var s = 0  for i in 0..<5 { s += i }  return s }", io)
+  emitAsm("func run() -> i64 { var s = 0  for i in 0..<5 { s += i }  return s }", io)
   assert(io.out.contains("Lfor"))
   assert(io.out.contains("b.ge\tLforend"))   // ..< uses >= to exit
   assert(io.out.contains("add\tx0, x0, #1")) // loop-variable increment
@@ -7348,7 +7647,7 @@ test "emits a malloc-based List (new/append/index/len/for-in)" {
 
 test "emits string runtime ops: len, ==, index, substring" {
   var io = FakeConsole{}
-  emitAsm("func run() -> i32 { let s = \"abc\"\n if s == \"abc\" { return s.len + s[0] + (s[0..<2] == \"ab\") } return 0 }", io)
+  emitAsm("func run() -> i64 { let s = \"abc\"\n if s == \"abc\" && s[0..<2] == \"ab\" { return s.len + i64(s[0]) } return 0 }", io)
   assert(io.out.contains("bl\t_opo_str_len"))   // .len
   assert(io.out.contains("bl\t_strcmp"))         // ==
   assert(io.out.contains("ldrb\tw0, [x0, x1]"))  // s[i] byte
@@ -7421,7 +7720,7 @@ test "&& and || short-circuit instead of emitting a bitwise and/orr" {
 
 test "emits break and continue as branches to the enclosing loop's labels" {
   var io = FakeConsole{}
-  emitAsm("func run() -> i32 { var i = 0\n while true { i = i + 1\n if i > 3 { break }\n continue }\n return i }", io)
+  emitAsm("func run() -> i64 { var i = 0\n while true { i = i + 1\n if i > 3 { break }\n continue }\n return i }", io)
   assert(io.out.contains("Lwend"))
   assert(io.out.contains("Lwhile"))
 }
@@ -7563,7 +7862,7 @@ test "--free prints a number, a bool or a float as printf would, not as a string
 
 test "arena.alloc(T, n) is a zero-filled n-element slice" {
   var io = FakeConsole{}
-  emitAsm("func run() -> i32 { var a = Arena.init(0)\n var xs: []i32 = a.alloc(i32, 4)\n xs[2] = 9\n var t = 0\n for v in xs { t += v }\n return t + xs.len }", io)
+  emitAsm("func run() -> i64 { var a = Arena.init(0)\n var xs: []i32 = a.alloc(i32, 4)\n xs[2] = 9\n var t: i32 = 0\n for v in xs { t += v }\n return i64(t) + xs.len }", io)
   assert(io.out.contains("bl\t_opo_list_zeros"))   // a real slice header…
   assert(io.out.contains("bl\t_calloc"))           // …over zeroed storage
   assert(io.out.contains("bl\t_opo_list_len"))     // so .len and for-in work
@@ -7681,7 +7980,7 @@ test "a float prints and formats as %g" {
 
 test "numeric literals: separators, octal and binary reach the assembler as values" {
   var io = FakeConsole{}
-  emitAsm("func run() -> i32 { let a = 1_000\n let b = 0o755\n let c = 0b1010\n let d = 0xFF\n let e = 1_000.5\n return a }", io)
+  emitAsm("func run() -> i64 { let a = 1_000\n let b = 0o755\n let c = 0b1010\n let d = 0xFF\n let e = 1_000.5\n return a }", io)
   assert(io.out.contains("mov\tx0, #1000"))    // `_` separators never reach the asm
   assert(io.out.contains("mov\tx0, #493"))     // 0o755
   assert(io.out.contains("mov\tx0, #10"))      // 0b1010
