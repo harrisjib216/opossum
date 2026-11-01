@@ -5143,7 +5143,8 @@ static int lam_register(Asm *a, Node *n, Node *lam) {
   for (int i = 0; i < L->ncap; i++) {
     int ci = local_idx(a, L->caps[i]);
     if (ci < 0 || a->lfloat[ci] || a->lstr[ci] || a->lslice[ci] || a->lopt[ci] ||
-        a->lstruct[ci].len || a->lenum[ci].len || a->lfnt[ci] || a->llam[ci] || a->lerr[ci]) {
+        a->lstruct[ci].len || a->lenum[ci].len || a->lfnt[ci] || a->llam[ci] || a->lerr[ci] ||
+        a->lptrt[ci]) {
       unsupported(a, n->tok, "closures capture only integer/bool values");
       return -1;
     }

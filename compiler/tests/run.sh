@@ -15988,6 +15988,12 @@ lam_rejects "a lambda capturing an optional" 3:7 3:7 'func main() {
   let f = (x: i64) => o
   println(f(1) orelse 0)
 }'
+lam_rejects "a lambda capturing a pointer" 4:7 4:7 'func main() {
+  var x: i64 = 5
+  let p = &x
+  let f = (k: i64) => *p + k
+  println(f(1))
+}'
 lam_rejects "a lambda with a block body" 2:23 2:11 'func main() {
   let f = (x: i64) => {
     return x + 1
