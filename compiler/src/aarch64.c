@@ -95,13 +95,21 @@ typedef struct {
   int payload_slots;        /* max payload fields across variants */
 } TaggedI;
 
+#define MAXFIELDS 256 /* the C backend's limit too */
 typedef struct {
   Token name;
-  Token fields[32];
-  int ffloat[32]; /* 1 if the field is f32/f64 */
-  int fstr[32];   /* 1 if the field is a string */
-  Node *ftype[32]; /* the field's declared type node (NULL if none) */
+  Token fields[MAXFIELDS];
+  int ffloat[MAXFIELDS]; /* 1 if the field is f32/f64 */
+  int fstr[MAXFIELDS];   /* 1 if the field is a string */
+  Node *ftype[MAXFIELDS]; /* the field's declared type node (NULL if none) */
   int nf;
+  /* Layout, in 8-byte words (struct_words): a scalar, a string or a pointer
+   * field is one word, a nested struct its own words, inline, and a `[N]T`
+   * field N times T's. Before, every field was one word, so a nested struct
+   * field had no storage of its own. */
+  int foff[MAXFIELDS]; /* the field's offset, in words */
+  int words;      /* the struct's size, in words */
+  int laid;       /* 0: not laid out yet, 1: in progress, 2: done */
   Token methods[256];
   int mret_float[256]; /* method returns f32/f64 */
   int mret_str[256];   /* method returns string */
@@ -140,7 +148,7 @@ typedef struct {
   Diagnostics *d;
   EnumI enums[32];
   int nenum;
-  StructI structs[32];
+  StructI structs[64];
   int nstruct;
   TaggedI tagged[16];
   int ntagged;
@@ -402,15 +410,19 @@ static int field_index(StructI *s, Token field) {
   return -1;
 }
 static Token ptr_struct_of(Asm *a, Node *n);
-/* the struct type of a struct-typed expression (a local var or `self`), or {0}.
- * A pointer to a struct reads its fields through it (§6: `.` auto-derefs), so
- * `p.x`, `head.next.v` and `(*p).x` name the struct `p` points at. */
+static Token value_struct(Asm *a, Node *n);
+/* the struct type of a struct-typed expression, or {0}: a local (or `self`)
+ * of a struct or tagged-union type; a pointer to a struct, whose fields read
+ * through it (§6: `.` auto-derefs), so `p.x`, `head.next.v` and `(*p).x` name
+ * the struct `p` points at; and a struct by value that is not a name */
 static Token expr_struct(Asm *a, Node *n) {
   int i = -1;
   if (n->kind == ND_SELF) i = local_idx(a, tok_lit("self"));
   else if (n->kind == ND_IDENT) i = local_idx(a, n->tok);
   if (i >= 0) return a->lstruct[i];
-  return ptr_struct_of(a, n);
+  Token pt = ptr_struct_of(a, n);
+  if (pt.len || n->kind == ND_SELF || n->kind == ND_IDENT) return pt;
+  return value_struct(a, n); /* a field, an element, a call, a literal */
 }
 static Token recv_type(Asm *a, Node *n); /* the type a method call dispatches on */
 static int is_reflect_call(Node *call);
@@ -722,14 +734,21 @@ static void record_method(Asm *a, StructI *s, Node *m) {
   s->methods[s->nm++] = m->tok;
 }
 
+static void unsupported(Asm *a, Token at, const char *what);
+/* A table that is full says so: a struct past the limit, or its fields',
+ * was dropped (record_method refuses a method past its table) */
 static void record_struct(Asm *a, Node *st) {
-  if (a->nstruct >= 32) return;
+  if (a->nstruct >= 64) { unsupported(a, st->tok, "this many struct types"); return; }
   StructI *s = &a->structs[a->nstruct++];
   s->name = st->tok;
   s->nf = s->nm = 0;
   for (int i = 0; i < st->nkids; i++) {
     Node *m = st->kids[i];
-    if (m->kind == ND_FIELD && s->nf < 32) {
+    if (m->kind == ND_FIELD && s->nf >= MAXFIELDS) {
+      unsupported(a, m->tok, "a struct with this many fields");
+      return; /* once, at the first one past the limit */
+    }
+    if (m->kind == ND_FIELD) {
       s->ffloat[s->nf] = type_is_float(decl_type(m));
       s->fstr[s->nf] = type_is_string(decl_type(m));
       s->ftype[s->nf] = decl_type(m);
@@ -758,7 +777,7 @@ static void record_extend(Asm *a, Node *ext) {
   if (!extend_target_ok(a, ext->tok)) return;
   StructI *s = methods_find(a, ext->tok);
   if (!s) {
-    if (a->nstruct >= 32) {
+    if (a->nstruct >= 64) {
       unsupported(a, ext->tok, "this many struct and extended enum types");
       return;
     }
@@ -769,6 +788,81 @@ static void record_extend(Asm *a, Node *ext) {
   }
   for (int i = 0; i < ext->nkids; i++)
     if (ext->kids[i]->kind == ND_FUNC) record_method(a, s, ext->kids[i]);
+}
+
+/* ---- struct layout, in 8-byte words ------------------------------------- */
+static long long array_decl_len(Asm *a, Node *t);
+static int struct_words(Asm *a, StructI *s);
+/* the struct a type node names (a plain name, generics already expanded), or NULL */
+static StructI *type_struct(Asm *a, Node *t) {
+  return (t && t->kind == ND_TYPE_NAME && t->nkids == 0) ? struct_find(a, t->tok) : NULL;
+}
+/* the words a value of type `t` occupies inline: a struct its own, a `[N]T`
+ * N times T's, a `[]T` view two ({ptr, len}), anything else one */
+static int type_words(Asm *a, Node *t) {
+  if (!t) return 1;
+  if (t->kind == ND_TYPE_SLICE) return 2;
+  if (t->kind == ND_TYPE_ARRAY) {
+    long long n = array_decl_len(a, t);
+    long long w = n * type_words(a, slice_elem_type(t));
+    return n > 0 && w <= (1 << 22) ? (int)w : 1; /* an unfolded length is refused at use */
+  }
+  StructI *s = type_struct(a, t);
+  return s ? struct_words(a, s) : 1;
+}
+static int struct_words(Asm *a, StructI *s) {
+  if (s->laid == 2) return s->words;
+  if (s->laid == 1) return 1; /* a struct that holds itself by value: sema refuses it */
+  s->laid = 1;
+  int w = 0;
+  for (int i = 0; i < s->nf; i++) {
+    s->foff[i] = w;
+    w += type_words(a, s->ftype[i]);
+  }
+  s->words = w > 0 ? w : 1; /* an empty struct still has an address of its own */
+  s->laid = 2;
+  return s->words;
+}
+/* the field's offset in bytes */
+static int field_byte_off(Asm *a, StructI *s, int fi) {
+  struct_words(a, s);
+  return s->foff[fi] * 8;
+}
+/* The word offsets, from the struct's start, of the strings a value of struct
+ * `s` owns under ARC (§11a): its string fields and those of its nested struct
+ * fields, appended to out[n..max). An array field's elements are not among
+ * them: an array never releases what it holds. Returns the new count. */
+#define MAXSTRW 512
+static int struct_str_words(Asm *a, StructI *s, int base, int *out, int n, int depth) {
+  struct_words(a, s);
+  for (int i = 0; i < s->nf && depth < 16; i++) {
+    if (s->fstr[i]) {
+      if (n < MAXSTRW) out[n++] = base + s->foff[i];
+      continue;
+    }
+    StructI *fs = type_struct(a, s->ftype[i]);
+    if (fs) n = struct_str_words(a, fs, base + s->foff[i], out, n, depth + 1);
+  }
+  return n;
+}
+/* does a value of struct `s` own any string (so a copy retains, and a slot of
+ * it is zeroed on entry and released on return)? */
+static int struct_owns_strings(Asm *a, StructI *s) {
+  int w[MAXSTRW];
+  return s && a->arc && struct_str_words(a, s, 0, w, 0, 0) > 0;
+}
+/* the struct type of a struct value that is not a name (expr_struct handles
+ * those): a struct literal, or a field of struct type */
+static Token value_struct(Asm *a, Node *n) {
+  if (n->kind == ND_STRUCTLIT && n->nkids > 0 && struct_find(a, n->kids[0]->tok))
+    return n->kids[0]->tok;
+  if (n->kind == ND_MEMBER) {
+    StructI *bs = struct_find(a, expr_struct(a, n->kids[0]));
+    int fi = bs ? field_index(bs, n->tok) : -1;
+    StructI *fs = fi >= 0 ? type_struct(a, bs->ftype[fi]) : NULL;
+    if (fs) return fs->name;
+  }
+  return (Token){0};
 }
 
 static void record_errorset(Asm *a, Node *es) {
@@ -818,6 +912,76 @@ static void mov_imm(Asm *a, const char *reg, long long v) {
   if ((u >> 16) & 0xffff) bfmt(&a->text, "\tmovk\t%s, #%llu, lsl #16\n", reg, (u >> 16) & 0xffff);
   if ((u >> 32) & 0xffff) bfmt(&a->text, "\tmovk\t%s, #%llu, lsl #32\n", reg, (u >> 32) & 0xffff);
   if ((u >> 48) & 0xffff) bfmt(&a->text, "\tmovk\t%s, #%llu, lsl #48\n", reg, (u >> 48) & 0xffff);
+}
+
+/* `op reg, [base, #off]`, an 8-byte access at any offset: the immediate form
+ * reaches 32760; past that the address is formed in x17. (An x29 offset is
+ * left to legalize_frame_offsets, which rewrites it.) */
+static void emit_mem(Asm *a, const char *op, const char *reg, const char *base, long off) {
+  if (!strcmp(base, "x29") || (off >= 0 && off <= 32760 && off % 8 == 0)) {
+    bfmt(&a->text, "\t%s\t%s, [%s, #%ld]\n", op, reg, base, off);
+    return;
+  }
+  mov_imm(a, "x17", off);
+  bfmt(&a->text, "\tadd\tx17, %s, x17\n\t%s\t%s, [x17]\n", base, op, reg);
+}
+/* reg += off (bytes, 0 <= off < 16 MB) */
+static void emit_add_off(Asm *a, const char *reg, long off) {
+  if (off >> 12) bfmt(&a->text, "\tadd\t%s, %s, #%ld, lsl #12\n", reg, reg, off >> 12);
+  if (off & 0xfff) bfmt(&a->text, "\tadd\t%s, %s, #%ld\n", reg, reg, off & 0xfff);
+}
+/* copy n words from [x0] to [x1]; clobbers x2, x4, x5 */
+static void emit_words_copy(Asm *a, long n) {
+  if (n <= 8) {
+    for (long i = 0; i < n; i++)
+      bfmt(&a->text, "\tldr\tx2, [x0, #%ld]\n\tstr\tx2, [x1, #%ld]\n", i * 8, i * 8);
+    return;
+  }
+  int top = a->label++, done = a->label++;
+  mov_imm(a, "x2", n);
+  bfmt(&a->text, "\tmov\tx4, #0\nLwc%d:\n\tcmp\tx4, x2\n\tb.ge\tLwc%d\n", top, done);
+  bput(&a->text, "\tldr\tx5, [x0, x4, lsl #3]\n\tstr\tx5, [x1, x4, lsl #3]\n");
+  bfmt(&a->text, "\tadd\tx4, x4, #1\n\tb\tLwc%d\nLwc%d:\n", top, done);
+}
+/* Copy a value of struct `s` from the address in x0 to the one in x1 (§5: a
+ * struct is a value, so a copy is its own). Under ARC the destination takes a
+ * reference of its own to each string it now holds, and when `release_old` it
+ * first gives up the ones it held: the new ones are retained before the old
+ * ones go, so `p = p` keeps its strings. Clobbers the caller-saved registers. */
+static void emit_struct_copy(Asm *a, StructI *s, int release_old) {
+  int sw[MAXSTRW];
+  int ns = a->arc ? struct_str_words(a, s, 0, sw, 0, 0) : 0;
+  if (ns) {
+    a->used_strrt = 1;
+    bput(&a->text, "\tstp\tx0, x1, [sp, #-16]!\n"); /* [sp] = from, [sp, #8] = to */
+    for (int k = 0; k < ns; k++) {
+      bput(&a->text, "\tldr\tx9, [sp]\n");
+      emit_mem(a, "ldr", "x0", "x9", (long)sw[k] * 8);
+      bput(&a->text, "\tbl\t_opo_str_retain\n");
+    }
+    for (int k = 0; release_old && k < ns; k++) {
+      bput(&a->text, "\tldr\tx9, [sp, #8]\n");
+      emit_mem(a, "ldr", "x0", "x9", (long)sw[k] * 8);
+      bput(&a->text, "\tbl\t_opo_str_release\n");
+    }
+    bput(&a->text, "\tldp\tx0, x1, [sp], #16\n");
+  }
+  emit_words_copy(a, struct_words(a, s));
+}
+/* give up the strings a value of struct `s` at the address in x0 owns
+ * (clobbers the caller-saved registers) */
+static void emit_struct_release(Asm *a, StructI *s) {
+  int sw[MAXSTRW];
+  int ns = a->arc ? struct_str_words(a, s, 0, sw, 0, 0) : 0;
+  if (!ns) return;
+  a->used_strrt = 1;
+  bput(&a->text, "\tstr\tx0, [sp, #-16]!\n");
+  for (int k = 0; k < ns; k++) {
+    bput(&a->text, "\tldr\tx9, [sp]\n");
+    emit_mem(a, "ldr", "x0", "x9", (long)sw[k] * 8);
+    bput(&a->text, "\tbl\t_opo_str_release\n");
+  }
+  bput(&a->text, "\tadd\tsp, sp, #16\n");
 }
 
 /* parse an opossum integer-literal token to its 64-bit pattern: any length,
@@ -1694,18 +1858,51 @@ static void gen_as(Asm *a, Node *n, Ty want) {
   else bput(&a->text, "\tfcvtzs\tx0, d0\n");                 /* double -> int */
 }
 
-/* put the base address of a struct-typed local (or `self`) into x0 */
+/* the frame slots a struct literal used as a value is built in */
+static Token slit_name(void) { return tok_lit("slit#"); }
+static void gen_struct_build(Asm *a, StructI *s, Node *lit);
+/* Put the address of a struct value in x0: a local or `self` (inline, or the
+ * pointer its slot holds), a field of struct type (its base's address plus
+ * the field's offset), or a struct literal, built in frame slots of its own
+ * (the strings it held from the last time it ran released first). */
 static void load_struct_addr(Asm *a, Node *n) {
-  int i = n->kind == ND_SELF ? local_idx(a, tok_lit("self"))
-        : n->kind == ND_IDENT ? local_idx(a, n->tok) : -1;
-  if (i < 0 && ptr_struct_of(a, n).len) { /* through a pointer: its value is the address */
+  if (n->kind == ND_SELF || n->kind == ND_IDENT) {
+    int i = n->kind == ND_SELF ? local_idx(a, tok_lit("self")) : local_idx(a, n->tok);
+    if (i < 0 && ptr_struct_of(a, n).len) { gen_expr(a, n); return; } /* a pointer constant */
+    if (i < 0) { unsupported(a, n->tok, "address of this value"); return; }
+    if (a->lptr[i]) bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n", a->offs[i]); /* slot holds a pointer */
+    else bfmt(&a->text, "\tadd\tx0, x29, #%d\n", a->offs[i]);            /* struct is inline */
+    return;
+  }
+  if (ptr_struct_of(a, n).len) { /* through a pointer: its value is the address */
     if (n->kind == ND_UNARY && n->tok.kind == TOK_STAR) gen_expr(a, n->kids[0]); /* (*p).x */
     else gen_expr(a, n);
     return;
   }
-  if (i < 0) { unsupported(a, n->tok, "address of this value"); return; }
-  if (a->lptr[i]) bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n", a->offs[i]); /* slot holds a pointer */
-  else bfmt(&a->text, "\tadd\tx0, x29, #%d\n", a->offs[i]);            /* struct is inline */
+  if (n->kind == ND_MEMBER) {
+    StructI *bs = struct_find(a, expr_struct(a, n->kids[0]));
+    int fi = bs ? field_index(bs, n->tok) : -1;
+    if (fi >= 0 && type_struct(a, bs->ftype[fi])) {
+      load_struct_addr(a, n->kids[0]);
+      emit_add_off(a, "x0", field_byte_off(a, bs, fi));
+      return;
+    }
+  }
+  if (n->kind == ND_STRUCTLIT) {
+    StructI *s = struct_find(a, value_struct(a, n));
+    int li = decl_find(a, n, slit_name());
+    if (s && li >= 0) {
+      if (a->lown[li]) {
+        bfmt(&a->text, "\tadd\tx0, x29, #%d\n", a->offs[li]);
+        emit_struct_release(a, s);
+      }
+      bfmt(&a->text, "\tadd\tx0, x29, #%d\n\tstr\tx0, [sp, #-16]!\n", a->offs[li]);
+      gen_struct_build(a, s, n);
+      bput(&a->text, "\tldr\tx0, [sp], #16\n");
+      return;
+    }
+  }
+  unsupported(a, n->tok, "address of this value");
 }
 
 static void gen_borrow(Asm *a, Node *n);
@@ -3052,16 +3249,17 @@ static void gen_struct_eq(Asm *a, Node *n, Token sa, Token sb) {
   load_struct_addr(a, l); push_x0(a); /* &lhs at [sp, #16] */
   load_struct_addr(a, r); push_x0(a); /* &rhs at [sp]     */
   for (int i = 0; i < s->nf; i++) {
+    long fo = field_byte_off(a, s, i);
     bput(&a->text, "\tldr\tx3, [sp, #16]\n");
     if (s->ffloat[i]) {
-      bfmt(&a->text, "\tldr\td0, [x3, #%d]\n", i * 8);
+      emit_mem(a, "ldr", "d0", "x3", fo);
       bput(&a->text, "\tldr\tx3, [sp]\n");
-      bfmt(&a->text, "\tldr\td1, [x3, #%d]\n", i * 8);
+      emit_mem(a, "ldr", "d1", "x3", fo);
       bfmt(&a->text, "\tfcmp\td0, d1\n\tb.ne\tLsq%d\n", fal);
     } else {
-      bfmt(&a->text, "\tldr\tx0, [x3, #%d]\n", i * 8);
+      emit_mem(a, "ldr", "x0", "x3", fo);
       bput(&a->text, "\tldr\tx3, [sp]\n");
-      bfmt(&a->text, "\tldr\tx1, [x3, #%d]\n", i * 8);
+      emit_mem(a, "ldr", "x1", "x3", fo);
       if (s->fstr[i]) { a->used_strcmp = 1; bput(&a->text, "\tbl\t_strcmp\n\tcmp\tx0, #0\n"); }
       else bput(&a->text, "\tcmp\tx0, x1\n");
       bfmt(&a->text, "\tb.ne\tLsq%d\n", fal);
@@ -3347,7 +3545,7 @@ static void gen_addr(Asm *a, Node *e, Token at) {
   int local = e->kind == ND_IDENT || e->kind == ND_SELF;
   Node *t = place_tnode(a, e);
   PtK k = ptee_kind(a, t);
-  if (!k.ok || (!local && k.st.len)) {
+  if (!k.ok || (!local && k.st.len && e->kind != ND_MEMBER)) {
     unsupported(a, at, "taking the address of this value");
     return;
   }
@@ -3377,7 +3575,7 @@ static void gen_addr(Asm *a, Node *e, Token at) {
     int fi = s ? field_index(s, e->tok) : -1;
     if (fi < 0) { unsupported(a, at, "taking the address of this field"); return; }
     load_struct_addr(a, e->kids[0]);
-    if (fi) bfmt(&a->text, "\tadd\tx0, x0, #%d\n", fi * 8);
+    emit_add_off(a, "x0", field_byte_off(a, s, fi));
     return;
   }
   if (e->kind == ND_INDEX && e->nkids > 1 && e->kids[1]->kind != ND_RANGE &&
@@ -3418,24 +3616,13 @@ static void gen_deref(Asm *a, Node *n, int vol) {
 
 /* `*p = v`, `*p op= v` and `volatileStore(p, v)`: the value goes out in the
  * pointee's width, as one store */
-static void gen_struct_store_at(Asm *a, StructI *s, Node *lit);
 static void gen_store_through(Asm *a, Node *p, Node *v, TokenKind op, Token at, int vol) {
   Node *pt = ptr_tnode(a, p);
   PtK k = deref_kind(a, pt ? pt->kids[0] : NULL, vol);
   if (pt && !ptr_sink_ok(a, pt->kids[0], v)) return;
   if (!k.ok) { unsupported(a, at, "a store through this pointer"); return; }
-  if (k.st.len) {
-    StructI *s = struct_find(a, k.st);
-    if (op != TOK_EQ || vol || v->kind != ND_STRUCTLIT || !s ||
-        !tok_eq(v->kids[0]->tok, k.st)) {
-      unsupported(a, at, "storing a whole struct through a pointer (store a struct literal, "
-                         "or its fields)");
-      return;
-    }
-    gen_expr(a, p);
-    push_x0(a);
-    gen_struct_store_at(a, s, v);
-    bput(&a->text, "\tadd\tsp, sp, #16\n");
+  if (k.st.len) { /* `*p = v` copies a struct (gen_struct_assign); this is the rest */
+    unsupported(a, at, "storing a whole struct through a pointer here");
     return;
   }
   if (k.isstr) {
@@ -3511,8 +3698,9 @@ static long long c_layout_name(Asm *a, Token t, long long *align, int depth) {
     }
   StructI *s = struct_find(a, t);
   if (!s || depth > 8) return 0;
-  /* the table holds 32 fields: a struct of more has no layout here (its
-   * size came out short) */
+  /* the table holds MAXFIELDS fields, and a struct of more is refused (a
+   * size here would have come out short); this is C's byte layout, not the
+   * words a struct takes natively */
   for (int i = 0; a->root && i < a->root->nkids; i++) {
     Node *st = a->root->kids[i];
     if (st->kind != ND_STRUCT || !tok_eq(st->tok, t)) continue;
@@ -3728,6 +3916,10 @@ static void gen_expr_node(Asm *a, Node *n) {
         unsupported(a, n->tok, "a capturing lambda used as a value (only a call of it)");
         return;
       }
+      if (!a->lptr[oi] && struct_find(a, a->lstruct[oi])) { /* its words: its users take its address */
+        unsupported(a, n->tok, "a struct value here");
+        return;
+      }
       if (a->lopt[oi]) { /* {has, val}: as one word it read the presence flag */
         unsupported(a, n->tok, "an optional read as a plain value (unwrap it with `orelse` or `if let`)");
         return;
@@ -3908,9 +4100,14 @@ static void gen_expr_node(Asm *a, Node *n) {
       StructI *s = st.len ? struct_find(a, st) : NULL;
       int fi = s ? field_index(s, n->tok) : -1;
       if (fi >= 0) {
+        Node *fty = s->ftype[fi];
+        if (type_struct(a, fty) || (fty && (fty->kind == ND_TYPE_ARRAY || fty->kind == ND_TYPE_SLICE))) {
+          /* an aggregate is not one word: its users take its address */
+          unsupported(a, n->tok, "this aggregate field used as a value here");
+          return;
+        }
         load_struct_addr(a, n->kids[0]);
-        if (s->ffloat[fi]) bfmt(&a->text, "\tldr\td0, [x0, #%d]\n", fi * 8);
-        else bfmt(&a->text, "\tldr\tx0, [x0, #%d]\n", fi * 8);
+        emit_mem(a, "ldr", s->ffloat[fi] ? "d0" : "x0", "x0", field_byte_off(a, s, fi));
         return;
       }
       unsupported(a, n->tok, "this field/member access");
@@ -4218,13 +4415,82 @@ static void gen_optstr_store(Asm *a, Node *rhs, int off) {
   bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n\tstr\tx1, [x29, #%d]\n", off, off + 8);
 }
 
-/* store struct literal `lit` (of struct `s`) into the inline slots at x29+off.
- * Every value is evaluated before any slot is written, so `p = P{ x: p.y,
- * y: p.x }` reads the old fields; every slot the literal leaves unset — after
- * fill_field_defaults, a field with no default — is zeroed (§17 zero-init). */
-static void gen_struct_store(Asm *a, StructI *s, Node *lit, int off) {
-  int idx[32], nv = 0, pos = 0;
-  char set[32] = {0};
+/* zero n words from the address in x1 (clobbers x2, x4) */
+static void emit_words_zero(Asm *a, long n) {
+  if (n <= 8) {
+    for (long i = 0; i < n; i++) bfmt(&a->text, "\tstr\txzr, [x1, #%ld]\n", i * 8);
+    return;
+  }
+  int top = a->label++, done = a->label++;
+  mov_imm(a, "x2", n);
+  bfmt(&a->text, "\tmov\tx4, #0\nLwz%d:\n\tcmp\tx4, x2\n\tb.ge\tLwz%d\n", top, done);
+  bput(&a->text, "\tstr\txzr, [x1, x4, lsl #3]\n");
+  bfmt(&a->text, "\tadd\tx4, x4, #1\n\tb\tLwz%d\nLwz%d:\n", top, done);
+}
+
+/* One field of a struct literal being built at the address at [sp]: field
+ * `k` of struct `s` takes `val`. A nested struct literal is built in place; a
+ * struct value is copied, its strings retained; a scalar is computed in the
+ * field's type, and a string under ARC is a reference the struct owns. */
+static void gen_field_init(Asm *a, StructI *s, int k, Node *val) {
+  Node *ft = s->ftype[k];
+  long off = field_byte_off(a, s, k);
+  StructI *fs = type_struct(a, ft);
+  if (fs) {
+    if (val->kind == ND_STRUCTLIT && struct_find(a, value_struct(a, val)) == fs) {
+      bput(&a->text, "\tldr\tx0, [sp]\n");
+      emit_add_off(a, "x0", off);
+      bput(&a->text, "\tstr\tx0, [sp, #-16]!\n");
+      gen_struct_build(a, fs, val);
+      bput(&a->text, "\tadd\tsp, sp, #16\n");
+      return;
+    }
+    if (struct_find(a, expr_struct(a, val)) != fs) {
+      unsupported(a, val->tok, "this value for a struct field");
+      return;
+    }
+    load_struct_addr(a, val); /* x0 = the value's address */
+    bput(&a->text, "\tldr\tx1, [sp]\n");
+    emit_add_off(a, "x1", off);
+    emit_struct_copy(a, fs, 0);
+    return;
+  }
+  if (ft && (ft->kind == ND_TYPE_ARRAY || ft->kind == ND_TYPE_SLICE)) {
+    unsupported(a, val->tok, "an array or slice struct field");
+    return;
+  }
+  if (is_opt_expr(a, val)) { /* a field is one word here: it would get the flag */
+    unsupported(a, val->tok, "an optional value in a struct field");
+    return;
+  }
+  if (s->ffloat[k]) {
+    gen_as(a, val, T_FLOAT);
+    emit_round_f32(a, type_nty(ft));
+    bput(&a->text, "\tldr\tx9, [sp]\n");
+    emit_mem(a, "str", "d0", "x9", off);
+    return;
+  }
+  if (s->fstr[k] && a->arc) nstr_own(a, val); /* the struct owns it */
+  else {
+    gen_as(a, val, T_INT);
+    emit_narrow(a, type_nty(ft));
+  }
+  bput(&a->text, "\tldr\tx9, [sp]\n");
+  emit_mem(a, "str", "x0", "x9", off);
+}
+
+/* Build struct literal `lit` (of struct `s`) in the storage whose address is
+ * at [sp], which stays there. The values are computed and stored in the order
+ * the literal names them; every field the literal leaves unset — after
+ * fill_field_defaults, one with no default whose zero is all zero bits — is
+ * zeroed (§17 zero-init). The storage must own no strings when this starts:
+ * the caller releases them. A literal assigned over a value that its own
+ * fields read (`p = P{ x: p.y, y: p.x }`) is built in slots of its own and
+ * copied, so it reads the old fields. */
+static void gen_struct_build(Asm *a, StructI *s, Node *lit) {
+  char set[MAXFIELDS] = {0};
+  int pos = 0;
+  struct_words(a, s);
   for (int i = 1; i < lit->nkids; i++) {
     Node *f = lit->kids[i];
     Node *val = f->kind == ND_FIELDINIT ? f->kids[0] : f;
@@ -4235,69 +4501,29 @@ static void gen_struct_store(Asm *a, StructI *s, Node *lit, int off) {
     }
     set[k] = 1;
     if (!ptr_sink_ok(a, s->ftype[k], val)) return;
-    if (is_opt_expr(a, val)) { /* a field is one word here: it would get the flag */
-      unsupported(a, val->tok, "an optional value in a struct field");
-      return;
-    }
-    if (s->ffloat[k]) { gen_as(a, val, T_FLOAT); emit_round_f32(a, type_nty(s->ftype[k])); push_d0(a); }
-    else if (s->fstr[k] && a->arc) { nstr_own(a, val); push_x0(a); } /* the struct owns it */
-    else { gen_as(a, val, T_INT); emit_narrow(a, type_nty(s->ftype[k])); push_x0(a); }
-    idx[nv++] = k;
+    gen_field_init(a, s, k, val);
   }
-  /* ARC: the local's string fields give up what they held (zeroed on entry) */
-  for (int k = 0; a->arc && k < s->nf; k++)
-    if (s->fstr[k]) {
-      a->used_strrt = 1;
-      bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tbl\t_opo_str_release\n", off + k * 8);
-    }
-  for (int k = 0; k < s->nf; k++)
-    if (!set[k]) bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", off + k * 8);
-  while (nv > 0) { /* pop in reverse; a float's bits move through x0 unchanged */
-    int k = idx[--nv];
-    bput(&a->text, "\tldr\tx0, [sp], #16\n");
-    bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off + k * 8);
+  for (int k = 0; k < s->nf; k++) {
+    if (set[k]) continue;
+    bput(&a->text, "\tldr\tx1, [sp]\n");
+    emit_add_off(a, "x1", field_byte_off(a, s, k));
+    emit_words_zero(a, type_words(a, s->ftype[k]));
   }
 }
 
-/* `*p = S{...}`: the literal's fields into the struct whose address is at
- * [sp] (a pointer to a struct points at storage laid out as a local's) */
-static void gen_struct_store_at(Asm *a, StructI *s, Node *lit) {
-  int idx[32], nv = 0, pos = 0;
-  char set[32] = {0};
-  for (int i = 1; i < lit->nkids; i++) {
-    Node *f = lit->kids[i];
-    Node *val = f->kind == ND_FIELDINIT ? f->kids[0] : f;
-    int k = f->kind == ND_FIELDINIT ? field_index(s, f->tok) : pos++;
-    if (k < 0 || k >= s->nf || set[k] || nv >= 32) {
-      unsupported(a, f->tok, "this struct literal field");
-      return;
-    }
-    set[k] = 1;
-    if (!ptr_sink_ok(a, s->ftype[k], val)) return;
-    if (is_opt_expr(a, val)) {
-      unsupported(a, val->tok, "an optional value in a struct field");
-      return;
-    }
-    if (s->ffloat[k]) { gen_as(a, val, T_FLOAT); emit_round_f32(a, type_nty(s->ftype[k])); push_d0(a); }
-    else if (s->fstr[k] && a->arc) { nstr_own(a, val); push_x0(a); }
-    else { gen_as(a, val, T_INT); emit_narrow(a, type_nty(s->ftype[k])); push_x0(a); }
-    idx[nv++] = k;
+/* `target = rhs` for a target of struct type `s` (a local, `self`, a field):
+ * the value first (a literal is built in slots of its own), then the
+ * target's address; the copy retains the new strings and releases the old */
+static void gen_struct_assign(Asm *a, StructI *s, Node *target, Node *rhs) {
+  if (struct_find(a, expr_struct(a, rhs)) != s) {
+    unsupported(a, rhs->tok, "this value for a struct");
+    return;
   }
-  int base = nv * 16; /* the address, under the values */
-  for (int k = 0; a->arc && k < s->nf; k++)
-    if (s->fstr[k]) { /* the strings it held go */
-      a->used_strrt = 1;
-      bfmt(&a->text, "\tldr\tx9, [sp, #%d]\n\tldr\tx0, [x9, #%d]\n\tbl\t_opo_str_release\n",
-           base, k * 8);
-    }
-  bfmt(&a->text, "\tldr\tx9, [sp, #%d]\n", base);
-  for (int k = 0; k < s->nf; k++)
-    if (!set[k]) bfmt(&a->text, "\tstr\txzr, [x9, #%d]\n", k * 8);
-  while (nv > 0) {
-    int k = idx[--nv];
-    bput(&a->text, "\tldr\tx0, [sp], #16\n");
-    bfmt(&a->text, "\tstr\tx0, [x9, #%d]\n", k * 8);
-  }
+  load_struct_addr(a, rhs);
+  bput(&a->text, "\tstr\tx0, [sp, #-16]!\n");
+  load_struct_addr(a, target);
+  bput(&a->text, "\tmov\tx1, x0\n\tldr\tx0, [sp], #16\n");
+  emit_struct_copy(a, s, 1);
 }
 
 /* ---- loops, labels, and `loop` as a value (§8) -------------------------- */
@@ -4501,11 +4727,27 @@ static void gen_vardecl(Asm *a, Node *n, int li) {
     }
     return;
   }
-  /* struct literal: store each field into the local's inline region */
-  StructI *s = (init && init->kind == ND_STRUCTLIT) ? struct_find(a, init->kids[0]->tok) : NULL;
+  /* a struct local: a literal is built in its inline words, any other struct
+   * value copied there. Run again (in a loop), the local first gives up the
+   * strings it held (zeroed on entry). */
+  StructI *s = li >= 0 && !a->lptr[li] ? struct_find(a, a->lstruct[li]) : NULL;
   if (s) {
-    int off = loff(a, li);
-    gen_struct_store(a, s, init, off);
+    int off = a->offs[li];
+    if (init && init->kind == ND_STRUCTLIT && struct_find(a, value_struct(a, init)) == s) {
+      if (a->lown[li]) {
+        bfmt(&a->text, "\tadd\tx0, x29, #%d\n", off);
+        emit_struct_release(a, s);
+      }
+      bfmt(&a->text, "\tadd\tx0, x29, #%d\n\tstr\tx0, [sp, #-16]!\n", off);
+      gen_struct_build(a, s, init);
+      bput(&a->text, "\tadd\tsp, sp, #16\n");
+    } else if (init && struct_find(a, expr_struct(a, init)) == s) {
+      load_struct_addr(a, init);
+      bfmt(&a->text, "\tadd\tx1, x29, #%d\n", off);
+      emit_struct_copy(a, s, a->lown[li] != OWN_NONE);
+    } else {
+      unsupported(a, n->tok, init ? "this value for a struct" : "a struct declared without a value");
+    }
     return;
   }
   int off = loff(a, li);
@@ -4555,6 +4797,19 @@ static void gen_stmt(Asm *a, Node *n) {
           unsupported(a, n->tok, "indexing a `[*]T` of this type");
         return;
       }
+      /* a struct-typed target (a local, `self`, a field of struct type, `*p`)
+       * takes a copy of the value, word by word: as one word it kept only the
+       * first field (`s = r` left s.y as it was) */
+      if (n->tok.kind == TOK_EQ) {
+        StructI *ts = struct_find(a, expr_struct(a, n->kids[0]));
+        if (ts) {
+          if (!ptr_struct_of(a, n->kids[0]).len || (n->kids[0]->kind == ND_UNARY &&
+                                                   n->kids[0]->tok.kind == TOK_STAR)) {
+            gen_struct_assign(a, ts, n->kids[0], n->kids[1]);
+            return;
+          }
+        }
+      }
       /* slice element assignment: xs[i] = v (and the compound forms) */
       if (n->kids[0]->kind == ND_INDEX && n->kids[0]->nkids > 1 &&
           n->kids[0]->kids[1]->kind != ND_RANGE) {
@@ -4601,17 +4856,25 @@ static void gen_stmt(Asm *a, Node *n) {
         Token st = expr_struct(a, mem->kids[0]);
         StructI *s = st.len ? struct_find(a, st) : NULL;
         int fi = s ? field_index(s, mem->tok) : -1;
+        Node *fty = fi >= 0 ? s->ftype[fi] : NULL;
+        if (fty && (fty->kind == ND_TYPE_ARRAY || fty->kind == ND_TYPE_SLICE ||
+                    type_struct(a, fty))) {
+          unsupported(a, n->tok, "this assignment to an aggregate field");
+          return;
+        }
+        long fo = fi >= 0 ? field_byte_off(a, s, fi) : 0;
         if (fi >= 0 && n->tok.kind == TOK_EQ && s->fstr[fi] && a->arc) {
           /* a struct owns its string fields: the new one first, then the old
            * one goes (struct storage here is a local's, or a pointer to one) */
           nstr_own(a, n->kids[1]);
           push_x0(a);
           load_struct_addr(a, mem->kids[0]);
+          emit_add_off(a, "x0", fo);
           push_x0(a);
-          bfmt(&a->text, "\tldr\tx0, [x0, #%d]\n", fi * 8);
+          bput(&a->text, "\tldr\tx0, [x0]\n");
           a->used_strrt = 1;
           bput(&a->text, "\tbl\t_opo_str_release\n\tldr\tx1, [sp], #16\n\tldr\tx0, [sp], #16\n");
-          bfmt(&a->text, "\tstr\tx0, [x1, #%d]\n", fi * 8);
+          bput(&a->text, "\tstr\tx0, [x1]\n");
           return;
         }
         if (fi >= 0 && n->tok.kind == TOK_EQ && !ptr_sink_ok(a, s->ftype[fi], n->kids[1])) return;
@@ -4622,8 +4885,36 @@ static void gen_stmt(Asm *a, Node *n) {
           else emit_narrow(a, type_nty(s->ftype[fi]));
           if (isf) push_d0(a); else push_x0(a);   /* save value */
           load_struct_addr(a, mem->kids[0]);        /* base -> x0 */
-          if (isf) { bput(&a->text, "\tldr\td1, [sp], #16\n"); bfmt(&a->text, "\tstr\td1, [x0, #%d]\n", fi * 8); }
-          else { bput(&a->text, "\tmov\tx1, x0\n\tldr\tx0, [sp], #16\n"); bfmt(&a->text, "\tstr\tx0, [x1, #%d]\n", fi * 8); }
+          emit_add_off(a, "x0", fo);
+          if (isf) bput(&a->text, "\tldr\td1, [sp], #16\n\tstr\td1, [x0]\n");
+          else bput(&a->text, "\tmov\tx1, x0\n\tldr\tx0, [sp], #16\n\tstr\tx0, [x1]\n");
+          return;
+        }
+        if (fi >= 0 && !s->fstr[fi]) {
+          /* `s.f op= v`: the field's address, then the value; the operator
+           * computes in the field's type, as a slice element's does */
+          Token fnty = type_nty(fty);
+          load_struct_addr(a, mem->kids[0]);
+          emit_add_off(a, "x0", fo);
+          push_x0(a);
+          if (s->ffloat[fi]) {
+            gen_as(a, n->kids[1], T_FLOAT);
+            bput(&a->text, "\tfmov\td1, d0\n\tldr\tx2, [sp]\n\tldr\td0, [x2]\n");
+            switch (n->tok.kind) {
+              case TOK_PLUSEQ: bput(&a->text, "\tfadd\td0, d0, d1\n"); break;
+              case TOK_MINUSEQ: bput(&a->text, "\tfsub\td0, d0, d1\n"); break;
+              case TOK_STAREQ: bput(&a->text, "\tfmul\td0, d0, d1\n"); break;
+              case TOK_SLASHEQ: bput(&a->text, "\tfdiv\td0, d0, d1\n"); break;
+              default: unsupported(a, n->tok, "this compound assignment"); return;
+            }
+            emit_round_f32(a, fnty);
+            bput(&a->text, "\tldr\tx2, [sp], #16\n\tstr\td0, [x2]\n");
+          } else {
+            gen_expr(a, n->kids[1]);
+            bput(&a->text, "\tmov\tx1, x0\n\tldr\tx2, [sp]\n\tldr\tx0, [x2]\n");
+            emit_int_binop(a, n->tok.kind, fnty, n->tok);
+            bput(&a->text, "\tldr\tx2, [sp], #16\n\tstr\tx0, [x2]\n");
+          }
           return;
         }
         unsupported(a, n->tok, "this assignment target");
@@ -4679,14 +4970,6 @@ static void gen_stmt(Asm *a, Node *n) {
           bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off + 8);
         }
         return;
-      }
-      /* re-assigning a struct literal: overwrite the local's inline fields */
-      if (n->tok.kind == TOK_EQ && n->kids[1]->kind == ND_STRUCTLIT) {
-        StructI *s = struct_find(a, n->kids[1]->kids[0]->tok);
-        if (s) {
-          gen_struct_store(a, s, n->kids[1], off);
-          return;
-        }
       }
       int isf = li >= 0 && a->lfloat[li];
       Token lnty = li >= 0 ? a->lnty[li] : (Token){0};
@@ -5235,6 +5518,16 @@ static void collect_locals(Asm *a, Node *n);
 static void collect_kids(Asm *a, Node *n) {
   for (int i = 0; i < n->nkids; i++) collect_locals(a, n->kids[i]);
 }
+/* the locals a struct literal built in place needs: its values' (a nested
+ * literal is built in place too), but no slots for itself */
+static void collect_lit_inplace(Asm *a, Node *lit) {
+  for (int i = 1; i < lit->nkids; i++) {
+    Node *f = lit->kids[i];
+    Node *v = f->kind == ND_FIELDINIT && f->nkids ? f->kids[0] : f;
+    if (v->kind == ND_STRUCTLIT && struct_find(a, value_struct(a, v))) collect_lit_inplace(a, v);
+    else collect_locals(a, v);
+  }
+}
 /* a `let`/`var`: its initializer is read in the enclosing scope, so the new
  * name comes into scope only after it is classified */
 static void collect_vardecl(Asm *a, Node *n) {
@@ -5263,9 +5556,15 @@ static void collect_vardecl(Asm *a, Node *n) {
   }
   /* the initializer's own locals first — a switch arm's payload bindings, a
    * block arm's `let` — so classifying this one can see their types */
-  if (init) collect_locals(a, init);
+  if (init && init->kind == ND_STRUCTLIT && struct_find(a, value_struct(a, init)))
+    collect_lit_inplace(a, init); /* built in the local's own words */
+  else if (init)
+    collect_locals(a, init);
   TaggedI *tc = init ? tagged_ctor(a, init, &vidx) : NULL;
-  StructI *s = (init && init->kind == ND_STRUCTLIT) ? struct_find(a, init->kids[0]->tok) : NULL;
+  /* a struct: a literal, a declared struct type, or any struct value (a copy) */
+  StructI *s = type_struct(a, type);
+  if (!s && init && !ptr_tnode(a, init)) /* (a pointer to one is a pointer) */
+    s = struct_find(a, init->kind == ND_STRUCTLIT ? value_struct(a, init) : expr_struct(a, init));
   int is_sl = type_is_slice(type) || (init && is_slice_expr(a, init, NULL, NULL));
   int li;
   if (type_is_ptr(type)) { /* a pointer: one word, the address (F2) */
@@ -5326,9 +5625,8 @@ static void collect_vardecl(Asm *a, Node *n) {
                  : (!type && init) ? opt_payload_type(a, init) : NULL;
     if (a->arc && type_is_string(a->loptt[li])) a->lown[li] = OWN_OPTSTR;
   } else if (s) {
-    li = decl_add(a, n, n->tok, s->nf, s->name, 0);
-    for (int f = 0; li >= 0 && a->arc && f < s->nf; f++)
-      if (s->fstr[f]) a->lown[li] = OWN_STRUCT; /* owns its string fields */
+    li = decl_add(a, n, n->tok, struct_words(a, s), s->name, 0);
+    if (li >= 0 && struct_owns_strings(a, s)) a->lown[li] = OWN_STRUCT; /* owns its strings */
   } else {
     li = decl_add(a, n, n->tok, 1, (Token){0}, 0);
     if (li < 0) return;
@@ -5487,6 +5785,14 @@ static void collect_locals(Asm *a, Node *n) {
         return;
       }
       break;
+    case ND_STRUCTLIT: { /* a literal used as a value is built in slots of its own */
+      StructI *s = struct_find(a, value_struct(a, n));
+      if (!s) break;
+      int li = decl_add(a, n, slit_name(), struct_words(a, s), s->name, 0);
+      if (li >= 0 && struct_owns_strings(a, s)) a->lown[li] = OWN_STRUCT;
+      collect_lit_inplace(a, n);
+      return;
+    }
     case ND_CALL: { /* a call returning `[N]T` writes it into N slots of ours */
       long long rn = call_sret_len(a, n);
       if (rn > 0) decl_add(a, n, sret_name(), (int)rn, (Token){0}, 0);
@@ -5814,8 +6120,16 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
       }
     } else if (sname.len && i == 0 && name_is(p->tok, "self")) {
       li = decl_add(a, p, p->tok, 1, sname, 1); /* self: pointer to the struct */
+    } else if (type_struct(a, pt)) {
+      /* a struct parameter arrives as the address of the caller's value and
+       * is copied into words of its own on entry (§5: passed by value), so a
+       * write to the original during the call (a global, through a pointer)
+       * does not reach it. The word after the copy keeps the address until
+       * then. Its strings are borrowed, as any parameter's are. */
+      int w = struct_words(a, type_struct(a, pt));
+      li = decl_add(a, p, p->tok, w + 1, pt->tok, 0);
     } else if (pt && pt->kind == ND_TYPE_NAME && is_agg_type(a, pt->tok)) {
-      li = decl_add(a, p, p->tok, 1, pt->tok, 1); /* struct/tagged param: by pointer */
+      li = decl_add(a, p, p->tok, 1, pt->tok, 1); /* tagged param: by pointer */
     } else if (type_is_ptr(pt)) { /* a pointer parameter: the address (F2) */
       Node *pe = pt->kind == ND_TYPE_PTR ? pt->kids[0] : NULL;
       int sp = pe && pe->kind == ND_TYPE_NAME && !pe->nkids && is_agg_type(a, pe->tok);
@@ -5894,8 +6208,10 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
     if (!a->lown[li]) continue;
     if (a->lown[li] == OWN_STRUCT) {
       StructI *ss = struct_find(a, a->lstruct[li]);
-      for (int f = 0; ss && f < ss->nf; f++)
-        if (ss->fstr[f]) bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", a->offs[li] + f * 8);
+      int sw[MAXSTRW];
+      int ns = ss ? struct_str_words(a, ss, 0, sw, 0, 0) : 0;
+      for (int k = 0; k < ns; k++)
+        bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", a->offs[li] + sw[k] * 8);
     } else {
       bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", a->offs[li]);
       if (a->lown[li] == OWN_OPTSTR) bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", a->offs[li] + 8);
@@ -5921,6 +6237,11 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
           bfmt(&a->text, "\tstr\td%d, [x29, #%d]\n", fi, off);
         }
         fi++;
+      } else if (!a->lptr[li] && struct_find(a, a->lstruct[li])) {
+        /* a struct parameter's address, until it is copied in below */
+        int w = struct_words(a, struct_find(a, a->lstruct[li]));
+        if (ii < 8) bfmt(&a->text, "\tstr\tx%d, [x29, #%d]\n", ii, off + w * 8);
+        ii++;
       } else {
         /* an incoming sized param arrives in its width: a caller that passed a
          * wider literal must not leave stray high bits in the slot */
@@ -5945,6 +6266,16 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
     bfmt(&a->text, "\tadd\tx0, x29, #%d\n\tstr\tx0, [x29, #%d]\n", off + 16, off);
     mov_imm(a, "x1", a->larr[li]);
     bfmt(&a->text, "\tstr\tx1, [x29, #%d]\n", off + 8);
+  }
+  /* a struct parameter is the caller's value: copied in, words only */
+  for (int i = 0; i < nparams; i++) {
+    int li = decl_find(a, params->kids[i], params->kids[i]->tok);
+    StructI *ps = li >= 0 && !a->lptr[li] ? struct_find(a, a->lstruct[li]) : NULL;
+    if (!ps) continue;
+    int w = struct_words(a, ps);
+    bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tadd\tx1, x29, #%d\n", a->offs[li] + w * 8,
+         a->offs[li]);
+    emit_words_copy(a, w);
   }
   /* `requires` (§17) is checked on entry, before the body runs */
   for (int i = 0; i < fn->nkids; i++)
@@ -5980,9 +6311,10 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
         bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tbl\t_opo_str_release\nLown%d:\n", off + 8, sk);
       } else if (a->lown[li] == OWN_STRUCT) {
         StructI *ss = struct_find(a, a->lstruct[li]);
-        for (int f = 0; ss && f < ss->nf; f++)
-          if (ss->fstr[f])
-            bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tbl\t_opo_str_release\n", off + f * 8);
+        int sw[MAXSTRW];
+        int ns = ss ? struct_str_words(a, ss, 0, sw, 0, 0) : 0;
+        for (int k = 0; k < ns; k++)
+          bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tbl\t_opo_str_release\n", off + sw[k] * 8);
       }
     }
     bput(&a->text, "\tldr\td0, [sp], #16\n\tldp\tx0, x1, [sp], #16\n");

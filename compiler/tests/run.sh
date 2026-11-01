@@ -6169,12 +6169,47 @@ fdef_native_loud() {  # $1 = label, $2 = expected output, $3 = program file
     printf "  FAIL  native: %s failed without E9001: %s\n" "$1" "$(tr '\n' ' ' < $SCRATCH/fdl.txt)"; status=1
   fi
 }
+# nd_runs <label> <want> <file> <backend>...: under each backend (run, native,
+# obj) the program prints exactly <want> (its lines joined by |)
+nd_runs() {
+  ndl="$1"; ndw="$2"; ndf="$3"; shift 3
+  for ndb in "$@"; do
+    ndo=$(./build/opo "$ndb" "$ndf" 2>&1 | tr '\n' '|') || true
+    if [ "$ndo" = "$ndw" ]; then
+      printf "  ok    %s: %s\n" "$ndb" "$ndl"
+    else
+      printf "  FAIL  %s: %s printed %s (want %s)\n" "$ndb" "$ndl" "$ndo" "$ndw"; status=1
+    fi
+  done
+}
+# nd_elf <label> <want> <file>: `opo elf` builds it and, under QEMU, the UART
+# says exactly <want> (lines joined by |) before the image halts
+nd_elf() {
+  if ! ./build/opo elf "$3" -o $SCRATCH/nd_elf.elf >$SCRATCH/nd_elf.txt 2>&1; then
+    printf "  FAIL  opo elf: %s did not build: %s\n" "$1" "$(tr '\n' ' ' < $SCRATCH/nd_elf.txt)"; status=1
+    return
+  fi
+  if ! command -v qemu-system-aarch64 >/dev/null 2>&1; then
+    printf "  ok    opo elf: %s builds (no QEMU to boot it)\n" "$1"
+    return
+  fi
+  qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel $SCRATCH/nd_elf.elf >$SCRATCH/nd_elf_q.txt 2>&1 &
+  ndq=$!
+  sleep 3
+  kill "$ndq" >/dev/null 2>&1; wait "$ndq" 2>/dev/null
+  ndo=$(grep -v '^qemu-system-aarch64: terminating' $SCRATCH/nd_elf_q.txt | tr -d '\r' | tr '\n' '|')
+  if [ "$ndo" = "$2" ]; then
+    printf "  ok    opo elf: %s, on QEMU\n" "$1"
+  else
+    printf "  FAIL  opo elf: %s printed %s on QEMU (want %s)\n" "$1" "$ndo" "$2"; status=1
+  fi
+}
 printf 'profile app\nstruct Rect {\n  width: f64\n  height: f64 = 2.0\n}\nfunc area(r: Rect) -> f64 { return r.width * r.height }\nfunc main(ctx: Context) {\n  ctx.io.println(area(Rect{ width: 4.0 }))\n}\n' \
   > $SCRATCH/opo_fdef_l1.opo
-fdef_native_loud "a defaulted literal as an argument" "8|" $SCRATCH/opo_fdef_l1.opo
+nd_runs "a defaulted literal as an argument" "8|" $SCRATCH/opo_fdef_l1.opo native obj
 printf 'profile app\nstruct Rect {\n  width: f64\n  height: f64 = 2.0\n}\nstruct Frame {\n  inner: Rect\n  depth: i64\n}\nfunc main(ctx: Context) {\n  let f = Frame{ depth: 4 }\n  ctx.io.println(format("{} {}", f.depth, f.inner.height))\n}\n' \
   > $SCRATCH/opo_fdef_l2.opo
-fdef_native_loud "an omitted struct-typed field" "4 2|" $SCRATCH/opo_fdef_l2.opo
+nd_runs "an omitted struct-typed field" "4 2|" $SCRATCH/opo_fdef_l2.opo native obj
 # naming a missing field, naming one twice, or a non-constant / mistyped default
 fdef_rejects() {  # $1 = label, $2 = error code, $3 = line:col, $4 = struct body, $5 = main body
   printf 'profile app\nfunc seed() -> f64 { return 1.0 }\nstruct Rect {\n  width: f64\n%s\n}\nfunc main(ctx: Context) {\n  %s\n  ctx.io.println(r.width)\n}\n' "$4" "$5" \
@@ -7808,7 +7843,7 @@ if [ "$dfe" = "$dfex" ]; then
 else
   printf "  FAIL  defaults.opo printed: %s\n" "$dfe"; status=1
 fi
-fdef_native_loud "examples/defaults.opo" "$dfex" ../examples/defaults.opo
+nd_runs "examples/defaults.opo" "$dfex" ../examples/defaults.opo native obj
 # a default may itself be a struct literal, and it is completed in turn; named
 # fields may come in any order; and a literal keeps working in a loop body, a
 # generic instantiation and a returned value
@@ -7856,6 +7891,101 @@ else
   printf "  FAIL  C field-default positions printed: %s\n" "$fpc"; status=1
 fi
 fdef_native_loud "a struct-literal default" "$fpexp" $SCRATCH/opo_fdef_pos.opo
+
+echo
+echo "== native: a struct field may be a struct, and a struct is copied whole =="
+# Every field was one word natively, so a nested struct had no storage of its
+# own: reading \`b.lo.x\` was E9001, and so were \`let c = b\`, a struct literal
+# as an argument and \`p.n += 1\`. Worse, \`s = r\` between two struct locals
+# copied one word: \`s.y\` kept its old value with no diagnostic. A struct is
+# now laid out in words (a nested struct inline), a copy copies every word and
+# retains the strings it now holds, and a struct parameter is the caller's
+# value, copied in on entry.
+cat > $SCRATCH/opo_nd_nest.opo <<'PROG'
+profile app
+struct V {
+  x: f64
+  y: f64
+}
+struct Cnt {
+  n: i64
+  label: string = "c"
+  func bump(self: *Cnt, k: i64) {
+    self.n = self.n + k
+  }
+  func show(self) -> string {
+    return format("{}={}", self.label, self.n)
+  }
+}
+struct Bx {
+  lo: V
+  hi: V
+  name: string
+  tag: u8
+  c: Cnt
+}
+struct Wide {
+  a: i64
+  b: i64
+  c: i64
+  d: i64
+  e: i64
+  f: i64
+  g: i64
+  h: i64
+  i: i64
+  s: string
+}
+func width(b: Bx) -> f64 {
+  return b.hi.x - b.lo.x
+}
+func sum(w: Wide) -> i64 {
+  return w.a + w.b + w.c + w.d + w.e + w.f + w.g + w.h + w.i
+}
+func main(ctx: Context) {
+  var b = Bx{ lo: V{ x: 1.0, y: 2.0 }, hi: V{ x: 4.5, y: 6.0 }, name: format("b{}", 1), tag: 200, c: Cnt{ n: 1 } }
+  ctx.io.println(format("{} {} {} {} {}", b.lo.x, b.hi.y, b.name, b.tag, b.c.label))
+  let c = b
+  b.lo.x = 3.0
+  b.hi = V{ x: -1.0, y: -2.0 }
+  b.c.bump(5)
+  b.tag += 50
+  b.lo.y *= 2.5
+  ctx.io.println(format("{} {} {} {} {}", c.lo.x, b.lo.x, width(c), width(b), b.lo.y))
+  ctx.io.println(format("{} {} {}", b.c.show(), c.c.show(), b.tag))
+  var z: Bx
+  ctx.io.println(format("[{}] {} [{}] {}", z.name, z.hi.y, z.c.label, z.c.n))
+  z = c
+  z.name = "zed"
+  ctx.io.println(format("{} {} {}", z.name, c.name, width(z)))
+  b = Bx{ lo: b.hi, hi: b.lo, name: b.name, tag: 1, c: b.c }
+  ctx.io.println(format("{} {} {} {}", b.lo.x, b.hi.x, b.name, b.c.show()))
+  ctx.io.println(width(Bx{ lo: V{ x: 0.5, y: 0.0 }, hi: V{ x: 10.0, y: 0.0 }, name: "lit", tag: 3, c: Cnt{ n: 0 } }))
+  ctx.io.println(Cnt{ n: 3, label: "lit" }.show())
+  var w = Wide{ a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9, s: "wide" }
+  let w2 = w
+  w.i = 90
+  ctx.io.println(format("{} {} {}", sum(w), sum(w2), w2.s))
+}
+PROG
+ndnest="1 6 b1 200 c|1 3 3.5 -4 5|c=6 c=1 250|[] 0 [c] 0|zed b1 3.5|-1 3 b1 c=6|9.5|lit=3|126 45 wide|"
+nd_runs "nested struct fields, copies, a literal as an argument and a receiver" "$ndnest" $SCRATCH/opo_nd_nest.opo run native obj
+# the old silent copy: only the first word moved
+printf 'struct P {\n  x: i64\n  y: i64\n}\nfunc main(ctx: Context) {\n  let r = P{ x: 7, y: 2 }\n  var s = P{ x: 0, y: 0 }\n  s = r\n  ctx.io.println(s.x * 10 + s.y)\n}\n' > $SCRATCH/opo_nd_copy.opo
+nd_runs "assigning a struct copies every field" "72|" $SCRATCH/opo_nd_copy.opo run native obj
+# ARC: the strings nested structs hold, copy, replace and drop all go away
+sed -e 's/^func main(ctx: Context) {/func body(ctx: Context) {/' $SCRATCH/opo_nd_nest.opo > $SCRATCH/opo_nd_narc.opo
+printf 'func main(ctx: Context) {\n  let s0 = strLive()\n  body(ctx)\n  ctx.io.println(strLive() - s0)\n}\n' >> $SCRATCH/opo_nd_narc.opo
+nd_runs "no string a nested struct held outlives it" "${ndnest}0|" $SCRATCH/opo_nd_narc.opo run native
+# a 25th method's result kept its class: an f64 one printed as an integer
+{ echo "struct S {"; echo "  v: f64"; i=1; while [ $i -le 24 ]; do echo "  func m$i(self) -> i64 { return $i }"; i=$((i + 1)); done
+  echo "  func last(self) -> f64 { return self.v * 2.0 }"; echo "}"
+  echo "func main(ctx: Context) {"; echo "  ctx.io.println(S{ v: 1.25 }.last())"; echo "}"; } > $SCRATCH/opo_nd_meth.opo
+nd_runs "a struct's 25th method returns its f64" "2.5|" $SCRATCH/opo_nd_meth.opo run native
+# bare metal: nested structs and a copy, no heap
+printf 'profile core\nstruct V {\n  x: i64\n  y: i64\n}\nstruct R {\n  lo: V\n  hi: V\n}\nfunc area(r: R) -> i64 {\n  return (r.hi.x - r.lo.x) * (r.hi.y - r.lo.y)\n}\nfunc main() {\n  var r = R{ lo: V{ x: 1, y: 2 }, hi: V{ x: 4, y: 6 } }\n  let c = r\n  r.hi = V{ x: 10, y: 10 }\n  r.lo.x += 2\n  println(area(r))\n  println(area(c))\n}\n' > $SCRATCH/opo_nd_bare.opo
+nd_runs "nested structs on a core profile" "56|12|" $SCRATCH/opo_nd_bare.opo run native obj
+nd_elf "nested structs and a copy" "56|12|" $SCRATCH/opo_nd_bare.opo
 
 echo
 echo "== F26: what a field default may be, and fmt keeps it =="
@@ -16115,12 +16245,16 @@ PROG
 nf3 "sizeOf/alignOf with C's padding, fieldCount, typeName, comp-if constants" \
   "24 8 56 8|4 1 4 8 2|3 5 0 0|A i64 Color|true 21 8 true|true|16|B|" $SCRATCH/opo_refl.opo
 # sizeOf of a type whose C layout this backend does not compute is E9001: a
-# tagged union, and a struct of more fields than its table holds (32), whose
-# size came out short
+# tagged union, and a struct of more fields than its table holds (256, as
+# C's), which is refused where its 257th field is. One of 33 fields, past
+# the old table of 32, has C's size: 33 u8s are 33 bytes.
 printf 'profile app\nenum Sh { circle(r: f64), sq(s: f64) }\nfunc main(ctx: Context) {\n  ctx.io.println(sizeOf(Sh))\n}\n' > $SCRATCH/opo_refl2.opo
 { echo 'profile app'; echo 'struct W {'; for i in $(seq 1 33); do echo "  f$i: u8"; done; echo '}'
   echo 'func main(ctx: Context) {'; echo '  ctx.io.println(sizeOf(W))'; echo '}'; } > $SCRATCH/opo_refl3.opo
-for rf in "opo_refl2:4:25:a tagged union" "opo_refl3:38:25:a struct of 33 fields"; do
+nd_runs "sizeOf of a struct of 33 fields is C's" "33|" $SCRATCH/opo_refl3.opo run native obj
+{ echo 'profile app'; echo 'struct W {'; for i in $(seq 1 300); do echo "  f$i: u8"; done; echo '}'
+  echo 'func main(ctx: Context) {'; echo '  ctx.io.println(sizeOf(W))'; echo '}'; } > $SCRATCH/opo_refl4.opo
+for rf in "opo_refl2:4:25:a tagged union" "opo_refl4:259:3:a struct of 300 fields"; do
   rp=${rf%%:*}; rl=$(echo "$rf" | cut -d: -f2-3); rw=${rf##*:}
   if ./build/opo native $SCRATCH/$rp.opo > $SCRATCH/refl2.txt 2>&1; then
     printf "  FAIL  native: sizeOf of %s was accepted: %s\n" "$rw" "$(tr '\n' ' ' < $SCRATCH/refl2.txt)"; status=1
