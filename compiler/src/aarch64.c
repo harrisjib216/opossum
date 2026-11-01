@@ -4679,8 +4679,25 @@ static void gen_str_method(Asm *a, Node *call) {
  * bytes between: both checked against the string's byte count (its header's,
  * as the C backend's opo_str_blen reads it) with F20's trap text */
 static void gen_str_index(Asm *a, Node *n) {
-  if (g_freestanding) {
-    unsupported(a, n->tok, "indexing a string in a freestanding program");
+  if (g_freestanding && n->kids[1]->kind != ND_RANGE) {
+    /* bare metal: every string is a literal (no header, no libc), so its
+     * length is counted up to the NUL here; the bounds trap goes over the
+     * UART like any other */
+    gen_expr(a, n->kids[0]);
+    push_x0(a);
+    gen_expr(a, n->kids[1]);
+    push_x0(a);
+    int l = a->label++, d = a->label++;
+    bput(&a->text, "\tldr\tx0, [sp, #16]\n\tmov\tx1, #0\n");
+    bfmt(&a->text, "Lsbl%d:\n\tadd\tx9, x0, x1\n\tldrb\tw9, [x9]\n\tcbz\tw9, Lsbl%d\n"
+                   "\tadd\tx1, x1, #1\n\tb\tLsbl%d\nLsbl%d:\n", l, d, l, d);
+    bput(&a->text, "\tldr\tx2, [sp], #16\n\tldr\tx0, [sp], #16\n");
+    emit_index_check(a, "x2", "x1", n->tok);
+    bput(&a->text, "\tadd\tx9, x0, x2\n\tldrb\tw0, [x9]\n");
+    return;
+  }
+  if (g_freestanding) { /* a slice is a fresh string: there is no heap */
+    unsupported(a, n->tok, "slicing a string in a freestanding program");
     return;
   }
   a->used_collrt = 1;

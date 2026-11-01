@@ -7702,6 +7702,60 @@ strtrap "an inclusive slice past the end" 'ctx.io.println(s[2..=6])' "slice [2..
 strtrap "a reversed slice" 'ctx.io.println(s[3..<1])' "slice [3..1] out of bounds for length 6 at $SCRATCH/opo_strtrap.opo:5:19"
 strtrap "an inclusive slice to the u64 maximum" 'ctx.io.println(s[0..=u64(18446744073709551615)])' "slice [0..-9223372036854775808] out of bounds for length 6 at $SCRATCH/opo_strtrap.opo:5:19"
 strtrap "a negative repeat count" 'ctx.io.println(s.repeat(k))' "repeat count -1 is out of range at $SCRATCH/opo_strtrap.opo:5:20"
+# on bare metal a string is a literal with no header and there is no libc:
+# `s[i]` counts the bytes up to the NUL, and a bad index traps over the UART
+# with the same text (it was E9001 under opo elf). A slice still needs a heap.
+cat > $SCRATCH/opo_strbare.opo <<'SBEOF'
+profile core
+func main() {
+  let s = "hello"
+  var sum: i64 = 0
+  var i: i64 = 0
+  while i < 5 {
+    sum += i64(s[i])
+    i += 1
+  }
+  println(sum)
+  println(s[1])
+  println("after")
+  var k = 7
+  println(s[k])
+  println("not here")
+}
+SBEOF
+sbexp="532|101|after|opossum: index 7 out of bounds for length 5 at $SCRATCH/opo_strbare.opo:14:12|"
+for be in native obj; do
+  sbg=$(./build/opo $be $SCRATCH/opo_strbare.opo 2>&1 | tr '\n' '|' || true)
+  sbg2=$(./build/opo $be $SCRATCH/opo_strbare.opo 2>/dev/null | tr '\n' '|' || true)
+  if [ "$sbg2" = "532|101|after|" ] && echo "$sbg" | grep -qF "opossum: index 7 out of bounds for length 5 at $SCRATCH/opo_strbare.opo:14:12"; then
+    printf "  ok    %s (profile core): s[i] on a literal, and the trap past its end\n" "$be"
+  else
+    printf "  FAIL  %s core string index: %s\n" "$be" "$sbg"; status=1
+  fi
+done
+if ./build/opo elf $SCRATCH/opo_strbare.opo -o $SCRATCH/opo_strbare.elf >/dev/null 2>&1; then
+  if command -v qemu-system-aarch64 >/dev/null 2>&1; then
+    qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel $SCRATCH/opo_strbare.elf >$SCRATCH/opo_strbare_q.txt 2>&1 &
+    sbpid=$!
+    sleep 3
+    kill "$sbpid" >/dev/null 2>&1; wait "$sbpid" 2>/dev/null
+    if [ "$(grep -v '^qemu-system' $SCRATCH/opo_strbare_q.txt | tr -d '\r' | tr '\n' '|')" = "$sbexp" ]; then
+      printf "  ok    opo elf: s[i] on bare metal under QEMU, and the bounds trap over the UART\n"
+    else
+      printf "  FAIL  bare-metal string index under QEMU printed: %s\n" "$(tr '\n' ' ' < $SCRATCH/opo_strbare_q.txt)"; status=1
+    fi
+  else
+    printf "  skip  QEMU not installed — the bare-metal string index not booted\n"
+  fi
+else
+  printf "  FAIL  opo elf refused a string index: %s\n" "$(./build/opo elf $SCRATCH/opo_strbare.opo -o $SCRATCH/opo_strbare.elf 2>&1 | head -1)"; status=1
+fi
+printf 'profile core\nfunc main() {\n  let s = "hello"\n  println(s[1..<3])\n}\n' > $SCRATCH/opo_strbare2.opo
+if ./build/opo elf $SCRATCH/opo_strbare2.opo -o $SCRATCH/opo_strbare2.elf 2>&1 | grep -q "opo_strbare2.opo:4:12: error\[E9001\].*slicing a string in a freestanding program"; then
+  printf "  ok    opo elf: a string slice (a fresh string, no heap) is a located E9001\n"
+else
+  printf "  FAIL  opo elf string slice: %s\n" "$(./build/opo elf $SCRATCH/opo_strbare2.opo -o $SCRATCH/opo_strbare2.elf 2>&1 | head -1)"; status=1
+fi
 
 echo
 echo "== List<T> and Map<string, string> natively (F27, F8) (C, native, obj) =="
