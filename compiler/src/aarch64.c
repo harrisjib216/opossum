@@ -606,6 +606,10 @@ static int block_yields_or_diverts(Node *b) {
   return last->kind == ND_EXPRSTMT || last->kind == ND_SWITCH ||
          (last->kind == ND_IF && last->nkids > 2) || stmt_diverts(last);
 }
+/* does a block end by leaving (return, throw, break, continue)? */
+static int block_stmts_divert(Node *b) {
+  return b->kind == ND_BLOCK && b->nkids > 0 && stmt_diverts(b->kids[b->nkids - 1]);
+}
 /* Bring an arm's own names into scope — its payload bindings and, for a block
  * arm, the block's declarations — so the value it yields can be classified
  * from outside the arm (a switch's type is asked before any arm runs).
@@ -939,6 +943,10 @@ static Token value_struct(Asm *a, Node *n) {
   if (n->kind == ND_INDEX && n->nkids > 1 && n->kids[1]->kind != ND_RANGE) {
     StructI *es = slice_elem_struct(a, n->kids[0]); /* an element of a slice of structs */
     return es ? es->name : (Token){0};
+  }
+  if ((n->kind == ND_TRY || n->kind == ND_CATCH) && n->nkids) { /* `try mk()`, `mk() catch …` */
+    StructI *cs = call_ret_struct(a, n->kids[0]);
+    return cs ? cs->name : (Token){0};
   }
   if (n->kind == ND_MEMBER) {
     StructI *bs = struct_find(a, expr_struct(a, n->kids[0]));
@@ -2119,6 +2127,7 @@ static Token slit_name(void) { return tok_lit("slit#"); }
 static void gen_struct_build(Asm *a, StructI *s, Node *lit);
 static void gen_slice(Asm *a, Node *n);
 static void emit_index_check(Asm *a, const char *ireg, const char *lreg, Token at);
+static void gen_struct_try(Asm *a, Node *n);
 /* Put the address of a struct value in x0: a local or `self` (inline, or the
  * pointer its slot holds), a field of struct type (its base's address plus
  * the field's offset), or a struct literal, built in frame slots of its own
@@ -2156,6 +2165,11 @@ static void load_struct_addr(Asm *a, Node *n) {
     emit_index_check(a, "x2", "x1", n->tok);
     mov_imm(a, "x9", ew * 8);
     bput(&a->text, "\tmul\tx2, x2, x9\n\tadd\tx0, x0, x2\n");
+    return;
+  }
+  if ((n->kind == ND_TRY || n->kind == ND_CATCH) && call_ret_struct(a, n->kids[0]) &&
+      n->kids[0]->kids[0]->kind == ND_IDENT && decl_find(a, n->kids[0], sret_name()) >= 0) {
+    gen_struct_try(a, n); /* a throwing call's struct: x0 = its address, or the error goes */
     return;
   }
   if (n->kind == ND_CALL && call_ret_struct(a, n) && decl_find(a, n, sret_name()) >= 0) {
@@ -4279,6 +4293,61 @@ static int gen_ptr_builtin(Asm *a, Node *n) {
   return 0;
 }
 
+/* `try f()` / `f() catch [(e)] handler` where f throws and returns a struct:
+ * the struct goes into the call site's slots (x8), the error into x0. On
+ * success x0 = the slots' address. `try` propagates an error as a scalar
+ * `try` does (the defers and errdefers first); `catch` runs its handler: a
+ * block that leaves (return, throw, break), or a struct value copied into
+ * the slots, its strings retained. */
+static void emit_defers(Asm *a, int on_error);
+static void gen_struct_try(Asm *a, Node *n) {
+  Node *call = n->kids[0];
+  StructI *rs = call_ret_struct(a, call);
+  int off = a->offs[decl_find(a, call, sret_name())];
+  int ok = a->label++;
+  gen_call_func(a, call); /* x0 = err */
+  bfmt(&a->text, "\tcbz\tx0, Ltry%d\n", ok);
+  if (n->kind == ND_TRY) {
+    if (a->ndefer) {
+      push_x0(a);
+      emit_defers(a, 1);
+      bput(&a->text, "\tldr\tx0, [sp], #16\n");
+    }
+    bfmt(&a->text, "\tb\t%s\n", a->ret_label);
+  } else {
+    Node *cap = n->nkids == 3 ? n->kids[1] : NULL;
+    Node *handler = n->kids[n->nkids - 1];
+    int sv = a->nvis; /* the error code is in scope in the handler only */
+    if (cap) {
+      int li = decl_find(a, n, cap->tok);
+      bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", loff(a, li));
+      vis_push(a, li);
+    }
+    if (handler->kind == ND_BLOCK && block_stmts_divert(handler)) {
+      gen_block(a, handler); /* it leaves: no value */
+    } else {
+      Node *v = handler;
+      if (handler->kind == ND_BLOCK) { /* its statements, then its value */
+        for (int i = 0; i + 1 < handler->nkids; i++) gen_stmt(a, handler->kids[i]);
+        v = block_value(handler);
+      }
+      if (struct_find(a, expr_struct(a, v)) != rs) {
+        unsupported(a, v->tok, "this `catch` value for a struct");
+        a->nvis = sv;
+        return;
+      }
+      load_struct_addr(a, v);
+      bfmt(&a->text, "\tadd\tx1, x29, #%d\n", off);
+      emit_struct_copy(a, rs, 0); /* the failed call wrote nothing there */
+    }
+    a->nvis = sv;
+  }
+  bfmt(&a->text, "Ltry%d:\n\tadd\tx0, x29, #%d\n", ok, off);
+}
+/* is `n` a struct value (whose users take its address)? */
+static int is_struct_value(Asm *a, Node *n) {
+  return struct_find(a, expr_struct(a, n)) != NULL && !ptr_tnode(a, n); /* not a pointer to one */
+}
 static void gen_expr_node(Asm *a, Node *n) {
   switch (n->kind) {
     case ND_UNREACHABLE: /* §17: reaching it is a bug, so it traps */
@@ -4563,6 +4632,10 @@ static void gen_expr_node(Asm *a, Node *n) {
     case ND_SWITCH: {
       Token st = expr_struct(a, n->kids[0]);
       TaggedI *t = st.len ? tagged_find(a, st) : NULL;
+      if (switch_arm_any(a, n, is_struct_value)) { /* one register cannot carry it */
+        unsupported(a, n->tok, "a `switch` value that is a struct");
+        return;
+      }
       int keep = a->arm_sown;
       a->arm_sown = a->arc && is_str_expr(a, n); /* see nstr_fresh */
       if (t) gen_tagged_switch(a, n, t);
@@ -5558,7 +5631,9 @@ static void gen_stmt(Asm *a, Node *n) {
           return;
         }
         emit_defers(a, 0);
-        bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tb\t%s\n", sl, a->ret_label);
+        /* the address in x0; a throwing function's x0 says "no error" (0) */
+        if (a->cur_throws) bfmt(&a->text, "\tmov\tx0, #0\n\tb\t%s\n", a->ret_label);
+        else bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tb\t%s\n", sl, a->ret_label);
         return;
       }
       if (type_is_slice(a->cur_ret_type)) {
@@ -6711,10 +6786,6 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
   a->cur_sret = (ret && ret->kids[0]->kind == ND_TYPE_ARRAY && !a->cur_throws)
                     ? array_decl_len(a, ret->kids[0]) : 0;
   a->cur_sret_s = ret ? type_struct(a, ret->kids[0]) : NULL;
-  if (a->cur_sret_s && a->cur_throws) {
-    unsupported(a, fn->tok, "a throwing function that returns a struct");
-    a->cur_sret_s = NULL;
-  }
   if (a->cur_sret > 0 || a->cur_sret_s)
     decl_add(a, fn, sret_name(), 1, (Token){0}, 0); /* x8, saved */
 

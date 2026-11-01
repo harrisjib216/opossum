@@ -12512,17 +12512,105 @@ func main(ctx: Context) {
 PROG
 nd_runs "a method takes slice and struct arguments; a static method returns a struct" "106|105|15|21|12|16|13|" $SCRATCH/opo_nd_margs.opo run native obj
 # what still cannot be lowered is said, where it is (ndrefuse, above)
-ndrefuse "a throwing function returning a struct" 5:6 "a throwing function that returns a struct" 'error E { bad }
-struct P {
-  x: i64
+# A throwing function returns a struct the same way, its error in x0 (0 when
+# it returned): `try` propagates, `catch` runs a handler that leaves, or
+# copies the struct it yields into the call's slots. It was E9001.
+cat > $SCRATCH/opo_nd_thr.opo <<'PROG'
+profile app
+error Bad { neg, big }
+struct Cfg {
+  name: string
+  n: i64
 }
-func mk(i: i64) throws -> P {
-  if i < 0 { throw error.bad }
-  return P{ x: i }
+func parse(i: i64) throws -> Cfg {
+  if i < 0 { throw error.neg }
+  if i > 100 { throw error.big }
+  return Cfg{ name: format("c{}", i), n: i }
+}
+func twice(i: i64) throws -> Cfg {
+  defer { println("defer") }
+  errdefer { println("errdefer") }
+  let c = try parse(i)
+  return Cfg{ name: c.name, n: c.n * 2 }
+}
+func describe(c: Cfg) -> string { return format("{}:{}", c.name, c.n) }
+func body() -> i64 {
+  let a = parse(3) catch Cfg{ name: "none", n: 0 }
+  println(describe(a))
+  let b = parse(-1) catch Cfg{ name: "neg", n: -1 }
+  println(describe(b))
+  let d = twice(4) catch (e) {
+    println(format("caught {}", e))
+    return 1
+  }
+  println(describe(d))
+  let f = twice(500) catch (e) {
+    println(format("caught {}", e))
+    return 2
+  }
+  println(describe(f))
+  return 0
 }
 func main(ctx: Context) {
-  let p = mk(3) catch P{ x: 0 }
-  ctx.io.println(p.x)
+  let s0 = strLive()
+  println(body())
+  println(strLive() - s0)
+}
+PROG
+nd_runs "a throwing function's struct through catch, defers and errdefers" "c3:3|neg:-1|defer|c4:8|errdefer|defer|caught big|2|0|" $SCRATCH/opo_nd_thr.opo native obj
+ndthc=$(./build/opo run $SCRATCH/opo_nd_thr.opo 2>&1 | sed '$d' | tr '\n' '|') || true
+if [ "$ndthc" = "c3:3|neg:-1|defer|c4:8|errdefer|defer|caught big|2|" ]; then
+  printf "  ok    run: a throwing function's struct through catch, defers and errdefers\n"
+else
+  printf "  FAIL  run: throwing struct results printed %s\n" "$ndthc"; status=1
+fi
+cat > $SCRATCH/opo_nd_thr2.opo <<'PROG'
+error Bad { neg }
+struct P {
+  x: i64
+  y: i64
+}
+func mk(i: i64) throws -> P {
+  if i < 0 { throw error.neg }
+  return P{ x: i, y: i * 10 }
+}
+func relay(i: i64) throws -> P {
+  return try mk(i)
+}
+func sum(p: P) -> i64 { return p.x + p.y }
+func run() throws -> i64 {
+  try mk(1)
+  let a = try relay(2)
+  let m = try mk(3)
+  let n = m.y
+  let b = relay(-5) catch {
+    let k = 7
+    P{ x: k, y: k }
+  }
+  return a.x + n + sum(b) + sum(try mk(4))
+}
+func main() {
+  let r = run() catch -1
+  println(r)
+  let q = relay(-1) catch P{ x: 9, y: 9 }
+  println(sum(q))
+}
+PROG
+nd_runs "try, return try, a catch block's struct value" "90|18|" $SCRATCH/opo_nd_thr2.opo run native obj
+nd_elf "a throwing function's struct result" "90|18|" $SCRATCH/opo_nd_thr2.opo
+# a switch's value travels in one register: an arm that is a struct call
+# left the address of the call's slots there, a struct-shaped pointer
+ndrefuse "a switch value that is a struct" 7:11 'a `switch` value that is a struct' 'struct P {
+  x: i64
+}
+func mk() -> P { return P{ x: 1 } }
+func take(p: P) -> i64 { return p.x }
+func main(ctx: Context) {
+  let v = switch 1 {
+    1 => mk()
+    else => mk()
+  }
+  ctx.io.println(take(v))
 }'
 ndrefuse "an if value that is a struct" 6:11 'an `if` value that is not a scalar' 'struct S {
   n: i64
