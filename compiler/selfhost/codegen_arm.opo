@@ -1700,8 +1700,37 @@ struct Arm {
     if ty == "[]" { ty = "List" }               // []T / [N]T reuse the List runtime
     return ty
   }
+  // a `let`/`var` with a type and no value is zeroed, as the C backend zeroes
+  // it: a number, a bool and a char are 0, an optional is null, a string is
+  // "", a List is empty. Anything else (an array, a struct, a Map) is E9001.
+  func zeroable(self: *Arm, n: Node) -> bool {
+    if n.opt { return true }
+    if n.ptr { return false }
+    return self.isNumName(n.typ) || n.typ == "bool" || n.typ == "string" || n.typ == "List"
+  }
+  func genZero(self: *Arm, n: Node, o: i32, io: Console) {
+    if n.opt {
+      io.println(format("\tstr\txzr, [x29, #{}]", o))
+      io.println(format("\tstr\txzr, [x29, #{}]", o + 8))
+    } else if n.typ == "string" {
+      let k = self.nextLbl()
+      io.println("\t.section __TEXT,__cstring,cstring_literals")
+      io.println(format("Lzstr{}:\t.asciz \"\"", k))
+      io.println("\t.text")
+      io.println(format("\tadrp\tx0, Lzstr{}@PAGE", k))
+      io.println(format("\tadd\tx0, x0, Lzstr{}@PAGEOFF", k))
+      io.println(format("\tstr\tx0, [x29, #{}]", o))
+    } else if n.typ == "List" {
+      io.println(format("\tmov\tx0, #{}", self.elemSize(n.typ2)))
+      io.println("\tbl\t_opo_list_new")
+      io.println(format("\tstr\tx0, [x29, #{}]", o))
+    } else {
+      io.println(format("\tstr\txzr, [x29, #{}]", o))
+    }
+  }
   func letDeclElem(self: *Arm, p: *Parser, i: i32) -> string {
     let n = p.nodes[i]
+    if n.first == -1 { return n.typ2 }          // `var xs: List<T>`, no value
     var elem = self.elemType(p, p.kid(i, 0))   // List<T>{} / another container / a call
     if n.typ == "[]" && n.typ2 != "" { elem = n.typ2 }
     return elem
@@ -2500,6 +2529,10 @@ struct Arm {
     if n.kind == NK.letd {
       let it = p.kid(i, 0)
       let o = self.off(n.text)
+      if n.first == -1 {                          // no value: zeroed (F55)
+        self.genZero(n, o, io)
+        return
+      }
       if self.isOptName(n.text) {                 // T?: the payload, then presence
         self.genOpt(p, it, self.localType(n.text), io)
         self.dupOptIfShared(p, it, n.text, io)
@@ -4941,6 +4974,14 @@ struct Arm {
     let n = p.nodes[i]
     if n.kind == NK.letd {
       if self.off(n.text) < 0 { self.bad(p, i, format("the binding `{}`", n.text)) }
+      if n.first == -1 {
+        if !self.zeroable(n) {
+          var what = n.typ
+          if n.typ == "" { what = "no type" } else if n.typ == "[]" { what = "an array or a slice" }
+          self.bad(p, i, format("`{}` with no value ({}: only a number, a bool, a string, a List or an optional is zeroed here)", n.text, what))
+        }
+        return
+      }
       let init = p.kid(i, 0)                   // a catch's value: see vBlock
       if n.typ != "" {
         self.vInto(p, init, n.typ)

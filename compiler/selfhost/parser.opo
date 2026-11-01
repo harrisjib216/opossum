@@ -569,6 +569,10 @@ pub struct Parser {
         self.nodes[n].opt = self.lastOpt
         self.nodes[n].ptr = self.lastPtr
       }
+      // `var n: i64` has no value: it is zeroed (F55). The next token was
+      // taken for the `=` and dropped, and what followed became the value:
+      // `println("one")` on the next line vanished, and n held its result.
+      if self.curText() != "=" { return n }
       self.advance()                       // '='
       self.addKid(n, self.expr(1))
       return n
@@ -1076,6 +1080,17 @@ func main(ctx: Context) {
   let root = p.program()
   ctx.io.println(format("parsed {} AST nodes", p.nodes.len))
   p.dump(root, 0, ctx.io)
+}
+
+test "a binding with a type and no value has no value; the next line stays" {
+  var p = newParser("func main() {\n  var n: i64\n  println(n)\n}")
+  let root = p.program()
+  let fnode = p.nodes[root].first
+  let body = p.kid(fnode, p.kidCount(fnode) - 1)
+  let decl = p.kid(body, 0)
+  assert(p.nodes[decl].kind == NK.letd && p.nodes[decl].text == "n" && p.nodes[decl].typ == "i64")
+  assert(p.kidCount(decl) == 0)
+  assert(p.kidCount(body) == 2)                    // the println is a statement
 }
 
 test "parses a function signature and body into an AST" {

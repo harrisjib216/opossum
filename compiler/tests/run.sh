@@ -2582,10 +2582,10 @@ else
   printf "  FAIL  lexer on fib.opo produced %s tokens (C lexer: %s)\n" "$filetoks" "$cfib"; status=1
 fi
 shpar=$(./build/opo test selfhost/parser.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shpar" = "10" ]; then
+if [ "$shpar" = "11" ]; then
   printf "  ok    selfhost/parser.opo — real AST: control flow, struct/enum, struct literals, member/index, positions\n"
 else
-  printf "  FAIL  selfhost/parser.opo tests: %s/10 passed\n" "$shpar"; status=1
+  printf "  FAIL  selfhost/parser.opo tests: %s/11 passed\n" "$shpar"; status=1
 fi
 # lexer → parser is a real self-hosted front-end pipeline (imports the lexer)
 ppipe=$(./build/opo run selfhost/parser.opo ../examples/fib.opo 2>/dev/null | grep -c "AST nodes")
@@ -16951,6 +16951,58 @@ func main(ctx: Context) {
 PROG
 sh_runs mixok '3 2.5 15 0 104|'
 sh_same mixok
+
+# F55: a `let`/`var` with a type and no value took the next token for its `=`
+# (selfhost/parser.opo): `var n: i64` then println("one") lost "one", and n
+# held what the second println returned. With no `=` there is no value, and
+# the binding is zeroed, as the C backend zeroes it; a type this backend
+# cannot zero is E9001 at the name.
+printf 'profile app\nfunc main(ctx: Context) {\n  var n: i64\n  println("one")\n  println("two")\n  println(n)\n}\n' > $SCRATCH/f28_novalue.opo
+sh_runs novalue 'one|two|0|'
+sh_same novalue
+cat > $SCRATCH/f28_zeroed.opo <<'PROG'
+profile app
+func main(ctx: Context) {
+  var n: i64
+  var f: f64
+  var b: bool
+  var c: char
+  var u: u8
+  var o: i64?
+  var s: string
+  var xs: List<i64>
+  println(format("{} {} {} {} {} {}", n, f, b, c, u, o == null))
+  println(format("{} {}", s.len, xs.len))
+  xs.append(4)
+  n += 2
+  u = u + 7
+  println(format("{} {} {} {}", xs.len, n, u, s == ""))
+}
+PROG
+sh_runs zeroed '0 0 false 0 0 true|0 0|1 2 7 true|'
+sh_same zeroed
+sh_e9001() {   # $1 = probe, $2 = line:col, $3 = message, $4 = program
+  printf 'profile app\n%s\n' "$4" > "$SCRATCH/f28_$1.opo"
+  set +e
+  ./build/opo run selfhost/codegen_arm.opo "$SCRATCH/f28_$1.opo" > "$SCRATCH/f28_$1.s" 2> "$SCRATCH/f28_$1.err"
+  e9rc=$?
+  set -e
+  if [ "$e9rc" != 0 ] && [ ! -s "$SCRATCH/f28_$1.s" ] && \
+     grep -qF "f28_$1.opo:$2: error[E9001]: self-hosted backend does not support $3" "$SCRATCH/f28_$1.err"; then
+    printf "  ok    self-hosted %s: E9001 at %s, emits nothing\n" "$1" "$2"
+  else
+    printf "  FAIL  self-hosted %s: rc %s, '%s'\n" "$1" "$e9rc" "$(tr '\n' ' ' < "$SCRATCH/f28_$1.err")"; status=1
+  fi
+}
+sh_e9001 noarr 3:7 '`a` with no value (an array or a slice: only a number, a bool, a string, a List or an optional is zeroed here)' 'func main(ctx: Context) {
+  var a: [3]i64
+  println(a.len)
+}'
+sh_e9001 nostruct 4:7 '`p` with no value (P: only a number, a bool, a string, a List or an optional is zeroed here)' 'struct P { x: i64 }
+func main(ctx: Context) {
+  var p: P
+  println(p.x)
+}'
 
 echo
 if [ "$status" -eq 0 ]; then
