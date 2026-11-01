@@ -92,6 +92,8 @@ enum {
   SEMA_E_CONTRACT_NO_BODY = 73, /* a `requires`/`ensures` on a function with no body here
                                  * (`@extern`, a protocol requirement): nothing checks it */
   SEMA_E_DEFER_LOOP = 74,     /* a `defer`/`errdefer` inside a loop's body (§10) */
+  SEMA_E_GENERIC_UNBOUND = 75, /* a generic call no argument of which decides a type
+                                * variable (`zero()` for `func zero<T>() -> T`) */
   SEMA_E_NO_CASE = 80,        /* `Color.purple`: the enum has no such case */
 };
 

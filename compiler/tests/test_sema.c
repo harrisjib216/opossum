@@ -369,6 +369,17 @@ int main(void) {
          SEMA_E_ASSIGN_TYPE);
   expect("a literal adapts to the type variable ok",
          "func p<T>(a: T, b: T) {}\nfunc f(k: i32) { p(k, 1)\n p(1, k) }", 0);
+  /* a type variable no argument decides is written by the caller (§13) */
+  expect("a type variable only in the result, unbound",
+         "func zero<T>() -> T { return 0 }\nfunc f() { let v: i64 = zero()\n println(v) }",
+         SEMA_E_GENERIC_UNBOUND);
+  expect("a type variable only in the result, written ok",
+         "func zero<T>() -> T { return 0 }\nfunc f() { let v: i64 = zero<i64>()\n println(v) }", 0);
+  expect("a type variable bound by a slice argument ok",
+         "func second<T>(xs: []T) -> T { return xs[1] }\nfunc f(xs: []i64) { println(second(xs)) }",
+         0);
+  expect("a type variable unbound in a generic body is left to its specialization",
+         "func zero<T>() -> T { return 0 }\nfunc g<T>(x: T) -> T { return zero() }", 0);
   expect("a generic body wrong for its instance",
          "func h<T>(x: T) -> i32 { return x }\nfunc f(n: i64) { h(n) }",
          SEMA_E_ASSIGN_TYPE);

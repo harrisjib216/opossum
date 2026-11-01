@@ -3346,7 +3346,7 @@ static void bind_generic_call(Ctx *c, Node *n) {
       if (in_generic_body(c)) return; /* maybe bound by its specialization */
       /* the spec infers a type variable from the arguments (§13); one that
        * appears only in the result (`func make<T>() -> T`) has to be written */
-      ERR(c, 9001, callee->tok,
+      ERR(c, SEMA_E_GENERIC_UNBOUND, callee->tok,
           "no argument of this call decides `%.*s` of `%.*s`: write it, as in `%.*s<i64>(…)`",
           gp->tok.len, gp->tok.start, callee->tok.len, callee->tok.start, callee->tok.len,
           callee->tok.start);

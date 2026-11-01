@@ -15797,7 +15797,7 @@ f7_rejects() {  # $1 = label, $2 = code, $3 = line:col, $4 = message fragment, $
     fi
   done
 }
-f7_rejects "zero() with nothing to bind T" E9001 4:16 'no argument of this call decides `T` of `zero`: write it, as in `zero<i64>(…)`' '  let v: i64 = zero()
+f7_rejects "zero() with nothing to bind T" E0075 4:16 'no argument of this call decides `T` of `zero`: write it, as in `zero<i64>(…)`' '  let v: i64 = zero()
   println(v)'
 f7_rejects "id(xs) with T an array" E9001 5:11 '`T` of `id` stands for an array here' '  let xs = [1, 2]
   println(id(xs).len)'
