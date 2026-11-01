@@ -146,4 +146,13 @@ int ast_catch_value_read(Node *root, Node *c);
  * NULL. NULL for an arm of one pattern. */
 Node *ast_multi_arm_binding_used(Node *arm);
 
+/* ---- a float literal that meets an f32 (§6) ------------------------------ */
+
+/* Rewrite `lit`, a float literal or `-` over one, in place as the conversion
+ * `f32(text)`, where `text` (malloc'd; the tree owns it from here on) is the
+ * literal's value rounded to an f32, written exactly. Sema writes such a
+ * constant back itself; a backend uses this where sema could not (in a
+ * generic body, which it checks per binding on a copy). */
+void ast_f32_literal(Node *lit, char *text);
+
 #endif /* OPO_AST_H */

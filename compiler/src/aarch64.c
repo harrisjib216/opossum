@@ -1492,9 +1492,10 @@ static int is_f32(Token nty) {
   return k && k->is_float && k->bits == 32;
 }
 /* The precision a float-classed expression computes in: 32 for an f32, 64 for
- * anything else — an untyped float literal is a double, as in C. An
- * int-classed expression returns 0: it converts to whatever the other operand
- * is and does not force double. */
+ * anything else — an untyped float literal is a double. One that meets an f32
+ * never reaches here as a bare literal: sema writes it back as `f32(c)` (§6),
+ * so `f * 0.1` is single-precision. An int-classed expression returns 0: it
+ * converts to whatever the other operand is and does not force double. */
 static int float_bits(Asm *a, Node *n) {
   if (expr_type(a, n) != T_FLOAT) return 0;
   return is_f32(num_ty(a, n)) ? 32 : 64;
@@ -1504,6 +1505,29 @@ static int float_bits(Asm *a, Node *n) {
 static int binop_f32(Asm *a, Node *l, Node *r) {
   int lw = float_bits(a, l), rw = float_bits(a, r);
   return (lw == 32 || rw == 32) && lw != 64 && rw != 64;
+}
+
+/* §6: a float literal that meets an f32 operand is an f32. Sema writes one
+ * back as `f32(c)`, but not in a generic body, which it checks per binding on
+ * a copy: in an f32 instance (`a == 0.1`, `a * 0.1`, `a += 0.1` with `a: T`,
+ * T = f32) the literal arrives bare, a double. It becomes that conversion
+ * here, to its f32 value exactly — see codegen.c's f32_literal_meets. */
+static void f32_literal_meets(Asm *a, Node *lit, Node *other) {
+  Node *f = lit;
+  if (f && f->kind == ND_UNARY && f->tok.kind == TOK_MINUS && f->nkids == 1) f = f->kids[0];
+  if (!f || f->kind != ND_FLOAT || !other || !is_f32(num_ty(a, other))) return;
+  char buf[48];
+  num_float_text(num_lit_f32(f->tok.start, f->tok.len), buf, sizeof buf);
+  ast_f32_literal(lit, strdup(buf));
+}
+static int f32_meet_op(TokenKind k) {
+  switch (k) {
+    case TOK_PLUS: case TOK_MINUS: case TOK_STAR: case TOK_SLASH:
+    case TOK_LT: case TOK_LE: case TOK_GT: case TOK_GE: case TOK_EQEQ: case TOK_BANGEQ:
+    case TOK_PLUSEQ: case TOK_MINUSEQ: case TOK_STAREQ: case TOK_SLASHEQ:
+      return 1;
+    default: return 0;
+  }
 }
 
 static void push_x0(Asm *a) { bput(&a->text, "\tstr\tx0, [sp, #-16]!\n"); }
@@ -1719,6 +1743,14 @@ static void gen_switch_k(Asm *a, Node *sw, int stmt) {
     if (arm->flags & F_ELSE) elsearm = arm;
     else if (na < 64) arms[na++] = arm;
   }
+  for (int i = 0; i < na; i++) /* `0.1 =>` over an f32 in a generic body */
+    for (int p = 0; p + 1 < arms[i]->nkids; p++) {
+      Node *pat = arms[i]->kids[p];
+      if (pat->kind == ND_RANGE)
+        for (int k = 0; k < pat->nkids; k++) f32_literal_meets(a, pat->kids[k], sw->kids[0]);
+      else
+        f32_literal_meets(a, pat, sw->kids[0]);
+    }
   /* without an `else` every arm is tested; a subject no arm names traps in a
    * switch expression and does nothing in a switch statement */
   Node *fallback = elsearm ? elsearm->kids[elsearm->nkids - 1] : NULL;
@@ -1819,10 +1851,11 @@ static void emit_narrow(Asm *a, Token nty) { emit_narrow_reg(a, int_k(nty), 0); 
 /* Round d<r> through single precision. The backend computes floats in
  * d-registers, so an f32 is held as the double a C `float` promotes to: every
  * f32 result and every store into an f32 location rounds. That is what makes
- * `let a: f32 = 0.1; a == 0.1` false in both backends and an f32 1e20 squared
- * inf rather than 1e40. Rounding a double result to single is equivalent to
- * computing in single for + - * / (53 bits ≥ 2×24 + 2), so no operation loses
- * or gains precision against C's `float`. */
+ * an f32 1e20 squared inf rather than 1e40 (and `let a: f32 = 0.1; a == 0.1`
+ * true, the constant having met an f32: sema wrote it `f32(0.1)`, §6).
+ * Rounding a double result to single is equivalent to computing in single for
+ * + - * / (53 bits ≥ 2×24 + 2), so no operation loses or gains precision
+ * against C's `float`. */
 static void emit_round_f32_reg(Asm *a, int r) {
   bfmt(&a->text, "\tfcvt\ts%d, d%d\n\tfcvt\td%d, s%d\n", r, r, r, r);
 }
@@ -3459,6 +3492,10 @@ static void gen_expr_node(Asm *a, Node *n) {
         unsupported(a, n->tok, "arithmetic on a pointer");
         return;
       }
+      if (f32_meet_op(n->tok.kind)) {
+        f32_literal_meets(a, n->kids[0], n->kids[1]);
+        f32_literal_meets(a, n->kids[1], n->kids[0]);
+      }
       /* `opt == v` is present-and-equal, `opt != v` absent-or-different (§10).
        * An optional read as a word is its presence flag, so `o == 1` held for
        * any present `o` and `o == 8080` for none. (`opt == null` tests the
@@ -4184,6 +4221,7 @@ static void gen_stmt(Asm *a, Node *n) {
       return;
     }
     case ND_ASSIGN: {
+      if (f32_meet_op(n->tok.kind)) f32_literal_meets(a, n->kids[1], n->kids[0]);
       /* `m[i] = v` through a `[*]T`: a store through `&m[i]` */
       if (n->kids[0]->kind == ND_INDEX && manyptr_elem(a, n->kids[0]).size != 0) {
         Token amp = n->kids[0]->tok;

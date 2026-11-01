@@ -1023,13 +1023,31 @@ static void check_const_range(Ctx *c, Node *tnode, Node *expr) {
   }
 }
 
+/* An untyped float constant that meets an `f32` — in a comparison, an
+ * arithmetic operation, a compound assignment or a switch pattern — is an
+ * `f32`, rounded to nearest (§6, as in Go): with `f: f32 = 0.1`, `f == 0.1`
+ * holds and `f > 0.1` does not. Every backend reads a float literal as an f64
+ * (C compared `(double)f == 0.1`, false), so the constant is written back as
+ * the conversion `f32(c)`, which they all type as an f32: the comparison is
+ * of two f32s and `f * 0.1` is single-precision. An integer constant needs no
+ * conversion: each backend already gives it the float operand's type, and
+ * float_fits writes one an f32 cannot hold exactly as the value it rounds to.
+ * `expr` has passed float_fits. */
+static void f32_operand(Ctx *c, Node *expr, Token name) {
+  if (!name_is(name, "f32") || c->t->inst_depth > 0 || !is_float_const(c, expr, 0)) return;
+  for (int i = 0; i < c->t->nfolds; i++) /* once, however often it is checked */
+    if (c->t->folds[i].n == expr && c->t->folds[i].kind == ND_CALL) return;
+  fold_later(c, expr, ND_CALL, 0, tok_text(name));
+}
+
 /* `x == 300` / `x + 300` where `x` is a sized integer: the untyped operand
  * adapts to `x`'s type, so it has to fit in it. The right operand of a shift
  * is exempt — it is a bit count, not a value of the left-hand type. */
 static void check_untyped_operands(Ctx *c, Node *n, Type r, Type a, Type b) {
   if (r.kind == T_FLOAT && !r.untyped && r.name.len && n->nkids == 2) {
-    if (a.untyped) float_fits(c, n->kids[0], r.name, "");
-    if (b.untyped) float_fits(c, n->kids[1], r.name, "");
+    for (int k = 0; k < 2; k++)
+      if ((k ? b : a).untyped && !float_fits(c, n->kids[k], r.name, ""))
+        f32_operand(c, n->kids[k], r.name); /* `f == 0.1` compares two f32s */
     return;
   }
   if (r.kind != T_INT || r.untyped || !r.name.len || n->nkids != 2) return;
@@ -4090,6 +4108,23 @@ static int check_switch_exhaustive(Ctx *c, Node *sw, int is_expr) {
 static void check_switch_arm_ranges(Ctx *c, Node *sw) {
   if (!sw->nkids) return;
   Type t = subject_type(c, sw->kids[0]);
+  if (t.kind == T_FLOAT && !t.untyped && t.name.len) {
+    /* `switch f { 0.1 => … }` over an `f32`: the pattern is `f32(0.1)` */
+    for (int i = 1; i < sw->nkids; i++) {
+      Node *arm = sw->kids[i];
+      if (arm->kind != ND_ARM || (arm->flags & F_ELSE)) continue;
+      for (int p = 0; p + 1 < arm->nkids; p++) {
+        Node *pat = arm->kids[p];
+        int nv = pat->kind == ND_RANGE ? pat->nkids : 1;
+        for (int k = 0; k < nv; k++) {
+          Node *v = pat->kind == ND_RANGE ? pat->kids[k] : pat;
+          if (quiet_type(c, v).untyped && !float_fits(c, v, t.name, ""))
+            f32_operand(c, v, t.name);
+        }
+      }
+    }
+    return;
+  }
   if (t.kind != T_INT || t.untyped || !t.name.len) return;
   for (int i = 1; i < sw->nkids; i++) {
     Node *arm = sw->kids[i];
@@ -5428,6 +5463,9 @@ static void check(Ctx *c, Node *n) {
             stn = type_tnode(c, ts->type, n->kids[0]->tok);
         }
         check_const_range(c, stn, n->kids[1]);
+        /* `g += 0.1` on an `f32` is `g = g + f32(0.1)` */
+        if (n->tok.kind != TOK_EQ && stn && stn->kind == ND_TYPE_NAME)
+          f32_operand(c, n->kids[1], stn->tok);
       }
       if (n->nkids >= 1 && n->kids[0]->kind == ND_IDENT) {
         Sym *s = scope_lookup(c->scope, n->kids[0]->tok);
@@ -5718,6 +5756,10 @@ static void check(Ctx *c, Node *n) {
       define_params(&lc, n->kids[0]);
       Node *body = n->nkids > 1 ? n->kids[1] : NULL;
       check(&lc, body);
+      /* An expression body is not type-checked as a statement is (its
+       * errors are not reported yet), but its constants still take the type
+       * they meet: `(x: f32) => x == 0.1` compared an f64 0.1 (§6) */
+      if (body && body->kind != ND_BLOCK) quiet_type(&lc, body);
       if (rt && body && body->kind != ND_BLOCK) {
         /* `(x: i64) => x` held as a `func(i64) -> i32` */
         check_const_range(&lc, rt, body);

@@ -2487,6 +2487,8 @@ echo "== F3 (native): f32 is single precision, not a double in disguise =="
 # element or return value rounds through single precision. The C backend is the
 # oracle; f64 must be untouched (the last line squares 1e20 in f64 and stays
 # 1e+40), and our own object emitter has to encode the new fcvt pair too.
+# Since §6 makes a float constant that meets an f32 an f32 (decided
+# 2026-11-01), `a == 0.1` compares two f32s and is true in every backend.
 cat > $SCRATCH/opo_f32.opo <<'F3EOF'
 profile app
 func mk(x: f32) -> f32 { return x * x }
@@ -2520,13 +2522,13 @@ F3EOF
 cat > $SCRATCH/opo_f32.exp <<'F3EXP'
 inf
 inf
-false
+true
 0.333333
 false
 false
-false
+true
 inf
-false
+true
 inf
 inf
 1e+40
@@ -2535,7 +2537,7 @@ F3EXP
 ./build/opo native $SCRATCH/opo_f32.opo > $SCRATCH/opo_f32.n.out 2>/dev/null || true
 ./build/opo obj $SCRATCH/opo_f32.opo > $SCRATCH/opo_f32.o.out 2>/dev/null || true
 if diff $SCRATCH/opo_f32.exp $SCRATCH/opo_f32.c.out > $SCRATCH/opo_f32.c.diff; then
-  printf "  ok    f32 overflows to inf and never equals 0.1 (C backend, the oracle)\n"
+  printf "  ok    f32 overflows to inf, and equals the f32 0.1 (C backend, the oracle)\n"
 else
   printf "  FAIL  f32 (C backend) differs:\n"; head -6 $SCRATCH/opo_f32.c.diff; status=1
 fi
@@ -2968,8 +2970,9 @@ PROG
     printf "  FAIL  self-hosted aarch64 defer: got '%s'\n" "$dfout"; status=1
   fi
   # the canonical error-handling and defer examples, compiled by the SELF-HOSTED
-  # backend, must produce exactly what the C compiler produces
-  for ex in hello fib rect colors optionals errors defer geometry; do
+  # backend, must produce exactly what the C compiler produces. (geometry.opo is
+  # refused since §6 made `3.14159 * r` an f32 product: see the f32 section.)
+  for ex in hello fib rect colors optionals errors defer; do
     ./build/opo run selfhost/codegen_arm.opo "../examples/$ex.opo" > "$SCRATCH/opo_arm_ex.s" 2>/dev/null || true
     clang $SCRATCH/opo_arm_ex.s -o $SCRATCH/opo_arm_exbin 2>/dev/null
     set +e
@@ -17567,6 +17570,186 @@ sh_sema dlloop E0074 4:5 '`defer` inside a loop runs once, at function exit, not
     break
   }
 }'
+
+echo
+echo "== §6: a float constant that meets an f32 is an f32 (run, native, obj, elf, check, self-hosted) =="
+# With `let f: f32 = 0.1`, `f == 0.1` was false and `f > 0.1` true in every
+# backend: the literal was compared as an f64 and `f` widened to meet it, as C
+# does (clang warned "comparison is always false"). §6 now gives an untyped
+# float constant the f32 type it meets, rounded to nearest, as Go does and as
+# an integer constant takes a sized integer's: in a comparison, an arithmetic
+# operation, a compound assignment, a switch pattern, an argument and a
+# return. Before, this program printed
+# false|true|true|true|false|0.01|false|other|other|true|0.1|false|false|true|true|
+# f64 is untouched (the last two lines), and `f * 0.1` is an f32 product.
+cat > $SCRATCH/opo_f32c.opo <<'PROG'
+profile app
+func takesF32(x: f32) -> f32 { return x }
+func tenth() -> f32 { return 0.1 }
+func main(ctx: Context) {
+  let f: f32 = 0.1
+  println(f == 0.1)
+  println(f > 0.1)
+  println(0.1 < f)
+  println(f != 0.1)
+  println(f * 0.1 == 0.010000001)
+  println(f * 0.1)
+  var g: f32 = 1.0
+  g += 0.1
+  println(g == 1.1)
+  println(switch f { 0.1 => "tenth"  else => "other" })
+  switch g {
+    1.1 => println("one point one")
+    else => println("other")
+  }
+  println(takesF32(0.1) == f)
+  println(takesF32(0.1))
+  println(tenth() == 0.1)
+  let a: f32 = 0.1
+  let b: f32 = 0.2
+  println(a + b == 0.3)
+  let d: f64 = 0.1
+  println(d == 0.1)
+  println(f64(f) > 0.1)
+}
+PROG
+f32cwant="true|false|false|false|true|0.01|true|tenth|one point one|true|0.1|true|true|true|true|"
+for b in run native obj; do
+  f32cgot=$(./build/opo $b $SCRATCH/opo_f32c.opo 2>&1 | tr '\n' '|') || true
+  if [ "$f32cgot" = "$f32cwant" ]; then
+    printf "  ok    opo %s: f32 == 0.1 holds, > 0.1 does not; * 0.1, += 0.1, switch patterns, an argument and a return are f32\n" "$b"
+  else
+    printf "  FAIL  opo %s on f32 constants: got '%s'\n" "$b" "$f32cgot"; status=1
+  fi
+done
+# in a generic body instantiated at f32, and in a generic struct's method:
+# sema checks those per binding on a copy and cannot rewrite them, so each
+# backend converts a bare literal that meets an f32 itself (a switch pattern
+# too). Before, the f32 lines printed false and `classify` 3, 3.
+cat > $SCRATCH/opo_f32g.opo <<'PROG'
+profile app
+func tenthOf<T>(a: T) -> bool { return a == 0.1 }
+func bump<T>(a: T) -> T {
+  var b = a
+  b += 0.1
+  return b
+}
+func scale<T>(a: T) -> T { return 0.1 * a }
+func classify<T>(x: T) -> i64 { return switch x { 0.1 => 1  0.2..=0.3 => 2  else => 3 } }
+struct Box<T> {
+  v: T
+  func isTenth(self) -> bool { return self.v == -0.1 }
+}
+func main(ctx: Context) {
+  let f: f32 = 0.1
+  println(tenthOf(f))
+  println(bump(f) == 0.2)
+  println(scale(f) == f * 0.1)
+  println(classify(f))
+  println(classify(f + 0.2))
+  let b = Box<f32>{ v: -0.1 }
+  println(b.isTenth())
+  let d: f64 = 0.1
+  println(tenthOf(d))
+  println(bump(d) == 0.2)
+}
+PROG
+for b in run native obj; do
+  f32ggot=$(./build/opo $b $SCRATCH/opo_f32g.opo 2>&1 | tr '\n' '|') || true
+  if [ "$f32ggot" = "true|true|true|1|2|true|true|true|" ]; then
+    printf "  ok    opo %s: a float literal meets an f32 in a generic instance and a generic struct's method\n" "$b"
+  else
+    printf "  FAIL  opo %s, f32 constants in generics: got '%s'\n" "$b" "$f32ggot"; status=1
+  fi
+done
+# an expression-bodied lambda and an optional f32 (C; natively both are E9001)
+printf 'profile app\nfunc main(ctx: Context) {\n  let f: f32 = 0.1\n  let near = (x: f32) => x == 0.1\n  println(near(f))\n  let o: f32? = 0.1\n  println(o == 0.1)\n}\n' > $SCRATCH/opo_f32l.opo
+f32lgot=$(./build/opo run $SCRATCH/opo_f32l.opo 2>&1 | tr '\n' '|') || true
+if [ "$f32lgot" = "true|true|" ]; then
+  printf "  ok    opo run: (x: f32) => x == 0.1 and an f32? == 0.1 compare as f32s\n"
+else
+  printf "  FAIL  f32 constants in a lambda / optional: got '%s'\n" "$f32lgot"; status=1
+fi
+# the same rule on bare metal: opo elf, booted under QEMU
+cat > $SCRATCH/opo_f32e.opo <<'PROG'
+profile core
+func main() {
+  let f: f32 = 0.1
+  println(f == 0.1)
+  println(f > 0.1)
+  println(f * 0.1 == 0.010000001)
+  var g: f32 = 1.0
+  g += 0.1
+  println(g == 1.1)
+  println(switch f { 0.1 => 1  else => 2 })
+}
+PROG
+if ./build/opo elf $SCRATCH/opo_f32e.opo -o $SCRATCH/opo_f32e.elf >/dev/null 2>&1; then
+  if command -v qemu-system-aarch64 >/dev/null 2>&1; then
+    qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel $SCRATCH/opo_f32e.elf >$SCRATCH/opo_f32e_q.txt 2>&1 &
+    f32epid=$!
+    sleep 3
+    kill "$f32epid" >/dev/null 2>&1; wait "$f32epid" 2>/dev/null
+    f32egot=$(grep -v '^qemu-system-aarch64: ' $SCRATCH/opo_f32e_q.txt | tr '\n' '|') || true
+    if [ "$f32egot" = "true|false|true|true|1|" ]; then
+      printf "  ok    opo elf on QEMU: an f32 meets 0.1 as an f32 (==, >, *, +=, a switch pattern)\n"
+    else
+      printf "  FAIL  opo elf f32 constants on QEMU printed: %s\n" "$f32egot"; status=1
+    fi
+  else
+    printf "  skip  QEMU not installed — bare-metal f32 constants not booted\n"
+  fi
+else
+  printf "  FAIL  opo elf rejected the f32 constant program\n"; status=1
+fi
+# a constant past the largest f32 is E0044 wherever it meets one
+printf 'profile app\nfunc main(ctx: Context) {\n  let f: f32 = 0.1\n  var g: f32 = 1.0\n  g += 1e40\n  println(f == 1e40)\n  println(switch f { 1e40 => 1  else => 2 })\n}\n' > $SCRATCH/opo_f32big.opo
+f32bm='error[E0044]: this constant does not fit in `f32` (its largest finite value is 3.40282347e+38)'
+./build/opo check $SCRATCH/opo_f32big.opo > $SCRATCH/f32big.txt 2>&1 || true
+if grep -qF "opo_f32big.opo:5:8: $f32bm" $SCRATCH/f32big.txt && grep -qF "opo_f32big.opo:6:16: $f32bm" $SCRATCH/f32big.txt &&
+   grep -qF "opo_f32big.opo:7:22: $f32bm" $SCRATCH/f32big.txt; then
+  printf "  ok    1e40 meeting an f32 in +=, == and a switch pattern is E0044\n"
+else
+  printf "  FAIL  f32 overflow: %s\n" "$(tr '\n' ' ' < $SCRATCH/f32big.txt)"; status=1
+fi
+# The self-hosted backend keeps every float in double precision, so it cannot
+# make 0.1 an f32 (it already refuses `f32(x)` for that reason): where a float
+# constant meets an f32 it refuses, at the constant, rather than answer as f64s
+# do (`a + b == 0.3` was false there). Handing a constant to an f32 parameter
+# and back still round-trips. examples/geometry.opo (`3.14159 * r * r`) is
+# refused with it.
+shf32msg='error[E9001]: self-hosted backend does not support a float constant meeting an `f32` (§6 makes it an `f32`; this backend keeps every float in double precision) yet'
+set +e
+./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_f32c.opo > $SCRATCH/opo_f32c_sh.s 2> $SCRATCH/opo_f32c_sh.err
+shf32rc=$?
+./build/opo run selfhost/codegen_arm.opo ../examples/geometry.opo > $SCRATCH/opo_geo_sh.s 2> $SCRATCH/opo_geo_sh.err
+shgeorc=$?
+set -e
+if [ "$shf32rc" -ne 0 ] && [ ! -s $SCRATCH/opo_f32c_sh.s ] &&
+   grep -qF "opo_f32c.opo:6:16: $shf32msg" $SCRATCH/opo_f32c_sh.err &&
+   grep -qF "opo_f32c.opo:10:15: $shf32msg" $SCRATCH/opo_f32c_sh.err &&
+   grep -qF "opo_f32c.opo:13:8: $shf32msg" $SCRATCH/opo_f32c_sh.err &&
+   grep -qF "opo_f32c.opo:25:20: $shf32msg" $SCRATCH/opo_f32c_sh.err &&
+   [ "$shgeorc" -ne 0 ] && [ ! -s $SCRATCH/opo_geo_sh.s ] &&
+   grep -qF "geometry.opo:13:23: $shf32msg" $SCRATCH/opo_geo_sh.err &&
+   grep -qF "geometry.opo:15:23: $shf32msg" $SCRATCH/opo_geo_sh.err; then
+  printf "  ok    self-hosted: a float constant meeting an f32 is E9001 at the constant (==, *, +=, a + b == 0.3, geometry.opo)\n"
+else
+  printf "  FAIL  self-hosted f32 constants: rc %s '%s' / geometry rc %s '%s'\n" "$shf32rc" \
+    "$(head -3 $SCRATCH/opo_f32c_sh.err | tr '\n' ' ')" "$shgeorc" "$(tr '\n' ' ' < $SCRATCH/opo_geo_sh.err)"; status=1
+fi
+if command -v clang >/dev/null 2>&1; then
+  printf 'profile app\nfunc takesF32(x: f32) -> f32 { return x }\nfunc main(ctx: Context) {\n  let f: f32 = 0.1\n  println(takesF32(0.1))\n  println(takesF32(0.1) == f)\n  println(takesF32(f))\n}\n' > $SCRATCH/opo_f32rt.opo
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_f32rt.opo > $SCRATCH/opo_f32rt.s 2>/dev/null || true
+  clang $SCRATCH/opo_f32rt.s -o $SCRATCH/opo_f32rt_bin 2>/dev/null || true
+  f32rtsh=$($SCRATCH/opo_f32rt_bin 2>&1 | tr '\n' '|') || true
+  f32rtc=$(./build/opo run $SCRATCH/opo_f32rt.opo 2>&1 | tr '\n' '|') || true
+  if [ "$f32rtsh" = "0.1|true|0.1|" ] && [ "$f32rtc" = "$f32rtsh" ]; then
+    printf "  ok    self-hosted: takesF32(0.1) round-trips and equals an f32 0.1, as in C\n"
+  else
+    printf "  FAIL  self-hosted takesF32(0.1): got '%s', C '%s'\n" "$f32rtsh" "$f32rtc"; status=1
+  fi
+fi
 
 echo
 if [ "$status" -eq 0 ]; then

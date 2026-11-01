@@ -591,6 +591,13 @@ int main(void) {
   expect("a constant division by zero", "func f() { let x = 10 / (5 - 5) }",
          SEMA_E_CONST_DIVZERO);
   expect("an f32 constant past its range", "func f() { let x: f32 = 1e39 }", SEMA_E_INT_RANGE);
+  /* a float constant meeting an f32 is one (§6), in a pattern and `op=` too */
+  expect("an f32 switch pattern past its range",
+         "func f(x: f32) -> i64 { return switch x { 1e39 => 1  else => 2 } }", SEMA_E_INT_RANGE);
+  expect("an f32 += past its range", "func f() { var x: f32 = 1\n x += 1e39 }", SEMA_E_INT_RANGE);
+  expect("f32 constants in ==, *, +=, a pattern ok",
+         "func f(x: f32) -> bool { var y = x * 0.1\n y += 0.2\n"
+         " let k = switch y { 0.5 => 1  else => 2 }\n return x == 0.1 && k > 0 }", 0);
   expect("a typed float const divides as a float ok",
          "const S: f64 = 2\nfunc f() { let x: f64 = S / 4 }", 0);
 

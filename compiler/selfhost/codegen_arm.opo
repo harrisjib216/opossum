@@ -988,6 +988,7 @@ struct Arm {
       if op == "<<" || op == ">>" { return l }      // the count does not type it
       if op == "catch" && p.nodes[p.kid(i, 1)].kind == NK.block { return l }
       let r = self.numType(p, p.kid(i, 1))
+      if l == "f32" || r == "f32" { return "f32" }   // a float constant meeting one is one (§6)
       if l == "" { return r }
       return l
     }
@@ -4400,6 +4401,37 @@ struct Arm {
     if self.isIntName(t) && t != "char" { return t }
     return ""
   }
+  // §6, as in Go: an untyped float constant that meets an `f32` in a
+  // comparison, an arithmetic operation or `t op= v` becomes an `f32`, rounded
+  // to nearest, and the operation is single-precision: with `f: f32 = 0.1`,
+  // `f == 0.1` holds and `f * 0.1` rounds as an f32 product. Every float here
+  // is a double (see the `f32(…)` conversion), so `a + b == 0.3` would answer
+  // as f64s do: such a constant is refused, as is an integer constant an
+  // `f32` cannot hold exactly
+  func vF32Meet(self: *Arm, p: *Parser, k: i32, other: i32) {
+    if k < 0 || other < 0 || self.numType(p, other) != "f32" || self.numType(p, k) == "f32" { return }
+    if self.isFloatConst(p, k) {
+      self.bad(p, k, "a float constant meeting an `f32` (§6 makes it an `f32`; this backend keeps every float in double precision)")
+    } else if self.isConstInt(p, k) && (self.bigConst(p, k) || self.constInt(p, k) > 16777216 ||
+                                        self.constInt(p, k) < 0 - 16777216) {
+      self.bad(p, k, "an integer constant an `f32` cannot hold exactly, meeting an `f32` (this backend keeps every float in double precision)")
+    }
+  }
+  // an untyped float constant: a float literal, `-` over one, or arithmetic
+  // over constants with a float among them
+  func isFloatConst(self: *Arm, p: *Parser, i: i32) -> bool {
+    let n = p.nodes[i]
+    if n.kind == NK.num { return self.isFloatLit(n.text) }
+    if n.kind == NK.unop && n.text == "-" { return self.isFloatConst(p, p.kid(i, 0)) }
+    if n.kind == NK.binop && self.isArith(n.text) {
+      let l = p.kid(i, 0)
+      let r = p.kid(i, 1)
+      return (self.isFloatConst(p, l) || self.isConstInt(p, l)) &&
+             (self.isFloatConst(p, r) || self.isConstInt(p, r)) &&
+             (self.isFloatConst(p, l) || self.isFloatConst(p, r))
+    }
+    return false
+  }
   // a declared integer of another type handed to integer type t: the
   // bootstrap's E0012, in its words (kind 0 = an initializer of `name`, 1 =
   // an assignment to it, 2 = parameter `name` of `owner`, 3 = the result of
@@ -5093,6 +5125,7 @@ struct Arm {
       if n.text != "<<=" && n.text != ">>=" {
         self.vInto(p, p.kid(i, 1), lvt)       // `a += b` is `a = a + b`
       }
+      if n.text != "=" && lvt == "f32" { self.vF32Meet(p, p.kid(i, 1), lv) }
       if n.text == "=" && p.nodes[lv].kind == NK.name && !self.isOptName(p.nodes[lv].text) {
         var tt = ""                            // the target's type: declared, or sure
         if self.hasName(self.explNames, p.nodes[lv].text) { tt = lvt }
@@ -5521,6 +5554,8 @@ struct Arm {
       let r0 = p.kid(i, 1)
       if self.isConstInt(p, r0) { self.vConstIn(p, r0, self.numType(p, l0)) }
       else if self.isConstInt(p, l0) { self.vConstIn(p, l0, self.numType(p, r0)) }
+      self.vF32Meet(p, l0, r0)
+      self.vF32Meet(p, r0, l0)
     }
     self.vExpr(p, p.kid(i, 0))
     self.vExpr(p, p.kid(i, 1))
@@ -8156,7 +8191,8 @@ test "a bool prints as true/false, not 1/0" {
 
 test "tagged unions: construction, tag match, and payload binding" {
   var io = FakeConsole{}
-  emitAsm("enum G {\n circle(radius: f32)\n rect(width: f32, height: f32)\n}\nfunc areaOf(g: G) -> f32 { return switch g {\n circle(r) => 3.14 * r * r\n rect(w, h) => w * h\n } }\nfunc run() -> i32 { let c = G.circle(radius: 2)\n return 0 }", io)
+  // f64 payloads: `3.14 * r` on an f32 is refused here (§6 makes 3.14 an f32)
+  emitAsm("enum G {\n circle(radius: f64)\n rect(width: f64, height: f64)\n}\nfunc areaOf(g: G) -> f64 { return switch g {\n circle(r) => 3.14 * r * r\n rect(w, h) => w * h\n } }\nfunc run() -> i32 { let c = G.circle(radius: 2)\n return 0 }", io)
   assert(io.out.contains("mov\tx0, #24"))       // (1 tag + widest payload 2) * 8
   assert(io.out.contains("str\tx1, [x2]"))      // the tag goes first
   assert(io.out.contains("ldr\tx0, [x0]"))      // matching reads the tag

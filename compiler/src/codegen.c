@@ -2007,6 +2007,29 @@ static void gen_incl_end(Gen *g, Node *hi) {
   bemit(&g->out, k && !k->is_float && !k->is_signed && k->bits == 64 ? "), 1)" : "), 0)");
 }
 
+/* §6: a float literal that meets an f32 operand is an f32. Sema writes one
+ * back as `f32(c)`, but not in a generic body, which it checks per binding on
+ * a copy: in an f32 instance (`a == 0.1`, `a * 0.1`, `a += 0.1` with `a: T`,
+ * T = f32) the literal arrives bare, and C would widen `a` to meet a double.
+ * It becomes that conversion here, to its f32 value exactly. */
+static void f32_literal_meets(Gen *g, Node *lit, Node *other) {
+  Node *f = lit;
+  if (f && f->kind == ND_UNARY && f->tok.kind == TOK_MINUS && f->nkids == 1) f = f->kids[0];
+  if (!f || f->kind != ND_FLOAT || !other || !name_is(num_ty(g, other), "f32")) return;
+  char buf[48];
+  num_float_text(num_lit_f32(f->tok.start, f->tok.len), buf, sizeof buf);
+  ast_f32_literal(lit, strdup(buf));
+}
+static int f32_meet_op(TokenKind k) {
+  switch (k) {
+    case TOK_PLUS: case TOK_MINUS: case TOK_STAR: case TOK_SLASH:
+    case TOK_LT: case TOK_LE: case TOK_GT: case TOK_GE: case TOK_EQEQ: case TOK_BANGEQ:
+    case TOK_PLUSEQ: case TOK_MINUSEQ: case TOK_STAREQ: case TOK_SLASHEQ:
+      return 1;
+    default: return 0;
+  }
+}
+
 static const char *print_base(Token name) {
   if (name_is(name, "println")) return "opo_println";
   if (name_is(name, "print")) return "opo_print";
@@ -4002,6 +4025,10 @@ static void gen_expr_node(Gen *g, Node *n) {
       gen_str_lit_tok(g, n->tok);
       return;
     case ND_BINARY: {
+      if (f32_meet_op(n->tok.kind)) {
+        f32_literal_meets(g, n->kids[0], n->kids[1]);
+        f32_literal_meets(g, n->kids[1], n->kids[0]);
+      }
       /* channel send: `ch <- value` */
       if (n->tok.kind == TOK_CHANARROW) {
         Token elem = chan_elem_of(g, n->kids[0]);
@@ -5816,6 +5843,7 @@ static void gen_stmt_node(Gen *g, Node *n) {
       return;
     }
     case ND_ASSIGN: {
+      if (f32_meet_op(n->tok.kind)) f32_literal_meets(g, n->kids[1], n->kids[0]);
       /* discard: `_ = expr` evaluates the rhs for effect and drops the value */
       if (n->tok.kind == TOK_EQ && n->kids[0]->kind == ND_IDENT &&
           name_is(n->kids[0]->tok, "_")) {
@@ -6419,6 +6447,11 @@ static void emit_subj_tmp(Gen *g, Node *subj, char *sv, size_t n) {
 }
 
 static void emit_pat_cond(Gen *g, Node *subj, const char *sv, Node *pat) {
+  /* `0.1 =>` over an f32 in a generic body (see f32_literal_meets) */
+  if (pat->kind == ND_RANGE)
+    for (int k = 0; k < pat->nkids; k++) f32_literal_meets(g, pat->kids[k], subj);
+  else
+    f32_literal_meets(g, pat, subj);
   /* bare enum-variant pattern (`red =>`): qualify against the subject's enum */
   if (pat->kind == ND_IDENT) {
     EnumInfo *e = subject_enum(g, subj);

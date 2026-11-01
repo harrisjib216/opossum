@@ -274,3 +274,26 @@ int ast_catch_value_read(Node *root, Node *c) {
   catch_context(root, c, &read);
   return read;
 }
+
+void ast_f32_literal(Node *lit, char *text) {
+  Node *f = lit->kind == ND_UNARY && lit->nkids == 1 ? lit->kids[0] : lit;
+  f->tok.start = text;
+  f->tok.len = (int)strlen(text);
+  Node *k = node_new(lit->kind, lit->tok); /* the literal, moved under the call */
+  k->flags = lit->flags;
+  k->label = lit->label;
+  k->file = lit->file;
+  for (int j = 0; j < lit->nkids; j++) node_add(k, lit->kids[j]);
+  Token name = lit->tok;
+  name.kind = TOK_IDENT;
+  name.start = "f32";
+  name.len = 3;
+  Node *callee = node_new(ND_IDENT, name), *arg = node_new(ND_ARG, lit->tok);
+  callee->file = arg->file = lit->file;
+  node_add(arg, k);
+  lit->nkids = 0;
+  lit->kind = ND_CALL;
+  lit->flags = F_ARGSFILLED; /* a conversion: nothing to bind */
+  node_add(lit, callee);
+  node_add(lit, arg);
+}

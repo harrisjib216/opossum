@@ -91,5 +91,7 @@ void num_float_text(double v, char *out, int cap);
 int num_lit_u64(const char *s, int len, uint64_t *out);
 /* a float-literal token, `_` separators and all, correctly rounded */
 double num_lit_f64(const char *s, int len);
+/* the same, rounded once to the nearest f32 (an infinity past its range) */
+double num_lit_f32(const char *s, int len);
 
 #endif /* OPO_NUM_H */

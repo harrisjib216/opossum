@@ -251,7 +251,10 @@ element, a `return`, a conversion `T(c)`, or an operand of a typed value. It mus
 type — an integer exactly, a float once rounded to it — or it is a compile error. Where
 nothing gives it a type (a `let`/`var` without one, a value printed or formatted), it takes
 the default type: `i64` for an integer, `f64` for a float (§3). Two constants compare
-exactly.
+exactly. So a float constant that meets an `f32` — in a comparison, an arithmetic operation,
+a compound assignment, a switch pattern, an argument or a `return` — is an `f32`, rounded to
+nearest, as in Go: with `let g: f32 = 0.1`, `g == 0.1` is `true`, `g > 0.1` is `false`, and
+`g * 0.1` is an `f32` product, not an `f64` one.
 ```opossum
 const BIG = 1 << 100            // ✅ an untyped constant may be any size…
 let a: u8 = BIG >> 95           // ✅ …until it gets a type: 32
@@ -260,6 +263,8 @@ let c: u64 = 4611686018427387904 * 2   // ✅ exact, then checked against u64
 let d = 18446744073709551615    // ❌ does not fit i64, the default — `let d: u64 = …`
 let e = 10 / 0                  // ❌ division by zero in a constant
 let f: f32 = 1e39               // ❌ past the largest f32
+let g: f32 = 0.1
+let h = g == 0.1                // ✅ true: the 0.1 is `f32(0.1)`, like `g`
 ```
 
 **Shifts.** `a << n` and `a >> n` have the type of `a`; the count `n` may have any integer
@@ -1214,6 +1219,8 @@ test "counts TODO lines" {
 - Reliability → refinement types + `requires`/`ensures` + `assert`; defense at the boundary,
   offense in the interior; fault isolation at the OS level.
 - File/package extension → **`.opo`**.
+- A float constant that meets an `f32` → **is an `f32`**, rounded to nearest, so
+  `f == 0.1` holds for `let f: f32 = 0.1` (§6, as in Go; decided 2026-11-01).
 - A `defer` or `errdefer` inside a loop → **a compile error, for now** (§10; decided
   2026-11-01).
 
@@ -1230,9 +1237,6 @@ test "counts TODO lines" {
 - Whether structs with optional or fixed-array fields get structural `==`.
 - Whether an enum declared with an integer type (`enum Reg: u32`) converts to that type,
   `u32(Reg.status)`. Today there is no enum → integer conversion (§9), so it is a compile error.
-- How a float constant compares with an `f32`. With `let f: f32 = 0.1`, the compiler compares
-  `f == 0.1` as `f64`s, as C does, so it is `false` and `f > 0.1` is `true`; §6's rule that a
-  constant takes the typed operand's type would make the constant `f32(0.1)`, equal to `f`.
 
 ---
 

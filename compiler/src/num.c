@@ -633,3 +633,12 @@ double num_lit_f64(const char *s, int len) {
   free(buf);
   return v;
 }
+
+double num_lit_f32(const char *s, int len) {
+  Num v;
+  int over = 0;
+  num_parse_float(&v, s, len);
+  if (v.st != NUM_OK) return (double)(float)num_lit_f64(s, len);
+  double d = num_round(&v, 24, -126, 127, &over);
+  return over ? (v.neg ? -HUGE_VAL : HUGE_VAL) : d;
+}
