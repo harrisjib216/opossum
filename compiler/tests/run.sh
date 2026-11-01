@@ -6182,6 +6182,17 @@ nd_runs() {
     fi
   done
 }
+# ndrefuse <label> <line:col> <message> <program>: native refuses it there
+ndrefuse() {  # $1 = label, $2 = line:col, $3 = message, $4 = program
+  printf '%s\n' "$4" > $SCRATCH/opo_nd_bad.opo
+  if ./build/opo native $SCRATCH/opo_nd_bad.opo > $SCRATCH/nd_bad.txt 2>&1; then
+    printf "  FAIL  native: %s was accepted\n" "$1"; status=1
+  elif grep -qF "opo_nd_bad.opo:$2: error[E9001]: native backend does not support $3" $SCRATCH/nd_bad.txt; then
+    printf "  ok    native: %s is E9001 at %s\n" "$1" "$2"
+  else
+    printf "  FAIL  native: %s: %s\n" "$1" "$(head -2 $SCRATCH/nd_bad.txt | tr '\n' ' ')"; status=1
+  fi
+}
 # nd_elf <label> <want> <file>: `opo elf` builds it and, under QEMU, the UART
 # says exactly <want> (lines joined by |) before the image halts
 nd_elf() {
@@ -8639,19 +8650,8 @@ if ./build/opo run $SCRATCH/opo_gconst.opo 2>&1 | grep -q '^1 pre'; then
 else
   printf "  ok    C: a float const is no longer truncated to 1\n"
 fi
-# native has no top-level consts in expressions — it must say so, not guess
-# (the same consts used as field defaults are inlined, and do work: see F26)
-if ./build/opo native $SCRATCH/opo_gconst.opo >$SCRATCH/gcn.txt 2>&1; then
-  if [ "$(tr '\n' '|' < $SCRATCH/gcn.txt)" = "$gcexp" ]; then
-    printf "  ok    native: top-level consts in expressions agree with the C backend\n"
-  else
-    printf "  FAIL  native top-level consts printed: %s\n" "$(tr '\n' ' ' < $SCRATCH/gcn.txt)"; status=1
-  fi
-elif grep -q "error\[E9001\]" $SCRATCH/gcn.txt; then
-  printf "  ok    native: a top-level const in an expression is rejected with E9001\n"
-else
-  printf "  FAIL  native top-level const failed without E9001: %s\n" "$(tr '\n' ' ' < $SCRATCH/gcn.txt)"; status=1
-fi
+# natively a top-level const in an expression was E9001; it reads its data now
+nd_runs "top-level consts in expressions" "$gcexp" $SCRATCH/opo_gconst.opo native obj
 # a top-level `var` is mutable: it was emitted `static const`, so a function
 # that assigned to it failed in clang ("cannot assign to variable with
 # const-qualified type") with no opossum diagnostic
@@ -8681,7 +8681,7 @@ if [ "$gv" = "$gvexp" ]; then
 else
   printf "  FAIL  C top-level var printed: %s\n" "$gv"; status=1
 fi
-fdef_native_loud "a mutated top-level var" "$gvexp" $SCRATCH/opo_gvar.opo
+nd_runs "a mutated top-level var" "$gvexp" $SCRATCH/opo_gvar.opo native obj
 # but a `const` is still immutable, and that is an opossum error, not clang's
 printf 'profile app\nconst LIMIT = 3\nfunc main(ctx: Context) {\n  LIMIT = 4\n  ctx.io.println(LIMIT)\n}\n' \
   > $SCRATCH/opo_gvar_bad.opo
@@ -8707,7 +8707,7 @@ if [ "$gout" = "$gex" ]; then
 else
   printf "  FAIL  globals.opo printed: %s (want %s)\n" "$gout" "$gex"; status=1
 fi
-fdef_native_loud "examples/globals.opo" "$gex" ../examples/globals.opo
+nd_runs "examples/globals.opo" "$gex" ../examples/globals.opo native obj
 cat > $SCRATCH/opo_gagg.opo <<'GAEOF'
 profile app
 struct Rect {
@@ -8960,6 +8960,173 @@ func main(ctx: Context) {
   let R = Rect{ width: 5.0 }
   let f = (k: f64) => R.width * k
   ctx.io.println(f(1.0))
+}'
+
+echo
+echo "== native: top-level let/var/const live in __data =="
+# Reading or writing a top-level declaration was E9001 natively. Each now has
+# storage in __data at Lglob_<name>, laid out as a local of its type is (an
+# array as {ptr, len} and then its elements), its value written there at
+# compile time as C's static initializer is: a constant, a `comp` value, a
+# call comptime can fold, a literal of those. Every function sees them as
+# locals declared before its parameters. A struct parameter is copied in on
+# entry, so a callee that writes the global it was passed still reads the
+# value it was given.
+cat > $SCRATCH/opo_nd_glob.opo <<'PROG'
+profile app
+enum Color { red, green, blue }
+struct In {
+  a: i64
+  s: string = "dflt"
+}
+struct Out {
+  i: In
+  f: f32
+  c: Color
+}
+const A = 5
+const B = A * 3
+const F = 1.5
+const H: f32 = 1.1
+const NEG = -7
+const MIX = 1 / 2 * 3.0
+const S = "hello"
+var counter: i64 = 0
+var name: string
+var flag = true
+const O = Out{ i: In{ a: 4 }, f: 2.5, c: Color.green }
+var arr: [3]f64 = [1.5, 2.5]
+const NAMES = ["x", "yy", "zzz"]
+const OUTS = [Out{ i: In{ a: 1 }, f: 1.0, c: Color.red }, Out{ i: In{ a: 2, s: "two" }, f: 2.0, c: Color.blue }]
+var empty: []i64
+func bump() -> i64 {
+  counter += 1
+  return counter
+}
+func main(ctx: Context) {
+  ctx.io.println(format("{} {} {} {} {} {}", A, B, F, H, NEG, MIX))
+  ctx.io.println(format("{} [{}] {}", S, name, flag))
+  bump()
+  bump()
+  ctx.io.println(counter)
+  name = format("n{}", counter)
+  ctx.io.println(name)
+  ctx.io.println(format("{} {} {} {}", O.i.a, O.i.s, O.f, O.c == Color.green))
+  ctx.io.println(format("{} {} {} {}", arr[0], arr[1], arr[2], arr.len))
+  arr[2] = 9.0
+  var t = 0.0
+  for x in arr { t += x }
+  ctx.io.println(t)
+  ctx.io.println(format("{} {} {}", NAMES[2], NAMES.len, OUTS.len))
+  ctx.io.println(empty.len)
+}
+PROG
+ndglob="5 15 1.5 1.1 -7 0|hello [] true|2|n2|4 dflt 2.5 true|1.5 2.5 0 3|13|zzz 3 2|0|"
+nd_runs "scalar, string, float, struct and array globals, read and written" "$ndglob" $SCRATCH/opo_nd_glob.opo run native obj
+cat > $SCRATCH/opo_nd_glob2.opo <<'PROG'
+profile app
+struct P {
+  x: i64
+  tag: string = "p"
+}
+var G = P{ x: 1 }
+var log: string
+const ROWS = 3
+var grid: [ROWS]i64
+func peek(p: P) -> i64 {
+  G = P{ x: 99, tag: format("t{}", p.x) }
+  return p.x
+}
+func note(s: string) {
+  log = format("{}{};", log, s)
+}
+struct Acc {
+  n: i64
+  func add(self: *Acc, k: i64) {
+    self.n += k
+    note(format("add{}", k))
+  }
+}
+var acc = Acc{ n: 0 }
+func work() {
+  let seen = peek(G)
+  note(format("seen{}", seen))
+  acc.add(5)
+  acc.add(7)
+  grid[ROWS - 1] = acc.n
+  note(G.tag)
+}
+func run(ctx: Context) {
+  work()
+  ctx.io.println(format("{} {} {} {}", G.x, acc.n, grid[2], grid.len))
+  ctx.io.println(log)
+}
+func reset() {
+  log = ""
+  G = P{ x: 0 }
+}
+func main(ctx: Context) {
+  let s0 = strLive()
+  run(ctx)
+  reset()
+  ctx.io.println(strLive() - s0)
+}
+PROG
+nd_runs "a struct global passed by value, a *T method on a global, a const-length array" "99 12 12 3|seen1;add5;add7;t1;|0|" $SCRATCH/opo_nd_glob2.opo native obj
+# C prints the same two lines, but leaks every string a global held (5 live)
+ndg2c=$(./build/opo run $SCRATCH/opo_nd_glob2.opo 2>&1 | head -2 | tr '\n' '|') || true
+if [ "$ndg2c" = "99 12 12 3|seen1;add5;add7;t1;|" ]; then
+  printf "  ok    run: a struct global passed by value, a *T method on a global\n"
+else
+  printf "  FAIL  run: globals printed %s\n" "$ndg2c"; status=1
+fi
+cat > $SCRATCH/opo_nd_gbare.opo <<'PROG'
+profile core
+struct Lim {
+  max: i64
+  name: string = "lim"
+}
+const TABLE = [3, 5, 7]
+const LIM = Lim{ max: 4 }
+const SCALE = 2.5
+var hits: i64 = 0
+var seen: [4]u8
+func hit(v: u8) {
+  seen[hits] = v
+  hits += 1
+}
+func main() {
+  for t in TABLE {
+    hit(u8(t * 2))
+  }
+  println(hits)
+  println(seen[2])
+  println(seen[3])
+  println(LIM.name)
+  println(LIM.max)
+  println(SCALE * 2.0)
+}
+PROG
+nd_runs "globals on a core profile" "3|14|0|lim|4|5|" $SCRATCH/opo_nd_gbare.opo run native obj
+nd_elf "globals in the image's data" "3|14|0|lim|4|5|" $SCRATCH/opo_nd_gbare.opo
+# what C refuses at the top level, native refuses at the same place
+ndrefuse "a top-level var initialized by a call" 3:5 "a top-level initializer that is not a compile-time constant" 'profile app
+func f() -> f64 { return 1.5 }
+var X: f64 = f()
+func main(ctx: Context) {
+  ctx.io.println(X)
+}'
+ndrefuse "a top-level List" 2:5 "a top-level declaration of this type" 'profile app
+var L = List<i64>{}
+func main(ctx: Context) {
+  ctx.io.println(L.len)
+}'
+ndrefuse "a top-level struct with no value" 4:5 "a top-level struct declared without a value" 'struct R {
+  w: f64
+}
+var r: R
+func main(ctx: Context) {
+  ctx.io.println(r.w)
 }'
 
 echo
@@ -12305,17 +12472,7 @@ func main(ctx: Context) {
 }
 PROG
 nd_runs "a method takes slice and struct arguments; a static method returns a struct" "106|105|15|21|12|16|13|" $SCRATCH/opo_nd_margs.opo run native obj
-# what still cannot be lowered is said, where it is
-ndrefuse() {  # $1 = label, $2 = line:col, $3 = message, $4 = program
-  printf '%s\n' "$4" > $SCRATCH/opo_nd_bad.opo
-  if ./build/opo native $SCRATCH/opo_nd_bad.opo > $SCRATCH/nd_bad.txt 2>&1; then
-    printf "  FAIL  native: %s was accepted\n" "$1"; status=1
-  elif grep -qF "opo_nd_bad.opo:$2: error[E9001]: native backend does not support $3" $SCRATCH/nd_bad.txt; then
-    printf "  ok    native: %s is E9001 at %s\n" "$1" "$2"
-  else
-    printf "  FAIL  native: %s: %s\n" "$1" "$(head -2 $SCRATCH/nd_bad.txt | tr '\n' ' ')"; status=1
-  fi
-}
+# what still cannot be lowered is said, where it is (ndrefuse, above)
 ndrefuse "a throwing function returning a struct" 5:6 "a throwing function that returns a struct" 'error E { bad }
 struct P {
   x: i64

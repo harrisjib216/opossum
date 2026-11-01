@@ -265,8 +265,22 @@ typedef struct {
   Buf sdata;      /* string literals with headers (__data) */
   int lown[MAXLOCAL]; /* OWN_STR: the slot; OWN_OPTSTR: {has, val}; OWN_STRUCT:
                        * its string fields */
+  /* Top-level `let`/`var`/`const` (§3) live in __data, at `Lglob_<name>`, laid
+   * out as a local of their type is (an array: {ptr, len}, then its
+   * elements). Each function sees them as locals of its own, declared before
+   * its parameters (so any name of the function hides one), whose storage is
+   * that label rather than a frame slot: `lglob`. Their values are written
+   * into the data at compile time, as C's static initializers are. */
+  int lglob[MAXLOCAL];
+  int glob_mode;   /* collect_vardecl is classifying a top-level declaration */
+  Node *globs[256]; /* the top-level declarations, in order */
+  int nglob;
+  Buf gdata;       /* their storage and values (__data) */
 } Asm;
 enum { SM_OWN, SM_BORROW, SM_RAW };
+/* a global's "frame offset": out of reach of any real one, so an access that
+ * forgot to ask lglob fails to assemble instead of touching the frame */
+#define GLOB_OFF (-0x40000000)
 enum { OWN_NONE, OWN_STR, OWN_OPTSTR, OWN_STRUCT };
 
 static int name_is(Token t, const char *w) {
@@ -335,7 +349,9 @@ static int decl_add(Asm *a, Node *decl, Token name, int slots, Token stype, int 
     return -1;
   }
   int off = a->cursor;
-  a->cursor += slots * 8;
+  if (a->glob_mode) off = GLOB_OFF; /* in __data, not the frame */
+  else a->cursor += slots * 8;
+  a->lglob[a->nlocals] = a->glob_mode;
   a->names[a->nlocals] = name;
   a->offs[a->nlocals] = off;
   a->lstruct[a->nlocals] = stype;
@@ -366,6 +382,26 @@ static int decl_add(Asm *a, Node *decl, Token name, int slots, Token stype, int 
 /* the frame offset of local `li` (a slot no code reads when li < 0, after the
  * diagnostic that made it) */
 static int loff(Asm *a, int li) { return li >= 0 ? a->offs[li] : 16; }
+/* the address of local `li`'s storage, into `reg`: its frame slot, or the
+ * label of a top-level declaration */
+static void emit_local_addr(Asm *a, int li, const char *reg) {
+  if (li >= 0 && a->lglob[li]) {
+    Token g = a->names[li];
+    bfmt(&a->text, "\tadrp\t%s, Lglob_%.*s@PAGE\n\tadd\t%s, %s, Lglob_%.*s@PAGEOFF\n", reg,
+         g.len, g.start, reg, reg, g.len, g.start);
+  } else {
+    bfmt(&a->text, "\tadd\t%s, x29, #%d\n", reg, loff(a, li));
+  }
+}
+/* `op reg, [<local li's storage> + extra]` (a global's through x16) */
+static void emit_local_ldst(Asm *a, const char *op, const char *reg, int li, int extra) {
+  if (li >= 0 && a->lglob[li]) {
+    emit_local_addr(a, li, "x16");
+    bfmt(&a->text, "\t%s\t%s, [x16, #%d]\n", op, reg, extra);
+  } else {
+    bfmt(&a->text, "\t%s\t%s, [x29, #%d]\n", op, reg, loff(a, li) + extra);
+  }
+}
 /* the hidden cursor slot of a `for c in string` loop: a name no identifier can
  * spell, unique per loop (by source position) */
 static Token str_cursor_name(Node *forn) {
@@ -1899,7 +1935,7 @@ static void load_struct_addr(Asm *a, Node *n) {
     if (i < 0 && ptr_struct_of(a, n).len) { gen_expr(a, n); return; } /* a pointer constant */
     if (i < 0) { unsupported(a, n->tok, "address of this value"); return; }
     if (a->lptr[i]) bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n", a->offs[i]); /* slot holds a pointer */
-    else bfmt(&a->text, "\tadd\tx0, x29, #%d\n", a->offs[i]);            /* struct is inline */
+    else emit_local_addr(a, i, "x0");                                    /* struct is inline */
     return;
   }
   if (ptr_struct_of(a, n).len) { /* through a pointer: its value is the address */
@@ -2777,8 +2813,8 @@ static void gen_slice(Asm *a, Node *n) {
   if (n->kind == ND_IDENT) {
     int i = local_idx(a, n->tok);
     if (i >= 0 && a->lslice[i]) {
-      bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n", a->offs[i]);
-      bfmt(&a->text, "\tldr\tx1, [x29, #%d]\n", a->offs[i] + 8);
+      emit_local_ldst(a, "ldr", "x0", i, 0);
+      emit_local_ldst(a, "ldr", "x1", i, 8);
       return;
     }
   }
@@ -3373,6 +3409,15 @@ static void store_owned(Asm *a, int off) {
   bput(&a->text, "\tbl\t_opo_str_release\n\tldr\tx0, [sp], #16\n");
   bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off);
 }
+/* store_owned into local `li`'s slot, a global's included */
+static void store_owned_li(Asm *a, int li) {
+  if (li < 0 || !a->lglob[li]) { store_owned(a, loff(a, li)); return; }
+  a->used_strrt = 1;
+  bput(&a->text, "\tstr\tx0, [sp, #-16]!\n");
+  emit_local_ldst(a, "ldr", "x0", li, 0);
+  bput(&a->text, "\tbl\t_opo_str_release\n\tldr\tx0, [sp], #16\n");
+  emit_local_ldst(a, "str", "x0", li, 0);
+}
 /* a fresh string read only by its statement waits in its own slot until the
  * same expression runs again, or the function returns */
 static void nstr_park(Asm *a, Node *n) {
@@ -3612,6 +3657,15 @@ static void gen_addr(Asm *a, Node *e, Token at) {
   if (local) {
     int li = local_idx(a, e->kind == ND_SELF ? tok_lit("self") : e->tok);
     if (li < 0) { unsupported(a, at, "taking the address of this variable"); return; }
+    if (a->lglob[li]) { /* a top-level `var`: its label (read back unextended elsewhere) */
+      if (k.sign && !k.isf && k.size < 8) {
+        unsupported(a, at, "taking the address of a signed top-level variable narrower than "
+                           "64 bits (it is held in a 64-bit slot)");
+        return;
+      }
+      emit_local_addr(a, li, "x0");
+      return;
+    }
     /* a struct parameter (and `self`) is passed by address: the slot holds it */
     if (a->lptr[li] && !a->lptrt[li]) bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n", a->offs[li]);
     else bfmt(&a->text, "\tadd\tx0, x29, #%d\n", a->offs[li]);
@@ -3933,9 +3987,9 @@ static void gen_expr_node(Asm *a, Node *n) {
       unsupported(a, n->tok, "this expression");
       return;
     case ND_IDENT: {
-      int off = local_off(a, n->tok);
+      int oi = local_idx(a, n->tok); /* a local, or a top-level declaration */
       Node *pinit = NULL;
-      if (off < 0 && top_ptr_const(a, n->tok, &pinit)) {
+      if (oi < 0 && top_ptr_const(a, n->tok, &pinit)) {
         /* `const UART0: *volatile u32 = ptrFromInt(0x0900_0000)` is its address */
         Node *v = (pinit && pinit->kind == ND_CALL && pinit->kids[0]->kind == ND_IDENT &&
                    name_is(pinit->kids[0]->tok, "ptrFromInt") && call_argc(pinit) == 1)
@@ -3954,11 +4008,10 @@ static void gen_expr_node(Asm *a, Node *n) {
         unsupported(a, n->tok, "a pointer constant whose value is not `ptrFromInt` of a constant");
         return;
       }
-      if (off < 0 && is_fn_value_name(a, n->tok)) { emit_fn_addr(a, n->tok); return; }
-      CTVal cv;
-      if (off < 0 && top_const_value(a, n, &cv)) { mov_imm(a, "x0", cv.v); return; }
-      if (off < 0) { unsupported(a, n->tok, "this variable"); return; }
-      int oi = local_idx(a, n->tok);
+      if (oi < 0 && is_fn_value_name(a, n->tok)) { emit_fn_addr(a, n->tok); return; }
+      CTVal cv; /* a `comp if` const the globals do not hold (they are found first) */
+      if (oi < 0 && top_const_value(a, n, &cv)) { mov_imm(a, "x0", cv.v); return; }
+      if (oi < 0) { unsupported(a, n->tok, "this variable"); return; }
       if (a->llam[oi] && a->lams[a->llam[oi] - 1].ncap) { /* as C: it cannot be a value */
         unsupported(a, n->tok, "a capturing lambda used as a value (only a call of it)");
         return;
@@ -3971,8 +4024,7 @@ static void gen_expr_node(Asm *a, Node *n) {
         unsupported(a, n->tok, "an optional read as a plain value (unwrap it with `orelse` or `if let`)");
         return;
       }
-      if (local_float(a, n->tok)) bfmt(&a->text, "\tldr\td0, [x29, #%d]\n", off);
-      else bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n", off);
+      emit_local_ldst(a, "ldr", local_float(a, n->tok) ? "d0" : "x0", oi, 0);
       /* a store through `&x` wrote only x's width: extend it again */
       if (a->laddr[oi] && !local_float(a, n->tok)) emit_narrow(a, a->lnty[oi]);
       return;
@@ -4973,17 +5025,16 @@ static void gen_stmt(Asm *a, Node *n) {
         return;
       }
       if (n->kids[0]->kind != ND_IDENT) { unsupported(a, n->tok, "this assignment target"); return; }
-      int fli = local_idx(a, n->kids[0]->tok);
-      if (fli >= 0 && a->llam[fli] && a->lams[a->llam[fli] - 1].ncap) {
+      /* a local, or a top-level `var` (its storage at its label) */
+      int li = local_idx(a, n->kids[0]->tok);
+      if (li < 0) { unsupported(a, n->kids[0]->tok, "assignment to unknown variable"); return; }
+      if (a->llam[li] && a->lams[a->llam[li] - 1].ncap) {
         unsupported(a, n->kids[0]->tok, "assigning to a capturing lambda");
         return;
       }
-      int off = local_off(a, n->kids[0]->tok);
-      if (off < 0) { unsupported(a, n->kids[0]->tok, "assignment to unknown variable"); return; }
-      /* assignment to an optional variable */
-      int li = local_idx(a, n->kids[0]->tok);
-      if (li >= 0 && !ptr_sink_ok(a, a->lptrt[li], n->kids[1])) return;
-      if (li >= 0 && a->lptrt[li] && n->tok.kind != TOK_EQ) {
+      int off = a->offs[li];
+      if (!ptr_sink_ok(a, a->lptrt[li], n->kids[1])) return;
+      if (a->lptrt[li] && n->tok.kind != TOK_EQ) {
         unsupported(a, n->tok, "arithmetic on a pointer");
         return;
       }
@@ -4992,10 +5043,11 @@ static void gen_stmt(Asm *a, Node *n) {
         if (!is_slice_expr(a, n->kids[1], NULL, NULL)) { unsupported(a, n->tok, "this slice assignment"); return; }
         gen_slice(a, n->kids[1]);                       /* {ptr,len} → x0,x1 */
         if (!a->larr[li]) { /* a slice is a view: it takes the new {ptr,len} */
-          bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n\tstr\tx1, [x29, #%d]\n", off, off + 8);
+          emit_local_ldst(a, "str", "x0", li, 0);
+          emit_local_ldst(a, "str", "x1", li, 8);
           return;
         }
-        bfmt(&a->text, "\tldr\tx3, [x29, #%d]\n", off); /* this array's storage */
+        emit_local_ldst(a, "ldr", "x3", li, 0); /* this array's storage */
         emit_array_copy(a, a->larr[li]);
         return;
       }
@@ -5022,7 +5074,7 @@ static void gen_stmt(Asm *a, Node *n) {
       Token lnty = li >= 0 ? a->lnty[li] : (Token){0};
       if (li >= 0 && a->lown[li] == OWN_STR && n->tok.kind == TOK_EQ) {
         nstr_own(a, n->kids[1]); /* the new string first (it may be the old one) */
-        store_owned(a, off);
+        store_owned_li(a, li);
         return;
       }
       if (n->tok.kind == TOK_EQ) {
@@ -5032,11 +5084,12 @@ static void gen_stmt(Asm *a, Node *n) {
         /* float compound: load d0, op with rhs in d1, store */
         gen_as(a, n->kids[1], T_FLOAT);
         bput(&a->text, "\tfmov\td1, d0\n");
-        bfmt(&a->text, "\tldr\td0, [x29, #%d]\n", off);
+        emit_local_ldst(a, "ldr", "d0", li, 0);
         switch (n->tok.kind) {
           case TOK_PLUSEQ: bput(&a->text, "\tfadd\td0, d0, d1\n"); break;
           case TOK_MINUSEQ: bput(&a->text, "\tfsub\td0, d0, d1\n"); break;
           case TOK_STAREQ: bput(&a->text, "\tfmul\td0, d0, d1\n"); break;
+          case TOK_SLASHEQ: bput(&a->text, "\tfdiv\td0, d0, d1\n"); break;
           default: unsupported(a, n->tok, "this compound assignment"); return;
         }
         emit_round_f32(a, lnty);
@@ -5044,12 +5097,11 @@ static void gen_stmt(Asm *a, Node *n) {
         /* int compound: load, op in the variable's width, store */
         gen_expr(a, n->kids[1]);
         bput(&a->text, "\tmov\tx1, x0\n");
-        bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n", off);
-        if (li >= 0 && a->laddr[li]) emit_narrow(a, lnty); /* see ND_IDENT */
+        emit_local_ldst(a, "ldr", "x0", li, 0);
+        if (a->laddr[li]) emit_narrow(a, lnty); /* see ND_IDENT */
         emit_int_binop(a, n->tok.kind, lnty, n->tok);
       }
-      if (isf) bfmt(&a->text, "\tstr\td0, [x29, #%d]\n", off);
-      else bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off);
+      emit_local_ldst(a, "str", isf ? "d0" : "x0", li, 0);
       return;
     }
     case ND_EXPRSTMT:
@@ -5428,8 +5480,8 @@ static void lam_caps(Asm *a, Node *n, Node *params, Token *lets, int nlets, LamI
   if (!n || n->kind == ND_LAMBDA) return;
   if (n->kind == ND_CALL && n->kids[0]->kind == ND_IDENT && local_idx(a, n->kids[0]->tok) >= 0)
     unsupported(a, n->kids[0]->tok, "a lambda that calls a local function value");
-  if (n->kind == ND_IDENT && local_idx(a, n->tok) >= 0) {
-    int skip = 0;
+  if (n->kind == ND_IDENT && local_idx(a, n->tok) >= 0 && !a->lglob[local_idx(a, n->tok)]) {
+    int skip = 0; /* (a top-level declaration is read where it lives, not captured) */
     for (int i = 0; params && i < params->nkids && !skip; i++)
       skip = tok_eq(params->kids[i]->tok, n->tok);
     for (int i = 0; i < nlets && !skip; i++) skip = tok_eq(lets[i], n->tok);
@@ -5626,7 +5678,9 @@ static void collect_vardecl(Asm *a, Node *n) {
   }
   /* the initializer's own locals first — a switch arm's payload bindings, a
    * block arm's `let` — so classifying this one can see their types */
-  if (init && init->kind == ND_STRUCTLIT && struct_find(a, value_struct(a, init)))
+  if (a->glob_mode)
+    ; /* a top-level initializer is data, not code */
+  else if (init && init->kind == ND_STRUCTLIT && struct_find(a, value_struct(a, init)))
     collect_lit_inplace(a, init); /* built in the local's own words */
   else if (init)
     collect_locals(a, init);
@@ -6191,6 +6245,12 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
   if (a->cur_sret > 0 || a->cur_sret_s)
     decl_add(a, fn, sret_name(), 1, (Token){0}, 0); /* x8, saved */
 
+  /* the top-level declarations: in scope first, so any name of the
+   * function's own hides one */
+  a->glob_mode = 1;
+  for (int i = 0; i < a->nglob; i++) collect_vardecl(a, a->globs[i]);
+  a->glob_mode = 0;
+
   Node *params = find_kid(fn, ND_PARAMS);
   int nparams = params ? params->nkids : 0;
   for (int i = 0; i < nparams; i++) {
@@ -6293,7 +6353,7 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
   size_t body_at = a->text.n;
   /* ARC: every slot that owns a string starts empty */
   for (int li = 0; li < a->nlocals; li++) {
-    if (!a->lown[li]) continue;
+    if (!a->lown[li] || a->lglob[li]) continue; /* a global lives on */
     if (a->lown[li] == OWN_STRUCT) {
       StructI *ss = struct_find(a, a->lstruct[li]);
       int sw[MAXSTRW];
@@ -6384,13 +6444,14 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
   /* ARC: every return comes through here, so this is where each owning slot
    * gives up its string — keeping the result in x0/x1/d0 */
   int own_rel = 0;
-  for (int li = 0; li < a->nlocals; li++) if (a->lown[li]) own_rel = 1;
+  for (int li = 0; li < a->nlocals; li++) if (a->lown[li] && !a->lglob[li]) own_rel = 1;
   if (own_rel) {
     a->used_strrt = 1;
     if (own_lbl) bfmt(&a->text, "%s:\n", retlbl);
     bput(&a->text, "\tstp\tx0, x1, [sp, #-16]!\n\tstr\td0, [sp, #-16]!\n");
     for (int li = 0; li < a->nlocals; li++) {
       int off = a->offs[li];
+      if (a->lglob[li]) continue;
       if (a->lown[li] == OWN_STR) {
         bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tbl\t_opo_str_release\n", off);
       } else if (a->lown[li] == OWN_OPTSTR) {
@@ -7241,6 +7302,241 @@ static void emit_str_runtime(Asm *a) {
                  "Lopo_sfc_out:\n\tret\n");
 }
 
+/* ------------------------------------------------------------------ */
+/* Top-level declarations (§3): their storage and values, in __data    */
+/* ------------------------------------------------------------------ */
+
+/* one word of a global's data: a number, or the address of a label */
+typedef struct {
+  unsigned long long v;
+  char *lbl;
+} GWord;
+
+/* A numeric constant as the C backend's static initializer computes it: an
+ * integer while only integers are involved (comptime_eval, which also folds a
+ * const, a `comp` expression or a call it can run), a double once a float is.
+ * 0 when it is no constant. */
+static int glob_num(Asm *a, Node *e, int *isf, long long *iv, double *dv) {
+  long long ev;
+  *isf = 0;
+  if (e->kind == ND_FLOAT) { *isf = 1; *dv = float_value(e->tok); return 1; }
+  if (e->kind == ND_CHAR) { *iv = (long long)lex_char_value(e->tok); return 1; }
+  if (enum_value(a, e, &ev)) { *iv = ev; return 1; }
+  CTVal c = comptime_eval(a->root, e);
+  if (c.ok) { *iv = c.v; return 1; }
+  if (e->kind == ND_UNARY && e->tok.kind == TOK_MINUS) {
+    if (!glob_num(a, e->kids[0], isf, iv, dv) || !*isf) return 0;
+    *dv = -*dv;
+    return 1;
+  }
+  if (e->kind == ND_BINARY) {
+    int lf, rf;
+    long long li, ri;
+    double ld, rd;
+    if (!glob_num(a, e->kids[0], &lf, &li, &ld) || !glob_num(a, e->kids[1], &rf, &ri, &rd))
+      return 0;
+    if (!lf && !rf) return 0; /* an integer operation with no value (overflow, ÷ 0) */
+    double l = lf ? ld : (double)li, r = rf ? rd : (double)ri;
+    switch (e->tok.kind) {
+      case TOK_PLUS: *dv = l + r; break;
+      case TOK_MINUS: *dv = l - r; break;
+      case TOK_STAR: *dv = l * r; break;
+      case TOK_SLASH: *dv = l / r; break;
+      default: return 0;
+    }
+    *isf = 1;
+    return 1;
+  }
+  return 0;
+}
+
+/* a scalar of type `t` (NULL: the value's own; `wantf`, an untyped array's
+ * element where another element is a float) into one word */
+static int glob_scalar(Asm *a, Node *t, Node *e, int wantf, GWord *w) {
+  if (!e) return 1; /* zero */
+  if (type_is_string(t) || (!t && e->kind == ND_STRING)) {
+    if (e->kind != ND_STRING) return 0;
+    w->lbl = afmt("Lstr%d", emit_string(a, e->tok));
+    return 1;
+  }
+  if (t && (t->kind != ND_TYPE_NAME || t->nkids)) return 0;
+  int isf;
+  long long iv = 0;
+  double dv = 0;
+  if (!glob_num(a, e, &isf, &iv, &dv)) return 0;
+  if (type_is_float(t) || (!t && (isf || wantf))) {
+    double d = isf ? dv : (double)iv;
+    if (is_f32(type_nty(t))) d = (double)(float)d; /* an f32 holds a single's value */
+    memcpy(&w->v, &d, 8);
+    return 1;
+  }
+  if (isf) return 0;
+  w->v = (unsigned long long)iv;
+  return 1;
+}
+
+/* does an untyped array literal hold a float (so every element is one, §11d)? */
+static int glob_lit_float(Asm *a, Node *lit) {
+  for (int i = 0; i < lit->nkids; i++) {
+    int isf;
+    long long iv;
+    double dv;
+    if (glob_num(a, lit->kids[i], &isf, &iv, &dv) && isf) return 1;
+  }
+  return 0;
+}
+/* the struct an untyped array literal's elements are, or NULL */
+static StructI *glob_lit_struct(Asm *a, Node *lit) {
+  return lit && lit->kind == ND_ARRAYLIT && lit->nkids ? struct_find(a, value_struct(a, lit->kids[0]))
+                                                        : NULL;
+}
+
+/* the n words of a value of type `t` (NULL: the value's own), at w: a struct
+ * literal field by field, an array literal element by element (what it leaves
+ * out stays zero, as in C), a scalar */
+static int glob_fill(Asm *a, Node *t, Node *e, int wantf, GWord *w, int n) {
+  StructI *s = type_struct(a, t);
+  if (!s && !t && e && e->kind == ND_STRUCTLIT) s = struct_find(a, value_struct(a, e));
+  if (s) {
+    if (!e) return 1;
+    if (e->kind != ND_STRUCTLIT || struct_find(a, value_struct(a, e)) != s) return 0;
+    int pos = 0;
+    struct_words(a, s);
+    for (int i = 1; i < e->nkids; i++) {
+      Node *f = e->kids[i];
+      Node *v = f->kind == ND_FIELDINIT ? f->kids[0] : f;
+      int k = f->kind == ND_FIELDINIT ? field_index(s, f->tok) : pos++;
+      if (k < 0 || k >= s->nf) return 0;
+      if (!glob_fill(a, s->ftype[k], v, 0, w + s->foff[k], type_words(a, s->ftype[k]))) return 0;
+    }
+    return 1;
+  }
+  if ((t && t->kind == ND_TYPE_ARRAY) || (!t && e && e->kind == ND_ARRAYLIT)) {
+    if (e && e->kind != ND_ARRAYLIT) return 0;
+    Node *et = t ? slice_elem_type(t) : NULL;
+    StructI *es = et ? type_struct(a, et) : glob_lit_struct(a, e);
+    int ew = et ? type_words(a, et) : es ? struct_words(a, es) : 1;
+    int ef = !et && e && glob_lit_float(a, e);
+    if (e && (long long)e->nkids * ew > n) return 0;
+    for (int i = 0; e && i < e->nkids; i++)
+      if (!glob_fill(a, et, e->kids[i], ef, w + i * ew, ew)) return 0;
+    return 1;
+  }
+  if (n != 1) return 0;
+  return glob_scalar(a, t, e, wantf, w);
+}
+
+/* append n words to __data: zero runs as .space, a label's address as .quad */
+static void glob_emit_words(Asm *a, GWord *w, long n) {
+  for (long i = 0; i < n;) {
+    if (!w[i].lbl && !w[i].v) {
+      long j = i;
+      while (j < n && !w[j].lbl && !w[j].v) j++;
+      bfmt(&a->gdata, "\t.space %ld\n", (j - i) * 8);
+      i = j;
+      continue;
+    }
+    if (w[i].lbl) {
+      bfmt(&a->gdata, "\t.quad %s\n", w[i].lbl);
+    } else {
+      bput(&a->gdata, "\t.byte ");
+      for (int b = 0; b < 8; b++)
+        bfmt(&a->gdata, b ? ", %u" : "%u", (unsigned)((w[i].v >> (8 * b)) & 0xff));
+      bput(&a->gdata, "\n");
+    }
+    i++;
+  }
+}
+
+/* Lay out each top-level `let`/`var`/`const` in __data, with its value (C's
+ * static initializer: a constant, a `comp` value, a call comptime can fold, a
+ * literal of those), and list it for the functions to see (a->globs). One the
+ * C backend refuses is refused here, in its words: a value that is no
+ * constant, a type with no static form (an optional, a collection, a pointer,
+ * an enum, a tagged union), a struct with no value. */
+static void gen_globals(Asm *a) {
+  for (int i = 0; i < a->root->nkids; i++) {
+    Node *g = a->root->kids[i];
+    if (g->kind != ND_VARDECL) continue;
+    if (a->nglob >= 256) { unsupported(a, g->tok, "this many top-level declarations"); continue; }
+    Node *t = decl_type(g), *e = vardecl_init(g);
+    if (type_is_ptr(t)) continue; /* a pointer constant: its address, folded where read */
+    int is_seq = (t && (t->kind == ND_TYPE_ARRAY || t->kind == ND_TYPE_SLICE)) ||
+                 (!t && e && e->kind == ND_ARRAYLIT);
+    StructI *s = type_struct(a, t);
+    if (!s && !t && e && e->kind == ND_STRUCTLIT) s = struct_find(a, value_struct(a, e));
+    Node *et = is_seq && t ? slice_elem_type(t) : NULL;
+    StructI *es = et ? type_struct(a, et) : is_seq ? glob_lit_struct(a, e) : NULL;
+    Node *scalar_t = is_seq ? et : t;
+    if (scalar_t && !type_struct(a, scalar_t) &&
+        (scalar_t->kind != ND_TYPE_NAME || scalar_t->nkids || find_kid(scalar_t, ND_TYPE_ARGS) ||
+         (!numk(scalar_t->tok) && !type_is_string(scalar_t) && !type_is_bool(scalar_t)))) {
+      unsupported(a, g->tok, "a top-level declaration of this type");
+      continue;
+    }
+    if (!is_seq && !s && e && (e->kind == ND_STRUCTLIT || e->kind == ND_GENERIC ||
+                               e->kind == ND_NULLLIT)) {
+      unsupported(a, g->tok, "a top-level declaration of this type");
+      continue;
+    }
+    if (s && !e) {
+      unsupported(a, g->tok, "a top-level struct declared without a value");
+      continue;
+    }
+    if (is_seq && e && e->kind != ND_ARRAYLIT) {
+      unsupported(a, g->tok, "this value for a top-level array");
+      continue;
+    }
+    long long alen = t && t->kind == ND_TYPE_ARRAY ? array_decl_len(a, t) : 0;
+    if (t && t->kind == ND_TYPE_ARRAY && !alen) {
+      unsupported(a, g->tok, "a top-level array whose length is not a constant");
+      continue;
+    }
+    long long cnt = alen ? alen : (e && is_seq) ? e->nkids : 0;
+    if (is_seq && e && e->nkids > cnt) {
+      unsupported(a, g->tok, "more values than this array holds");
+      continue;
+    }
+    long ew = es ? struct_words(a, es) : 1;
+    long n = is_seq ? cnt * ew : s ? struct_words(a, s) : 1;
+    GWord *w = calloc((size_t)(n > 0 ? n : 1), sizeof(GWord));
+    int ok;
+    if (!is_seq && !s && type_is_string(t) && !e) { /* zero-initialized: "" (§3) */
+      Token z = g->tok;
+      z.kind = TOK_STRING;
+      z.start = "\"\"";
+      z.len = 2;
+      w[0].lbl = afmt("Lstr%d", emit_string(a, z));
+      ok = 1;
+    } else if (is_seq && t && t->kind == ND_TYPE_SLICE) { /* `[]T = [...]`: elements of T */
+      ok = 1;
+      for (int k = 0; ok && e && k < e->nkids; k++)
+        ok = glob_fill(a, et, e->kids[k], 0, w + k * ew, (int)ew);
+    } else {
+      ok = glob_fill(a, t, e, 0, w, (int)n);
+    }
+    if (!ok) {
+      unsupported(a, g->tok, "a top-level initializer that is not a compile-time constant");
+      for (long k = 0; k < n; k++) free(w[k].lbl);
+      free(w);
+      continue;
+    }
+    Token nm = g->tok;
+    bfmt(&a->gdata, "\t.p2align 3\nLglob_%.*s:\n", nm.len, nm.start);
+    if (is_seq) { /* the {ptr, len} view, then the elements */
+      GWord hdr[2] = {{0, NULL}, {(unsigned long long)cnt, NULL}};
+      if (n) hdr[0].lbl = afmt("Lglob_%.*s_b", nm.len, nm.start);
+      glob_emit_words(a, hdr, 2);
+      free(hdr[0].lbl);
+      if (n) bfmt(&a->gdata, "Lglob_%.*s_b:\n", nm.len, nm.start);
+    }
+    glob_emit_words(a, w, n);
+    for (long k = 0; k < n; k++) free(w[k].lbl);
+    free(w);
+    a->globs[a->nglob++] = g;
+  }
+}
+
 char *codegen_asm(Node *root, Diagnostics *out) {
   Asm *a = calloc(1, sizeof(Asm));
   a->d = out;
@@ -7296,6 +7592,8 @@ char *codegen_asm(Node *root, Diagnostics *out) {
                           type_is_float_opt(decl_type(ps->kids[k]));
     a->nfn++;
   }
+
+  gen_globals(a); /* the top-level declarations' data */
 
   bput(&a->text, "\t.text\n");
   /* freestanding runtime: _start (entry, sets SP, points VBAR_EL1 at the
@@ -7426,6 +7724,10 @@ char *codegen_asm(Node *root, Diagnostics *out) {
     bput(&out_buf, "\t.quad Lerrname0\n");
     for (int i = 0; i < a->nerr; i++) bfmt(&out_buf, "\t.quad Lerrname%d\n", i + 1);
   }
+  if (a->gdata.n) { /* the top-level declarations */
+    bput(&out_buf, "\t.section __DATA,__data\n");
+    bput(&out_buf, a->gdata.s);
+  }
   /* bare metal: the bottom of the stack is the first byte past the image —
    * __data is laid out last, and this is its last line (see emit_prologue) */
   if (g_freestanding && a->used_bare_float) /* %g's exact rounding (Lopo_gx) */
@@ -7439,6 +7741,7 @@ char *codegen_asm(Node *root, Diagnostics *out) {
   free(a->cstr.s);
   free(a->cold.s);
   free(a->sdata.s);
+  free(a->gdata.s);
   free(a);
   if (had) { free(out_buf.s); return NULL; }
   return out_buf.s;
