@@ -4348,6 +4348,29 @@ static void gen_struct_try(Asm *a, Node *n) {
 static int is_struct_value(Asm *a, Node *n) {
   return struct_find(a, expr_struct(a, n)) != NULL && !ptr_tnode(a, n); /* not a pointer to one */
 }
+
+/* `o == null` / `o != null` (exactly one side the literal): the presence
+ * flag of an optional local or of a call returning `T?`. A `T?` parameter is
+ * one word and only a present value is ever passed (a null or optional
+ * argument is E9001), so it is never null. A fresh `string?` result is not
+ * released, as the C backend does not release it either. */
+static void gen_null_test(Asm *a, Node *n) {
+  Node *o = n->kids[0]->kind == ND_NULLLIT ? n->kids[1] : n->kids[0];
+  int eq = n->tok.kind == TOK_EQEQ;
+  if (is_opt_expr(a, o)) {
+    gen_optional(a, o); /* x0 = has */
+    bfmt(&a->text, "\tcmp\tx0, #0\n\tcset\tx0, %s\n", eq ? "eq" : "ne");
+    return;
+  }
+  int li = o->kind == ND_IDENT ? local_idx(a, o->tok) : -1;
+  if (li >= 0 && a->ldecl[li] && a->ldecl[li]->kind == ND_PARAM &&
+      type_is_optional(decl_type(a->ldecl[li]))) {
+    mov_imm(a, "x0", eq ? 0 : 1);
+    return;
+  }
+  unsupported(a, n->tok, "comparing this value with null");
+}
+
 static void gen_expr_node(Asm *a, Node *n) {
   switch (n->kind) {
     case ND_UNREACHABLE: /* §17: reaching it is a bug, so it traps */
@@ -4474,6 +4497,13 @@ static void gen_expr_node(Asm *a, Node *n) {
       }
       return;
     case ND_BINARY: {
+      /* `opt == null` / `opt != null` test the presence flag. An optional read
+       * as a word was refused ("an optional read as a plain value"). */
+      if ((n->tok.kind == TOK_EQEQ || n->tok.kind == TOK_BANGEQ) &&
+          (n->kids[0]->kind == ND_NULLLIT) != (n->kids[1]->kind == ND_NULLLIT)) {
+        gen_null_test(a, n);
+        return;
+      }
       /* arithmetic on a pointer (§11d defines none; C's steps by sizeOf(T)
        * over C's layout) is refused rather than added up unscaled */
       if (!cmp_cond(n->tok.kind) && n->tok.kind != TOK_AMPAMP && n->tok.kind != TOK_PIPEPIPE &&

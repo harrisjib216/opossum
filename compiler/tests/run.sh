@@ -15783,6 +15783,57 @@ else
 fi
 
 echo
+echo "== \`== null\` and \`!= null\` on an optional (C, native, obj) =="
+# Natively an optional compared with null was read as a plain value and
+# refused (E9001). It tests the presence flag of an optional local, a call
+# returning T? (a function's or a method's) and a `string?`; a `T?` parameter
+# only ever holds a present value natively. A fresh string? result is not
+# released by the test in C, so the count shows the same 2 everywhere.
+cat > $SCRATCH/opo_nulltest.opo <<'PROG'
+profile app
+func f(n: i64) -> string? {
+  if n > 0 { return format("v{}", n) }
+  return null
+}
+func g(n: i64) -> i64? {
+  if n > 0 { return n }
+  return null
+}
+struct S {
+  a: i64
+  func m(self, n: i64) -> i64? {
+    if n > self.a { return n }
+    return null
+  }
+}
+func p(x: i64?) -> bool { return x == null }
+func main(ctx: Context) {
+  let b = strLive()
+  ctx.io.println(format("{} {} {} {}", f(1) == null, f(0) == null, f(2) != null, strLive() - b))
+  var o: i64? = null
+  ctx.io.println(format("{} {}", o == null, null != o))
+  o = 5
+  ctx.io.println(format("{} {} {} {}", o == null, o != null, g(3) != null, g(0) != null))
+  let s = S{ a: 2 }
+  ctx.io.println(format("{} {} {}", s.m(1) == null, s.m(3) == null, p(4)))
+  var t: string? = "x"
+  let t1 = t == null
+  t = null
+  ctx.io.println(format("{} {}", t1, t == null))
+  if o != null && t == null { ctx.io.println("both") }
+}
+PROG
+ntexp="false true true 2|true false|false true true false|true false false|false true|both|"
+for be in run native obj; do
+  ntg=$(./build/opo $be $SCRATCH/opo_nulltest.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$ntg" = "$ntexp" ]; then
+    printf "  ok    %s: == null / != null test an optional's presence\n" "$be"
+  else
+    printf "  FAIL  %s null tests printed: %s (want %s)\n" "$be" "$ntg" "$ntexp"; status=1
+  fi
+done
+
+echo
 echo "== a \`loop\` value keeps its break value's sized type (C, native) =="
 # A value loop was typed int, float, bool or string, never sized: `break big`
 # on a u64 printed -1 and compared below 0 in both backends.
