@@ -3609,35 +3609,30 @@ static Token struct_value_type(Asm *a, Node *n) {
   return (Token){0};
 }
 
-/* `a == b` / `a != b` on two struct values: field-wise structural equality.
- * Fields are one slot each here, so only scalar/string fields can be compared;
- * anything else (nested structs, collections, tagged unions) is rejected. */
-static void gen_struct_eq(Asm *a, Node *n, Token sa, Token sb) {
-  Node *l = n->kids[0], *r = n->kids[1];
-  StructI *s = sa.len && sb.len && tok_eq(sa, sb) ? struct_find(a, sa) : NULL;
-  /* `*p == *q` compares the structs two pointers point at */
-#define OPO_EQ_PLACE(e) ((e)->kind == ND_IDENT || (e)->kind == ND_SELF || \
-                         ((e)->kind == ND_UNARY && (e)->tok.kind == TOK_STAR))
-  int addressable = OPO_EQ_PLACE(l) && OPO_EQ_PLACE(r);
-#undef OPO_EQ_PLACE
-  if (!s || !addressable) {
-    unsupported(a, n->tok, "comparing these struct values");
-    return;
-  }
-  for (int i = 0; i < s->nf; i++) {
+/* can values of struct `s` be compared field by field? A scalar (a number,
+ * a bool, a plain enum), a string or a nested struct of those can; anything
+ * else (sema already refuses an optional or an array, E0014) cannot */
+static int struct_eq_ok(Asm *a, StructI *s, int depth) {
+  for (int i = 0; s && depth < 16 && i < s->nf; i++) {
     Node *t = s->ftype[i];
-    int simple = t && t->kind == ND_TYPE_NAME && t->nkids == 0 &&
-                 !struct_find(a, t->tok) && !tagged_find(a, t->tok);
-    if (!simple) {
-      unsupported(a, n->tok, "comparing structs with a non-scalar field");
-      return;
+    if (type_struct(a, t)) {
+      if (!struct_eq_ok(a, type_struct(a, t), depth + 1)) return 0;
+      continue;
     }
+    if (!t || t->kind != ND_TYPE_NAME || t->nkids || tagged_find(a, t->tok)) return 0;
   }
-  int fal = a->label++, end = a->label++;
-  load_struct_addr(a, l); push_x0(a); /* &lhs at [sp, #16] */
-  load_struct_addr(a, r); push_x0(a); /* &rhs at [sp]     */
+  return s && depth < 16;
+}
+/* compare the fields of two values of struct `s`, at [sp, #16] and [sp]
+ * plus `base` bytes, branching to Lsq<fal> at the first that differs: a
+ * nested struct field by field, a float as a float, a string by contents */
+static void emit_struct_eq_fields(Asm *a, StructI *s, long base, int fal) {
   for (int i = 0; i < s->nf; i++) {
-    long fo = field_byte_off(a, s, i);
+    long fo = base + field_byte_off(a, s, i);
+    if (type_struct(a, s->ftype[i])) {
+      emit_struct_eq_fields(a, type_struct(a, s->ftype[i]), fo, fal);
+      continue;
+    }
     bput(&a->text, "\tldr\tx3, [sp, #16]\n");
     if (s->ffloat[i]) {
       emit_mem(a, "ldr", "d0", "x3", fo);
@@ -3648,11 +3643,35 @@ static void gen_struct_eq(Asm *a, Node *n, Token sa, Token sb) {
       emit_mem(a, "ldr", "x0", "x3", fo);
       bput(&a->text, "\tldr\tx3, [sp]\n");
       emit_mem(a, "ldr", "x1", "x3", fo);
-      if (s->fstr[i]) { a->used_strcmp = 1; bput(&a->text, "\tbl\t_strcmp\n\tcmp\tx0, #0\n"); }
-      else bput(&a->text, "\tcmp\tx0, x1\n");
+      if (s->fstr[i]) { /* strcmp's int result, up to bit 63 (see string `==`) */
+        a->used_strcmp = 1;
+        bput(&a->text, "\tbl\t_strcmp\n\tmov\tx1, #32\n\tlsl\tx0, x0, x1\n\tcmp\tx0, #0\n");
+      } else {
+        bput(&a->text, "\tcmp\tx0, x1\n");
+      }
       bfmt(&a->text, "\tb.ne\tLsq%d\n", fal);
     }
   }
+}
+/* `a == b` / `a != b` on two struct values: field-wise structural equality,
+ * recursing into nested structs, on any struct value (a local, a field, an
+ * element, a call's result, a literal), as the C backend compares them.
+ * Natively a nested field or an operand that was not a local was E9001. */
+static void gen_struct_eq(Asm *a, Node *n, Token sa, Token sb) {
+  Node *l = n->kids[0], *r = n->kids[1];
+  StructI *s = sa.len && sb.len && tok_eq(sa, sb) ? struct_find(a, sa) : NULL;
+  if (!s) {
+    unsupported(a, n->tok, "comparing these struct values");
+    return;
+  }
+  if (!struct_eq_ok(a, s, 0)) {
+    unsupported(a, n->tok, "comparing structs with a field of this type");
+    return;
+  }
+  int fal = a->label++, end = a->label++;
+  load_struct_addr(a, l); push_x0(a); /* &lhs at [sp, #16] */
+  load_struct_addr(a, r); push_x0(a); /* &rhs at [sp]     */
+  emit_struct_eq_fields(a, s, 0, fal);
   int eq = n->tok.kind == TOK_EQEQ;
   bfmt(&a->text, "\tmov\tx0, #%d\n\tb\tLsq%d\n", eq ? 1 : 0, end);
   bfmt(&a->text, "Lsq%d:\n\tmov\tx0, #%d\n", fal, eq ? 0 : 1);

@@ -920,6 +920,52 @@ done
 
 echo
 echo "== native aarch64 backend (opo native) =="
+# nd_runs <label> <want> <file> <backend>...: under each backend (run, native,
+# obj) the program prints exactly <want> (its lines joined by |)
+nd_runs() {
+  ndl="$1"; ndw="$2"; ndf="$3"; shift 3
+  for ndb in "$@"; do
+    ndo=$(./build/opo "$ndb" "$ndf" 2>&1 | tr '\n' '|') || true
+    if [ "$ndo" = "$ndw" ]; then
+      printf "  ok    %s: %s\n" "$ndb" "$ndl"
+    else
+      printf "  FAIL  %s: %s printed %s (want %s)\n" "$ndb" "$ndl" "$ndo" "$ndw"; status=1
+    fi
+  done
+}
+# ndrefuse <label> <line:col> <message> <program>: native refuses it there
+ndrefuse() {  # $1 = label, $2 = line:col, $3 = message, $4 = program
+  printf '%s\n' "$4" > $SCRATCH/opo_nd_bad.opo
+  if ./build/opo native $SCRATCH/opo_nd_bad.opo > $SCRATCH/nd_bad.txt 2>&1; then
+    printf "  FAIL  native: %s was accepted\n" "$1"; status=1
+  elif grep -qF "opo_nd_bad.opo:$2: error[E9001]: native backend does not support $3" $SCRATCH/nd_bad.txt; then
+    printf "  ok    native: %s is E9001 at %s\n" "$1" "$2"
+  else
+    printf "  FAIL  native: %s: %s\n" "$1" "$(head -2 $SCRATCH/nd_bad.txt | tr '\n' ' ')"; status=1
+  fi
+}
+# nd_elf <label> <want> <file>: `opo elf` builds it and, under QEMU, the UART
+# says exactly <want> (lines joined by |) before the image halts
+nd_elf() {
+  if ! ./build/opo elf "$3" -o $SCRATCH/nd_elf.elf >$SCRATCH/nd_elf.txt 2>&1; then
+    printf "  FAIL  opo elf: %s did not build: %s\n" "$1" "$(tr '\n' ' ' < $SCRATCH/nd_elf.txt)"; status=1
+    return
+  fi
+  if ! command -v qemu-system-aarch64 >/dev/null 2>&1; then
+    printf "  ok    opo elf: %s builds (no QEMU to boot it)\n" "$1"
+    return
+  fi
+  qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel $SCRATCH/nd_elf.elf >$SCRATCH/nd_elf_q.txt 2>&1 &
+  ndq=$!
+  sleep 3
+  kill "$ndq" >/dev/null 2>&1; wait "$ndq" 2>/dev/null
+  ndo=$(grep -v '^qemu-system-aarch64: terminating' $SCRATCH/nd_elf_q.txt | tr -d '\r' | tr '\n' '|')
+  if [ "$ndo" = "$2" ]; then
+    printf "  ok    opo elf: %s, on QEMU\n" "$1"
+  else
+    printf "  FAIL  opo elf: %s printed %s on QEMU (want %s)\n" "$1" "$ndo" "$2"; status=1
+  fi
+}
 nhello=$(./build/opo native ../examples/hello.opo 2>/dev/null)
 if [ "$nhello" = "hello from opossum 🐀" ]; then
   printf "  ok    hello.opo native (string printing via emitted aarch64)\n"
@@ -1195,18 +1241,56 @@ if [ "$cns" = "true false false false true true " ]; then
 else
   printf "  FAIL  C backend nested struct equality output was: %s\n" "$cns"; status=1
 fi
-# the native backend gives one slot per field, so it rejects nested structs
-# outright rather than comparing the wrong words
-nns=$(./build/opo native $SCRATCH/opo_structeq_nested.opo 2>&1 | tr '\n' ' ')
-nnsd=$(printf '%s' "$nns" | grep -c "does not support comparing structs with a non-scalar field" || true)
-case "$nns" in
-  *true*|*false*) nnsd=0 ;;
-esac
-if [ "$nnsd" -ge 1 ]; then
-  printf "  ok    native rejects nested-struct equality with a diagnostic (no wrong answer)\n"
-else
-  printf "  FAIL  native nested struct equality was not cleanly rejected: %s\n" "$nns"; status=1
-fi
+# natively a nested struct had no storage of its own, and its equality was
+# E9001; a nested struct is laid out inline now, and compared field by field
+for b in native obj; do
+  nns=$(./build/opo $b $SCRATCH/opo_structeq_nested.opo 2>&1 | tr '\n' ' ') || true
+  if [ "$nns" = "true false false false true true " ]; then
+    printf "  ok    %s struct equality recurses into nested struct fields\n" "$b"
+  else
+    printf "  FAIL  %s nested struct equality printed: %s\n" "$b" "$nns"; status=1
+  fi
+done
+# and either side may be any struct value: a call's result, a literal, a
+# field, an element (natively only two locals could be compared). A float
+# field compares as a float: 0.0 == -0.0, and NaN is not equal to itself.
+cat > $SCRATCH/opo_structeq_any.opo <<'SNEOF'
+profile app
+enum Kind { a, b }
+struct Name {
+  first: string
+  last: string
+}
+struct Person {
+  who: Name
+  age: i64
+  k: Kind = Kind.a
+  w: f64 = 0.0
+}
+func mk(first: string, age: i64) -> Person {
+  return Person{ who: Name{ first: first, last: "L" }, age: age }
+}
+func main(ctx: Context) {
+  let a = mk("Ada", 36)
+  let b = mk(format("A{}", "da"), 36)
+  ctx.io.println(format("{} {} {}", a == b, a == mk("Ada", 37), mk("x", 1) == mk("x", 1)))
+  ctx.io.println(format("{} {}", a.who == b.who, a.who != Name{ first: "Ada", last: "M" }))
+  let ps = [a, mk("Bo", 2)]
+  ctx.io.println(format("{} {} {}", ps[0] == a, ps[1] == a, ps[1] != mk("Bo", 2)))
+  let n = Person{ who: Name{ first: "Ada", last: "L" }, age: 36, k: Kind.b }
+  ctx.io.println(format("{} {}", n == a, n.k == Kind.b))
+  let z1 = Person{ who: a.who, age: 1, w: 0.0 }
+  let z2 = Person{ who: a.who, age: 1, w: -0.0 }
+  let zero = a.w
+  let nan = zero / zero
+  let z3 = Person{ who: a.who, age: 1, w: nan }
+  ctx.io.println(format("{} {}", z1 == z2, z3 == z3))
+}
+SNEOF
+nd_runs "struct equality on calls, literals, fields and elements; float fields as floats" "true false true|true true|true false false|false true|true false|" $SCRATCH/opo_structeq_any.opo run native obj
+printf 'profile core\nstruct In {\n  s: string\n  n: i64\n}\nstruct Out {\n  i: In\n  f: f64\n}\nfunc mk(n: i64) -> Out {\n  return Out{ i: In{ s: "k", n: n }, f: 1.5 }\n}\nfunc main() {\n  println(mk(1) == mk(1))\n  println(mk(1) == mk(2))\n  println(mk(3).i != In{ s: "j", n: 3 })\n}\n' > $SCRATCH/opo_structeq_bare.opo
+nd_runs "nested struct equality on a core profile" "true|false|true|" $SCRATCH/opo_structeq_bare.opo run native obj
+nd_elf "nested struct equality (its own strcmp)" "true|false|true|" $SCRATCH/opo_structeq_bare.opo
 # a struct holding a List has no structural equality — sema says so, clearly
 cat > $SCRATCH/opo_structeq_reject.opo <<'SREOF'
 struct Bag { items: List<i64>  label: string }
@@ -6167,52 +6251,6 @@ fdef_native_loud() {  # $1 = label, $2 = expected output, $3 = program file
     printf "  ok    native: %s is rejected with E9001, not miscompiled\n" "$1"
   else
     printf "  FAIL  native: %s failed without E9001: %s\n" "$1" "$(tr '\n' ' ' < $SCRATCH/fdl.txt)"; status=1
-  fi
-}
-# nd_runs <label> <want> <file> <backend>...: under each backend (run, native,
-# obj) the program prints exactly <want> (its lines joined by |)
-nd_runs() {
-  ndl="$1"; ndw="$2"; ndf="$3"; shift 3
-  for ndb in "$@"; do
-    ndo=$(./build/opo "$ndb" "$ndf" 2>&1 | tr '\n' '|') || true
-    if [ "$ndo" = "$ndw" ]; then
-      printf "  ok    %s: %s\n" "$ndb" "$ndl"
-    else
-      printf "  FAIL  %s: %s printed %s (want %s)\n" "$ndb" "$ndl" "$ndo" "$ndw"; status=1
-    fi
-  done
-}
-# ndrefuse <label> <line:col> <message> <program>: native refuses it there
-ndrefuse() {  # $1 = label, $2 = line:col, $3 = message, $4 = program
-  printf '%s\n' "$4" > $SCRATCH/opo_nd_bad.opo
-  if ./build/opo native $SCRATCH/opo_nd_bad.opo > $SCRATCH/nd_bad.txt 2>&1; then
-    printf "  FAIL  native: %s was accepted\n" "$1"; status=1
-  elif grep -qF "opo_nd_bad.opo:$2: error[E9001]: native backend does not support $3" $SCRATCH/nd_bad.txt; then
-    printf "  ok    native: %s is E9001 at %s\n" "$1" "$2"
-  else
-    printf "  FAIL  native: %s: %s\n" "$1" "$(head -2 $SCRATCH/nd_bad.txt | tr '\n' ' ')"; status=1
-  fi
-}
-# nd_elf <label> <want> <file>: `opo elf` builds it and, under QEMU, the UART
-# says exactly <want> (lines joined by |) before the image halts
-nd_elf() {
-  if ! ./build/opo elf "$3" -o $SCRATCH/nd_elf.elf >$SCRATCH/nd_elf.txt 2>&1; then
-    printf "  FAIL  opo elf: %s did not build: %s\n" "$1" "$(tr '\n' ' ' < $SCRATCH/nd_elf.txt)"; status=1
-    return
-  fi
-  if ! command -v qemu-system-aarch64 >/dev/null 2>&1; then
-    printf "  ok    opo elf: %s builds (no QEMU to boot it)\n" "$1"
-    return
-  fi
-  qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel $SCRATCH/nd_elf.elf >$SCRATCH/nd_elf_q.txt 2>&1 &
-  ndq=$!
-  sleep 3
-  kill "$ndq" >/dev/null 2>&1; wait "$ndq" 2>/dev/null
-  ndo=$(grep -v '^qemu-system-aarch64: terminating' $SCRATCH/nd_elf_q.txt | tr -d '\r' | tr '\n' '|')
-  if [ "$ndo" = "$2" ]; then
-    printf "  ok    opo elf: %s, on QEMU\n" "$1"
-  else
-    printf "  FAIL  opo elf: %s printed %s on QEMU (want %s)\n" "$1" "$ndo" "$2"; status=1
   fi
 }
 printf 'profile app\nstruct Rect {\n  width: f64\n  height: f64 = 2.0\n}\nfunc area(r: Rect) -> f64 { return r.width * r.height }\nfunc main(ctx: Context) {\n  ctx.io.println(area(Rect{ width: 4.0 }))\n}\n' \
