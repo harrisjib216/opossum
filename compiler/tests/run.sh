@@ -8014,6 +8014,49 @@ func main(ctx: Context) {
 }
 NLEOF
 nlcheck opo_nlmeth.opo "130 v none 3 302|" "a List and a Map passed to methods, a List a method returns"
+# `&xs[i]`: a pointer into a List's storage, the index checked (a field of a
+# List<S> element, `&ps[i].y`, already was); a signed narrow element and a
+# string element are refused as for a slice's
+cat > $SCRATCH/opo_nladdr.opo <<'NLEOF'
+profile app
+func bump(p: *i64) { *p = *p + 1 }
+func scale(p: *f64) { *p = *p * 2.0 }
+func main(ctx: Context) {
+  var xs = List<i64>{}
+  xs.append(5)
+  xs.append(7)
+  bump(&xs[1])
+  let q = &xs[0]
+  bump(q)
+  *q = *q + 100
+  var fs = List<f64>{}
+  fs.append(1.25)
+  scale(&fs[0])
+  var bs = List<u8>{}
+  bs.append(250)
+  let pb = &bs[0]
+  *pb = 251
+  ctx.io.println(format("{} {} {} {}", xs[0], xs[1], fs[0], bs[0]))
+}
+NLEOF
+nlcheck opo_nladdr.opo "106 8 2.5 251|" "&xs[i] on a List of i64, f64 and u8: written through, passed on"
+cat > $SCRATCH/opo_nladdr2.opo <<'NLEOF'
+profile app
+func main(ctx: Context) {
+  var n = List<i64>{}
+  n.append(1)
+  let r = &n[3]
+  ctx.io.println(*r)
+}
+NLEOF
+for be in run native obj; do
+  set +e; ./build/opo $be $SCRATCH/opo_nladdr2.opo >/dev/null 2>$SCRATCH/nladdr.err; nlarc=$?; set -e
+  if [ "$nlarc" != "0" ] && grep -qxF "opossum: index 3 out of bounds for length 1 at $SCRATCH/opo_nladdr2.opo:5:13" $SCRATCH/nladdr.err; then
+    printf "  ok    %s: &xs[3] on a List of one traps with F20's text\n" "$be"
+  else
+    printf "  FAIL  %s &xs[3]: rc %s, %s\n" "$be" "$nlarc" "$(tr '\n' ' ' < $SCRATCH/nladdr.err)"; status=1
+  fi
+done
 
 echo
 echo "== ctx.fs.readAll, ctx.args.get and enumerate() natively (C, native, obj) =="

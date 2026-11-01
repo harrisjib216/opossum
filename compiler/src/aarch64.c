@@ -1387,6 +1387,7 @@ static Node *place_tnode(Asm *a, Node *e) {
       if (e->nkids < 2 || e->kids[1]->kind == ND_RANGE) return NULL;
       Node *pt = ptr_tnode(a, e->kids[0]); /* `m[i]` of a `[*]T` */
       if (pt) return pt->kind == ND_TYPE_MANYPTR ? pt->kids[0] : NULL;
+      if (list_elem(a, e->kids[0])) return list_elem(a, e->kids[0]); /* `xs[i]` of a List */
       Node *b = e->kids[0];
       int li = b->kind == ND_IDENT ? local_idx(a, b->tok) : -1;
       if (li < 0 || !a->lslice[li]) return NULL;
@@ -4328,6 +4329,11 @@ static void gen_addr(Asm *a, Node *e, Token at) {
     if (fi < 0) { unsupported(a, at, "taking the address of this field"); return; }
     load_struct_addr(a, e->kids[0]);
     emit_add_off(a, "x0", field_byte_off(a, s, fi));
+    return;
+  }
+  if (e->kind == ND_INDEX && e->nkids > 1 && e->kids[1]->kind != ND_RANGE &&
+      list_elem(a, e->kids[0])) { /* in a List's storage (an append may move it, as in C) */
+    list_elem_addr(a, e);
     return;
   }
   if (e->kind == ND_INDEX && e->nkids > 1 && e->kids[1]->kind != ND_RANGE &&
