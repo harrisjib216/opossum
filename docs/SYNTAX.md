@@ -614,8 +614,12 @@ error; write `throw error.NotFound`.
 
 `defer`s run last-registered first. A `return` computes its value before they run, so
 `defer { x = 5 }` does not change what `return x` returns. An error that leaves through `try`
-or `throw` runs the `defer`s and `errdefer`s alike. (When a `defer` inside a loop runs is
-still open, §20.)
+or `throw` runs the `defer`s and `errdefer`s alike.
+
+A `defer` or `errdefer` inside a loop is a compile error, for now, at any depth of the loop's
+body: it is registered once and would run once, at function exit, not once per turn. Move the
+loop body into a function and `defer` there. A lambda written in the loop has a body of its
+own.
 
 ---
 
@@ -1210,6 +1214,8 @@ test "counts TODO lines" {
 - Reliability → refinement types + `requires`/`ensures` + `assert`; defense at the boundary,
   offense in the interior; fault isolation at the OS level.
 - File/package extension → **`.opo`**.
+- A `defer` or `errdefer` inside a loop → **a compile error, for now** (§10; decided
+  2026-11-01).
 
 **Still open:**
 - Channel direction types (`<-chan` / `chan<-`?) and full `select` semantics.
@@ -1227,9 +1233,6 @@ test "counts TODO lines" {
 - How a float constant compares with an `f32`. With `let f: f32 = 0.1`, the compiler compares
   `f == 0.1` as `f64`s, as C does, so it is `false` and `f > 0.1` is `true`; §6's rule that a
   constant takes the typed operand's type would make the constant `f32(0.1)`, equal to `f`.
-- When a `defer` inside a loop runs. Today it is registered once and runs when the function
-  exits, so in a three-turn `while` it runs once, after the loop. Zig runs it at the end of
-  each turn; Go registers it each turn and runs them all at function exit.
 
 ---
 

@@ -534,8 +534,8 @@ pub struct Parser {
     // defer <stmt> / errdefer <stmt> — cleanup that runs at function exit.
     // text marks which: "" = always, "err" = only on the error path.
     if t == "defer" || t == "errdefer" {
+      let d = self.mk(NK.defr, if t == "errdefer" { "err" } else { "" })   // at the keyword
       self.advance()
-      let d = self.mk(NK.defr, if t == "errdefer" { "err" } else { "" })
       if self.curText() == "{" { self.addKid(d, self.block()) } else { self.addKid(d, self.stmt()) }
       return d
     }

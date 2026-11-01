@@ -9212,7 +9212,9 @@ else
 fi
 
 # a `defer` body runs at function exit, where no loop is open: a `break` there
-# used to emit a bare C `break` into whatever loop happened to surround the exit
+# used to emit a bare C `break` into whatever loop happened to surround the exit.
+# Then it was E9001; now the defer itself is refused, as any defer in a loop is
+# (E0074, §10), and a `break` in a defer outside a loop names no loop (E0003).
 cat > $SCRATCH/opo_ldef.opo <<'LDEOF'
 profile app
 func main(ctx: Context) throws {
@@ -9222,11 +9224,15 @@ func main(ctx: Context) throws {
   }
 }
 LDEOF
+printf 'profile app\nfunc main(ctx: Context) throws {\n  defer { break }\n  ctx.io.println("x")\n}\n' > $SCRATCH/opo_ldef0.opo
 ldr=0; ./build/opo run $SCRATCH/opo_ldef.opo >$SCRATCH/ldef.txt 2>&1 || ldr=$?
-if [ "$ldr" -ne 0 ] && grep -q "opo_ldef.opo:4:[0-9]*: error\[E9001\]" $SCRATCH/ldef.txt; then
-  printf "  ok    a break inside a defer body is E9001, not a stray C break\n"
+ldr0=0; ./build/opo run $SCRATCH/opo_ldef0.opo >$SCRATCH/ldef0.txt 2>&1 || ldr0=$?
+if [ "$ldr" -ne 0 ] && grep -q "opo_ldef.opo:4:5: error\[E0074\]" $SCRATCH/ldef.txt &&
+   [ "$ldr0" -ne 0 ] && grep -q "opo_ldef0.opo:3:11: error\[E0003\]: \`break\` outside of a loop" $SCRATCH/ldef0.txt; then
+  printf "  ok    a break inside a defer body never reaches C: E0074 in a loop, E0003 outside one\n"
 else
-  printf "  FAIL  defer break: rc=%s (%s)\n" "$ldr" "$(tr '\n' ' ' < $SCRATCH/ldef.txt)"; status=1
+  printf "  FAIL  defer break: rc=%s (%s) / rc=%s (%s)\n" "$ldr" "$(tr '\n' ' ' < $SCRATCH/ldef.txt)" \
+    "$ldr0" "$(tr '\n' ' ' < $SCRATCH/ldef0.txt)"; status=1
 fi
 
 # a lambda body is its own function, so it encloses no loop of its surroundings
@@ -17475,6 +17481,92 @@ if [ "$owsrc" != 0 ] && [ ! -s $SCRATCH/f28_oddw.s ] && \
 else
   printf "  FAIL  self-hosted odd widths: rc %s, %s\n" "$owsrc" "$(tr '\n' ' ' < $SCRATCH/f28_oddw.err)"; status=1
 fi
+
+echo
+echo "== §10: a defer or errdefer in a loop is E0074 (run, native, obj, check, self-hosted) =="
+# A defer is registered once and runs at function exit, so in a loop it ran
+# once, after the last turn, however many turns there were. For now that is a
+# compile error at any depth of a loop's body (in an if, a switch arm, under
+# `loop`); a lambda written in the loop is a body of its own, and a function
+# the loop calls may defer as it likes.
+cat > $SCRATCH/opo_dloop.opo <<'PROG'
+profile app
+func main(ctx: Context) throws {
+  var i = 0
+  while i < 3 {
+    defer println("w")
+    i += 1
+  }
+  for j in 0..<2 {
+    if j > 0 { errdefer { println("e") } }
+  }
+  loop {
+    switch i {
+      3 => { defer println("s") }
+      else => {}
+    }
+    break
+  }
+}
+PROG
+dlmsg='inside a loop runs once, at function exit, not once per iteration; move the loop body into a function (§10)'
+for b in run native obj check; do
+  dlrc=0; ./build/opo $b $SCRATCH/opo_dloop.opo > $SCRATCH/dloop_$b.txt 2>&1 || dlrc=$?
+  if [ "$dlrc" -ne 0 ] && \
+     grep -qF "opo_dloop.opo:5:5: error[E0074]: \`defer\` $dlmsg" $SCRATCH/dloop_$b.txt && \
+     grep -qF "opo_dloop.opo:9:16: error[E0074]: \`errdefer\` $dlmsg" $SCRATCH/dloop_$b.txt && \
+     grep -qF "opo_dloop.opo:13:14: error[E0074]: \`defer\` $dlmsg" $SCRATCH/dloop_$b.txt && \
+     [ "$(grep -c 'error\[' $SCRATCH/dloop_$b.txt)" = "3" ]; then
+    printf "  ok    opo %s: a defer in a while, an errdefer in an if in a for, a defer in a switch arm in a loop are E0074\n" "$b"
+  else
+    printf "  FAIL  opo %s on a defer in a loop: rc %s, %s\n" "$b" "$dlrc" "$(tr '\n' ' ' < $SCRATCH/dloop_$b.txt)"; status=1
+  fi
+done
+cat > $SCRATCH/opo_dloopok.opo <<'PROG'
+profile app
+func turn(k: i64) {
+  defer println(format("turn {} done", k))
+  println(format("turn {}", k))
+}
+func main(ctx: Context) {
+  defer println("end")
+  for k in 0..<2 { turn(k) }
+  defer { var i = 0
+    while i < 2 { println(i)  i += 1 } }
+}
+PROG
+printf 'profile app\nfunc main(ctx: Context) {\n  for k in 0..<2 {\n    let f = () => { defer println(k) }\n  }\n}\n' > $SCRATCH/opo_dlooplam.opo
+dlok=1
+for b in run native obj; do
+  dlo=$(./build/opo $b $SCRATCH/opo_dloopok.opo 2>&1 | tr '\n' '|') || true
+  [ "$dlo" = "turn 0|turn 0 done|turn 1|turn 1 done|0|1|end|" ] || { dlok=0; printf "  FAIL  opo %s, a defer in a called function: %s\n" "$b" "$dlo"; }
+done
+if ! ./build/opo check $SCRATCH/opo_dlooplam.opo > $SCRATCH/dlooplam.txt 2>&1; then
+  dlok=0; printf "  FAIL  a defer in a lambda in a loop: %s\n" "$(tr '\n' ' ' < $SCRATCH/dlooplam.txt)"
+fi
+if [ "$dlok" = "1" ]; then
+  printf "  ok    a defer in a function a loop calls runs each turn, a loop in a defer is fine, a lambda's defer is its own\n"
+else
+  status=1
+fi
+sh_sema dlwhile E0074 6:5 '`defer` inside a loop runs once, at function exit, not once per iteration; move the loop body into a function (§10)' 'func main(ctx: Context) {
+  var i = 0
+  while i < 3 {
+    i += 1
+    defer println("w")
+  }
+}'
+sh_sema dlfor E0074 4:16 '`errdefer` inside a loop runs once, at function exit, not once per iteration; move the loop body into a function (§10)' 'func main(ctx: Context) throws {
+  for j in 0..<2 {
+    if j > 0 { errdefer { println("e") } }
+  }
+}'
+sh_sema dlloop E0074 4:5 '`defer` inside a loop runs once, at function exit, not once per iteration; move the loop body into a function (§10)' 'func main(ctx: Context) {
+  loop {
+    defer println("l")
+    break
+  }
+}'
 
 echo
 if [ "$status" -eq 0 ]; then

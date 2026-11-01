@@ -121,6 +121,18 @@ int main(void) {
   expect("break inside loop ok", "func f() { loop { break } }", 0);
   expect("continue in for ok", "func f(xs: []i64) { for i in xs { continue } }", 0);
 
+  /* a defer in a loop runs once, at function exit: an error for now (§10) */
+  expect("defer in a while", "func f() { var i = 0\n while i < 3 { defer println(i)\n i += 1 } }",
+         SEMA_E_DEFER_LOOP);
+  expect("errdefer in a for", "func f() throws { for i in 0..<3 { errdefer println(i) } }",
+         SEMA_E_DEFER_LOOP);
+  expect("defer in an if in a loop", "func f(n: i64) { loop { if n > 0 { defer { println(n) } }\n break } }",
+         SEMA_E_DEFER_LOOP);
+  expect("defer outside the loop, and in a lambda in one, ok",
+         "func f() { defer println(0)\n for i in 0..<3 { let g = () => { defer println(1) }\n"
+         " g() } }",
+         0);
+
   /* throws / try effects */
   expect("throw without throws", "func f() { throw error.X }", SEMA_E_THROW);
   expect("throw with throws ok", "func f() throws { throw error.X }", 0);

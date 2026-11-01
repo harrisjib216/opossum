@@ -3953,6 +3953,7 @@ struct Arm {
       self.curStruct = ""
       self.fnName = ""
       self.fnTest = 0
+      self.loopKind = 0                          // no loop around it: its own body
       self.resetFrame()
       self.collect(p, lam)
       self.vFrame(p, lam)
@@ -5144,6 +5145,7 @@ struct Arm {
       }
     } else if n.kind == NK.defr {
       if self.defOff(i) < 0 { self.bad(p, i, "this defer") }
+      if self.loopKind != 0 { self.deferInLoop(p, i) }
       self.vBlockOrStmt(p, p.kid(i, 0))
     } else if n.kind == NK.brk || n.kind == NK.cont {
       if self.loopKind == 0 { self.bad(p, i, "`break`/`continue` outside a loop") }
@@ -5158,8 +5160,28 @@ struct Arm {
       }
     } else if n.kind == NK.unsup {
       self.bad(p, i, format("`{}` here", n.text))
+      if n.text == "`loop`" || n.text == "a labeled loop" { self.loopDefers(p, i) }
     } else {
       self.bad(p, i, "this statement")
+    }
+  }
+  // §10: a `defer` is registered once and runs at function exit, so one in a
+  // loop would run once, after the last turn. For now that is the bootstrap's
+  // E0074, in its words and at its place, at any depth of a loop's body.
+  func deferInLoop(self: *Arm, p: *Parser, i: i32) {
+    var kw = "defer"
+    if p.nodes[i].text == "err" { kw = "errdefer" }
+    self.semaErr(p, i, "E0074", format("`{}` inside a loop runs once, at function exit, not once per iteration; move the loop body into a function (§10)", kw))
+  }
+  // the defers in the body of a loop this backend refuses (`loop`, a labeled
+  // loop), which vStmt does not walk; a lambda is a body of its own
+  func loopDefers(self: *Arm, p: *Parser, i: i32) {
+    if i < 0 || p.nodes[i].kind == NK.lambda { return }
+    if p.nodes[i].kind == NK.defr { self.deferInLoop(p, i) }
+    var c = p.nodes[i].first
+    while c != -1 {
+      self.loopDefers(p, c)
+      c = p.nodes[c].next
     }
   }
   // mirrors genAddr: the assignable locations it can compute an address for
@@ -5281,6 +5303,7 @@ struct Arm {
     let n = p.nodes[i]
     if n.kind == NK.unsup && n.text == "`loop` as a value" {
       self.bad(p, i, n.text)
+      self.loopDefers(p, i)
     } else if n.kind == NK.unsup {
       self.bad(p, i, format("`{}` in expression position (only `!` `-` `&` `~` are prefix operators)", n.text))
     } else if n.kind == NK.num || n.kind == NK.str_ {

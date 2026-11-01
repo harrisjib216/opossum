@@ -5773,6 +5773,15 @@ static void check(Ctx *c, Node *n) {
       return;
     case ND_DEFER:
     case ND_ERRDEFER:
+      /* A `defer` is registered once and runs at function exit (§10), so in a
+       * loop it would run once, after the last turn, not at the end of each.
+       * For now that is an error at any depth of a loop's body; a lambda or a
+       * nested function is a body of its own (loop_depth starts again at 0). */
+      if (c->loop_depth > 0)
+        ERR(c, SEMA_E_DEFER_LOOP, n->tok,
+            "`%s` inside a loop runs once, at function exit, not once per iteration; "
+            "move the loop body into a function (§10)",
+            n->kind == ND_DEFER ? "defer" : "errdefer");
       for (int i = 0; i < n->nkids; i++) check_stmt(c, n->kids[i]);
       return;
 
