@@ -15698,6 +15698,115 @@ PROG
 nf_elf "an extend method on an enum and a struct" "51|" $SCRATCH/opo_ext_bare.opo
 
 echo
+echo "== F7: a generic call binds its type variables from what sema knows (C, native, obj) =="
+# Monomorphization worked out a generic call's type arguments again from the
+# syntax alone, and a field, a method's result, an element, a conversion, an
+# enum or struct argument, and any argument to a `[]T` or `Wrap<T>` parameter
+# bound nothing: the call went to an undeclared `id` in C and an undefined
+# `_id` natively. sema writes the binding it checked onto the call.
+cat > $SCRATCH/opo_f7.opo <<'PROG'
+profile app
+struct Wrap<T> {
+  v: T
+  func get(self) -> T { return self.v }
+  func viaGet(self) -> T { return id(self.get()) }
+}
+struct Num<T> {
+  v: T
+  func twice(self) -> T { return add2(self.v, self.v) }
+  func conv(self) -> i64 { return id(i64(self.v)) }
+}
+struct P {
+  x: i64
+  y: i64
+  func gx(self) -> i64 { return self.x }
+}
+enum Color { red, green, blue }
+func add2<T>(a: T, b: T) -> T { return a + b }
+func id<T>(x: T) -> T { return x }
+func unwrap<T>(b: Wrap<T>) -> T { return b.v }
+func second<T>(xs: []T) -> T { return xs[1] }
+func count<T>(xs: []T) -> i64 { return xs.len }
+func pick<T>(c: bool, a: T, b: T) -> T {
+  if c { return a }
+  return b
+}
+func outer<T>(x: T) -> T { return id(id(x)) }
+func zero<T>() -> T { return 0 }
+func main(ctx: Context) {
+  let p = P{ x: 3, y: 4 }
+  ctx.io.println(format("{} {}", id(p.x) + id(p.y), id(p.gx())))
+  let xs = [7, 8, 9]
+  let ys: []i64 = [4, 5, 6]
+  ctx.io.println(format("{} {} {} {}", id(xs[1]), second(xs), second(ys), second(xs[1..<3])))
+  ctx.io.println(format("{} {}", id(i32(7)), pick(false, u8(3), u8(250))))
+  ctx.io.println(format("{} {}", id(Color.green) == Color.green, id(Color.blue) == Color.red))
+  let names = ["a", "bb", "ccc"]
+  ctx.io.println(format("{} {}", second(names), count(names)))
+  let b = Wrap<i64>{ v: 21 }
+  let s = Wrap<string>{ v: "hi" }
+  let f = Wrap<f64>{ v: 1.25 }
+  ctx.io.println(format("{} {} {}", unwrap(b), unwrap(s), unwrap(f)))
+  let nb = Num<i64>{ v: 21 }
+  let nf = Num<f64>{ v: 1.25 }
+  ctx.io.println(format("{} {} {}", nb.twice(), b.viaGet(), nb.conv()))
+  ctx.io.println(format("{} {}", nf.twice(), nf.conv()))
+  ctx.io.println(format("{} {} {}", outer(u8(9)), zero<i64>(), zero<f64>()))
+}
+PROG
+nf3 "generic calls on fields, methods, elements, conversions, enums, slices, Wrap<T>" \
+  "7 3|8 8 5 9|7 250|true false|bb 3|21 hi 1.25|42 21 21|2.5 1|9 0 0|" $SCRATCH/opo_f7.opo
+# a struct argument, and an array literal for a `[]T`: C runs both; natively a
+# struct result and an array literal argument are E9001, not a link error
+cat > $SCRATCH/opo_f7b.opo <<'PROG'
+profile app
+struct P {
+  x: i64
+}
+func id<T>(x: T) -> T { return x }
+func second<T>(xs: []T) -> T { return xs[1] }
+func main(ctx: Context) {
+  let p = P{ x: 3 }
+  let q = id(p)
+  ctx.io.println(q.x)
+  ctx.io.println(second([1, 2.5]))
+}
+PROG
+f7b=$(./build/opo run $SCRATCH/opo_f7b.opo 2>&1 | tr '\n' '|' || true)
+if [ "$f7b" = "3|2.5|" ]; then
+  printf "  ok    C: id(p) of a struct, and second([1, 2.5]) of a literal (3, 2.5)\n"
+else
+  printf "  FAIL  C: struct/literal generic arguments printed %s\n" "$f7b"; status=1
+fi
+fdef_native_loud "a generic call on a struct and on an array literal" "3|2.5|" $SCRATCH/opo_f7b.opo
+# a type variable no argument decides is written by the caller (§13 infers
+# from the arguments only); it went to clang as a call to an undeclared `zero`
+f7_rejects() {  # $1 = label, $2 = code, $3 = line:col, $4 = message fragment, $5 = body of main
+  printf 'func id<T>(x: T) -> T { return x }\nfunc zero<T>() -> T { return 0 }\nfunc main() {\n%s\n}\n' "$5" > $SCRATCH/opo_f7r.opo
+  for b in check run native; do
+    if ./build/opo $b $SCRATCH/opo_f7r.opo > $SCRATCH/f7r.txt 2>&1; then
+      printf "  FAIL  %s: %s was accepted\n" "$b" "$1"; status=1
+    elif grep -q "opo_f7r.opo:$3: error\[$2\]: .*$4" $SCRATCH/f7r.txt; then
+      printf "  ok    %s: %s is %s at %s\n" "$b" "$1" "$2" "$3"
+    else
+      printf "  FAIL  %s: %s: %s\n" "$b" "$1" "$(tr '\n' ' ' < $SCRATCH/f7r.txt)"; status=1
+    fi
+  done
+}
+f7_rejects "zero() with nothing to bind T" E9001 4:16 'no argument of this call decides `T` of `zero`: write it, as in `zero<i64>(…)`' '  let v: i64 = zero()
+  println(v)'
+f7_rejects "id(xs) with T an array" E9001 5:11 '`T` of `id` stands for an array here' '  let xs = [1, 2]
+  println(id(xs).len)'
+f7_rejects "id(o) with T an optional" E9001 5:11 '`T` of `id` stands for an optional here' '  let o: i64? = 3
+  println(id(o) orelse 0)'
+# type arguments written on a call are its binding, so the arguments are
+# checked against them: `id<i32>(big)` printed 705032704 once it ran
+f7_rejects "id<i32>(big) of an i64" E0012 5:19 'parameter `x` of `id` is `i32`, but this value is `i64`' '  let big: i64 = 5000000000
+  println(id<i32>(big))'
+f7_rejects "id<u8>(300)" E0044 4:18 '300 does not fit in `u8`' '  println(id<u8>(300))'
+f7_rejects "id<i64, i64>(3)" E0013 4:11 '`id` takes 1 type argument, but this call writes 2' '  println(id<i64, i64>(3))'
+
+echo
 echo "== a payload binding that shadows a local has its own type =="
 # A switch arm's payload names were never declared, so `sq(r) => …` read an
 # outer `r: i64` instead: `let y = r * 1.5` in the arm was a false E0045.

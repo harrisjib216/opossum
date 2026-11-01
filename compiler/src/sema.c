@@ -181,6 +181,11 @@ typedef struct {
    * (F49): pairs of (ND_VARDECL, type node) */
   Node **annot;
   int nannot, capannot;
+  /* the type arguments sema worked out for a call of a generic function, to
+   * be written onto the call as if spelled (`second<i64>(xs)`) when sema is
+   * done (F7): pairs of (ND_CALL, ND_TYPE_ARGS) */
+  Node **gcall;
+  int ngcall, capgcall;
 } SemaTables;
 
 /* one enclosing loop, for labels and `loop` as a value (§8) */
@@ -3215,6 +3220,122 @@ static int call_tvar_binds(Ctx *c, Node *n, Node *decl, Node *gens, TBind *out,
   return nb;
 }
 
+/* F7. Monomorphization specializes a generic function by what each call binds
+ * its type variables to, and it worked that out again from the syntax alone:
+ * a field, a method's result, an element, a conversion, a struct or an enum
+ * argument, or any argument to a `[]T` or `Box<T>` parameter bound nothing,
+ * so the call went to a function that was never made (an undeclared one in
+ * C, an undefined symbol natively). sema knows each argument's type, so the
+ * binding it checked is written onto the call as type arguments
+ * (`second(xs)` becomes `second<i64>(xs)`) when sema is done, and
+ * monomorphization takes those as written. */
+
+/* the type `pt` (a parameter's type) gives the variable `tv` when the
+ * argument is an `at`: as match_tvar, and an array passed for a slice is its
+ * elements' (`[2]i64` for `[]T` binds `i64`) */
+static Node *arg_tvar(Node *pt, Node *at, Token tv) {
+  if (pt && at && pt->kind == ND_TYPE_SLICE && at->kind == ND_TYPE_ARRAY && pt->nkids == 1 &&
+      at->nkids > 1)
+    return match_tvar(pt->kids[0], at->kids[at->nkids - 1], tv, 1);
+  return match_tvar(pt, at, tv, 0);
+}
+
+/* Is the function or struct being checked generic? A call in its body may
+ * bind a type variable to one of its own, which only its specialization
+ * decides (monomorphization binds those). */
+static int in_generic_body(Ctx *c) {
+  if (c->fn_gens) return 1;
+  Node *st = c->self_type.len ? top_decl(c, ND_STRUCT, c->self_type) : NULL;
+  return st && find_kid_kind(st, ND_GENERICS);
+}
+
+static int tnode_has_tvar(Ctx *c, Node *tn);
+static void bind_generic_call(Ctx *c, Node *n) {
+  static const char lit_i64[] = "i64", lit_f64[] = "f64";
+  Node *callee = n->nkids ? n->kids[0] : NULL;
+  if (!callee || callee->kind != ND_IDENT || is_local_name(c, callee->tok)) return;
+  FnSig *f = fn_lookup(c, callee->tok);
+  Node *gens = f && f->decl ? find_kid_kind(f->decl, ND_GENERICS) : NULL;
+  if (!gens || c->t->inst_depth > 0 || c->d != c->t->main_d) return;
+  Node *ps = fn_params(f->decl);
+  Node *ta = node_new(ND_TYPE_ARGS, callee->tok);
+  ta->file = callee->file;
+  for (int g = 0; g < gens->nkids; g++) {
+    Node *gp = gens->kids[g];
+    if (gp->kind != ND_GENERIC_PARAM) continue;
+    Node *bound = NULL; /* the first argument of a type decides, as in mono */
+    int lit = 0, flit = 0;
+    for (int j = 0, ai = 0; ps && j < ps->nkids && !bound; j++) {
+      Node *p = ps->kids[j];
+      if (p->kind != ND_PARAM || p->tok.kind == TOK_KW_SELF) continue;
+      Node *arg = call_arg(n, ai++), *pt = decl_type_node(p);
+      if (!arg || !pt || !mentions_tvar(pt, gens, 0)) continue;
+      if (pt->kind == ND_TYPE_NAME && !pt->nkids && tok_eq(pt->tok, gp->tok)) {
+        Type v = quiet_type(c, arg);
+        if (v.untyped) {
+          lit = 1;
+          if (v.kind == T_FLOAT) flit = 1;
+          continue;
+        }
+        Node *at = value_tnode(c, arg, 1);
+        if (at && at->kind == ND_TYPE_NAME) {
+          bound = at;
+        } else if (!at) {
+          Token t = type_name_tok(c, v, gp->tok);
+          if (t.len) bound = keep_made(c, node_new(ND_TYPE_NAME, t));
+        } else {
+          bound = at; /* `[]i64`, `i64?`: refused below */
+        }
+      } else {
+        Node *at = arg->kind == ND_ARRAYLIT ? lit_arr_tnode(c, arg, 1, 0) : value_tnode(c, arg, 1);
+        bound = arg_tvar(pt, at, gp->tok);
+      }
+    }
+    if (!bound && lit) {
+      Token t = gp->tok;
+      t.start = flit ? lit_f64 : lit_i64;
+      t.len = 3;
+      bound = keep_made(c, node_new(ND_TYPE_NAME, t));
+    }
+    if (bound && tnode_has_tvar(c, bound)) bound = NULL; /* its specialization decides */
+    if (!bound) {
+      node_free(ta);
+      if (in_generic_body(c)) return; /* maybe bound by its specialization */
+      /* the spec infers a type variable from the arguments (§13); one that
+       * appears only in the result (`func make<T>() -> T`) has to be written */
+      ERR(c, 9001, callee->tok,
+          "no argument of this call decides `%.*s` of `%.*s`: write it, as in `%.*s<i64>(…)`",
+          gp->tok.len, gp->tok.start, callee->tok.len, callee->tok.start, callee->tok.len,
+          callee->tok.start);
+      return;
+    }
+    if (bound->kind != ND_TYPE_NAME) {
+      node_free(ta);
+      const char *what = bound->kind == ND_TYPE_SLICE    ? "a slice"
+                         : bound->kind == ND_TYPE_ARRAY    ? "an array"
+                         : bound->kind == ND_TYPE_OPTIONAL ? "an optional"
+                         : bound->kind == ND_TYPE_FUNC     ? "a function"
+                                                           : "a pointer";
+      ERR(c, 9001, callee->tok,
+          "`%.*s` of `%.*s` stands for %s here; a generic function is specialized "
+          "only for a named type (a number, bool, string, struct, enum or "
+          "collection) yet",
+          gp->tok.len, gp->tok.start, callee->tok.len, callee->tok.start, what);
+      return;
+    }
+    node_add(ta, clone_type(bound, 0));
+  }
+  SemaTables *t = c->t;
+  for (int i = 0; i < t->ngcall; i += 2)
+    if (t->gcall[i] == n) { node_free(ta); return; }
+  if (t->ngcall + 2 > t->capgcall) {
+    t->capgcall = t->capgcall ? t->capgcall * 2 : 16;
+    t->gcall = realloc(t->gcall, (size_t)t->capgcall * sizeof *t->gcall);
+  }
+  t->gcall[t->ngcall++] = n;
+  t->gcall[t->ngcall++] = ta;
+}
+
 /* `rt` with the type variables of `gens` bound by `b`, or NULL when one of
  * them is not bound */
 static Node *subst_result(Ctx *c, Node *rt, Node *gens, TBind *b, int nb) {
@@ -3856,10 +3977,31 @@ static void check_call_types(Ctx *c, Node *n) {
   }
   TBind ob[8];
   int nob = owner_binds(c, ogens, otargs, ob, 8);
+  /* type arguments written on the call (`id<i32>(x)`) are its binding, so
+   * each argument has its parameter's type with them in place: `id<i32>(big)`
+   * passed an i64 to an i32 silently once such a call ran (F7) */
+  Node *eta = gens && callee->kind == ND_GENERIC ? find_kid_kind(callee, ND_TYPE_ARGS) : NULL;
+  TBind eb[8];
+  int neb = 0;
+  if (eta) {
+    int ng = 0;
+    for (int g = 0; g < gens->nkids; g++) ng += gens->kids[g]->kind == ND_GENERIC_PARAM;
+    if (eta->nkids != ng) {
+      ERR(c, SEMA_E_ARITY, callee->tok, "`%.*s` takes %d type argument%s, but this call writes %d",
+          callee->tok.len, callee->tok.start, ng, ng == 1 ? "" : "s", eta->nkids);
+      return;
+    }
+    neb = call_tvar_binds(c, n, decl, gens, eb, 8);
+  }
   for (int j = 0; j < np; j++) {
     if (args[j]->flags & F_DEFAULTED) continue;
     Node *tn = decl_type_node(params[j]);
-    if (gens && mentions_tvar(tn, gens, 0)) continue; /* check_generic_args */
+    if (gens && mentions_tvar(tn, gens, 0)) {
+      if (!neb) continue; /* check_generic_args */
+      tn = subst_result(c, tn, gens, eb, neb);
+      if (!tn) continue;
+      check_const_range(c, tn, arg_value(args[j]));
+    }
     tn = subst_tvars(tn, ogens, otargs);
     if (!tn) continue;
     snprintf(what, sizeof what, "parameter `%.*s` of `%.*s`", params[j]->tok.len,
@@ -3868,7 +4010,8 @@ static void check_call_types(Ctx *c, Node *n) {
   }
   /* the method's body as monomorphization will give it for this receiver:
    * `Box<i64>`'s `get(self) -> i32 { return self.v }` truncated */
-  if (gens) check_generic_args(c, decl, gens, params, args, np, callee->tok, ob, nob);
+  if (gens && neb) check_instantiation(c, decl, eb, neb, callee->tok);
+  else if (gens) check_generic_args(c, decl, gens, params, args, np, callee->tok, ob, nob);
   else if (nob) check_instantiation(c, decl, ob, nob, callee->tok);
 }
 
@@ -5544,6 +5687,7 @@ static void check(Ctx *c, Node *n) {
         if (i) check(c, n->kids[i]);
         else check_head(c, n->kids[i]); /* the callee: check_callee_declared's */
       }
+      bind_generic_call(c, n); /* F7: what each type variable is, for mono */
       return;
     case ND_BREAK:
     case ND_CONTINUE:
@@ -6238,6 +6382,14 @@ static void apply_folds(SemaTables *t) {
     }
   }
   free(t->annot);
+  /* a generic call gets the type arguments sema checked it with (F7) */
+  for (int i = 0; i + 1 < t->ngcall; i += 2) {
+    Node *call = t->gcall[i], *callee = call->kids[0];
+    if (callee->kind != ND_IDENT) { node_free(t->gcall[i + 1]); continue; }
+    callee->kind = ND_GENERIC;
+    node_add(callee, t->gcall[i + 1]);
+  }
+  free(t->gcall);
   /* a value first, then the conversion around it: a constant that becomes a
    * literal and also takes a type (`10 + 10` → `20` → `i8(20)`) */
   for (int pass = 0; pass < 2; pass++)
