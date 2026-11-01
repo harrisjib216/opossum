@@ -7983,6 +7983,37 @@ else
   printf "  FAIL  native List field / Map<string, i64>: %s / %s\n" "$(./build/opo native $SCRATCH/opo_nlfield.opo 2>&1 | head -1)" \
     "$(./build/opo native $SCRATCH/opo_nlmapi.opo 2>&1 | head -1)"; status=1
 fi
+# a List or Map passed to a method goes in three registers, as to a function
+cat > $SCRATCH/opo_nlmeth.opo <<'NLEOF'
+profile app
+struct Acc {
+  base: i64
+  func sum(self, xs: List<i64>, scale: i64) -> i64 {
+    var t = self.base
+    for x in xs { t += x * scale }
+    return t
+  }
+  func names(self, m: Map<string, string>, k: string) -> string {
+    return m.get(k) orelse "none"
+  }
+  func evens(self, n: i64) -> List<i64> {
+    var r = List<i64>{}
+    for i in 0..<n { if i % 2 == 0 { r.append(i + self.base) } }
+    return r
+  }
+}
+func main(ctx: Context) {
+  let a = Acc{ base: 100 }
+  var xs = List<i64>{}
+  xs.append(1)
+  xs.append(2)
+  var m = Map<string, string>{}
+  m.put("k", "v")
+  let e = a.evens(5)
+  ctx.io.println(format("{} {} {} {} {}", a.sum(xs, 10), a.names(m, "k"), a.names(m, "q"), e.len, a.sum(a.evens(4), 1)))
+}
+NLEOF
+nlcheck opo_nlmeth.opo "130 v none 3 302|" "a List and a Map passed to methods, a List a method returns"
 
 echo
 echo "== ctx.fs.readAll, ctx.args.get and enumerate() natively (C, native, obj) =="

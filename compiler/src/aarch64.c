@@ -3836,9 +3836,13 @@ static void gen_method_call(Asm *a, Node *call) {
     Node *v = call->kids[i]->kids[call->kids[i]->nkids - 1];
     if (!ptr_sink_ok(a, call_param_type(a, call, pidx - has_self), v)) return;
     if (nw >= 30) { unsupported(a, v->tok, "a call with this many arguments"); return; }
-    if (list_elem(a, v) || is_map_expr(a, v)) {
-      unsupported(a, v->tok, "passing a List or Map to a method");
-      return;
+    if (list_elem(a, v) || is_map_expr(a, v)) { /* a List or Map: 3 int regs, by value */
+      gen_list(a, v);
+      push_x0(a); wreg[nw] = ii++; wf[nw++] = 0;
+      bput(&a->text, "\tmov\tx0, x1\n"); push_x0(a); wreg[nw] = ii++; wf[nw++] = 0;
+      bput(&a->text, "\tmov\tx0, x2\n"); push_x0(a); wreg[nw] = ii++; wf[nw++] = 0;
+      pidx++;
+      continue;
     }
     if (is_slice_expr(a, v, NULL, NULL)) { /* slice → 2 int regs {ptr,len} */
       gen_slice_arg(a, call, pidx - has_self, v);
@@ -3859,6 +3863,7 @@ static void gen_method_call(Asm *a, Node *call) {
     }
     pidx++;
   }
+  if (ii > 8) { unsupported(a, call->tok, "a method call passing more than 8 integer words"); return; }
   for (int i = nw - 1; i >= 0; i--)
     bfmt(&a->text, "\tldr\t%c%d, [sp], #16\n", wf[i] ? 'd' : 'x', wreg[i]);
   emit_sret_x8(a, call);
