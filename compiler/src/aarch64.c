@@ -394,7 +394,7 @@ static Node *decl_type(Node *d) {
   for (int i = 0; i < d->nkids; i++) {
     NodeKind k = d->kids[i]->kind;
     if (k == ND_TYPE_NAME || k == ND_TYPE_PTR || k == ND_TYPE_OPTIONAL ||
-        k == ND_TYPE_SLICE || k == ND_TYPE_ARRAY)
+        k == ND_TYPE_SLICE || k == ND_TYPE_ARRAY || k == ND_TYPE_MANYPTR)
       return d->kids[i];
   }
   return NULL;
@@ -955,6 +955,8 @@ static Node *place_tnode(Asm *a, Node *e) {
     }
     case ND_INDEX: {
       if (e->nkids < 2 || e->kids[1]->kind == ND_RANGE) return NULL;
+      Node *pt = ptr_tnode(a, e->kids[0]); /* `m[i]` of a `[*]T` */
+      if (pt) return pt->kind == ND_TYPE_MANYPTR ? pt->kids[0] : NULL;
       Node *b = e->kids[0];
       int li = b->kind == ND_IDENT ? local_idx(a, b->tok) : -1;
       if (li < 0 || !a->lslice[li]) return NULL;
@@ -1010,8 +1012,13 @@ static Node *deref_operand(Node *n) {
     return n->kids[1]->kids[n->kids[1]->nkids - 1];
   return NULL;
 }
-/* the type a dereference reads (NULL when the pointer's pointee is unknown) */
+/* the type a dereference reads (NULL when the pointer's pointee is unknown):
+ * `*p`, `volatileLoad(p)`, and `m[i]` through a `[*]T` */
 static Node *deref_tnode(Asm *a, Node *n) {
+  if (n->kind == ND_INDEX && n->nkids > 1 && n->kids[1]->kind != ND_RANGE) {
+    Node *t = ptr_tnode(a, n->kids[0]);
+    return t && t->kind == ND_TYPE_MANYPTR ? t->kids[0] : NULL;
+  }
   Node *p = deref_operand(n);
   Node *t = p ? ptr_tnode(a, p) : NULL;
   return t ? t->kids[0] : NULL;
@@ -1124,7 +1131,7 @@ static int nty_is_float(Token t) {
 static Node *deref_tnode(Asm *a, Node *n);
 static Node *bitcast_type(Node *n);
 static Ty expr_type(Asm *a, Node *n) {
-  if (n->kind == ND_UNARY || n->kind == ND_CALL) { /* `*p` has its pointee's class */
+  if (n->kind == ND_UNARY || n->kind == ND_CALL || n->kind == ND_INDEX) { /* `*p`: its pointee's class */
     Node *t = n->kind == ND_CALL ? bitcast_type(n) : NULL;
     if (!t) t = deref_tnode(a, n);
     if (t) return type_is_float(t) ? T_FLOAT : T_INT;
@@ -1248,7 +1255,7 @@ static int if_branch_any(Asm *a, Node *n, int (*pred)(Asm *, Node *)) {
 static Node *opt_payload_type(Asm *a, Node *n);
 static int is_str_expr(Asm *a, Node *n) {
   if (n->kind == ND_STRING) return 1;
-  if (n->kind == ND_UNARY || n->kind == ND_CALL) { /* `*p` with `p: *string` */
+  if (n->kind == ND_UNARY || n->kind == ND_CALL || n->kind == ND_INDEX) { /* `*p`, p: *string */
     Node *t = deref_tnode(a, n);
     if (t) return type_is_string(t);
   }
@@ -1390,7 +1397,7 @@ static Node *opt_payload_type(Asm *a, Node *n) {
 }
 static Token num_ty(Asm *a, Node *n) {
   if (!n) return (Token){0};
-  if (n->kind == ND_UNARY || n->kind == ND_CALL) { /* `*p` has its pointee's width */
+  if (n->kind == ND_UNARY || n->kind == ND_CALL || n->kind == ND_INDEX) { /* `*p`: its width */
     Node *t = n->kind == ND_CALL ? bitcast_type(n) : NULL;
     if (!t) t = deref_tnode(a, n);
     if (t) return type_nty(t);
@@ -2160,7 +2167,7 @@ static void gen_tagged_switch(Asm *a, Node *sw, TaggedI *t) { gen_tagged_switch_
 /* an expression whose natural rendering is "true"/"false" */
 static int is_bool_expr(Asm *a, Node *n) {
   if (n->kind == ND_BOOL) return 1;
-  if (n->kind == ND_UNARY || n->kind == ND_CALL) { /* `*p` with `p: *bool` */
+  if (n->kind == ND_UNARY || n->kind == ND_CALL || n->kind == ND_INDEX) { /* `*p`, p: *bool */
     Node *t = deref_tnode(a, n);
     if (t) return type_is_bool(t);
   }
@@ -2562,6 +2569,7 @@ static int extern_type_ok(Node *t, int is_ret) {
 }
 
 static int layout_is_c(Asm *a, Node *t);
+static PtK manyptr_elem(Asm *a, Node *n);
 /* a call to an `@extern` function: refuse what cannot be passed the C way */
 static int extern_call_ok(Asm *a, Node *call, Node *ext) {
   if (g_freestanding) {
@@ -2595,7 +2603,7 @@ static int extern_call_ok(Asm *a, Node *call, Node *ext) {
     }
     Node *e = v->kind == ND_UNARY && v->tok.kind == TOK_AMP && v->nkids ? v->kids[0] : NULL;
     PtK k = ptee_kind(a, pt->kids[0]);
-    if (e && e->kind == ND_INDEX && k.size != 8) {
+    if (e && e->kind == ND_INDEX && !manyptr_elem(a, e).ok && k.size != 8) {
       unsupported(a, v->tok, "passing outside code a pointer into an array of a type narrower "
                              "than 8 bytes (natively each element is an 8-byte slot)");
       return 0;
@@ -2968,8 +2976,10 @@ static int is_ptr_from_int(Node *v) {
          name_is(v->kids[0]->tok, "ptrFromInt");
 }
 /* A pointer value `v` going where a `dt` is declared (a binding, an argument,
- * a field, a result): `ptrFromInt` to a struct whose fields C packs tighter
- * than these 8-byte slots would read memory other than C does. Refused. */
+ * a field, a result). Two pointers would read memory other than C does:
+ * `ptrFromInt` to a struct whose fields C packs tighter than these 8-byte
+ * slots, and a `[*]T` over this program's own storage, whose elements are
+ * 8-byte slots where `m[i]` steps by C's sizeOf(T). Both are refused. */
 static int ptr_sink_ok(Asm *a, Node *dt, Node *v) {
   if (!type_is_ptr(dt) || !v) return 1;
   Node *pe = dt->kids[0];
@@ -2981,8 +2991,38 @@ static int ptr_sink_ok(Asm *a, Node *dt, Node *v) {
     }
     return 1;
   }
+  if (dt->kind == ND_TYPE_MANYPTR) {
+    PtK k = ptee_kind(a, pe);
+    Node *vt = ptr_tnode(a, v);
+    if ((k.size != 8 || !k.ok) && !(vt && vt->kind == ND_TYPE_MANYPTR)) {
+      unsupported(a, v->tok, "a `[*]T` of a type narrower than 8 bytes over this program's own "
+                             "storage (an element is an 8-byte slot here)");
+      return 0;
+    }
+  }
   return 1;
 }
+/* x0 = the address of `m[i]`, `m` a many-item pointer: C's stride */
+static void gen_manyptr_elem_addr(Asm *a, Node *e, PtK k) {
+  gen_expr(a, e->kids[0]);
+  push_x0(a);
+  gen_as(a, e->kids[1], T_INT);
+  bput(&a->text, "\tmov\tx1, x0\n\tldr\tx0, [sp], #16\n");
+  int sh = k.size == 8 ? 3 : k.size == 4 ? 2 : k.size == 2 ? 1 : 0;
+  if (sh) bfmt(&a->text, "\tadd\tx0, x0, x1, lsl #%d\n", sh);
+  else bput(&a->text, "\tadd\tx0, x0, x1\n");
+}
+/* `m[i]` with `m: [*]T`: T's kind, or !ok when `n` is no such index */
+static PtK manyptr_elem(Asm *a, Node *n) {
+  PtK k = {0};
+  if (n->kind != ND_INDEX || n->nkids < 2 || n->kids[1]->kind == ND_RANGE) return k;
+  Node *pt = ptr_tnode(a, n->kids[0]);
+  if (!pt || pt->kind != ND_TYPE_MANYPTR) return k;
+  k = ptee_kind(a, pt->kids[0]);
+  if (!k.ok || k.st.len) { k.ok = 0; k.size = -1; } /* an index it cannot do */
+  return k;
+}
+
 /* x0 = the address of the place `e` (`&e`). A store through the pointer
  * writes only the pointee's width, into the low bytes of an 8-byte slot: right
  * for every type whose slot is that value zero-extended. A signed narrow local
@@ -2993,6 +3033,9 @@ static void gen_addr(Asm *a, Node *e, Token at) {
     gen_expr(a, e->kids[0]);
     return;
   }
+  PtK mk = manyptr_elem(a, e); /* `&m[i]`: memory a `[*]T` reaches, laid out as C's */
+  if (mk.ok) { gen_manyptr_elem_addr(a, e, mk); return; }
+  if (mk.size < 0) { unsupported(a, at, "indexing a `[*]T` of this type"); return; }
   int local = e->kind == ND_IDENT || e->kind == ND_SELF;
   Node *t = place_tnode(a, e);
   PtK k = ptee_kind(a, t);
@@ -3030,7 +3073,7 @@ static void gen_addr(Asm *a, Node *e, Token at) {
     return;
   }
   if (e->kind == ND_INDEX && e->nkids > 1 && e->kids[1]->kind != ND_RANGE &&
-      is_slice_expr(a, e->kids[0], NULL, NULL) &&
+      !ptr_tnode(a, e->kids[0]) && is_slice_expr(a, e->kids[0], NULL, NULL) &&
       !is_str_expr(a, e->kids[0])) {
     gen_slice(a, e->kids[0]); /* x0 = ptr, x1 = len */
     bput(&a->text, "\tstp\tx0, x1, [sp, #-16]!\n");
@@ -3537,6 +3580,9 @@ static void gen_expr_node(Asm *a, Node *n) {
       return;
     }
     case ND_INDEX: { /* slice[i] → element at ptr + i*8 */
+      PtK mk = manyptr_elem(a, n); /* `m[i]` through a `[*]T`: unchecked, as C */
+      if (mk.ok) { gen_manyptr_elem_addr(a, n, mk); emit_ptee_load(a, mk); return; }
+      if (mk.size < 0) { unsupported(a, n->tok, "indexing a `[*]T` of this type"); return; }
       int elemf = 0, elems = 0;
       if (!is_slice_expr(a, n->kids[0], &elemf, &elems)) { unsupported(a, n->tok, "indexing this value"); return; }
       gen_slice(a, n->kids[0]);        /* ptr → x0, len → x1 */
@@ -4138,6 +4184,18 @@ static void gen_stmt(Asm *a, Node *n) {
       return;
     }
     case ND_ASSIGN: {
+      /* `m[i] = v` through a `[*]T`: a store through `&m[i]` */
+      if (n->kids[0]->kind == ND_INDEX && manyptr_elem(a, n->kids[0]).size != 0) {
+        Token amp = n->kids[0]->tok;
+        amp.kind = TOK_AMP;
+        Node *addr = node_new(ND_UNARY, amp); /* not in the tree: never freed with it */
+        node_add(addr, n->kids[0]);
+        if (manyptr_elem(a, n->kids[0]).ok)
+          gen_store_through(a, addr, n->kids[1], n->tok.kind, n->tok, 0);
+        else
+          unsupported(a, n->tok, "indexing a `[*]T` of this type");
+        return;
+      }
       /* slice element assignment: xs[i] = v (and the compound forms) */
       if (n->kids[0]->kind == ND_INDEX && n->kids[0]->nkids > 1 &&
           n->kids[0]->kids[1]->kind != ND_RANGE) {
@@ -4623,7 +4681,7 @@ static Node *vardecl_init(Node *n) {
   for (int i = 0; i < n->nkids; i++) {
     NodeKind k = n->kids[i]->kind;
     if (k != ND_TYPE_NAME && k != ND_TYPE_PTR && k != ND_TYPE_OPTIONAL &&
-        k != ND_TYPE_SLICE && k != ND_TYPE_ARRAY)
+        k != ND_TYPE_SLICE && k != ND_TYPE_ARRAY && k != ND_TYPE_MANYPTR)
       init = n->kids[i];
   }
   return init;

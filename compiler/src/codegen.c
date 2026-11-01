@@ -846,7 +846,7 @@ static void emit_ctype(Gen *g, Node *type) {
     bemit_tok(&g->out, type->kids[0]->tok);
     return;
   }
-  if (type->kind == ND_TYPE_PTR) {
+  if (type->kind == ND_TYPE_PTR || type->kind == ND_TYPE_MANYPTR) { /* `[*]T` is a `T *` too */
     emit_ctype(g, type->kids[0]);
     /* `*volatile T` keeps its qualifier (F2): without it two stores through
      * the pointer folded into one at -O2. Written after the pointee, so it
@@ -1035,8 +1035,17 @@ static Node *pointee_tnode(Gen *g, Node *p) {
   return t && (t->kind == ND_TYPE_PTR || t->kind == ND_TYPE_MANYPTR) && t->nkids ? t->kids[0]
                                                                               : NULL;
 }
+/* `m[i]` through a many-item pointer `[*]T` (§11d): the element's type node */
+static Node *manyptr_elem(Gen *g, Node *n) {
+  if (n->kind != ND_INDEX || n->nkids < 2 || n->kids[1]->kind == ND_RANGE) return NULL;
+  Node *t = expr_type_node(g, n->kids[0]);
+  return t && t->kind == ND_TYPE_MANYPTR && t->nkids ? t->kids[0] : NULL;
+}
 
 static Ty infer(Gen *g, Node *n) {
+  Node *mpe = manyptr_elem(g, n);
+  if (mpe) return mpe->kind == ND_TYPE_NAME && enum_find(g, mpe->tok) ? TY_INT
+                                                                     : ty_from_typename(mpe);
   Node *dp = deref_operand(n);
   if (dp) {
     Node *x = addr_of_operand(dp);
@@ -1561,6 +1570,8 @@ static Token coll_elem_of(Gen *g, Node *n);
 static Token expr_struct_name(Gen *g, Node *n) {
   if (!n) return (Token){0};
   if (n->kind == ND_STRUCTLIT) return n->kids[0]->tok;
+  Node *mpe = manyptr_elem(g, n);
+  if (mpe) return mpe->kind == ND_TYPE_NAME && struct_find(g, mpe->tok) ? mpe->tok : (Token){0};
   Node *dp = deref_operand(n); /* `*p` with `p: *Point` is a Point */
   if (dp) {
     Node *x = addr_of_operand(dp);
@@ -1696,6 +1707,7 @@ static Node *expr_type_node(Gen *g, Node *n) {
       if (!bt) return NULL;
       if (bt->kind == ND_TYPE_SLICE || bt->kind == ND_TYPE_ARRAY)
         return seq_elem_type(bt);
+      if (bt->kind == ND_TYPE_MANYPTR) return bt->nkids ? bt->kids[0] : NULL;
       Node *args = find_kid(bt, ND_TYPE_ARGS);
       return (args && args->nkids > 0) ? args->kids[args->nkids - 1] : NULL;
     }
@@ -1830,6 +1842,8 @@ static int call_argc(Node *n);
 static Node *call_arg_n(Node *n, int i);
 static Token num_ty(Gen *g, Node *n) {
   if (!n) return (Token){0};
+  Node *mpe = manyptr_elem(g, n); /* so does `m[i]` of a `[*]u8` */
+  if (mpe) return mpe->kind == ND_TYPE_NAME ? num_canon(mpe->tok) : (Token){0};
   Node *dp = deref_operand(n); /* `*p` has its pointee's width: a `*u8` is a u8 */
   if (dp) {
     Node *x = addr_of_operand(dp);
@@ -4184,6 +4198,16 @@ static void gen_expr_node(Gen *g, Node *n) {
     }
     case ND_INDEX: {
       Node *base = n->kids[0], *idx = n->kids[1];
+      /* `m[i]` through a many-item pointer (§11d) is C's own pointer index:
+       * raw memory, with no length to check it against */
+      if (manyptr_elem(g, n)) {
+        bemit(&g->out, "(");
+        gen_raw(g, base);
+        bemit(&g->out, ")[");
+        gen_expr(g, idx);
+        bemit(&g->out, "]");
+        return;
+      }
       /* string[lo..<hi] -> substring; a range outside the string traps as an
        * array's does (it was clamped: "abc"[1..<40] answered "bc") */
       if (idx->kind == ND_RANGE && is_string(g, base)) {
@@ -5267,7 +5291,8 @@ static void gen_stmt_node(Gen *g, Node *n) {
       for (int i = 0; i < n->nkids; i++) {
         NodeKind k = n->kids[i]->kind;
         if (k == ND_TYPE_NAME || k == ND_TYPE_PTR || k == ND_TYPE_OPTIONAL ||
-            k == ND_TYPE_SLICE || k == ND_TYPE_ARRAY || k == ND_TYPE_FUNC)
+            k == ND_TYPE_SLICE || k == ND_TYPE_ARRAY || k == ND_TYPE_FUNC ||
+            k == ND_TYPE_MANYPTR)
           type = n->kids[i];
         else init = n->kids[i];
       }

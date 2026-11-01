@@ -5563,9 +5563,83 @@ if grep -q 'static uint32_t volatile\* const NEXT = (uint32_t volatile\*)(uintpt
 else
   printf "  FAIL  C: the pointer constant was emitted as %s\n" "$(grep 'NEXT =' $SCRATCH/f2top_run.c 2>/dev/null)"; status=1
 fi
+# `[*]T` (§11d), a many-item pointer: `m[i]` reads and writes raw memory with
+# C's stride and no length to check. It was E9001 in C ("indexing this value")
+# and a `[*]T` local or parameter was declared `long long`. Natively an
+# element of this program's own arrays is an 8-byte slot, so a `[*]T` of an
+# 8-byte T works over them; a narrower T only over memory from ptrFromInt
+cat > $SCRATCH/opo_f2mp.opo <<'PTEOF'
+profile app
+func sum(m: [*]i64, n: i64) -> i64 {
+  var t: i64 = 0
+  var i: i64 = 0
+  while i < n {
+    t += m[i]
+    i += 1
+  }
+  return t
+}
+func main(ctx: Context) {
+  var arr: [4]i64 = [1, 2, 3, 4]
+  let m: [*]i64 = &arr[0]
+  m[1] = 20
+  m[3] += 5
+  var fs: [2]f64 = [1.5, 2.5]
+  let fp: [*]f64 = &fs[0]
+  fp[0] *= 4.0
+  let q = &m[3]
+  *q += 90
+  println(format("{} {} {} {} {} {}", m[2], arr[1], sum(m, 4), fp[1], fs[0], arr[3]))
+}
+PTEOF
+for b in run native obj; do
+  f2mo=$(./build/opo $b $SCRATCH/opo_f2mp.opo 2>&1 || true)
+  if [ "$f2mo" = "3 20 123 2.5 6 99" ]; then
+    printf "  ok    %s: m[i] through a [*]T reads and writes, as a parameter too\n" "$b"
+  else
+    printf "  FAIL  %s [*]T: %s\n" "$b" "$f2mo"; status=1
+  fi
+done
+cat > $SCRATCH/opo_f2mp8.opo <<'PTEOF'
+profile app
+func main(ctx: Context) {
+  var bytes: [4]u8 = [1, 2, 3, 4]
+  let b: [*]u8 = &bytes[0]
+  b[2] = 200
+  println(b[2] + 55)
+  println(bytes[2] + bytes[3])
+}
+PTEOF
+f2m8=$(./build/opo run $SCRATCH/opo_f2mp8.opo 2>&1 | tr '\n' ' ' || true)
+if [ "$f2m8" = "255 204 " ]; then
+  printf "  ok    C: a [*]u8 steps one byte at a time\n"
+else
+  printf "  FAIL  C [*]u8: %s\n" "$f2m8"; status=1
+fi
+# natively a `[*]T` of a type narrower than 8 bytes may not walk this
+# program's own storage: an element of it is an 8-byte slot, where m[i] steps
+# by C's sizeOf(T)
+cat > $SCRATCH/opo_f2mpr.opo <<'PTEOF'
+profile app
+func first(m: [*]u8) -> u8 { return m[0] }
+func main(ctx: Context) {
+  var bs: [4]u8 = [0, 0, 0, 0]
+  let m: [*]u8 = &bs[0]
+  let p = &bs[1]
+  println(first(p))
+}
+PTEOF
+set +e; ./build/opo native $SCRATCH/opo_f2mpr.opo >$SCRATCH/f2mpr.txt 2>&1; f2mx=$?; set -e
+if [ "$f2mx" -ne 0 ] && grep -q 'opo_f2mpr.opo:5:18: error\[E9001\].*`\[\*\]T` of a type narrower' $SCRATCH/f2mpr.txt &&
+   grep -q 'opo_f2mpr.opo:7:17: error\[E9001\].*`\[\*\]T` of a type narrower' $SCRATCH/f2mpr.txt; then
+  printf "  ok    native: a [*]u8 over the program's own array is a located E9001\n"
+else
+  printf "  FAIL  native [*]u8 refusal: exit %s, %s\n" "$f2mx" "$(tr '\n' ' ' < $SCRATCH/f2mpr.txt)"; status=1
+fi
 # On bare metal (opo elf, QEMU virt): the UART written through §15's
 # `const UART0: *volatile u32 = ptrFromInt(0x0900_0000)` (each character one
-# 32-bit store) and through a `*volatile u8`; a `*Ring` and its fields; fence()
+# 32-bit store) and through a `*volatile u8`; a `[*]u8` over RAM the image does
+# not use, a byte at a time; a `*Ring` and its fields; fence()
 cat > $SCRATCH/opo_f2elf.opo <<'PTEOF'
 profile core
 const UART0: *volatile u32 = ptrFromInt(0x0900_0000)
@@ -5586,6 +5660,14 @@ func main() {
   volatileStore(b, u8(79))
   *b = u8(75)
   volatileStore(UART0, u32(10))
+  let ram: [*]u8 = ptrFromInt(0x4100_0000)
+  var i: i64 = 0
+  while i < 4 {
+    ram[i] = u8(250 + i)
+    i += 1
+  }
+  ram[1] += 1
+  println(i64(ram[0]) + i64(ram[1]) * 1000 + i64(ram[3]) * 1000000)
   var r = Ring{ head: 1, tail: 2 }
   let rp = &r
   bump(&r.head, 40)
@@ -5603,9 +5685,9 @@ if ./build/opo elf $SCRATCH/opo_f2elf.opo -o $SCRATCH/opo_f2elf.elf >$SCRATCH/f2
     sleep 3
     kill "$f2qp" >/dev/null 2>&1; wait "$f2qp" 2>/dev/null
     grep -v '^qemu-system-aarch64: ' $SCRATCH/opo_f2elf_q.txt | tr -d '\r' > $SCRATCH/opo_f2elf_got.txt || true
-    printf 'mmio up\nOK\n83\n20\n150994944\n' > $SCRATCH/opo_f2elf_want.txt
+    printf 'mmio up\nOK\n253252250\n83\n20\n150994944\n' > $SCRATCH/opo_f2elf_want.txt
     if cmp -s $SCRATCH/opo_f2elf_got.txt $SCRATCH/opo_f2elf_want.txt; then
-      printf "  ok    opo elf: the UART through a const *volatile u32 and a *volatile u8, under QEMU\n"
+      printf "  ok    opo elf: the UART through a const *volatile u32 and a *volatile u8, a [*]u8 over RAM, under QEMU\n"
     else
       printf "  FAIL  opo elf MMIO under QEMU printed: %s\n" "$(tr '\n' '|' < $SCRATCH/opo_f2elf_got.txt)"; status=1
     fi
