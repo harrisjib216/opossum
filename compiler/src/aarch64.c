@@ -2310,7 +2310,10 @@ static int is_bool_expr(Asm *a, Node *n) {
     return r;
   }
   if (n->kind == ND_UNARY && n->tok.kind == TOK_BANG) return 1;
-  if (n->kind == ND_BINARY) return cmp_cond(n->tok.kind) != NULL;
+  /* a comparison, and `&&` / `||` (which printed 1 or 0, not true or false) */
+  if (n->kind == ND_BINARY)
+    return cmp_cond(n->tok.kind) != NULL || n->tok.kind == TOK_AMPAMP ||
+           n->tok.kind == TOK_PIPEPIPE;
   /* a call to a bool-returning function renders "true"/"false" too — without
      this the value falls through to %lld and prints 1/0 */
   if (n->kind == ND_CALL && n->kids[0]->kind == ND_IDENT)

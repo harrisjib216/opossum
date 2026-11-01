@@ -15807,6 +15807,22 @@ f7_rejects "id<u8>(300)" E0044 4:18 '300 does not fit in `u8`' '  println(id<u8>
 f7_rejects "id<i64, i64>(3)" E0013 4:11 '`id` takes 1 type argument, but this call writes 2' '  println(id<i64, i64>(3))'
 
 echo
+echo "== && and || print true or false natively (C, native, obj) =="
+# Natively a bool made by `&&` or `||` printed 1 or 0 where C prints true or
+# false: println(x > 0 && x < 5) printed 1.
+cat > $SCRATCH/opo_andor.opo <<'PROG'
+profile app
+func main(ctx: Context) {
+  let x = 3
+  ctx.io.println(x > 0 && x < 5)
+  let b = x > 5 || x < 0
+  ctx.io.println(b)
+  ctx.io.println(format("{} {}", x > 0 && x < 2, !(x > 5) || b))
+}
+PROG
+nf3 "&& and || print as bools" "true|false|false true|" $SCRATCH/opo_andor.opo
+
+echo
 echo "== a payload binding that shadows a local has its own type =="
 # A switch arm's payload names were never declared, so `sq(r) => …` read an
 # outer `r: i64` instead: `let y = r * 1.5` in the arm was a false E0045.
