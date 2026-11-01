@@ -247,6 +247,7 @@ typedef struct {
   Node *llist[MAXLOCAL];
   int lmap[MAXLOCAL];
   int lfree[MAXLOCAL];
+  int larena[MAXLOCAL]; /* an Arena (§11c): one word, its chain of blocks */
   int nlocals;
   LamI lams[64]; /* the lambdas, in the order they are met */
   int nlam;
@@ -404,6 +405,7 @@ static int decl_add(Asm *a, Node *decl, Token name, int slots, Token stype, int 
   a->llist[a->nlocals] = NULL;
   a->lmap[a->nlocals] = 0;
   a->lfree[a->nlocals] = 0;
+  a->larena[a->nlocals] = 0;
   return a->nlocals++;
 }
 /* the frame offset of local `li` (a slot no code reads when li < 0, after the
@@ -1754,7 +1756,8 @@ static int enum_slice(Asm *a, Node *forn);
 static int ident_typed(Asm *a, Node *e, const char *tn) {
   int li = e && e->kind == ND_IDENT ? local_idx(a, e->tok) : -1;
   Node *t = li >= 0 && a->ldecl[li] ? decl_type(a->ldecl[li]) : NULL;
-  return t && t->kind == ND_TYPE_NAME && name_is(t->tok, tn);
+  return t && t->kind == ND_TYPE_NAME && name_is(t->tok, tn) &&
+         !struct_find(a, t->tok); /* a struct of the program's own, of that name */
 }
 /* `ctx.<member>`, or a local declared a `tn` */
 static int is_cap(Asm *a, Node *e, const char *member, const char *tn) {
@@ -1773,6 +1776,40 @@ static int is_args_get(Asm *a, Node *call) {
   return call && call->kind == ND_CALL && call->kids[0]->kind == ND_MEMBER &&
          name_is(call->kids[0]->tok, "get") &&
          is_cap(a, call->kids[0]->kids[0], "args", "Args");
+}
+
+/* ---- arenas (§11c): Arena.init(parent), a.alloc(T, n), a.deinit() ------- */
+static int call_argc(Node *n);
+static Node *call_arg_n(Node *n, int i);
+/* An Arena is one word, the head of its chain of blocks: alloc takes a
+ * zeroed block for n elements (a word each here, as a slice's are) and
+ * chains it; deinit frees the whole chain at once. */
+static int is_arena_init(Asm *a, Node *e) {
+  return e && e->kind == ND_CALL && e->kids[0]->kind == ND_MEMBER &&
+         name_is(e->kids[0]->tok, "init") && e->kids[0]->kids[0]->kind == ND_IDENT &&
+         name_is(e->kids[0]->kids[0]->tok, "Arena") &&
+         local_idx(a, e->kids[0]->kids[0]->tok) < 0 && !struct_find(a, e->kids[0]->kids[0]->tok);
+}
+/* `arena.<m>(…)` on an Arena local: its local's index, else -1 */
+static int arena_call(Asm *a, Node *call, const char *m) {
+  if (!call || call->kind != ND_CALL || call->kids[0]->kind != ND_MEMBER ||
+      !name_is(call->kids[0]->tok, m) || call->kids[0]->kids[0]->kind != ND_IDENT)
+    return -1;
+  int li = local_idx(a, call->kids[0]->kids[0]->tok);
+  return li >= 0 && a->larena[li] ? li : -1;
+}
+/* the element type `arena.alloc(T, n)` names (its first argument), or NULL */
+static Node *arena_alloc_elem(Asm *a, Node *call) {
+  if (arena_call(a, call, "alloc") < 0 || call_argc(call) != 2) return NULL;
+  Node *t = call_arg_n(call, 0);
+  if (!t || t->kind != ND_IDENT) return NULL;
+  static Node tn[8];
+  static int k;
+  Node *r = &tn[k++ % 8];
+  r->kind = ND_TYPE_NAME;
+  r->tok = t->tok;
+  r->nkids = 0;
+  return r;
 }
 
 /* ---- the string library (F16): `s.trim()`, `s.split(",")` … ------------- */
@@ -1862,6 +1899,12 @@ static int is_slice_expr(Asm *a, Node *n, int *elemf, int *elems) {
     return is_slice_expr(a, n->kids[0], elemf, elems);
   }
   if (str_method_res(a, n) == SR_SLICE) { if (elems) *elems = 1; return 1; }
+  if (arena_alloc_elem(a, n)) { /* arena.alloc(T, n): a []T of fresh zeroes */
+    Node *et = arena_alloc_elem(a, n);
+    if (elemf) *elemf = type_is_float(et);
+    if (elems) *elems = type_is_string(et);
+    return 1;
+  }
   /* a call to a function or method returning `[]T` / `[N]T`: {ptr,len} in x0/x1 */
   Node *rt = n->kind != ND_CALL ? NULL
            : n->kids[0]->kind == ND_IDENT ? func_ret_type(a, n) : method_ret_type(a, n);
@@ -3399,6 +3442,14 @@ static void gen_slice(Asm *a, Node *n) {
     return;
   }
   if (str_method_res(a, n) == SR_SLICE) { gen_str_method(a, n); return; } /* s.split(…) */
+  if (arena_alloc_elem(a, n)) {
+    if (g_freestanding) { unsupported(a, n->tok, "an arena in a freestanding program"); return; }
+    a->used_collrt = a->used_strrt = 1;
+    gen_as(a, call_arg_n(n, 1), T_INT);
+    bfmt(&a->text, "\tmov\tx1, x0\n\tadd\tx0, x29, #%d\n\tbl\t_opo_arena_alloc\n",
+         loff(a, arena_call(a, n, "alloc")));
+    return;
+  }
   unsupported(a, n->tok, "this slice expression");
 }
 
@@ -5599,6 +5650,18 @@ static void gen_expr_node(Asm *a, Node *n) {
         }
       }
       if (gen_print(a, n)) return;
+      if (arena_call(a, n, "deinit") >= 0 && call_argc(n) == 0) { /* free every block */
+        a->used_collrt = a->used_strrt = 1;
+        bfmt(&a->text, "\tadd\tx0, x29, #%d\n\tbl\t_opo_arena_deinit\n",
+             loff(a, arena_call(a, n, "deinit")));
+        return;
+      }
+      if (n->kids[0]->kind == ND_MEMBER && n->kids[0]->kids[0]->kind == ND_IDENT &&
+          local_idx(a, n->kids[0]->kids[0]->tok) >= 0 &&
+          a->larena[local_idx(a, n->kids[0]->kids[0]->tok)]) {
+        unsupported(a, n->kids[0]->tok, "this use of an Arena");
+        return;
+      }
       /* a List's append, a Map's put and get (F27, F8) */
       if (n->kids[0]->kind == ND_MEMBER && list_elem(a, n->kids[0]->kids[0]) &&
           name_is(n->kids[0]->tok, "append")) {
@@ -5940,6 +6003,10 @@ static void gen_vardecl(Asm *a, Node *n, int li) {
    * slice-valued expression */
   if (type_is_slice(dt) || (init && is_slice_expr(a, init, NULL, NULL))) {
     if (li < 0) return;
+    if (!dt && arena_alloc_elem(a, init)) { /* as the C backend refuses it */
+      unsupported(a, n->tok, "an arena allocation without a declared type (`let xs: []T = …`)");
+      return;
+    }
     int off = a->offs[li];
     long long alen = array_decl_len(a, dt);
     if (alen && init && init->kind == ND_ARRAYLIT && init->nkids > alen) {
@@ -6044,6 +6111,10 @@ static void gen_vardecl(Asm *a, Node *n, int li) {
    * storage; anything else is copied whole, sharing its elements as a copy
    * of an OpoList does. `var b = a` is invalid C in the C backend (an
    * untyped copy of a collection), so it is refused here too. */
+  if (li >= 0 && a->larena[li]) { /* Arena.init(parent): no blocks yet */
+    bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", a->offs[li]);
+    return;
+  }
   if (li >= 0 && (a->llist[li] || a->lmap[li])) {
     int off = a->offs[li];
     if (!init || list_lit_elem(init) || map_lit(init)) {
@@ -7230,6 +7301,9 @@ static void collect_vardecl(Asm *a, Node *n) {
         a->lelemn[li] = slice_elem_nty(a, init);
       }
     }
+  } else if (is_arena_init(a, init)) { /* an Arena: the head of its blocks */
+    li = decl_add(a, n, n->tok, 1, (Token){0}, 0);
+    if (li >= 0) a->larena[li] = 1;
   } else if (list_type_elem(type) || map_type(type) || list_lit_elem(init) || map_lit(init) ||
              (!type && init && (list_elem(a, init) || is_map_expr(a, init)))) {
     /* a List or Map: its header {p, len, cap}, by value */
@@ -9187,6 +9261,23 @@ static const char *k_list_rt =
   "\tldp\tx19, x20, [sp, #16]\n\tldp\tx29, x30, [sp], #32\n"
   "Lopo_mf_out:\n\tret\n";
 
+/* arenas: x0 = &arena, x1 = n → {x0 = n zeroed words, chained to the arena's
+ * blocks, x1 = n}; and x0 = &arena → every block freed */
+static const char *k_arena_rt =
+  "\t.p2align 2\n\t.globl\t_opo_arena_alloc\n_opo_arena_alloc:\n"
+  "\tstp\tx29, x30, [sp, #-32]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
+  "\tmov\tx19, x0\n\tmov\tx20, x1\n\tmov\tx9, #8\n\tmul\tx1, x20, x9\n\tadd\tx1, x1, #16\n"
+  "\tmov\tx0, #1\n\tbl\t_calloc\n\tldr\tx9, [x19]\n\tstr\tx9, [x0]\n\tstr\tx0, [x19]\n"
+  "\tadd\tx0, x0, #16\n\tmov\tx1, x20\n"
+  "\tldp\tx19, x20, [sp, #16]\n\tldp\tx29, x30, [sp], #32\n\tret\n"
+  "\t.p2align 2\n\t.globl\t_opo_arena_deinit\n_opo_arena_deinit:\n"
+  "\tstp\tx29, x30, [sp, #-32]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
+  "\tmov\tx19, x0\n\tldr\tx20, [x0]\n"
+  "Lopo_ad_l:\n\tcbz\tx20, Lopo_ad_out\n\tmov\tx0, x20\n\tldr\tx20, [x20]\n\tbl\t_free\n"
+  "\tb\tLopo_ad_l\n"
+  "Lopo_ad_out:\n\tstr\txzr, [x19]\n"
+  "\tldp\tx19, x20, [sp, #16]\n\tldp\tx29, x30, [sp], #32\n\tret\n";
+
 /* ctx.fs.readAll and ctx.args.get */
 static const char *k_cap_rt =
   /* x0 = path → {err, a fresh string of every byte of the file}: error 1 if it
@@ -9218,6 +9309,7 @@ static const char *k_cap_rt =
 static void emit_coll_runtime(Asm *a) {
   bput(&a->text, k_list_rt);
   bput(&a->text, k_cap_rt);
+  bput(&a->text, k_arena_rt);
   bput(&a->cstr, "Lopo_rb:\n\t.asciz \"rb\"\n");
   bput(&a->text, k_coll_rt);
   bput(&a->cstr, "Lopo_rep_fmt:\n\t.asciz \"opossum: repeat count %lld is out of range at %s\\n\"\n");

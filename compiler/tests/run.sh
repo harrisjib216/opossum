@@ -11793,6 +11793,65 @@ else
 fi
 
 echo
+echo "== arenas natively (§11c): Arena.init, alloc, deinit (C, native, obj) =="
+# Natively Arena.init, arena.alloc and arena.deinit were E9001 ("this call",
+# "this slice expression"). An Arena is now one word, the head of a chain of
+# blocks: alloc(T, n) chains a zeroed block of n elements (words, as a slice's
+# are) and is a []T over it; deinit frees the chain at once. An untyped
+# `let xs = a.alloc(T, n)` is E9001, as in C.
+cat > $SCRATCH/opo_narena.opo <<'NAEOF'
+profile core
+func work(n: i64) -> f64 {
+  var arena = Arena.init(std.testing.allocator)
+  defer arena.deinit()
+  var xs: []i64 = arena.alloc(i64, n)
+  var ys: []f64 = arena.alloc(f64, n)
+  var zero: i64 = 0
+  for x in xs { zero += x }
+  for i in 0..<n {
+    xs[i] = i * 3
+    ys[i] = f64(i) / 2.0
+  }
+  var t: f64 = 0.0
+  for i in 0..<n { t += f64(xs[i]) + ys[i] }
+  return t + f64(zero) + f64(ys.len)
+}
+func main() {
+  println(work(4))
+  println(work(1000))
+  var a = Arena.init(std.testing.allocator)
+  var us: []u8 = a.alloc(u8, 3)
+  us[0] = 250
+  us[1] = us[0] + 5
+  println(us[1])
+  a.deinit()
+  let vs: []bool = a.alloc(bool, 2)
+  println(vs[1])
+  a.deinit()
+}
+NAEOF
+printf 'profile core\nfunc main() {\n  var a = Arena.init(std.testing.allocator)\n  let ys = a.alloc(f64, 2)\n  println(ys.len)\n}\n' > $SCRATCH/opo_narena2.opo
+for be in run native obj; do
+  nag=$(./build/opo $be $SCRATCH/opo_narena.opo 2>&1 | tr '\n' '|' || true)
+  nae=$(./build/opo $be ../examples/lib/arena.opo 2>&1 || true)
+  if [ "$nag" = "25|1.74925e+06|255|false|" ] && [ "$nae" = "scratchSum(5) = 30" ] &&
+     ./build/opo $be $SCRATCH/opo_narena2.opo 2>&1 | grep -q "opo_narena2.opo:4:7: error\[E9001\]"; then
+    printf "  ok    %s: arena slices of i64, f64, u8 and bool, zeroed, reused after deinit; examples/lib/arena.opo\n" "$be"
+  else
+    printf "  FAIL  %s arenas: '%s' / '%s'\n" "$be" "$nag" "$nae"; status=1
+  fi
+done
+if [ -f /usr/lib/libgmalloc.dylib ] && OPO_TMP_PREFIX=$SCRATCH/gm_arena ./build/opo native $SCRATCH/opo_narena.opo >/dev/null 2>&1 &&
+   clang -o $SCRATCH/gm_arena.bin $SCRATCH/gm_arena.s >/dev/null 2>&1; then
+  gma=$(DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib $SCRATCH/gm_arena.bin 2>&1 | grep -v '^GuardMalloc\[' | tr '\n' '|' || true)
+  if [ "$gma" = "25|1.74925e+06|255|false|" ]; then
+    printf "  ok    native: the arena program runs clean under Guard Malloc\n"
+  else
+    printf "  FAIL  native arenas under Guard Malloc: %s\n" "$gma"; status=1
+  fi
+fi
+
+echo
 echo "== F28: the self-hosted backend runs test blocks (--test) =="
 # `test "…" { … }` was thrown away by the self-hosted parser, so no self-hosted
 # program could be tested and a file that holds only tests compiled to nothing at
