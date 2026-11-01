@@ -16018,6 +16018,26 @@ func main() {
   f = dbl
   println(f(5))
 }'
+# a lambda's result travels as a scalar: one that returns a struct, an
+# optional or a slice was invalid C (`returning 'P' from a function with
+# incompatible result type 'long long'`)
+lam_rejects "a lambda returning its struct parameter" 5:11 5:11 'struct P {
+  x: i64
+}
+func main() {
+  let f = (p: P) => p
+  let q = P{ x: 3 }
+  println(f(q).x)
+}'
+lam_rejects "a lambda returning its optional parameter" 2:11 2:11 'func main() {
+  let f = (o: i64?) => o
+  println(f(3) orelse 0)
+}'
+lam_rejects "a lambda returning its slice parameter" 3:11 3:11 'func main() {
+  let xs = [1, 2]
+  let f = (s: []i64) => s
+  println(f(xs).len)
+}'
 # a lambda local without captures holds a code address, which can change
 printf 'profile app\nfunc dbl(x: i64) -> i64 { return x * 2 }\nfunc main(ctx: Context) {\n  var f = (x: i64) => x + 1\n  ctx.io.println(f(5))\n  f = dbl\n  ctx.io.println(f(5))\n}\n' \
   > $SCRATCH/opo_lam_re.opo

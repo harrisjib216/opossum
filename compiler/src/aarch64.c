@@ -5182,16 +5182,16 @@ static int lam_register(Asm *a, Node *n, Node *lam) {
   a->nlocals = sv_n;
   a->cursor = sv_c;
   a->nvis = sv_v;
+  /* the type sema checked the body with, when it wrote one in, decides */
+  Node *sret = find_kid(lam, ND_RET);
+  Node *st = sret && sret->nkids ? sret->kids[0] : NULL;
+  if (st && (st->kind != ND_TYPE_NAME || st->nkids || is_agg_type(a, st->tok))) bad = 1;
   if (bad) {
     unsupported(a, lam->tok, "a lambda whose result is not a number, bool, string or enum");
     return -1;
   }
   Node *rt = rtok.len ? node_new(ND_TYPE_NAME, rtok) : mk_tname(lam->tok, rname);
-  /* the type sema checked the body with, when it wrote one in, decides */
-  Node *sret = find_kid(lam, ND_RET);
-  if (sret && sret->nkids && sret->kids[0]->kind == ND_TYPE_NAME && !sret->kids[0]->nkids &&
-      !is_agg_type(a, sret->kids[0]->tok))
-    rt = sret->kids[0];
+  if (st) rt = st;
   /* the function: (captures…, params…) -> R { return body } */
   Token name = lam_symbol(a->nlam);
   Node *fn = node_new(ND_FUNC, name);

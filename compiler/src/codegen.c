@@ -5434,22 +5434,32 @@ static void gen_stmt_node(Gen *g, Node *n) {
          * scope there), calls a local (a lambda or function value of the
          * enclosing body), or makes a struct (returned as a `long long`) —
          * each was invalid C */
+        Ty lty = lrt ? ty_from_typename(lrt) : TY_INT;
+        int lscalar = !lrt || (lrt->kind == ND_TYPE_NAME && !find_kid(lrt, ND_TYPE_ARGS) &&
+                               (lty == TY_INT || lty == TY_FLOAT || lty == TY_BOOL ||
+                                lty == TY_STR || enum_find(g, lrt->tok)));
         if (lam_reads_self(bodyexpr) || lam_calls_local(g, bodyexpr) ||
             expr_struct_name(g, bodyexpr).len) {
           g->nvars = save;
           unsupported(g, init->tok, "this lambda (it reads `self`, calls a local or makes a struct)");
           return;
         }
-        if (ncap) {
-          /* guard: captured values are held as long long — scalars only */
-          for (int c = 0; c < ncap; c++) {
-            Binding *cb = var_find(g, g->lamcap[li][c]);
-            if (cb && (cb->ty == TY_FLOAT || cb->ty == TY_STR || cb->sname.len ||
-                       cb->opt_elem.len || cb->slice_elem.len || cb->clos || cb->tnode)) {
-              unsupported(g, n->tok, "closures capture only integer/bool values");
-              return;
-            }
+        /* guard: captured values are held as long long — scalars only */
+        for (int c = 0; c < ncap; c++) {
+          Binding *cb = var_find(g, g->lamcap[li][c]);
+          if (cb && (cb->ty == TY_FLOAT || cb->ty == TY_STR || cb->sname.len ||
+                     cb->opt_elem.len || cb->slice_elem.len || cb->clos || cb->tnode)) {
+            unsupported(g, n->tok, "closures capture only integer/bool values");
+            return;
           }
+        }
+        /* its result travels as a `long long` (or a double, a string): a
+         * struct, slice, optional or pointer one did not compile */
+        if (!lscalar) {
+          unsupported(g, init->tok, "a lambda whose result is not a number, bool, string or enum");
+          return;
+        }
+        if (ncap) {
           /* __Env<li> *f = ({ __Env<li> *__t = malloc(...); __t->cap = cap; …; __t; }); */
           char idx[16]; snprintf(idx, sizeof(idx), "%d", li);
           bemit(&g->out, "__Env"); bemit(&g->out, idx); bemit(&g->out, " *");
