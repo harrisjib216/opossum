@@ -197,6 +197,7 @@ typedef struct {
   int used_bounds;     /* an index or sub-slice was checked → emit the reporters */
   int used_g;          /* hosted: a float was printed or formatted → emit _opo_g */
   int addr_in_agg;     /* the program takes `&` of a field or an element (F2) */
+  int used_collrt;     /* the string library / collection runtime is called */
   Token errs[64];    /* error variant names; code = index + 1 */
   int nerr;
   int used_errname;  /* an error was rendered → emit the name table */
@@ -1629,6 +1630,57 @@ static void emit_local_release(Asm *a, int li) {
 }
 static Ty expr_type(Asm *a, Node *n);
 static int is_str_expr(Asm *a, Node *n);
+/* ---- the string library (F16): `s.trim()`, `s.split(",")` … ------------- */
+/* What each method of a string gives back, as the C backend's smap has it:
+ * a fresh string, a bool, an `i64?` {has, val}, a slice of fresh strings
+ * {ptr, len}, or a throwing {err, val} (toFloat's value in d0). */
+enum { SR_STR, SR_BOOL, SR_OPT, SR_SLICE, SR_THROW_INT, SR_THROW_F64 };
+static const struct { const char *m, *fn; int argc, res; } k_str_methods[] = {
+    {"trim", "_opo_str_trim", 0, SR_STR},
+    {"trimStart", "_opo_str_trim_start", 0, SR_STR},
+    {"trimEnd", "_opo_str_trim_end", 0, SR_STR},
+    {"startsWith", "_opo_str_starts", 1, SR_BOOL},
+    {"endsWith", "_opo_str_ends", 1, SR_BOOL},
+    {"contains", "_opo_str_contains", 1, SR_BOOL},
+    {"indexOf", "_opo_str_index", 1, SR_OPT},
+    {"lastIndexOf", "_opo_str_last_index", 1, SR_OPT},
+    {"replace", "_opo_str_replace", 2, SR_STR},
+    {"toUpper", "_opo_str_upper", 0, SR_STR},
+    {"toLower", "_opo_str_lower", 0, SR_STR},
+    {"repeat", "_opo_str_repeat", 1, SR_STR},
+    {"dropPrefix", "_opo_str_drop_prefix", 1, SR_STR},
+    {"split", "_opo_str_split", 1, SR_SLICE},
+    {"splitLines", "_opo_str_split_lines", 0, SR_SLICE},
+    {"toInt", "_opo_str_toInt", 0, SR_THROW_INT},
+    {"toFloat", "_opo_str_toFloat", 0, SR_THROW_F64},
+};
+static int is_str_expr(Asm *a, Node *n);
+static int is_slice_expr(Asm *a, Node *n, int *elemf, int *elems);
+static void gen_str_method(Asm *a, Node *call);
+/* the k_str_methods entry `recv.m(...)` calls when recv is a string, or -1 */
+static int str_method(Asm *a, Node *call) {
+  if (!call || call->kind != ND_CALL || call->kids[0]->kind != ND_MEMBER) return -1;
+  Node *recv = call->kids[0]->kids[0];
+  int k = -1;
+  for (int i = 0; i < (int)(sizeof(k_str_methods) / sizeof(k_str_methods[0])); i++)
+    if (name_is(call->kids[0]->tok, k_str_methods[i].m)) k = i;
+  if (k < 0 || !is_str_expr(a, recv) || is_slice_expr(a, recv, NULL, NULL)) return -1;
+  return k;
+}
+static int str_method_res(Asm *a, Node *call) {
+  int k = str_method(a, call);
+  return k < 0 ? -1 : k_str_methods[k].res;
+}
+/* `xs.join(sep)` over strings: a []string / [N]string */
+static int is_str_join(Asm *a, Node *call) {
+  if (!call || call->kind != ND_CALL || call->kids[0]->kind != ND_MEMBER ||
+      !name_is(call->kids[0]->tok, "join"))
+    return 0;
+  Node *recv = call->kids[0]->kids[0];
+  int es = 0;
+  return is_slice_expr(a, recv, NULL, &es) && es;
+}
+
 /* is `n` a slice-valued expression? a slice local/param, an array literal, or
  * string.split(...) — and its element class via elemf, elems out-params */
 static int is_slice_expr(Asm *a, Node *n, int *elemf, int *elems) {
@@ -1655,8 +1707,7 @@ static int is_slice_expr(Asm *a, Node *n, int *elemf, int *elems) {
   /* xs[lo..<hi] — a sub-slice of a slice keeps the element class */
   if (n->kind == ND_INDEX && n->nkids > 1 && n->kids[1]->kind == ND_RANGE)
     return is_slice_expr(a, n->kids[0], elemf, elems);
-  if (n->kind == ND_CALL && n->kids[0]->kind == ND_MEMBER &&
-      name_is(n->kids[0]->tok, "split")) { if (elems) *elems = 1; return 1; }
+  if (str_method_res(a, n) == SR_SLICE) { if (elems) *elems = 1; return 1; }
   /* a call to a function or method returning `[]T` / `[N]T`: {ptr,len} in x0/x1 */
   Node *rt = n->kind != ND_CALL ? NULL
            : n->kids[0]->kind == ND_IDENT ? func_ret_type(a, n) : method_ret_type(a, n);
@@ -1722,6 +1773,7 @@ static Ty expr_type(Asm *a, Node *n) {
         return func_returns_float(a, callee->tok) ? T_FLOAT : T_INT;
       }
       if (callee->kind == ND_MEMBER) {
+        if (str_method_res(a, n) == SR_THROW_F64) return T_FLOAT; /* s.toFloat() */
         int isf, iss; method_ret(a, recv_type(a, callee->kids[0]), callee->tok, &isf, &iss);
         return isf ? T_FLOAT : T_INT;
       }
@@ -1828,9 +1880,11 @@ static int is_str_expr(Asm *a, Node *n) {
   }
   if (n->kind == ND_IDENT) return local_str(a, n->tok);
   if (n->kind == ND_INDEX) {
-    if (n->nkids > 1 && n->kids[1]->kind == ND_RANGE) return 0; /* a sub-slice */
+    if (n->nkids > 1 && n->kids[1]->kind == ND_RANGE) /* a sub-slice, or a string's */
+      return !is_slice_expr(a, n->kids[0], NULL, NULL) && is_str_expr(a, n->kids[0]);
     int es = 0; is_slice_expr(a, n->kids[0], NULL, &es); return es;
   }
+  if (str_method_res(a, n) == SR_STR || is_str_join(a, n)) return 1;
   if (n->kind == ND_MEMBER) {
     Token st = expr_struct(a, n->kids[0]);
     StructI *s = st.len ? struct_find(a, st) : NULL;
@@ -1943,6 +1997,7 @@ static Token opt_nty(Asm *a, Node *n) {
   if (n->kind == ND_CALL && n->kids[0]->kind == ND_IDENT && local_idx(a, n->kids[0]->tok) < 0)
     for (int i = 0; i < a->nfn; i++)
       if (tok_eq(a->fnames[i], n->kids[0]->tok)) return a->fret_optn[i];
+  if (str_method_res(a, n) == SR_OPT) return tok_lit("i64"); /* s.indexOf(p) */
   int mi;
   StructI *s = method_opt_ret(a, n, &mi);
   if (s) return s->mret_optn[mi];
@@ -2860,6 +2915,7 @@ static int is_bool_expr(Asm *a, Node *n) {
     if (local_call(a, n, &lr)) return type_is_bool(lr);
     return func_returns_bool(a, n->kids[0]->tok);
   }
+  if (str_method_res(a, n) == SR_BOOL) return 1; /* s.startsWith(p) … */
   if (n->kind == ND_CALL && n->kids[0]->kind == ND_MEMBER)
     return method_returns_bool(a, recv_type(a, n->kids[0]->kids[0]), n->kids[0]->tok);
   if (n->kind == ND_IDENT && local_idx(a, n->tok) < 0) { /* an untyped bool `const` */
@@ -3167,6 +3223,7 @@ static void gen_slice(Asm *a, Node *n) {
     gen_method_call(a, n);
     return;
   }
+  if (str_method_res(a, n) == SR_SLICE) { gen_str_method(a, n); return; } /* s.split(…) */
   unsupported(a, n->tok, "this slice expression");
 }
 
@@ -3182,6 +3239,7 @@ static StructI *method_opt_ret(Asm *a, Node *call, int *mi) {
   return NULL;
 }
 static void gen_method_call(Asm *a, Node *call); /* fwd */
+static void gen_str_method(Asm *a, Node *call);
 
 /* evaluate an optional-valued expression: presence flag → x0, payload → x1 */
 static void gen_optional(Asm *a, Node *n) {
@@ -3204,6 +3262,7 @@ static void gen_optional(Asm *a, Node *n) {
     gen_method_call(a, n);
     return;
   }
+  if (str_method_res(a, n) == SR_OPT) { gen_str_method(a, n); return; }
   unsupported(a, n->tok, "this optional expression");
 }
 /* Does an expression already yield an optional {has, val} — an optional
@@ -3219,6 +3278,7 @@ static int is_opt_expr(Asm *a, Node *n) {
   }
   int mi;
   if (method_opt_ret(a, n, &mi)) return 1;
+  if (str_method_res(a, n) == SR_OPT) return 1;
   return n->kind == ND_CALL && n->kids[0]->kind == ND_IDENT &&
          local_idx(a, n->kids[0]->tok) < 0 && func_returns_opt(a, n->kids[0]->tok);
 }
@@ -3718,6 +3778,7 @@ static int nstr_fresh_call(Asm *a, Node *call) {
     return func_returns_string(a, c->tok);
   }
   if (c->kind == ND_MEMBER) {
+    if (str_method_res(a, call) == SR_STR || is_str_join(a, call)) return 1;
     int isf = 0, iss = 0;
     method_ret(a, recv_type(a, c->kids[0]), c->tok, &isf, &iss);
     return iss;
@@ -3731,6 +3792,8 @@ static int nstr_fresh(Asm *a, Node *n) {
   switch (n->kind) {
     case ND_CALL: return nstr_fresh_call(a, n);
     case ND_IF: case ND_SWITCH: case ND_ORELSE: return is_str_expr(a, n);
+    case ND_INDEX: /* `s[lo..<hi]` is a fresh string; a []string element is not */
+      return n->nkids > 1 && n->kids[1]->kind == ND_RANGE && is_str_expr(a, n);
     case ND_TRY: return nstr_fresh_call(a, n->kids[0]);
     case ND_CATCH:
       return n->kids[n->nkids - 1]->kind != ND_BLOCK && is_str_expr(a, n) &&
@@ -4371,6 +4434,98 @@ static void gen_null_test(Asm *a, Node *n) {
   unsupported(a, n->tok, "comparing this value with null");
 }
 
+/* `recv.m(args)` on a string (k_str_methods), or `xs.join(sep)` over
+ * strings. The receiver and the string arguments are borrowed — the routines
+ * only read them, and a fresh one waits in its own slot — and the result comes
+ * back as the table says: x0, {x0, x1}, or {x0 = err, x1 / d0 = value}. */
+static void gen_str_method(Asm *a, Node *call) {
+  Node *callee = call->kids[0], *recv = callee->kids[0];
+  if (g_freestanding) { /* no heap and no libc on bare metal */
+    unsupported(a, callee->tok, "a string method in a freestanding program");
+    return;
+  }
+  a->used_collrt = 1;
+  a->used_strrt = 1;
+  if (is_str_join(a, call)) {
+    if (call_argc(call) != 1) { unsupported(a, call->tok, "join without exactly one separator"); return; }
+    gen_slice(a, recv); /* x0 = ptr, x1 = len */
+    bput(&a->text, "\tstp\tx0, x1, [sp, #-16]!\n");
+    gen_borrow(a, call_arg_n(call, 0));
+    bput(&a->text, "\tmov\tx2, x0\n\tldp\tx0, x1, [sp], #16\n\tbl\t_opo_str_join_n\n");
+    return;
+  }
+  int k = str_method(a, call);
+  if (k < 0) { unsupported(a, call->tok, "this string method"); return; }
+  int argc = call_argc(call);
+  if (argc != k_str_methods[k].argc) { /* the C backend's refusal, word for word */
+    char msg[96];
+    snprintf(msg, sizeof msg, "string.%s with %d argument(s) (it takes %d)",
+             k_str_methods[k].m, argc, k_str_methods[k].argc);
+    unsupported(a, call->tok, msg);
+    return;
+  }
+  int rep = name_is(callee->tok, "repeat"); /* a count, and where a bad one traps */
+  gen_borrow(a, recv);
+  push_x0(a);
+  for (int i = 0; i < argc; i++) {
+    if (rep) gen_as(a, call_arg_n(call, i), T_INT);
+    else gen_borrow(a, call_arg_n(call, i));
+    push_x0(a);
+  }
+  for (int i = argc; i >= 0; i--) bfmt(&a->text, "\tldr\tx%d, [sp], #16\n", i);
+  if (rep) {
+    int id = cstr_loc(a, callee->tok);
+    bfmt(&a->text, "\tadrp\tx2, Lstr%d@PAGE\n\tadd\tx2, x2, Lstr%d@PAGEOFF\n", id, id);
+  }
+  bfmt(&a->text, "\tbl\t%s\n", k_str_methods[k].fn);
+}
+
+/* `s[i]` is the byte at i, as a u8, and `s[lo..<hi]` a fresh string of the
+ * bytes between: both checked against the string's byte count (its header's,
+ * as the C backend's opo_str_blen reads it) with F20's trap text */
+static void gen_str_index(Asm *a, Node *n) {
+  if (g_freestanding) {
+    unsupported(a, n->tok, "indexing a string in a freestanding program");
+    return;
+  }
+  a->used_collrt = 1;
+  a->used_strrt = 1;
+  Node *idx = n->kids[1];
+  gen_borrow(a, n->kids[0]);
+  push_x0(a);
+  if (idx->kind == ND_RANGE) {
+    gen_expr(a, idx->kids[0]);
+    push_x0(a);
+    gen_expr(a, idx->kids[1]);
+    if (idx->tok.kind == TOK_RANGE_CLOSED) { /* hi + 1, the u64 maximum's too (see gen_slice) */
+      const NumK *hk = num_of(a, idx->kids[1]);
+      int u64 = hk && !hk->is_float && !hk->is_signed && hk->bits == 64;
+      if (u64) bput(&a->text, "\tmvn\tx9, x0\n");
+      bput(&a->text, "\tadd\tx0, x0, #1\n");
+      if (u64) bput(&a->text, "\tcmp\tx9, #0\n\tmovz\tx9, #32768, lsl #48\n\tcsel\tx0, x9, x0, eq\n");
+    }
+    push_x0(a);
+    bput(&a->text, "\tldr\tx0, [sp, #32]\n\tbl\t_opo_str_blen\n\tmov\tx5, x0\n");
+    bput(&a->text, "\tldr\tx3, [sp], #16\n\tldr\tx2, [sp], #16\n\tldr\tx4, [sp], #16\n");
+    emit_slice_check(a, "x2", "x3", "x5", n->tok);
+    bput(&a->text, "\tadd\tx0, x4, x2\n\tsub\tx1, x3, x2\n\tbl\t_opo_str_dup_n\n");
+    return;
+  }
+  gen_expr(a, idx);
+  push_x0(a);
+  bput(&a->text, "\tldr\tx0, [sp, #16]\n\tbl\t_opo_str_blen\n\tmov\tx1, x0\n");
+  bput(&a->text, "\tldr\tx2, [sp], #16\n\tldr\tx0, [sp], #16\n");
+  emit_index_check(a, "x2", "x1", n->tok);
+  bput(&a->text, "\tadd\tx9, x0, x2\n\tldrb\tw0, [x9]\n");
+}
+
+/* the call a `try` or `catch` guards: {x0 = err, x1 = value (d0 for an f64)} */
+static void gen_throwing_call(Asm *a, Node *call) {
+  int r = str_method_res(a, call);
+  if (r == SR_THROW_INT || r == SR_THROW_F64) { gen_str_method(a, call); return; }
+  gen_call_func(a, call);
+}
+
 static void gen_expr_node(Asm *a, Node *n) {
   switch (n->kind) {
     case ND_UNREACHABLE: /* §17: reaching it is a bug, so it traps */
@@ -4644,6 +4799,10 @@ static void gen_expr_node(Asm *a, Node *n) {
       PtK mk = manyptr_elem(a, n); /* `m[i]` through a `[*]T`: unchecked, as C */
       if (mk.ok) { gen_manyptr_elem_addr(a, n, mk); emit_ptee_load(a, mk); return; }
       if (mk.size < 0) { unsupported(a, n->tok, "indexing a `[*]T` of this type"); return; }
+      if (!is_slice_expr(a, n->kids[0], NULL, NULL) && is_str_expr(a, n->kids[0])) {
+        gen_str_index(a, n); /* a string's byte, or a slice of it */
+        return;
+      }
       int elemf = 0, elems = 0;
       if (!is_slice_expr(a, n->kids[0], &elemf, &elems)) { unsupported(a, n->tok, "indexing this value"); return; }
       if (slice_elem_struct(a, n->kids[0])) { /* its words: its users take its address */
@@ -4725,7 +4884,7 @@ static void gen_expr_node(Asm *a, Node *n) {
     case ND_TRY: { /* try call → propagate error, else yield the value */
       int ok = a->label++;
       int isf = expr_type(a, n) == T_FLOAT; /* an f64 result comes back in d0 */
-      gen_call_func(a, n->kids[0]); /* x0=err, x1=val (d0 if f64) */
+      gen_throwing_call(a, n->kids[0]); /* x0=err, x1=val (d0 if f64) */
       bfmt(&a->text, "\tcbz\tx0, Ltry%d\n", ok);
       /* propagate (x0=err): the defers and errdefers registered so far run
        * first, as on a `throw`; the error path skipped them all */
@@ -4751,7 +4910,7 @@ static void gen_expr_node(Asm *a, Node *n) {
         unsupported(a, handler->tok, "a `catch` handler block that ends without a value");
         return;
       }
-      gen_call_func(a, n->kids[0]); /* x0=err, x1=val (d0 if f64) */
+      gen_throwing_call(a, n->kids[0]); /* x0=err, x1=val (d0 if f64) */
       bfmt(&a->text, "\tcbz\tx0, Lcat%d\n", ok);
       int sv = a->nvis; /* the error code is in scope in the handler only */
       if (cap) {
@@ -4876,6 +5035,16 @@ static void gen_expr_node(Asm *a, Node *n) {
       }
       if (gen_ptr_builtin(a, n)) return;
       if (gen_print(a, n)) return;
+      /* a string's method (F16): its value, where a plain value is wanted */
+      if (str_method(a, n) >= 0 || is_str_join(a, n)) {
+        int r = is_str_join(a, n) ? SR_STR : str_method_res(a, n);
+        if (r == SR_STR || r == SR_BOOL) gen_str_method(a, n);
+        else if (r == SR_OPT)
+          unsupported(a, n->tok, "an optional read as a plain value (unwrap it with `orelse` or `if let`)");
+        else if (r == SR_SLICE) unsupported(a, n->tok, "this use of a slice");
+        else unsupported(a, n->tok, "a throwing string method outside `try` or `catch`");
+        return;
+      }
       if (n->kids[0]->kind == ND_IDENT) { gen_call_func(a, n); return; }
       if (n->kids[0]->kind == ND_MEMBER && recv_type(a, n->kids[0]->kids[0]).len) {
         gen_method_call(a, n);
@@ -7822,6 +7991,277 @@ static const char *k_bare_float_rt =
   "Lopo_gx_muln_ret:\n"
   "\tret\n";
 
+/* The string library and the collection runtime (hosted), the C backend's
+ * opo_str_* / opo_list_* / opo_map_* / opo_fs_read routines instruction for
+ * instruction in meaning: byte-oriented, ASCII-only case mapping, whitespace
+ * is ' ', '\t', '\n', '\r', and every string they make is a fresh heap string
+ * (_opo_str_alloc: count 1, its length in the header). Each takes its
+ * arguments in x0.. and returns in x0 (x0/x1 for an optional {has, val}, a
+ * slice {ptr, len} or a throwing result {err, val}; d0 for toFloat's value).
+ * libc: strlen, strstr, memcpy, malloc, realloc, free, strtoll, strtod,
+ * dprintf, abort, and fopen/fseek/ftell/fread/fclose for readAll. */
+static const char *k_coll_rt =
+  /* x0 = s, x1 = n → a fresh string holding s's first n bytes */
+  "\t.p2align 2\n\t.globl\t_opo_str_dup_n\n_opo_str_dup_n:\n"
+  "\tstp\tx29, x30, [sp, #-48]!\n\tmov\tx29, sp\n"
+  "\tstp\tx0, x1, [sp, #16]\n\tmov\tx0, x1\n\tbl\t_opo_str_alloc\n\tstr\tx0, [sp, #32]\n"
+  "\tldp\tx1, x2, [sp, #16]\n\tbl\t_memcpy\n"
+  "\tldr\tx0, [sp, #32]\n\tldr\tx2, [sp, #24]\n\tadd\tx9, x0, x2\n\tstrb\twzr, [x9]\n"
+  "\tldp\tx29, x30, [sp], #48\n\tret\n"
+  /* trim / trimStart / trimEnd */
+  "\t.p2align 2\n\t.globl\t_opo_str_trim\n_opo_str_trim:\n"
+  "\tstp\tx29, x30, [sp, #-32]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
+  "\tmov\tx19, x0\n"
+  "Lopo_tr_lead:\n\tldrb\tw9, [x19]\n\tbl\t_opo_is_ws\n\tcbz\tx10, Lopo_tr_len\n"
+  "\tadd\tx19, x19, #1\n\tb\tLopo_tr_lead\n"
+  "Lopo_tr_len:\n\tmov\tx0, x19\n\tbl\t_strlen\n\tmov\tx20, x0\n"
+  "Lopo_tr_tail:\n\tcbz\tx20, Lopo_tr_done\n\tsub\tx9, x20, #1\n\tadd\tx9, x19, x9\n"
+  "\tldrb\tw9, [x9]\n\tbl\t_opo_is_ws\n\tcbz\tx10, Lopo_tr_done\n"
+  "\tsub\tx20, x20, #1\n\tb\tLopo_tr_tail\n"
+  "Lopo_tr_done:\n\tmov\tx0, x19\n\tmov\tx1, x20\n\tbl\t_opo_str_dup_n\n"
+  "\tldp\tx19, x20, [sp, #16]\n\tldp\tx29, x30, [sp], #32\n\tret\n"
+  "\t.p2align 2\n\t.globl\t_opo_str_trim_start\n_opo_str_trim_start:\n"
+  "\tstp\tx29, x30, [sp, #-32]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
+  "\tmov\tx19, x0\n"
+  "Lopo_ts_lead:\n\tldrb\tw9, [x19]\n\tbl\t_opo_is_ws\n\tcbz\tx10, Lopo_ts_done\n"
+  "\tadd\tx19, x19, #1\n\tb\tLopo_ts_lead\n"
+  "Lopo_ts_done:\n\tmov\tx0, x19\n\tbl\t_strlen\n\tmov\tx1, x0\n\tmov\tx0, x19\n"
+  "\tbl\t_opo_str_dup_n\n"
+  "\tldp\tx19, x20, [sp, #16]\n\tldp\tx29, x30, [sp], #32\n\tret\n"
+  "\t.p2align 2\n\t.globl\t_opo_str_trim_end\n_opo_str_trim_end:\n"
+  "\tstp\tx29, x30, [sp, #-32]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
+  "\tmov\tx19, x0\n\tbl\t_strlen\n\tmov\tx20, x0\n"
+  "Lopo_te_tail:\n\tcbz\tx20, Lopo_te_done\n\tsub\tx9, x20, #1\n\tadd\tx9, x19, x9\n"
+  "\tldrb\tw9, [x9]\n\tbl\t_opo_is_ws\n\tcbz\tx10, Lopo_te_done\n"
+  "\tsub\tx20, x20, #1\n\tb\tLopo_te_tail\n"
+  "Lopo_te_done:\n\tmov\tx0, x19\n\tmov\tx1, x20\n\tbl\t_opo_str_dup_n\n"
+  "\tldp\tx19, x20, [sp, #16]\n\tldp\tx29, x30, [sp], #32\n\tret\n"
+  /* w9 = a byte → x10 = 1 if it is ' ', '\t', '\n' or '\r' (a leaf: x9-x10 only) */
+  "\t.globl\t_opo_is_ws\n_opo_is_ws:\n\tmov\tx10, #1\n"
+  "\tcmp\tw9, #32\n\tb.eq\tLopo_is_ws_out\n\tcmp\tw9, #9\n\tb.eq\tLopo_is_ws_out\n"
+  "\tcmp\tw9, #10\n\tb.eq\tLopo_is_ws_out\n\tcmp\tw9, #13\n\tb.eq\tLopo_is_ws_out\n"
+  "\tmov\tx10, #0\n"
+  "Lopo_is_ws_out:\n\tret\n"
+  /* startsWith: strncmp(s, p, strlen(p)) == 0 (a leaf) */
+  "\t.p2align 2\n\t.globl\t_opo_str_starts\n_opo_str_starts:\n"
+  "Lopo_ss_loop:\n\tldrb\tw9, [x1], #1\n\tcbz\tw9, Lopo_ss_yes\n\tldrb\tw10, [x0], #1\n"
+  "\tcmp\tw9, w10\n\tb.ne\tLopo_ss_no\n\tb\tLopo_ss_loop\n"
+  "Lopo_ss_yes:\n\tmov\tx0, #1\n\tret\n"
+  "Lopo_ss_no:\n\tmov\tx0, #0\n\tret\n"
+  /* endsWith: the last strlen(p) bytes of s are p's */
+  "\t.p2align 2\n\t.globl\t_opo_str_ends\n_opo_str_ends:\n"
+  "\tstp\tx29, x30, [sp, #-48]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
+  "\tstp\tx21, x22, [sp, #32]\n"
+  "\tmov\tx19, x0\n\tmov\tx20, x1\n\tbl\t_strlen\n\tmov\tx21, x0\n"
+  "\tmov\tx0, x20\n\tbl\t_strlen\n\tmov\tx22, x0\n"
+  "\tmov\tx0, #0\n\tcmp\tx22, x21\n\tb.hi\tLopo_se_out\n"
+  "\tsub\tx9, x21, x22\n\tadd\tx1, x19, x9\n\tmov\tx2, x20\n\tmov\tx3, x22\n"
+  "Lopo_se_loop:\n\tmov\tx0, #1\n\tcbz\tx3, Lopo_se_out\n\tldrb\tw9, [x1], #1\n"
+  "\tldrb\tw10, [x2], #1\n\tmov\tx0, #0\n\tcmp\tw9, w10\n\tb.ne\tLopo_se_out\n"
+  "\tsub\tx3, x3, #1\n\tb\tLopo_se_loop\n"
+  "Lopo_se_out:\n\tldp\tx21, x22, [sp, #32]\n\tldp\tx19, x20, [sp, #16]\n"
+  "\tldp\tx29, x30, [sp], #48\n\tret\n"
+  /* contains: strstr(s, p) != NULL */
+  "\t.p2align 2\n\t.globl\t_opo_str_contains\n_opo_str_contains:\n"
+  "\tstp\tx29, x30, [sp, #-16]!\n\tmov\tx29, sp\n\tbl\t_strstr\n"
+  "\tcmp\tx0, #0\n\tcset\tx0, ne\n\tldp\tx29, x30, [sp], #16\n\tret\n"
+  /* indexOf → {has, the byte offset of the first p in s} */
+  "\t.p2align 2\n\t.globl\t_opo_str_index\n_opo_str_index:\n"
+  "\tstp\tx29, x30, [sp, #-32]!\n\tmov\tx29, sp\n\tstr\tx0, [sp, #16]\n\tbl\t_strstr\n"
+  "\tmov\tx1, #0\n\tcbz\tx0, Lopo_si_out\n\tldr\tx9, [sp, #16]\n\tsub\tx1, x0, x9\n"
+  "\tmov\tx0, #1\n"
+  "Lopo_si_out:\n\tldp\tx29, x30, [sp], #32\n\tret\n"
+  /* lastIndexOf → {has, the offset of the last p in s}; "" is at strlen(s) */
+  "\t.p2align 2\n\t.globl\t_opo_str_last_index\n_opo_str_last_index:\n"
+  "\tstp\tx29, x30, [sp, #-48]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
+  "\tstp\tx21, x22, [sp, #32]\n"
+  "\tmov\tx19, x0\n\tmov\tx20, x1\n\tbl\t_strlen\n\tmov\tx21, x0\n"
+  "\tmov\tx0, x20\n\tbl\t_strlen\n\tmov\tx22, x0\n"
+  "\tmov\tx0, #0\n\tmov\tx1, #0\n\tcmp\tx22, x21\n\tb.hi\tLopo_sl_out\n"
+  "\tsub\tx4, x21, x22\n"                        /* i = n - m, down to 0 */
+  "Lopo_sl_at:\n\tadd\tx1, x19, x4\n\tmov\tx2, x20\n\tmov\tx3, x22\n"
+  "Lopo_sl_cmp:\n\tcbz\tx3, Lopo_sl_hit\n\tldrb\tw9, [x1], #1\n\tldrb\tw10, [x2], #1\n"
+  "\tcmp\tw9, w10\n\tb.ne\tLopo_sl_next\n\tsub\tx3, x3, #1\n\tb\tLopo_sl_cmp\n"
+  "Lopo_sl_next:\n\tmov\tx0, #0\n\tmov\tx1, #0\n\tcbz\tx4, Lopo_sl_out\n"
+  "\tsub\tx4, x4, #1\n\tb\tLopo_sl_at\n"
+  "Lopo_sl_hit:\n\tmov\tx0, #1\n\tmov\tx1, x4\n"
+  "Lopo_sl_out:\n\tldp\tx21, x22, [sp, #32]\n\tldp\tx19, x20, [sp, #16]\n"
+  "\tldp\tx29, x30, [sp], #48\n\tret\n"
+  /* replace(s, from, to): every non-overlapping `from`, left to right; an
+   * empty `from` replaces nothing */
+  "\t.p2align 2\n\t.globl\t_opo_str_replace\n_opo_str_replace:\n"
+  "\tstp\tx29, x30, [sp, #-96]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
+  "\tstp\tx21, x22, [sp, #32]\n\tstp\tx23, x24, [sp, #48]\n\tstp\tx25, x26, [sp, #64]\n"
+  "\tstr\tx27, [sp, #80]\n"
+  "\tmov\tx19, x0\n\tmov\tx20, x1\n\tmov\tx21, x2\n"
+  "\tmov\tx0, x20\n\tbl\t_strlen\n\tmov\tx22, x0\n"      /* fl */
+  "\tmov\tx0, x21\n\tbl\t_strlen\n\tmov\tx23, x0\n"      /* tl */
+  "\tmov\tx0, x19\n\tbl\t_strlen\n\tmov\tx24, x0\n"      /* n */
+  "\tcbnz\tx22, Lopo_rp_count\n\tmov\tx0, x19\n\tmov\tx1, x24\n\tbl\t_opo_str_dup_n\n"
+  "\tb\tLopo_rp_out\n"
+  "Lopo_rp_count:\n\tmov\tx25, #0\n\tmov\tx26, x19\n"  /* cnt, p */
+  "Lopo_rp_cl:\n\tmov\tx0, x26\n\tmov\tx1, x20\n\tbl\t_strstr\n\tcbz\tx0, Lopo_rp_alloc\n"
+  "\tadd\tx25, x25, #1\n\tadd\tx26, x0, x22\n\tb\tLopo_rp_cl\n"
+  "Lopo_rp_alloc:\n\tmul\tx9, x25, x22\n\tsub\tx0, x24, x9\n\tmul\tx9, x25, x23\n"
+  "\tadd\tx0, x0, x9\n\tbl\t_opo_str_alloc\n\tmov\tx26, x0\n\tmov\tx27, x0\n" /* r, w */
+  "\tmov\tx25, x19\n"                                     /* p */
+  "Lopo_rp_wl:\n\tmov\tx0, x25\n\tmov\tx1, x20\n\tbl\t_strstr\n\tcbz\tx0, Lopo_rp_rest\n"
+  "\tmov\tx24, x0\n\tsub\tx2, x0, x25\n\tmov\tx0, x27\n\tmov\tx1, x25\n\tbl\t_memcpy\n"
+  "\tsub\tx9, x24, x25\n\tadd\tx27, x27, x9\n"
+  "\tmov\tx0, x27\n\tmov\tx1, x21\n\tmov\tx2, x23\n\tbl\t_memcpy\n\tadd\tx27, x27, x23\n"
+  "\tadd\tx25, x24, x22\n\tb\tLopo_rp_wl\n"
+  "Lopo_rp_rest:\n\tmov\tx0, x25\n\tbl\t_strlen\n\tmov\tx24, x0\n"
+  "\tmov\tx2, x0\n\tmov\tx0, x27\n\tmov\tx1, x25\n\tbl\t_memcpy\n"
+  "\tadd\tx9, x27, x24\n\tstrb\twzr, [x9]\n\tmov\tx0, x26\n"
+  "Lopo_rp_out:\n\tldr\tx27, [sp, #80]\n\tldp\tx25, x26, [sp, #64]\n\tldp\tx23, x24, [sp, #48]\n"
+  "\tldp\tx21, x22, [sp, #32]\n\tldp\tx19, x20, [sp, #16]\n\tldp\tx29, x30, [sp], #96\n\tret\n"
+  /* toUpper / toLower: a copy, ASCII letters mapped */
+  "\t.p2align 2\n\t.globl\t_opo_str_upper\n_opo_str_upper:\n\tmov\tx3, #97\n\tb\tLopo_case\n"
+  "\t.p2align 2\n\t.globl\t_opo_str_lower\n_opo_str_lower:\n\tmov\tx3, #65\n"
+  "Lopo_case:\n\tstp\tx29, x30, [sp, #-32]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
+  "\tmov\tx19, x0\n\tmov\tx20, x3\n\tbl\t_strlen\n\tmov\tx1, x0\n\tmov\tx0, x19\n"
+  "\tbl\t_opo_str_dup_n\n\tmov\tx9, x0\n"
+  "Lopo_case_l:\n\tldrb\tw10, [x9]\n\tcbz\tw10, Lopo_case_out\n\tsub\tw11, w10, w20\n"
+  "\tcmp\tw11, #25\n\tb.hi\tLopo_case_n\n"
+  "\tcmp\tx20, #97\n\tb.ne\tLopo_case_up\n\tsub\tw10, w10, #32\n\tb\tLopo_case_st\n"
+  "Lopo_case_up:\n\tadd\tw10, w10, #32\n"
+  "Lopo_case_st:\n\tstrb\tw10, [x9]\n"
+  "Lopo_case_n:\n\tadd\tx9, x9, #1\n\tb\tLopo_case_l\n"
+  "Lopo_case_out:\n\tldp\tx19, x20, [sp, #16]\n\tldp\tx29, x30, [sp], #32\n\tret\n"
+  /* repeat(s, k, at): k copies; a negative k, or one whose total would not
+   * fit, traps naming the .opo place `at` */
+  "\t.p2align 2\n\t.globl\t_opo_str_repeat\n_opo_str_repeat:\n"
+  "\tstp\tx29, x30, [sp, #-64]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
+  "\tstp\tx21, x22, [sp, #32]\n\tstr\tx23, [sp, #48]\n"
+  "\tmov\tx19, x0\n\tmov\tx20, x1\n\tmov\tx21, x2\n\tbl\t_strlen\n\tmov\tx22, x0\n"
+  "\tcmp\tx20, #0\n\tb.lt\tLopo_rep_trap\n\tcbz\tx22, Lopo_rep_ok\n"
+  "\tmov\tx9, #0\n\tsub\tx9, x9, #2\n\tudiv\tx9, x9, x22\n"  /* (SIZE_MAX - 1) / n */
+  "\tcmp\tx20, x9\n\tb.hi\tLopo_rep_trap\n"
+  "Lopo_rep_ok:\n\tmul\tx23, x22, x20\n\tmov\tx0, x23\n\tbl\t_opo_str_alloc\n"
+  "\tmov\tx20, x0\n\tmov\tx21, #0\n"                   /* r, i */
+  "Lopo_rep_l:\n\tcmp\tx21, x23\n\tb.hs\tLopo_rep_end\n\tadd\tx0, x20, x21\n\tmov\tx1, x19\n"
+  "\tmov\tx2, x22\n\tbl\t_memcpy\n\tadd\tx21, x21, x22\n\tb\tLopo_rep_l\n"
+  "Lopo_rep_end:\n\tadd\tx9, x20, x23\n\tstrb\twzr, [x9]\n\tmov\tx0, x20\n"
+  "\tldr\tx23, [sp, #48]\n\tldp\tx21, x22, [sp, #32]\n\tldp\tx19, x20, [sp, #16]\n"
+  "\tldp\tx29, x30, [sp], #64\n\tret\n"
+  "Lopo_rep_trap:\n\tsub\tsp, sp, #16\n\tstp\tx20, x21, [sp]\n\tmov\tx0, #2\n"
+  "\tadrp\tx1, Lopo_rep_fmt@PAGE\n\tadd\tx1, x1, Lopo_rep_fmt@PAGEOFF\n\tbl\t_dprintf\n"
+  "\tbl\t_abort\n"
+  /* dropPrefix(s, p): s without p in front, if it starts with p */
+  "\t.p2align 2\n\t.globl\t_opo_str_drop_prefix\n_opo_str_drop_prefix:\n"
+  "\tstp\tx29, x30, [sp, #-32]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
+  "\tmov\tx19, x0\n\tmov\tx20, x1\n\tbl\t_opo_str_starts\n\tcbz\tx0, Lopo_dp_copy\n"
+  "\tmov\tx0, x20\n\tbl\t_strlen\n\tadd\tx19, x19, x0\n"
+  "Lopo_dp_copy:\n\tmov\tx0, x19\n\tbl\t_strlen\n\tmov\tx1, x0\n\tmov\tx0, x19\n"
+  "\tbl\t_opo_str_dup_n\n"
+  "\tldp\tx19, x20, [sp, #16]\n\tldp\tx29, x30, [sp], #32\n\tret\n"
+  /* split(s, sep) → a slice {ptr, len} of fresh strings, every piece kept
+   * (an empty sep gives no pieces); the backing and the pieces are not freed,
+   * as in the C backend */
+  "\t.p2align 2\n\t.globl\t_opo_str_split\n_opo_str_split:\n"
+  "\tstp\tx29, x30, [sp, #-80]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
+  "\tstp\tx21, x22, [sp, #32]\n\tstp\tx23, x24, [sp, #48]\n\tstp\tx25, x26, [sp, #64]\n"
+  "\tmov\tx19, x0\n\tmov\tx20, x1\n\tmov\tx0, x20\n\tbl\t_strlen\n\tmov\tx21, x0\n"
+  "\tmov\tx0, #0\n\tmov\tx1, #0\n\tcbz\tx21, Lopo_sp_out\n"
+  "\tmov\tx22, #8\n\tmov\tx23, #0\n\tmov\tx0, #64\n\tbl\t_malloc\n\tmov\tx24, x0\n"
+  "Lopo_sp_l:\n\tmov\tx0, x19\n\tmov\tx1, x20\n\tbl\t_strstr\n\tmov\tx25, x0\n"
+  "\tcbz\tx25, Lopo_sp_last\n\tsub\tx26, x25, x19\n\tb\tLopo_sp_put\n"
+  "Lopo_sp_last:\n\tmov\tx0, x19\n\tbl\t_strlen\n\tmov\tx26, x0\n"
+  "Lopo_sp_put:\n\tcmp\tx23, x22\n\tb.ne\tLopo_sp_room\n\tadd\tx22, x22, x22\n"
+  "\tmov\tx0, x24\n\tmov\tx9, #8\n\tmul\tx1, x22, x9\n\tbl\t_realloc\n\tmov\tx24, x0\n"
+  "Lopo_sp_room:\n\tmov\tx0, x19\n\tmov\tx1, x26\n\tbl\t_opo_str_dup_n\n"
+  "\tstr\tx0, [x24, x23, lsl #3]\n\tadd\tx23, x23, #1\n"
+  "\tcbz\tx25, Lopo_sp_done\n\tadd\tx19, x25, x21\n\tb\tLopo_sp_l\n"
+  "Lopo_sp_done:\n\tmov\tx0, x24\n\tmov\tx1, x23\n"
+  "Lopo_sp_out:\n\tldp\tx25, x26, [sp, #64]\n\tldp\tx23, x24, [sp, #48]\n"
+  "\tldp\tx21, x22, [sp, #32]\n\tldp\tx19, x20, [sp, #16]\n\tldp\tx29, x30, [sp], #80\n\tret\n"
+  /* splitLines(s) → a slice of the lines, a trailing \r dropped from each;
+   * a final newline ends the last line rather than starting an empty one */
+  "\t.p2align 2\n\t.globl\t_opo_str_split_lines\n_opo_str_split_lines:\n"
+  "\tstp\tx29, x30, [sp, #-64]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
+  "\tstp\tx21, x22, [sp, #32]\n\tstp\tx23, x24, [sp, #48]\n"
+  "\tmov\tx19, x0\n\tmov\tx22, #8\n\tmov\tx23, #0\n\tmov\tx0, #64\n\tbl\t_malloc\n"
+  "\tmov\tx24, x0\n"
+  "Lopo_sn_l:\n\tldrb\tw9, [x19]\n\tcbz\tw9, Lopo_sn_done\n\tmov\tx9, x19\n"
+  "Lopo_sn_scan:\n\tldrb\tw10, [x9]\n\tcbz\tw10, Lopo_sn_eos\n\tcmp\tw10, #10\n"
+  "\tb.eq\tLopo_sn_nl\n\tadd\tx9, x9, #1\n\tb\tLopo_sn_scan\n"
+  "Lopo_sn_eos:\n\tmov\tx20, #0\n\tb\tLopo_sn_seg\n"   /* no newline: nl = NULL */
+  "Lopo_sn_nl:\n\tmov\tx20, x9\n"
+  "Lopo_sn_seg:\n\tsub\tx21, x9, x19\n\tcbz\tx21, Lopo_sn_put\n\tsub\tx10, x9, #1\n"
+  "\tldrb\tw10, [x10]\n\tcmp\tw10, #13\n\tb.ne\tLopo_sn_put\n\tsub\tx21, x21, #1\n"
+  "Lopo_sn_put:\n\tcmp\tx23, x22\n\tb.ne\tLopo_sn_room\n\tadd\tx22, x22, x22\n"
+  "\tmov\tx0, x24\n\tmov\tx9, #8\n\tmul\tx1, x22, x9\n\tbl\t_realloc\n\tmov\tx24, x0\n"
+  "Lopo_sn_room:\n\tmov\tx0, x19\n\tmov\tx1, x21\n\tbl\t_opo_str_dup_n\n"
+  "\tstr\tx0, [x24, x23, lsl #3]\n\tadd\tx23, x23, #1\n"
+  "\tcbz\tx20, Lopo_sn_done\n\tadd\tx19, x20, #1\n\tb\tLopo_sn_l\n"
+  "Lopo_sn_done:\n\tmov\tx0, x24\n\tmov\tx1, x23\n"
+  "\tldp\tx23, x24, [sp, #48]\n\tldp\tx21, x22, [sp, #32]\n\tldp\tx19, x20, [sp, #16]\n"
+  "\tldp\tx29, x30, [sp], #64\n\tret\n"
+  /* join(v, cnt, sep): the cnt strings at v with sep between them */
+  "\t.p2align 2\n\t.globl\t_opo_str_join_n\n_opo_str_join_n:\n"
+  "\tstp\tx29, x30, [sp, #-80]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
+  "\tstp\tx21, x22, [sp, #32]\n\tstp\tx23, x24, [sp, #48]\n\tstp\tx25, x26, [sp, #64]\n"
+  "\tmov\tx19, x0\n\tmov\tx20, x1\n\tmov\tx21, x2\n\tmov\tx0, x21\n\tbl\t_strlen\n"
+  "\tmov\tx22, x0\n\tmov\tx23, #0\n\tmov\tx24, #0\n"   /* sl, tot, i */
+  "Lopo_jn_m:\n\tcmp\tx24, x20\n\tb.hs\tLopo_jn_a\n\tldr\tx0, [x19, x24, lsl #3]\n"
+  "\tbl\t_strlen\n\tadd\tx23, x23, x0\n\tadd\tx24, x24, #1\n\tb\tLopo_jn_m\n"
+  "Lopo_jn_a:\n\tcbz\tx20, Lopo_jn_al\n\tsub\tx9, x20, #1\n\tmul\tx9, x9, x22\n"
+  "\tadd\tx23, x23, x9\n"
+  "Lopo_jn_al:\n\tmov\tx0, x23\n\tbl\t_opo_str_alloc\n\tmov\tx25, x0\n\tmov\tx26, x0\n"
+  "\tmov\tx24, #0\n"                                      /* r, w, i */
+  "Lopo_jn_w:\n\tcmp\tx24, x20\n\tb.hs\tLopo_jn_end\n\tcbz\tx24, Lopo_jn_item\n"
+  "\tmov\tx0, x26\n\tmov\tx1, x21\n\tmov\tx2, x22\n\tbl\t_memcpy\n\tadd\tx26, x26, x22\n"
+  "Lopo_jn_item:\n\tldr\tx0, [x19, x24, lsl #3]\n\tbl\t_strlen\n\tmov\tx23, x0\n"
+  "\tmov\tx2, x0\n\tmov\tx0, x26\n\tldr\tx1, [x19, x24, lsl #3]\n\tbl\t_memcpy\n"
+  "\tadd\tx26, x26, x23\n\tadd\tx24, x24, #1\n\tb\tLopo_jn_w\n"
+  "Lopo_jn_end:\n\tstrb\twzr, [x26]\n\tmov\tx0, x25\n"
+  "\tldp\tx25, x26, [sp, #64]\n\tldp\tx23, x24, [sp, #48]\n"
+  "\tldp\tx21, x22, [sp, #32]\n\tldp\tx19, x20, [sp, #16]\n\tldp\tx29, x30, [sp], #80\n\tret\n"
+  /* toInt(s) → {err, value}: strtoll in base 10 over the whole string; an
+   * empty string or anything after the number is error 1 */
+  "\t.p2align 2\n\t.globl\t_opo_str_toInt\n_opo_str_toInt:\n"
+  "\tstp\tx29, x30, [sp, #-32]!\n\tmov\tx29, sp\n"
+  "\tldrb\tw9, [x0]\n\tcbz\tw9, Lopo_ti_err\n"
+  "\tadd\tx1, sp, #16\n\tmov\tx2, #10\n\tbl\t_strtoll\n"
+  "\tldr\tx9, [sp, #16]\n\tldrb\tw9, [x9]\n\tcbnz\tw9, Lopo_ti_err\n"
+  "\tmov\tx1, x0\n\tmov\tx0, #0\n\tldp\tx29, x30, [sp], #32\n\tret\n"
+  "Lopo_ti_err:\n\tmov\tx0, #1\n\tmov\tx1, #0\n\tldp\tx29, x30, [sp], #32\n\tret\n"
+  /* toFloat(s) → {err, value in d0}: [+-]digits[.digits][(e|E)[+-]digits],
+   * at least one digit, nothing after, and finite; else error 1 */
+  "\t.p2align 2\n\t.globl\t_opo_str_toFloat\n_opo_str_toFloat:\n"
+  "\tstp\tx29, x30, [sp, #-16]!\n\tmov\tx29, sp\n"
+  "\tmov\tx9, x0\n\tmov\tx11, #0\n"                     /* p, digits */
+  "\tldrb\tw10, [x9]\n\tcmp\tw10, #43\n\tb.eq\tLopo_tf_sg\n\tcmp\tw10, #45\n"
+  "\tb.ne\tLopo_tf_int\n"
+  "Lopo_tf_sg:\n\tadd\tx9, x9, #1\n"
+  "Lopo_tf_int:\n\tldrb\tw10, [x9]\n\tsub\tw10, w10, #48\n\tcmp\tw10, #9\n\tb.hi\tLopo_tf_dot\n"
+  "\tadd\tx9, x9, #1\n\tadd\tx11, x11, #1\n\tb\tLopo_tf_int\n"
+  "Lopo_tf_dot:\n\tldrb\tw10, [x9]\n\tcmp\tw10, #46\n\tb.ne\tLopo_tf_dg\n\tadd\tx9, x9, #1\n"
+  "Lopo_tf_frac:\n\tldrb\tw10, [x9]\n\tsub\tw10, w10, #48\n\tcmp\tw10, #9\n\tb.hi\tLopo_tf_dg\n"
+  "\tadd\tx9, x9, #1\n\tadd\tx11, x11, #1\n\tb\tLopo_tf_frac\n"
+  "Lopo_tf_dg:\n\tcbz\tx11, Lopo_tf_err\n\tldrb\tw10, [x9]\n\tcmp\tw10, #101\n"
+  "\tb.eq\tLopo_tf_exp\n\tcmp\tw10, #69\n\tb.ne\tLopo_tf_end\n"
+  "Lopo_tf_exp:\n\tadd\tx9, x9, #1\n\tldrb\tw10, [x9]\n\tcmp\tw10, #43\n\tb.eq\tLopo_tf_esg\n"
+  "\tcmp\tw10, #45\n\tb.ne\tLopo_tf_e1\n"
+  "Lopo_tf_esg:\n\tadd\tx9, x9, #1\n"
+  "Lopo_tf_e1:\n\tldrb\tw10, [x9]\n\tsub\tw10, w10, #48\n\tcmp\tw10, #9\n\tb.hi\tLopo_tf_err\n"
+  "Lopo_tf_ed:\n\tldrb\tw10, [x9]\n\tsub\tw10, w10, #48\n\tcmp\tw10, #9\n\tb.hi\tLopo_tf_end\n"
+  "\tadd\tx9, x9, #1\n\tb\tLopo_tf_ed\n"
+  "Lopo_tf_end:\n\tldrb\tw10, [x9]\n\tcbnz\tw10, Lopo_tf_err\n"
+  "\tmov\tx1, #0\n\tbl\t_strtod\n"
+  "\tmovz\tx9, #65535\n\tmovk\tx9, #65535, lsl #16\n\tmovk\tx9, #65535, lsl #32\n"
+  "\tmovk\tx9, #32751, lsl #48\n\tfmov\td1, x9\n"     /* DBL_MAX */
+  "\tfcmp\td0, d1\n\tb.gt\tLopo_tf_err\n\tfneg\td1, d1\n\tfcmp\td0, d1\n\tb.mi\tLopo_tf_err\n"
+  "\tmov\tx0, #0\n\tldp\tx29, x30, [sp], #16\n\tret\n"
+  "Lopo_tf_err:\n\tmov\tx0, #1\n\tfmov\td0, xzr\n\tldp\tx29, x30, [sp], #16\n\tret\n";
+
+/* the string library; _opo_str_blen, which the index and slice checks call,
+ * is the string runtime's (emit_str_runtime) */
+static void emit_coll_runtime(Asm *a) {
+  bput(&a->text, k_coll_rt);
+  bput(&a->cstr, "Lopo_rep_fmt:\n\t.asciz \"opossum: repeat count %lld is out of range at %s\\n\"\n");
+}
+
 /* The string runtime (hosted, ARC on). A heap string is the 24-byte header
  * {count, length, magic | flags << 32} followed by its bytes and a NUL, the
  * same layout the C backend uses; a pointer to a string points at the bytes.
@@ -8274,6 +8714,7 @@ char *codegen_asm(Node *root, Diagnostics *out) {
          "\tsub\tx0, x2, x3\n\tret\n");
   if (g_freestanding && a->used_bare_float) bput(&a->text, k_bare_float_rt);
 
+  if (a->used_collrt) emit_coll_runtime(a);
   if (a->used_strrt) emit_str_runtime(a);
   /* rodata: printf format strings + collected string literals */
   Buf out_buf = {0};
@@ -8308,6 +8749,9 @@ char *codegen_asm(Node *root, Diagnostics *out) {
     bput(&out_buf, "\t.section __DATA,__data\n\t.p2align 3\n_opo_errnames:\n");
     bput(&out_buf, "\t.quad Lerrname0\n");
     for (int i = 0; i < a->nerr; i++) bfmt(&out_buf, "\t.quad Lerrname%d\n", i + 1);
+    /* a builtin's failure (toInt, readAll) is code 1: with no error declared
+     * the C backend names it "error" */
+    if (!a->nerr) bput(&out_buf, "\t.quad Lerrname0\n");
   }
   if (a->gdata.n) { /* the top-level declarations */
     bput(&out_buf, "\t.section __DATA,__data\n");

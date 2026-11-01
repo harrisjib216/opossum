@@ -7287,7 +7287,7 @@ else
 fi
 
 echo
-echo "== F27: string library (C backend; native rejects with E9001) =="
+echo "== F27: string library (C backend; natively too) =="
 # endsWith lastIndexOf replace toUpper toLower repeat join trimStart trimEnd
 # splitLines toFloat were all E9001 "this method call". Every case includes an
 # empty string and non-ASCII input; show() brackets results so "" is visible.
@@ -7417,23 +7417,23 @@ if ./build/opo run $SCRATCH/opo_strar.opo 2>&1 | grep -q "opo_strar.opo:3:.*E900
 else
   printf "  FAIL  string.replace arity was not reported\n"; status=1
 fi
-# the native backend has none of these yet: it must say so, never emit a program
+# natively each one now runs (it was E9001 "this call"), and prints what C does
 slnat=0
-for m in 'endsWith("a")' 'lastIndexOf("a") orelse 0' 'replace("a", "b")' 'toUpper()' 'toLower()' \
-         'repeat(2)' 'trimStart()' 'trimEnd()' 'splitLines().len'; do
-  printf 'profile app\nfunc main(ctx: Context) {\n  let s = "abc"\n  let r = s.%s\n  ctx.io.println(format("{}", r))\n}\n' "$m" \
+for m in 'endsWith("a")|false' 'lastIndexOf("a") orelse 0|0' 'replace("a", "b")|bbc' 'toUpper()|ABC' \
+         'toLower()|abc' 'repeat(2)|abcabc' 'trimStart()|abc' 'trimEnd()|abc' 'splitLines().len|1'; do
+  printf 'profile app\nfunc main(ctx: Context) {\n  let s = "abc"\n  let r = s.%s\n  ctx.io.println(format("{}", r))\n}\n' "${m%|*}" \
     > $SCRATCH/opo_strnat.opo
-  if ./build/opo native $SCRATCH/opo_strnat.opo 2>&1 | grep -q "opo_strnat.opo:4:[0-9]*: error\[E9001\]"; then
+  if [ "$(./build/opo native $SCRATCH/opo_strnat.opo 2>&1)" = "${m#*|}" ]; then
     slnat=$((slnat + 1))
   else
-    printf "  FAIL  native s.%s did not report E9001\n" "$m"; status=1
+    printf "  FAIL  native s.%s printed %s\n" "${m%|*}" "$(./build/opo native $SCRATCH/opo_strnat.opo 2>&1 | tr '\n' ' ')"; status=1
   fi
 done
 printf 'profile app\nfunc main(ctx: Context) {\n  let xs: []string = ["a", "b"]\n  ctx.io.println(xs.join("-"))\n}\n' > $SCRATCH/opo_strnat.opo
-if ./build/opo native $SCRATCH/opo_strnat.opo 2>&1 | grep -q "error\[E9001\]"; then slnat=$((slnat + 1)); else
-  printf "  FAIL  native xs.join did not report E9001\n"; status=1; fi
+if [ "$(./build/opo native $SCRATCH/opo_strnat.opo 2>&1)" = "a-b" ]; then slnat=$((slnat + 1)); else
+  printf "  FAIL  native xs.join printed %s\n" "$(./build/opo native $SCRATCH/opo_strnat.opo 2>&1 | tr '\n' ' ')"; status=1; fi
 if [ "$slnat" = "10" ]; then
-  printf "  ok    native reports E9001 for all 10 string library calls it cannot lower\n"
+  printf "  ok    native runs all 10 of these string library calls, as C does\n"
 fi
 
 echo
@@ -7472,12 +7472,234 @@ if [ "$nmt" -ne 0 ] && grep -q "opo_mtry.opo:12:[0-9]*: error\[E9001\].*try/catc
 else
   printf "  FAIL  native method catch: rc=%s %s\n" "$nmt" "$(tr '\n' ' ' < $SCRATCH/mtry.txt)"; status=1
 fi
+# a string's own throwing method is caught natively (F16): it was E9001 here
 printf 'profile app\nfunc main(ctx: Context) {\n  let r = "2.5".toFloat() catch 0.0\n  ctx.io.println(format("{}", r))\n}\n' > $SCRATCH/opo_mtry2.opo
-if ./build/opo native $SCRATCH/opo_mtry2.opo 2>&1 | grep -q "opo_mtry2.opo:3:[0-9]*: error\[E9001\]"; then
-  printf "  ok    native s.toFloat() catch is E9001 with a location, not a link failure\n"
+if [ "$(./build/opo native $SCRATCH/opo_mtry2.opo 2>&1)" = "2.5" ]; then
+  printf "  ok    native s.toFloat() catch runs the string's method, not a free function\n"
 else
-  printf "  FAIL  native toFloat catch was not reported as E9001\n"; status=1
+  printf "  FAIL  native toFloat catch printed: %s\n" "$(./build/opo native $SCRATCH/opo_mtry2.opo 2>&1 | tr '\n' ' ')"; status=1
 fi
+
+echo
+echo "== the string library natively (F16, F1): index, slice, every method (C, native, obj) =="
+# Natively a string could not be indexed or sliced, and every method of the C
+# runtime's string library was E9001 ("this call"). Each is now an assembly
+# routine with the C one's meaning (byte-oriented, ASCII case mapping, the same
+# whitespace), and what it makes is a heap string with its header, released
+# like any other. The first program is the C library check above without the
+# [2]string field and the List, which other work owns.
+cat > $SCRATCH/opo_strlib_n.opo <<'SLEOF'
+profile app
+func show(label: string, s: string) -> string { return format("{}=[{}]", label, s) }
+func twice(s: string) throws -> f64 {
+  let v = try s.toFloat()
+  return v * 2.0
+}
+func main(ctx: Context) {
+  let s = "Hello, Wörld"
+  let e = ""
+  ctx.io.println(format("ends {} {} {} {} {}", s.endsWith("ld"), s.endsWith("Wörld"), s.endsWith(""), e.endsWith(""), e.endsWith("x")))
+  let li = "abcabc".lastIndexOf("bc") orelse 99
+  let ln = "abc".lastIndexOf("z") orelse 99
+  let le = "abc".lastIndexOf("") orelse 99
+  let lu = "é-é".lastIndexOf("é") orelse 99
+  let lz = e.lastIndexOf("a") orelse 99
+  ctx.io.println(format("last {} {} {} {} {}", li, ln, le, lu, lz))
+  ctx.io.println(show("r1", "a-b-c".replace("-", "+")))
+  ctx.io.println(show("r2", "aaa".replace("aa", "b")))
+  ctx.io.println(show("r3", "abc".replace("", "x")))
+  ctx.io.println(show("r4", e.replace("a", "b")))
+  ctx.io.println(show("r5", "héllo héllo".replace("é", "e")))
+  ctx.io.println(show("r6", "xyx".replace("x", "")))
+  ctx.io.println(show("up", s.toUpper()))
+  ctx.io.println(show("lo", "ÀBC déf".toLower()))
+  ctx.io.println(show("upe", e.toUpper()))
+  ctx.io.println(show("rep", "ab".repeat(3)))
+  ctx.io.println(show("rep0", "ab".repeat(0)))
+  ctx.io.println(show("repe", e.repeat(5)))
+  ctx.io.println(show("repu", "é".repeat(2)))
+  ctx.io.println(show("ts", "  \t hi  ".trimStart()))
+  ctx.io.println(show("te", "  hi \n\r".trimEnd()))
+  ctx.io.println(show("tse", "   ".trimStart()))
+  ctx.io.println(show("teu", " ü ".trimEnd()))
+  let parts: []string = ["a", "b", "c"]
+  ctx.io.println(show("j1", parts.join(", ")))
+  ctx.io.println(show("j3", "1,2,3".split(",").join("+")))
+  let arr: [2]string = ["p", "q"]
+  ctx.io.println(show("j5", arr.join("/")))
+  let lines = "one\r\ntwo\n\nfür\n".splitLines()
+  ctx.io.println(format("lines {} [{}] [{}] [{}] [{}]", lines.len, lines[0], lines[1], lines[2], lines[3]))
+  ctx.io.println(format("lines {} {} {}", e.splitLines().len, "\n".splitLines().len, "no newline".splitLines().len))
+  let f1 = "3.25".toFloat() catch -1.0
+  let f2 = "-1e3".toFloat() catch -1.0
+  let f3 = "abc".toFloat() catch -1.0
+  let f4 = e.toFloat() catch -1.0
+  let f5 = " 1.5".toFloat() catch -1.0
+  let f6 = "1e999".toFloat() catch -1.0
+  let f7 = ".5".toFloat() catch -1.0
+  let f8 = "inf".toFloat() catch -1.0
+  let f9 = "½".toFloat() catch -1.0
+  ctx.io.println(format("float {} {} {} {} {} {} {} {} {}", f1, f2, f3, f4, f5, f6, f7, f8, f9))
+  let t1 = twice("1.25") catch -1.0
+  let t2 = twice("x") catch -1.0
+  ctx.io.println(format("try {} {}", t1, t2))
+  ctx.io.println("b a c".split(" ").join("|").toUpper())
+}
+SLEOF
+slnexp='ends true true true true false
+last 4 99 3 3 99
+r1=[a+b+c]
+r2=[ba]
+r3=[abc]
+r4=[]
+r5=[hello hello]
+r6=[y]
+up=[HELLO, WöRLD]
+lo=[Àbc déf]
+upe=[]
+rep=[ababab]
+rep0=[]
+repe=[]
+repu=[éé]
+ts=[hi  ]
+te=[  hi]
+tse=[]
+teu=[ ü]
+j1=[a, b, c]
+j3=[1+2+3]
+j5=[p/q]
+lines 4 [one] [two] [] [für]
+lines 0 1 1
+float 3.25 -1000 -1 -1 -1 -1 0.5 -1 -1
+try 2.5 -1
+B|A|C'
+for be in run native obj; do
+  sln=$(./build/opo $be $SCRATCH/opo_strlib_n.opo 2>&1) || true
+  if [ "$sln" = "$slnexp" ]; then
+    printf "  ok    %s: endsWith lastIndexOf replace case repeat trims join split splitLines toFloat\n" "$be"
+  else
+    printf '%s\n' "$slnexp" > $SCRATCH/opo_strlib_n.exp
+    printf "  FAIL  %s string library differs:\n%s\n" "$be" "$(printf '%s\n' "$sln" | diff $SCRATCH/opo_strlib_n.exp - || true)"; status=1
+  fi
+done
+# index (a u8), slice (inclusive and not), trim/case/replace/indexOf/dropPrefix,
+# a for over split, toInt through try and catch (its error is the first
+# declared one, as in C), `if let` over indexOf, and bytes of a UTF-8 string
+cat > $SCRATCH/opo_strmix.opo <<'SLEOF'
+profile app
+error Bad { Oops, Worse }
+func work(s: string) -> i64 {
+  var n: i64 = 0
+  let t = s.trim()
+  if t.startsWith("he") { n += 1 }
+  if t.contains("ll") { n += 10 }
+  if !t.endsWith("zz") { n += 100 }
+  let u = t.toUpper().toLower().replace("l", "L")
+  n += u.len
+  let i = t.indexOf("l") orelse -1
+  let j = t.lastIndexOf("l") orelse -1
+  n += i * 1000 + j * 10000
+  let d = t.dropPrefix("he")
+  n += d.len * 100000
+  let sub = t[1..=3]
+  if sub == "ell" { n += 1000000 }
+  n += i64(t[0])
+  for p in "x,y,z".split(",") { if p == "y" { n += 3 } }
+  let r = "ab".repeat(2).trimEnd().trimStart()
+  n += r.len
+  return n
+}
+func parse(s: string) throws -> i64 {
+  let v = try s.toInt()
+  return v + 1
+}
+func main(ctx: Context) {
+  let before = strLive()
+  ctx.io.println(work("  hello  "))
+  ctx.io.println(work("hello"))
+  ctx.io.println(strLive() - before)
+  ctx.io.println(parse("41") catch -1)
+  ctx.io.println(parse("-7") catch -1)
+  ctx.io.println(parse("4x") catch -1)
+  ctx.io.println(parse("") catch -1)
+  ctx.io.println(parse(" 12") catch -1)
+  ctx.io.println(parse("+5") catch -1)
+  let v = "x".toInt() catch (e) {
+    ctx.io.println(format("bad {}", e))
+    -2
+  }
+  ctx.io.println(v)
+  if let k = "abc".indexOf("c") { ctx.io.println(k) }
+  if let k = "abc".indexOf("q") { ctx.io.println(k) } else { ctx.io.println("none") }
+  let s = "héllo"
+  ctx.io.println(format("{} {} {}", s[1], s[2], s[0..<3]))
+}
+SLEOF
+for be in run native obj; do
+  smx=$(./build/opo $be $SCRATCH/opo_strmix.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$smx" = "1332227|1332227|6|42|-6|-1|-1|13|6|bad Oops|-2|2|none|195 169 hé|" ]; then
+    printf "  ok    %s: s[i], s[a..=b], startsWith contains indexOf dropPrefix toInt (try, catch, error name)\n" "$be"
+  else
+    printf "  FAIL  %s string mix printed: %s\n" "$be" "$smx"; status=1
+  fi
+done
+# what the methods make is freed: 1000 calls leave no string behind. A split's
+# pieces are not freed, here as in C (a slice's string elements leak, see
+# ROADMAP Tier 3), so they are counted apart: 2 + 2 pieces.
+cat > $SCRATCH/opo_strleak.opo <<'SLEOF'
+profile app
+func churn(s: string) -> i64 {
+  let t = s.trim()
+  let u = t.toUpper()
+  var n = u.replace("A", "aa").len + t.trimStart().len + t.trimEnd().len
+  n += s.toLower().repeat(3).len + t.dropPrefix("a").len + t[1..<3].len
+  let parts: []string = ["x", "y"]
+  n += parts.join(t).len
+  if t.startsWith("ab") && t.endsWith("c") && t.contains("b") { n += 1 }
+  return n + (t.indexOf("b") orelse 0) + (t.lastIndexOf("b") orelse 0) + i64(t[0])
+}
+func pieces(s: string) -> i64 { return s.split(",").len + s.splitLines().len }
+func main(ctx: Context) {
+  let before = strLive()
+  var total: i64 = 0
+  for i in 0..<1000 { total += churn(" abc ") }
+  let kept = strLive() - before
+  let n = pieces("a,b\nc")
+  let split = strLive() - before
+  ctx.io.println(format("{} {} {} {}", total, kept, n, split))
+}
+SLEOF
+for be in run native obj; do
+  slk=$(./build/opo $be $SCRATCH/opo_strleak.opo 2>&1 || true)
+  if [ "$slk" = "134000 0 4 4" ]; then
+    printf "  ok    %s: 1000 calls of the string methods leave 0 strings alive (split's 4 pieces as in C)\n" "$be"
+  else
+    printf "  FAIL  %s string method leak check printed: %s (want 134000 0 4 4)\n" "$be" "$slk"; status=1
+  fi
+done
+# out of range: F20's text and place, under every backend that runs it
+strtrap() {  # $1 = label, $2 = main body, $3 = the trap line (after the path)
+  printf 'profile app\nfunc main(ctx: Context) {\n  let s = "abcdef"\n  var k = 0 - 1\n  %s\n  ctx.io.println("after")\n}\n' "$2" \
+    > $SCRATCH/opo_strtrap.opo
+  for be in run native obj; do
+    set +e
+    ./build/opo $be $SCRATCH/opo_strtrap.opo >$SCRATCH/strtrap.out 2>$SCRATCH/strtrap.err
+    strc=$?
+    set -e
+    if [ "$strc" != "0" ] && grep -qxF "opossum: $3" $SCRATCH/strtrap.err && ! grep -q after $SCRATCH/strtrap.out; then
+      printf "  ok    %s: %s traps: %s\n" "$be" "$1" "${3% at *} at ${3##*/}"
+    else
+      printf "  FAIL  %s %s: rc %s, stderr %s\n" "$be" "$1" "$strc" "$(tr '\n' ' ' < $SCRATCH/strtrap.err)"; status=1
+    fi
+  done
+}
+strtrap "a negative string index" 'ctx.io.println(s[k])' "index -1 out of bounds for length 6 at $SCRATCH/opo_strtrap.opo:5:19"
+strtrap "an index at the length" 'ctx.io.println(s[6])' "index 6 out of bounds for length 6 at $SCRATCH/opo_strtrap.opo:5:19"
+strtrap "a slice past the end" 'ctx.io.println(s[4..<9])' "slice [4..9] out of bounds for length 6 at $SCRATCH/opo_strtrap.opo:5:19"
+strtrap "an inclusive slice past the end" 'ctx.io.println(s[2..=6])' "slice [2..7] out of bounds for length 6 at $SCRATCH/opo_strtrap.opo:5:19"
+strtrap "a reversed slice" 'ctx.io.println(s[3..<1])' "slice [3..1] out of bounds for length 6 at $SCRATCH/opo_strtrap.opo:5:19"
+strtrap "an inclusive slice to the u64 maximum" 'ctx.io.println(s[0..=u64(18446744073709551615)])' "slice [0..-9223372036854775808] out of bounds for length 6 at $SCRATCH/opo_strtrap.opo:5:19"
+strtrap "a negative repeat count" 'ctx.io.println(s.repeat(k))' "repeat count -1 is out of range at $SCRATCH/opo_strtrap.opo:5:20"
 
 echo
 echo "== try/catch in a printed position renders its value (C backend) =="
