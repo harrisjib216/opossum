@@ -8338,7 +8338,7 @@ elif grep -q "error\[E9001\]\|error\[E0" $SCRATCH/alb.txt; then
 else
   printf "  FAIL  oversized array local: %s\n" "$(head -2 $SCRATCH/alb.txt | tr '\n' ' ')"; status=1
 fi
-fdef_native_loud "array locals and parameters" "$alexp" $SCRATCH/opo_aloc.opo
+nd_runs "array locals and parameters" "$alexp" $SCRATCH/opo_aloc.opo native obj
 # an inline array of structs is a by-value dependency like a struct field: the
 # element's body has to come out first, and an array of itself has no size
 cat > $SCRATCH/opo_afwd.opo <<'ALEOF'
@@ -8761,7 +8761,7 @@ if ./build/opo run $SCRATCH/opo_gagg.opo 2>&1 | grep -q "E9001"; then
 else
   printf "  ok    C: indexing, .len and for-in over a top-level array are no longer E9001\n"
 fi
-fdef_native_loud "aggregate globals" "$gaexp" $SCRATCH/opo_gagg.opo
+nd_runs "aggregate globals" "$gaexp" $SCRATCH/opo_gagg.opo native obj
 # a top-level initializer must be a compile-time constant: a C static
 # initializer runs no code. An integer one that names other consts is folded;
 # anything else is reported instead of handed to clang.
@@ -12164,7 +12164,7 @@ if [ "$avo" = "5 500|4 40|1 100|" ]; then
 else
   printf "  FAIL  C array parameter/field copies: %s (want 5 500|4 40|1 100|)\n" "$avo"; status=1
 fi
-fdef_native_loud "array fields and a global array argument" "5 500|4 40|1 100|" $SCRATCH/opo_arrval_c.opo
+nd_runs "array fields and a global array argument" "5 500|4 40|1 100|" $SCRATCH/opo_arrval_c.opo native obj
 if command -v clang >/dev/null 2>&1; then
   # self-hosted arrays are heap lists shared by reference: a copy would alias
   set +e
@@ -12283,6 +12283,7 @@ if [ "$sco" = "4 6|q z|1 4 6|" ]; then
 else
   printf "  FAIL  C returned arrays of other shapes: %s (want 4 6|q z|1 4 6|)\n" "$sco"; status=1
 fi
+nd_runs "an array field from a returned array; returned arrays of strings and structs" "4 6|q z|1 4 6|" $SCRATCH/opo_sret_c.opo native obj
 # bare metal has no heap, so a returned array was E9001 there; it needs none now
 printf 'profile core\nfunc make(s: i64) -> [3]i64 {\n  var a: [3]i64 = [s, s + 1, s + 2]\n  return a\n}\nfunc main() {\n  let m = make(4)\n  if m[2] == 6 { println("six") } else { println("bad") }\n}\n' > $SCRATCH/opo_sret_bare.opo
 if ./build/opo elf $SCRATCH/opo_sret_bare.opo -o $SCRATCH/opo_sret_bare.elf >/dev/null 2>&1 && [ -s $SCRATCH/opo_sret_bare.elf ]; then
@@ -17524,6 +17525,218 @@ if [ "$lio" = "20 2.5 bc 3 " ] && grep -q 'index 5 out of bounds for length 3 at
 else
   printf "  FAIL  C: an indexed literal gave '%s', stderr: %s\n" "$lio" "$(tr '\n' ' ' < $SCRATCH/litidx_err.txt)"; status=1
 fi
+
+# natively an indexed literal was E9001: it is built in frame slots of its own
+for b in native obj; do
+  lio=$(./build/opo $b $SCRATCH/opo_litidx.opo 2>$SCRATCH/litidx_err.txt | tr '\n' ' ') || true
+  if [ "$lio" = "20 2.5 bc 3 " ] && grep -q 'index 5 out of bounds for length 3 at .*opo_litidx.opo:6:23' $SCRATCH/litidx_err.txt; then
+    printf "  ok    %s: [10, 20, 30][1] is 20, f64 and string literals too, and [10, 20, 30][5] traps\n" "$b"
+  else
+    printf "  FAIL  %s: an indexed literal gave '%s', stderr: %s\n" "$b" "$lio" "$(tr '\n' ' ' < $SCRATCH/litidx_err.txt)"; status=1
+  fi
+done
+
+echo
+echo "== native: arrays of structs, array fields, and array literals as values =="
+# Natively these were E9001: a struct's `[N]T` field (its elements inline, a
+# view of its words when read), an array or slice of structs (an element is
+# the struct's words; a slice strides by them), returning an array literal
+# (built in the caller's storage) and an array literal used as a value
+# (indexed, iterated, passed: built in frame slots of its own, in the
+# parameter's element type). Copying an array of structs retains the
+# strings the copy holds; an array value of structs owns them, and gives
+# them up on return or when written again.
+cat > $SCRATCH/opo_nd_afield.opo <<'PROG'
+profile app
+struct Rect {
+  width: f64 = 1.0
+  name: string = "r"
+}
+struct Grid {
+  cells: [3]i64 = [11, 22, 33]
+  ratios: [2]f64 = [0.5, 1.5]
+  rects: [2]Rect
+  part: [3]i64 = [7]
+  tag: i64 = 4
+  view: []i64
+}
+func makeGrid() -> Grid { return Grid{ tag: 9 } }
+func sumOf(xs: []i64) -> i64 { return xs[0] + xs[1] + xs[2] }
+func totalOf(g: Grid) -> i64 {
+  var t = 0
+  for c in g.cells {
+    t = t + c
+  }
+  return t
+}
+func main(ctx: Context) {
+  var a = makeGrid()
+  var b = a
+  b.cells[0] = 99
+  ctx.io.println(format("copy {} {} {}", a.cells[0], b.cells[0], a.tag))
+  ctx.io.println(format("read {} {} {} {}", a.cells[2], a.ratios[1], a.ratios.len, a.part[1]))
+  ctx.io.println(format("pass {} {}", sumOf(a.cells), totalOf(a)))
+  a.rects[1] = Rect{ width: 2.5, name: format("w{}", 2) }
+  a.rects[0].width += 1.0
+  ctx.io.println(format("rects {} {} {} {}", a.rects[0].width, a.rects[1].width, a.rects[1].name, b.rects[1].name))
+  b.cells = [1, 2, 3]
+  b.part = a.cells
+  ctx.io.println(format("assign {} {} {}", b.cells[2], b.part[0], b.part[2]))
+  let src = [5, 6, 7, 8]
+  a.view = src[1..<4]
+  ctx.io.println(format("view {} {} {}", a.view.len, a.view[0], sumOf(a.view)))
+  var tot = 0.0
+  for r in a.rects {
+    tot += r.width
+  }
+  ctx.io.println(tot)
+  let g2 = Grid{ cells: make3(5), view: src }
+  ctx.io.println(format("{} {} {}", g2.cells[1], g2.view[3], g2.rects[0].name))
+}
+func make3(k: i64) -> [3]i64 {
+  return [k, k * 2, k * 3]
+}
+PROG
+nd_runs "array fields: read, write, copy, pass, assign, iterate, a []T field" "copy 11 99 9|read 33 1.5 2 0|pass 66 66|rects 2 2.5 w2 r|assign 3 11 33|view 3 6 21|4.5|10 8 r|" $SCRATCH/opo_nd_afield.opo run native obj
+cat > $SCRATCH/opo_nd_astruct.opo <<'PROG'
+profile app
+struct Item {
+  name: string
+  qty: i64
+  w: f32 = 0.5
+  func label(self) -> string { return format("{}x{}", self.name, self.qty) }
+  func add(self: *Item, k: i64) { self.qty += k }
+}
+func total(xs: []Item) -> i64 {
+  var t = 0
+  for it in xs { t += it.qty }
+  return t
+}
+func firstName(xs: [3]Item) -> string { return xs[0].name }
+func mkItems(k: i64) -> [3]Item {
+  return [Item{ name: format("a{}", k), qty: k }, Item{ name: "b", qty: k * 2 }, Item{ name: "c", qty: 1 }]
+}
+func body(ctx: Context) {
+  var items = [Item{ name: format("n{}", 1), qty: 3 }, Item{ name: "two", qty: 4 }]
+  ctx.io.println(format("{} {} {} {}", items.len, items[0].name, items[1].qty, items[1].w))
+  items[0].qty += 10
+  items[1] = Item{ name: format("re{}", 2), qty: 5 }
+  items[1].add(2)
+  ctx.io.println(format("{} {} {}", items[0].label(), items[1].label(), total(items)))
+  let copy = items
+  items[0].name = "changed"
+  ctx.io.println(format("{} {}", copy[0].name, items[0].name))
+  var bag: [3]Item
+  bag[2].qty = 9
+  ctx.io.println(format("[{}] {} {}", bag[0].name, bag[2].qty, total(bag[1..<3])))
+  let m = mkItems(7)
+  ctx.io.println(format("{} {} {}", m[0].name, m[2].qty, firstName(m)))
+  ctx.io.println(mkItems(2)[1].label())
+  var acc = 0
+  for i in 0..<3 {
+    for it in mkItems(i) { acc += it.qty }
+  }
+  ctx.io.println(acc)
+  for k in [3, 4] {
+    ctx.io.println(total([Item{ name: "x", qty: k }, Item{ name: format("y{}", k), qty: 2 }]))
+  }
+  let one = items[1]
+  ctx.io.println(one.label())
+}
+func main(ctx: Context) {
+  let s0 = strLive()
+  body(ctx)
+  ctx.io.println(strLive() - s0)
+}
+PROG
+ndas="2 n1 4 0.5|n1x13 re2x7 20|n1 changed|[] 9 9|a7 1 a7|bx4|12|5|6|re2x7|"
+nd_runs "arrays and slices of structs, returned, iterated, copied; no string outlives them" "${ndas}0|" $SCRATCH/opo_nd_astruct.opo native obj
+# C prints the same, but leaks nine of the strings those arrays held
+ndasc=$(./build/opo run $SCRATCH/opo_nd_astruct.opo 2>&1 | sed '$d' | tr '\n' '|') || true
+if [ "$ndasc" = "$ndas" ]; then
+  printf "  ok    run: arrays and slices of structs\n"
+else
+  printf "  FAIL  run: arrays of structs printed %s (want %s)\n" "$ndasc" "$ndas"; status=1
+fi
+cat > $SCRATCH/opo_nd_abig.opo <<'PROG'
+profile app
+struct P {
+  a: i64
+  s: string = "p"
+  f: f64
+}
+struct Huge {
+  pad: [5000]i64
+  tail: P
+  arr: [3]P
+}
+func sumA(xs: []P) -> i64 {
+  var t = 0
+  for p in xs { t += p.a }
+  return t
+}
+func mkHuge(k: i64) -> Huge {
+  var h = Huge{ tail: P{ a: k, f: 1.5 } }
+  h.pad[4999] = k * 2
+  h.arr[2].a = k * 3
+  return h
+}
+func main(ctx: Context) {
+  var big: [2000]P
+  big[1999] = P{ a: 7, s: format("x{}", 1), f: 2.0 }
+  big[0].a = 3
+  ctx.io.println(format("{} {} {} {}", sumA(big), big[1999].s, big[5].s, big.len))
+  let h = mkHuge(4)
+  ctx.io.println(format("{} {} {} {} {}", h.pad[4999], h.tail.a, h.tail.s, h.arr[2].a, h.pad.len))
+  var h2 = h
+  h2.tail.a = 100
+  ctx.io.println(format("{} {}", h.tail.a, h2.tail.a))
+}
+PROG
+nd_runs "2000 structs in a frame, a 5000-element array field" "10 x1 p 2000|8 4 p 12 5000|4 100|" $SCRATCH/opo_nd_abig.opo run native obj
+cat > $SCRATCH/opo_nd_abare.opo <<'PROG'
+profile core
+struct P {
+  x: i64
+  y: i64
+}
+struct Poly {
+  pts: [3]P
+  n: i64
+}
+const CORNERS = [P{ x: 0, y: 0 }, P{ x: 4, y: 0 }, P{ x: 4, y: 3 }]
+func trio(k: i64) -> [3]i64 {
+  return [k, k * 2, k * 3]
+}
+func perim(ps: []P) -> i64 {
+  var t = 0
+  for i in 0..<ps.len {
+    let a = ps[i]
+    let b = ps[(i + 1) % ps.len]
+    t += (b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)
+  }
+  return t
+}
+func main() {
+  println(trio(5)[2])
+  println([10, 20, 30][1])
+  println(perim(CORNERS))
+  var poly = Poly{ pts: [P{ x: 1, y: 1 }, P{ x: 2, y: 5 }], n: 2 }
+  poly.pts[2] = P{ x: 9, y: 9 }
+  println(poly.pts[2].x + poly.pts[1].y)
+  println(perim(poly.pts[0..<2]))
+}
+PROG
+nd_runs "arrays of structs and array literals on a core profile" "15|20|50|14|34|" $SCRATCH/opo_nd_abare.opo run native obj
+nd_elf "arrays of structs, a returned array literal, a top-level array of structs" "15|20|50|14|34|" $SCRATCH/opo_nd_abare.opo
+# a `[]T` result is a view, and the literal's storage is the callee's frame:
+# C returns that dangling view (`vals(1)[0]` printed 8475408512); native says so
+ndrefuse "returning an array literal as a []T" 2:3 'returning an array literal as a `[]T` (return a `[N]T`)' 'func vals(k: i64) -> []i64 {
+  return [k, k + 1]
+}
+func main(ctx: Context) {
+  ctx.io.println(vals(1)[0])
+}'
 
 echo
 echo "== F28: the self-hosted backend answers right or refuses, never wrong =="

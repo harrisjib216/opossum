@@ -222,6 +222,10 @@ typedef struct {
   Node *lfnt[MAXLOCAL];
   int llam[MAXLOCAL];
   Token lelemn[MAXLOCAL];  /* the slice element's sized numeric type */
+  /* ...and its struct type ({0} if not a struct): an element is then the
+   * struct's words, inline, and a slice of them strides by that many */
+  Token lelemst[MAXLOCAL];
+  int larrbase[MAXLOCAL];  /* OWN_ARRAY: the elements' byte offset in the slot */
   Token loptn[MAXLOCAL];   /* an optional local's payload numeric type */
   Node *loptt[MAXLOCAL];   /* ...and its payload type node (NULL if unknown) */
   long long larr[MAXLOCAL]; /* N when the local holds a `[N]T` value (an array,
@@ -281,7 +285,9 @@ enum { SM_OWN, SM_BORROW, SM_RAW };
 /* a global's "frame offset": out of reach of any real one, so an access that
  * forgot to ask lglob fails to assemble instead of touching the frame */
 #define GLOB_OFF (-0x40000000)
-enum { OWN_NONE, OWN_STR, OWN_OPTSTR, OWN_STRUCT };
+/* OWN_ARRAY: `larr` elements of struct `lelemst`, at `larrbase`, each owning
+ * its strings (a `[N]string`'s elements are never released, as before) */
+enum { OWN_NONE, OWN_STR, OWN_OPTSTR, OWN_STRUCT, OWN_ARRAY };
 
 static int name_is(Token t, const char *w) {
   size_t l = strlen(w);
@@ -370,6 +376,8 @@ static int decl_add(Asm *a, Node *decl, Token name, int slots, Token stype, int 
   a->lfnt[a->nlocals] = NULL;
   a->llam[a->nlocals] = 0;
   a->lelemn[a->nlocals] = (Token){0};
+  a->lelemst[a->nlocals] = (Token){0};
+  a->larrbase[a->nlocals] = 0;
   a->loptn[a->nlocals] = (Token){0};
   a->loptt[a->nlocals] = NULL;
   a->ldecl[a->nlocals] = decl;
@@ -882,21 +890,55 @@ static int struct_str_words(Asm *a, StructI *s, int base, int *out, int n, int d
   }
   return n;
 }
+/* ...and the strings a copy of one takes references of its own to: those,
+ * and every string in its array fields. A struct never releases those (an
+ * array never releases what it holds), but each copy holding its own means a
+ * write through one copy's element (`g.rows[0].name = s` releases the old
+ * name) never frees what another copy still reads. More than MAXSTRW comes
+ * back as MAXSTRW + 1; the caller refuses the copy. */
+static int struct_copy_words(Asm *a, StructI *s, int base, int *out, int n, int depth) {
+  struct_words(a, s);
+  for (int i = 0; i < s->nf && depth < 16 && n <= MAXSTRW; i++) {
+    Node *ft = s->ftype[i];
+    int fo = base + s->foff[i];
+    if (s->fstr[i]) {
+      if (n < MAXSTRW) out[n++] = fo; else return MAXSTRW + 1;
+    } else if (type_struct(a, ft)) {
+      n = struct_copy_words(a, type_struct(a, ft), fo, out, n, depth + 1);
+    } else if (ft && ft->kind == ND_TYPE_ARRAY) {
+      Node *et = slice_elem_type(ft);
+      StructI *es = type_struct(a, et);
+      long long cnt = array_decl_len(a, ft);
+      for (long long k = 0; k < cnt && n <= MAXSTRW; k++) {
+        if (es) n = struct_copy_words(a, es, fo + (int)k * struct_words(a, es), out, n, depth + 1);
+        else if (type_is_string(et)) {
+          if (n < MAXSTRW) out[n++] = fo + (int)k; else return MAXSTRW + 1;
+        }
+      }
+    }
+  }
+  return n;
+}
 /* does a value of struct `s` own any string (so a copy retains, and a slot of
  * it is zeroed on entry and released on return)? */
 static int struct_owns_strings(Asm *a, StructI *s) {
   int w[MAXSTRW];
-  return s && a->arc && struct_str_words(a, s, 0, w, 0, 0) > 0;
+  return s && a->arc && struct_copy_words(a, s, 0, w, 0, 0) > 0;
 }
 /* the struct type of a struct value that is not a name (expr_struct handles
  * those): a struct literal, or a field of struct type */
 static StructI *call_ret_struct(Asm *a, Node *call);
+static StructI *slice_elem_struct(Asm *a, Node *n);
 static Token value_struct(Asm *a, Node *n) {
   if (n->kind == ND_STRUCTLIT && n->nkids > 0 && struct_find(a, n->kids[0]->tok))
     return n->kids[0]->tok;
   if (n->kind == ND_CALL) {
     StructI *cs = call_ret_struct(a, n);
     return cs ? cs->name : (Token){0};
+  }
+  if (n->kind == ND_INDEX && n->nkids > 1 && n->kids[1]->kind != ND_RANGE) {
+    StructI *es = slice_elem_struct(a, n->kids[0]); /* an element of a slice of structs */
+    return es ? es->name : (Token){0};
   }
   if (n->kind == ND_MEMBER) {
     StructI *bs = struct_find(a, expr_struct(a, n->kids[0]));
@@ -991,14 +1033,19 @@ static void emit_words_copy(Asm *a, long n) {
  * first gives up the ones it held: the new ones are retained before the old
  * ones go, so `p = p` keeps its strings. Clobbers the caller-saved registers. */
 static void emit_struct_copy(Asm *a, StructI *s, int release_old) {
-  int sw[MAXSTRW];
+  int cw[MAXSTRW + 1], sw[MAXSTRW];
+  int nc = a->arc ? struct_copy_words(a, s, 0, cw, 0, 0) : 0;
   int ns = a->arc ? struct_str_words(a, s, 0, sw, 0, 0) : 0;
-  if (ns) {
+  if (nc > MAXSTRW) {
+    unsupported(a, s->name, "copying a struct that holds this many strings");
+    return;
+  }
+  if (nc) {
     a->used_strrt = 1;
     bput(&a->text, "\tstp\tx0, x1, [sp, #-16]!\n"); /* [sp] = from, [sp, #8] = to */
-    for (int k = 0; k < ns; k++) {
+    for (int k = 0; k < nc; k++) {
       bput(&a->text, "\tldr\tx9, [sp]\n");
-      emit_mem(a, "ldr", "x0", "x9", (long)sw[k] * 8);
+      emit_mem(a, "ldr", "x0", "x9", (long)cw[k] * 8);
       bput(&a->text, "\tbl\t_opo_str_retain\n");
     }
     for (int k = 0; release_old && k < ns; k++) {
@@ -1169,6 +1216,7 @@ static Node *func_ret_type(Asm *a, Node *call) {
  * view) and anything else. An array is a value type (§5): a copy of one
  * copies its elements, where a copy of a slice shares them. */
 static long long call_sret_len(Asm *a, Node *call);
+static Node *member_field_type(Asm *a, Node *n);
 static long long array_value_len(Asm *a, Node *e) {
   if (!e) return 0;
   if (e->kind == ND_IDENT) {
@@ -1177,6 +1225,10 @@ static long long array_value_len(Asm *a, Node *e) {
   }
   if (e->kind == ND_ARRAYLIT) return e->nkids;
   if (e->kind == ND_CALL) return call_sret_len(a, e);
+  if (e->kind == ND_MEMBER) { /* a `[N]T` field is a value too: `var ys = b.v` copies */
+    Node *ft = member_field_type(a, e);
+    return ft && ft->kind == ND_TYPE_ARRAY ? array_decl_len(a, ft) : 0;
+  }
   return 0;
 }
 /* A `[N]T` result is written into storage the caller provides, its address
@@ -1445,15 +1497,130 @@ static void emit_sret_x8(Asm *a, Node *call) {
   bfmt(&a->text, "\tadd\tx8, x29, #%d\n", loff(a, li));
 }
 static void emit_struct_release(Asm *a, StructI *s);
-/* before a call that returns a struct runs again: its slots give up the
- * strings the last result held */
+static void emit_local_release(Asm *a, int li);
+/* before a call that returns a struct (or an array of structs that own
+ * strings) runs again: its slots give up the strings the last result held */
 static void call_sret_release(Asm *a, Node *call) {
   StructI *rs = call_ret_struct(a, call);
-  int li = rs ? decl_find(a, call, sret_name()) : -1;
+  int li = (rs || call_sret_len(a, call)) ? decl_find(a, call, sret_name()) : -1;
   if (li < 0 || a->lown[li] == OWN_NONE) return;
+  if (a->lown[li] == OWN_ARRAY) { emit_local_release(a, li); return; }
   bfmt(&a->text, "\tadd\tx0, x29, #%d\n", a->offs[li]);
   emit_struct_release(a, rs);
 }
+
+/* ---- arrays and slices of structs ---------------------------------------- */
+/* the declared type of a field a member expression names, or NULL */
+static Node *member_field_type(Asm *a, Node *n) {
+  if (n->kind != ND_MEMBER) return NULL;
+  StructI *bs = struct_find(a, expr_struct(a, n->kids[0]));
+  int fi = bs ? field_index(bs, n->tok) : -1;
+  return fi >= 0 ? bs->ftype[fi] : NULL;
+}
+/* the struct a slice or array value's elements are, or NULL: an element is
+ * then the struct's words, inline, and the elements stride by that many */
+static StructI *slice_elem_struct(Asm *a, Node *n) {
+  Node *t = NULL;
+  switch (n->kind) {
+    case ND_IDENT: {
+      int i = local_idx(a, n->tok);
+      return i >= 0 && a->lslice[i] ? struct_find(a, a->lelemst[i]) : NULL;
+    }
+    case ND_ARRAYLIT:
+      return n->nkids ? struct_find(a, expr_struct(a, n->kids[0])) : NULL;
+    case ND_INDEX:
+      return n->nkids > 1 && n->kids[1]->kind == ND_RANGE ? slice_elem_struct(a, n->kids[0]) : NULL;
+    case ND_MEMBER: t = member_field_type(a, n); break;
+    case ND_CALL:
+      t = n->kids[0]->kind == ND_IDENT ? func_ret_type(a, n) : method_ret_type(a, n);
+      break;
+    default: return NULL;
+  }
+  return type_is_slice(t) ? type_struct(a, slice_elem_type(t)) : NULL;
+}
+/* the words one element of a slice-valued expression takes */
+static int slice_stride(Asm *a, Node *n) {
+  StructI *es = slice_elem_struct(a, n);
+  return es ? struct_words(a, es) : 1;
+}
+/* Over x1 elements of struct `es` from x0: retain (or, `release`, release
+ * and zero) every string each one owns. The loop's state lives on the stack,
+ * so the runtime calls may clobber any register. */
+static void emit_elems_strings(Asm *a, StructI *es, int release) {
+  int sw[MAXSTRW + 1];
+  int ns = !a->arc ? 0 : release ? struct_str_words(a, es, 0, sw, 0, 0)
+                                 : struct_copy_words(a, es, 0, sw, 0, 0);
+  if (ns > MAXSTRW) { unsupported(a, es->name, "copying a struct that holds this many strings"); return; }
+  if (!ns) return;
+  a->used_strrt = 1;
+  int top = a->label++, done = a->label++;
+  bput(&a->text, "\tstp\tx0, x1, [sp, #-16]!\n"); /* [sp] = element, [sp, #8] = left */
+  bfmt(&a->text, "Lel%d:\n\tldr\tx1, [sp, #8]\n\tcbz\tx1, Lel%d\n", top, done);
+  for (int k = 0; k < ns; k++) {
+    bput(&a->text, "\tldr\tx9, [sp]\n");
+    emit_mem(a, "ldr", "x0", "x9", (long)sw[k] * 8);
+    if (release) emit_mem(a, "str", "xzr", "x9", (long)sw[k] * 8);
+    bfmt(&a->text, "\tbl\t_opo_str_%s\n", release ? "release" : "retain");
+  }
+  bput(&a->text, "\tldr\tx0, [sp]\n");
+  emit_add_off(a, "x0", (long)struct_words(a, es) * 8);
+  bput(&a->text, "\tldr\tx1, [sp, #8]\n\tsub\tx1, x1, #1\n\tstp\tx0, x1, [sp]\n");
+  bfmt(&a->text, "\tb\tLel%d\nLel%d:\n\tadd\tsp, sp, #16\n", top, done);
+}
+/* copy x1 elements of `ew` words each from x0 to x3 */
+static void emit_elems_raw_copy(Asm *a, int ew) {
+  int top = a->label++, done = a->label++;
+  if (ew != 1) {
+    mov_imm(a, "x2", ew);
+    bput(&a->text, "\tmul\tx1, x1, x2\n");
+  }
+  bfmt(&a->text, "\tmov\tx4, #0\nLec%d:\n\tcmp\tx4, x1\n\tb.ge\tLec%d\n", top, done);
+  bput(&a->text, "\tldr\tx5, [x0, x4, lsl #3]\n\tstr\tx5, [x3, x4, lsl #3]\n");
+  bfmt(&a->text, "\tadd\tx4, x4, #1\n\tb\tLec%d\nLec%d:\n", top, done);
+}
+/* Copy a `[N]T` value's elements, T a struct: x0 = source, x1 = its length,
+ * x3 = destination; min(len, N) elements move. `mode` says whose strings
+ * they are: 0 borrowed (a parameter's copy), 1 the copy's own (retained;
+ * the destination held none), 2 an assignment (the new ones retained, then
+ * the N the destination held released). A non-struct element is one word,
+ * and goes as before (emit_array_copy). */
+static void emit_array_copy(Asm *a, long long n);
+static void emit_array_copy_s(Asm *a, long long n, StructI *es, int mode) {
+  if (!es) { emit_array_copy(a, n); return; }
+  int owns = struct_owns_strings(a, es);
+  mov_imm(a, "x2", n);
+  bput(&a->text, "\tcmp\tx1, x2\n\tcsel\tx1, x1, x2, lt\n");
+  bput(&a->text, "\tstp\tx0, x1, [sp, #-16]!\n\tstr\tx3, [sp, #-16]!\n"); /* to, from, count */
+  if (owns && mode == 2) {
+    bput(&a->text, "\tldr\tx0, [sp, #16]\n\tldr\tx1, [sp, #24]\n");
+    emit_elems_strings(a, es, 0);
+    bput(&a->text, "\tldr\tx0, [sp]\n");
+    mov_imm(a, "x1", n);
+    emit_elems_strings(a, es, 1);
+  }
+  bput(&a->text, "\tldr\tx0, [sp, #16]\n\tldr\tx1, [sp, #24]\n\tldr\tx3, [sp]\n");
+  emit_elems_raw_copy(a, struct_words(a, es));
+  if (owns && mode == 1) {
+    bput(&a->text, "\tldr\tx0, [sp]\n\tldr\tx1, [sp, #24]\n");
+    emit_elems_strings(a, es, 0);
+  }
+  bput(&a->text, "\tadd\tsp, sp, #32\n");
+}
+/* local `li` gives up the strings it owns (a struct, or an array of structs),
+ * zeroing them, so a second release finds nothing */
+static void emit_local_release(Asm *a, int li) {
+  if (li < 0 || a->lglob[li]) return;
+  if (a->lown[li] == OWN_ARRAY) {
+    bfmt(&a->text, "\tadd\tx0, x29, #%d\n", a->offs[li] + a->larrbase[li]);
+    mov_imm(a, "x1", a->larr[li]);
+    emit_elems_strings(a, struct_find(a, a->lelemst[li]), 1);
+  } else if (a->lown[li] == OWN_STRUCT) {
+    bfmt(&a->text, "\tadd\tx0, x29, #%d\n", a->offs[li]);
+    emit_struct_release(a, struct_find(a, a->lstruct[li]));
+  }
+}
+static Ty expr_type(Asm *a, Node *n);
+static int is_str_expr(Asm *a, Node *n);
 /* is `n` a slice-valued expression? a slice local/param, an array literal, or
  * string.split(...) — and its element class via elemf, elems out-params */
 static int is_slice_expr(Asm *a, Node *n, int *elemf, int *elems) {
@@ -1464,7 +1631,19 @@ static int is_slice_expr(Asm *a, Node *n, int *elemf, int *elems) {
     if (i >= 0 && a->lslice[i]) { if (elemf) *elemf = a->lelemf[i]; if (elems) *elems = a->lelems[i]; return 1; }
     return 0;
   }
-  if (n->kind == ND_ARRAYLIT) return 1; /* element class inferred at use */
+  if (n->kind == ND_ARRAYLIT) { /* an untyped literal has its elements' type (F49) */
+    for (int i = 0; elemf && i < n->nkids; i++)
+      if (expr_type(a, n->kids[i]) == T_FLOAT) *elemf = 1;
+    if (elems && n->nkids) *elems = is_str_expr(a, n->kids[0]);
+    return 1;
+  }
+  if (n->kind == ND_MEMBER) { /* a `[N]T` or `[]T` field */
+    Node *ft = member_field_type(a, n);
+    if (!type_is_slice(ft)) return 0;
+    if (elemf) *elemf = type_is_float(slice_elem_type(ft));
+    if (elems) *elems = type_is_string(slice_elem_type(ft));
+    return 1;
+  }
   /* xs[lo..<hi] — a sub-slice of a slice keeps the element class */
   if (n->kind == ND_INDEX && n->nkids > 1 && n->kids[1]->kind == ND_RANGE)
     return is_slice_expr(a, n->kids[0], elemf, elems);
@@ -1684,6 +1863,10 @@ static int slice_elem_bool(Asm *a, Node *n) {
   if (n->kind == ND_ARRAYLIT) return n->nkids > 0 && is_bool_expr(a, n->kids[0]);
   if (n->kind == ND_INDEX && n->nkids > 1 && n->kids[1]->kind == ND_RANGE)
     return slice_elem_bool(a, n->kids[0]);
+  if (n->kind == ND_MEMBER) {
+    Node *ft = member_field_type(a, n);
+    return type_is_slice(ft) && type_is_bool(slice_elem_type(ft));
+  }
   if (n->kind == ND_CALL) {
     Node *rt = n->kids[0]->kind == ND_IDENT ? func_ret_type(a, n) : method_ret_type(a, n);
     return type_is_slice(rt) && type_is_bool(slice_elem_type(rt));
@@ -1691,6 +1874,7 @@ static int slice_elem_bool(Asm *a, Node *n) {
   return 0;
 }
 /* the sized numeric type of a slice/array expression's elements, or len 0 */
+static Token num_ty(Asm *a, Node *n);
 static Token slice_elem_nty(Asm *a, Node *n) {
   if (n->kind == ND_IDENT) {
     int i = local_idx(a, n->tok);
@@ -1698,7 +1882,15 @@ static Token slice_elem_nty(Asm *a, Node *n) {
   }
   if (n->kind == ND_INDEX && n->nkids > 1 && n->kids[1]->kind == ND_RANGE)
     return slice_elem_nty(a, n->kids[0]);
-  return (Token){0};
+  if (n->kind == ND_ARRAYLIT) /* the first element with a sized type (F49) */
+    for (int i = 0; i < n->nkids; i++) {
+      Token t = num_ty(a, n->kids[i]);
+      if (t.len) return t;
+    }
+  Node *t = n->kind == ND_MEMBER ? member_field_type(a, n)
+          : n->kind != ND_CALL ? NULL
+          : n->kids[0]->kind == ND_IDENT ? func_ret_type(a, n) : method_ret_type(a, n);
+  return type_is_slice(t) ? type_nty(slice_elem_type(t)) : (Token){0};
 }
 static Token func_ret_nty(Asm *a, Token name) {
   for (int i = 0; i < a->nfn; i++)
@@ -1925,6 +2117,8 @@ static void gen_as(Asm *a, Node *n, Ty want) {
 /* the frame slots a struct literal used as a value is built in */
 static Token slit_name(void) { return tok_lit("slit#"); }
 static void gen_struct_build(Asm *a, StructI *s, Node *lit);
+static void gen_slice(Asm *a, Node *n);
+static void emit_index_check(Asm *a, const char *ireg, const char *lreg, Token at);
 /* Put the address of a struct value in x0: a local or `self` (inline, or the
  * pointer its slot holds), a field of struct type (its base's address plus
  * the field's offset), or a struct literal, built in frame slots of its own
@@ -1951,6 +2145,18 @@ static void load_struct_addr(Asm *a, Node *n) {
       emit_add_off(a, "x0", field_byte_off(a, bs, fi));
       return;
     }
+  }
+  if (n->kind == ND_INDEX && n->nkids > 1 && n->kids[1]->kind != ND_RANGE &&
+      slice_elem_struct(a, n->kids[0])) { /* an element: ptr + i * its words, checked */
+    long ew = struct_words(a, slice_elem_struct(a, n->kids[0]));
+    gen_slice(a, n->kids[0]);
+    bput(&a->text, "\tstp\tx0, x1, [sp, #-16]!\n");
+    gen_expr(a, n->kids[1]);
+    bput(&a->text, "\tmov\tx2, x0\n\tldp\tx0, x1, [sp], #16\n");
+    emit_index_check(a, "x2", "x1", n->tok);
+    mov_imm(a, "x9", ew * 8);
+    bput(&a->text, "\tmul\tx2, x2, x9\n\tadd\tx0, x0, x2\n");
+    return;
   }
   if (n->kind == ND_CALL && call_ret_struct(a, n) && decl_find(a, n, sret_name()) >= 0) {
     if (n->kids[0]->kind == ND_IDENT) gen_call_func(a, n);
@@ -2808,6 +3014,81 @@ static void emit_array_copy(Asm *a, long long n) {
   bfmt(&a->text, "\tadd\tx4, x4, #1\n\tb\tLac%d\nLac%d:\n", top, done);
 }
 
+/* the frame slots an array literal used as a value is built in */
+static Token alit_name(void) { return tok_lit("alit#"); }
+static void gen_struct_build(Asm *a, StructI *s, Node *lit);
+static void emit_words_zero(Asm *a, long n);
+/* Write array literal `lit`'s elements into the storage whose address is at
+ * [sp] (left there), element i at i times its words, and zero the rest up to
+ * `total` elements. `et` is the element type the literal meets (NULL: its
+ * own, F49). A struct literal element is built in place, a struct value
+ * copied (its strings retained); a scalar is computed in the element type, so
+ * an f32 element holds a single and a u8 one a byte; a string is a reference
+ * of its own (an array never releases it, as before). */
+static void gen_array_elems(Asm *a, Node *lit, Node *et, long long total) {
+  StructI *es = et ? type_struct(a, et) : slice_elem_struct(a, lit);
+  long ew = es ? struct_words(a, es) : 1;
+  int ef = 0;
+  if (et) ef = type_is_float(et);
+  else for (int i = 0; i < lit->nkids; i++) ef = ef || expr_type(a, lit->kids[i]) == T_FLOAT;
+  Token en = et ? type_nty(et) : slice_elem_nty(a, lit);
+  if (et && !es && et->kind != ND_TYPE_NAME) {
+    unsupported(a, lit->tok, "an array of this element type");
+    return;
+  }
+  for (int i = 0; i < lit->nkids; i++) {
+    Node *v = lit->kids[i];
+    long off = (long)i * ew * 8;
+    if (es) {
+      if (v->kind == ND_STRUCTLIT && struct_find(a, value_struct(a, v)) == es) {
+        bput(&a->text, "\tldr\tx0, [sp]\n");
+        emit_add_off(a, "x0", off);
+        bput(&a->text, "\tstr\tx0, [sp, #-16]!\n");
+        gen_struct_build(a, es, v);
+        bput(&a->text, "\tadd\tsp, sp, #16\n");
+      } else if (struct_find(a, expr_struct(a, v)) == es) {
+        load_struct_addr(a, v);
+        bput(&a->text, "\tldr\tx1, [sp]\n");
+        emit_add_off(a, "x1", off);
+        emit_struct_copy(a, es, 0);
+      } else {
+        unsupported(a, v->tok, "this array element");
+        return;
+      }
+      continue;
+    }
+    if (ef) {
+      gen_as(a, v, T_FLOAT);
+      emit_round_f32(a, en);
+      bput(&a->text, "\tldr\tx9, [sp]\n");
+      emit_mem(a, "str", "d0", "x9", off);
+    } else {
+      gen_expr(a, v);
+      emit_narrow(a, en);
+      bput(&a->text, "\tldr\tx9, [sp]\n");
+      emit_mem(a, "str", "x0", "x9", off);
+    }
+  }
+  if (total > lit->nkids) {
+    bput(&a->text, "\tldr\tx1, [sp]\n");
+    emit_add_off(a, "x1", (long)lit->nkids * ew * 8);
+    emit_words_zero(a, (long)(total - lit->nkids) * ew);
+  }
+}
+static void emit_local_release(Asm *a, int li);
+/* An array literal used as a value (indexed, iterated, passed, assigned):
+ * built in frame slots of its own, its elements of type `et` when the place
+ * it goes says (NULL: its own); {ptr, len} → x0, x1. Struct elements that
+ * own strings are given up when it is built again, or on return. */
+static void gen_arraylit_temp(Asm *a, Node *lit, Node *et) {
+  int li = decl_find(a, lit, alit_name());
+  if (li < 0) { unsupported(a, lit->tok, "this array literal here"); return; }
+  if (a->lown[li] == OWN_ARRAY) emit_local_release(a, li);
+  bfmt(&a->text, "\tadd\tx0, x29, #%d\n\tstr\tx0, [sp, #-16]!\n", a->offs[li]);
+  gen_array_elems(a, lit, et, lit->nkids);
+  bput(&a->text, "\tldr\tx0, [sp], #16\n");
+  mov_imm(a, "x1", lit->nkids);
+}
 /* evaluate a slice-valued expression: ptr → x0, len → x1 */
 static void gen_slice(Asm *a, Node *n) {
   if (n->kind == ND_IDENT) {
@@ -2842,7 +3123,26 @@ static void gen_slice(Asm *a, Node *n) {
     bput(&a->text, "\tldp\tx3, x4, [sp], #16\n"); /* x3 = ptr, x4 = len */
     emit_slice_check(a, "x2", "x0", "x4", n->tok);
     bput(&a->text, "\tsub\tx1, x0, x2\n");      /* len = hi - lo */
-    bput(&a->text, "\tadd\tx0, x3, x2, lsl #3\n"); /* ptr += lo * 8 */
+    int ew = slice_stride(a, n->kids[0]);
+    if (ew == 1) bput(&a->text, "\tadd\tx0, x3, x2, lsl #3\n"); /* ptr += lo * 8 */
+    else { /* ...times a struct element's words */
+      mov_imm(a, "x9", (long long)ew * 8);
+      bput(&a->text, "\tmul\tx2, x2, x9\n\tadd\tx0, x3, x2\n");
+    }
+    return;
+  }
+  /* a `[N]T` field is a view of its words; a `[]T` field holds one */
+  if (n->kind == ND_MEMBER && type_is_slice(member_field_type(a, n))) {
+    Node *ft = member_field_type(a, n);
+    StructI *bs = struct_find(a, expr_struct(a, n->kids[0]));
+    load_struct_addr(a, n->kids[0]);
+    emit_add_off(a, "x0", field_byte_off(a, bs, field_index(bs, n->tok)));
+    if (ft->kind == ND_TYPE_ARRAY) mov_imm(a, "x1", array_decl_len(a, ft));
+    else bput(&a->text, "\tldr\tx1, [x0, #8]\n\tldr\tx0, [x0]\n");
+    return;
+  }
+  if (n->kind == ND_ARRAYLIT) { /* built in slots of its own */
+    gen_arraylit_temp(a, n, NULL);
     return;
   }
   if (n->kind == ND_CALL && type_is_slice(func_ret_type(a, n))) {
@@ -3115,7 +3415,12 @@ static Node *call_param_type(Asm *a, Node *call, int argn) {
   int k = argn + (c->kind == ND_MEMBER && ps->nkids && name_is(ps->kids[0]->tok, "self"));
   return k < ps->nkids ? decl_type(ps->kids[k]) : NULL;
 }
-
+/* a slice argument: {ptr, len} → x0, x1 (an array literal built in the
+ * parameter's element type, so a `[]f32` one holds singles) */
+static void gen_slice_arg(Asm *a, Node *call, int argn, Node *v) {
+  if (v->kind == ND_ARRAYLIT) gen_arraylit_temp(a, v, slice_elem_type(call_param_type(a, call, argn)));
+  else gen_slice(a, v);
+}
 static void gen_call_func(Asm *a, Node *call) {
   /* only a direct call to a named function lowers to `bl _name`; a method call
    * here (try s.toFloat(), catch on p.area()) used to branch to an unrelated
@@ -3179,7 +3484,7 @@ static void gen_call_func(Asm *a, Node *call) {
     Node *v = call->kids[i]->kids[call->kids[i]->nkids - 1];
     if (!ptr_sink_ok(a, call_param_type(a, call, argn), v)) return;
     if (is_slice_expr(a, v, NULL, NULL)) { /* slice → 2 int regs {ptr,len} */
-      gen_slice(a, v);       /* ptr→x0, len→x1 */
+      gen_slice_arg(a, call, argn, v); /* ptr→x0, len→x1 */
       push_x0(a); wreg[nw] = ii++; wf[nw++] = 0;
       bput(&a->text, "\tmov\tx0, x1\n"); push_x0(a); wreg[nw] = ii++; wf[nw++] = 0;
     } else {
@@ -3270,7 +3575,7 @@ static void gen_method_call(Asm *a, Node *call) {
     if (!ptr_sink_ok(a, call_param_type(a, call, pidx - has_self), v)) return;
     if (nw >= 30) { unsupported(a, v->tok, "a call with this many arguments"); return; }
     if (is_slice_expr(a, v, NULL, NULL)) { /* slice → 2 int regs {ptr,len} */
-      gen_slice(a, v);
+      gen_slice_arg(a, call, pidx - has_self, v);
       push_x0(a); wreg[nw] = ii++; wf[nw++] = 0;
       bput(&a->text, "\tmov\tx0, x1\n"); push_x0(a); wreg[nw] = ii++; wf[nw++] = 0;
     } else {
@@ -3637,7 +3942,7 @@ static void gen_addr(Asm *a, Node *e, Token at) {
   int local = e->kind == ND_IDENT || e->kind == ND_SELF;
   Node *t = place_tnode(a, e);
   PtK k = ptee_kind(a, t);
-  if (!k.ok || (!local && k.st.len && e->kind != ND_MEMBER)) {
+  if (!k.ok || (!local && k.st.len && e->kind != ND_MEMBER && e->kind != ND_INDEX)) {
     unsupported(a, at, "taking the address of this value");
     return;
   }
@@ -3687,7 +3992,12 @@ static void gen_addr(Asm *a, Node *e, Token at) {
     gen_expr(a, e->kids[1]);
     bput(&a->text, "\tmov\tx2, x0\n\tldp\tx0, x1, [sp], #16\n");
     emit_index_check(a, "x2", "x1", e->tok);
-    bput(&a->text, "\tadd\tx0, x0, x2, lsl #3\n");
+    int ew = slice_stride(a, e->kids[0]); /* a struct element is its words */
+    if (ew == 1) bput(&a->text, "\tadd\tx0, x0, x2, lsl #3\n");
+    else {
+      mov_imm(a, "x9", (long long)ew * 8);
+      bput(&a->text, "\tmul\tx2, x2, x9\n\tadd\tx0, x0, x2\n");
+    }
     return;
   }
   unsupported(a, at, "taking the address of this value");
@@ -4218,6 +4528,10 @@ static void gen_expr_node(Asm *a, Node *n) {
       if (mk.size < 0) { unsupported(a, n->tok, "indexing a `[*]T` of this type"); return; }
       int elemf = 0, elems = 0;
       if (!is_slice_expr(a, n->kids[0], &elemf, &elems)) { unsupported(a, n->tok, "indexing this value"); return; }
+      if (slice_elem_struct(a, n->kids[0])) { /* its words: its users take its address */
+        unsupported(a, n->tok, "a struct value here");
+        return;
+      }
       gen_slice(a, n->kids[0]);        /* ptr → x0, len → x1 */
       bput(&a->text, "\tstp\tx0, x1, [sp, #-16]!\n");
       gen_expr(a, n->kids[1]);          /* index → x0 */
@@ -4554,8 +4868,41 @@ static void gen_field_init(Asm *a, StructI *s, int k, Node *val) {
     emit_struct_copy(a, fs, 0);
     return;
   }
-  if (ft && (ft->kind == ND_TYPE_ARRAY || ft->kind == ND_TYPE_SLICE)) {
-    unsupported(a, val->tok, "an array or slice struct field");
+  if (ft && ft->kind == ND_TYPE_ARRAY) { /* the elements, inline */
+    long long cnt = array_decl_len(a, ft);
+    Node *et = slice_elem_type(ft);
+    if (!cnt || (et && et->kind == ND_TYPE_ARRAY)) {
+      unsupported(a, val->tok, "an array field of this type");
+      return;
+    }
+    if (val->kind == ND_ARRAYLIT) { /* built in place; what it leaves out is zero */
+      if (val->nkids > cnt) { unsupported(a, val->tok, "more values than this array holds"); return; }
+      bput(&a->text, "\tldr\tx0, [sp]\n");
+      emit_add_off(a, "x0", off);
+      bput(&a->text, "\tstr\tx0, [sp, #-16]!\n");
+      gen_array_elems(a, val, et, cnt);
+      bput(&a->text, "\tadd\tsp, sp, #16\n");
+      return;
+    }
+    if (!is_slice_expr(a, val, NULL, NULL)) {
+      unsupported(a, val->tok, "this value for an array field");
+      return;
+    }
+    gen_slice(a, val); /* another array value: its elements copied in */
+    bput(&a->text, "\tldr\tx3, [sp]\n");
+    emit_add_off(a, "x3", off);
+    emit_array_copy_s(a, cnt, type_struct(a, et), 1);
+    return;
+  }
+  if (ft && ft->kind == ND_TYPE_SLICE) { /* a view of a slice the caller owns */
+    if (val->kind == ND_ARRAYLIT || !is_slice_expr(a, val, NULL, NULL)) {
+      unsupported(a, val->tok, "this value for a `[]T` field");
+      return;
+    }
+    gen_slice(a, val);
+    bput(&a->text, "\tldr\tx9, [sp]\n");
+    emit_mem(a, "str", "x0", "x9", off);
+    emit_mem(a, "str", "x1", "x9", off + 8);
     return;
   }
   if (is_opt_expr(a, val)) { /* a field is one word here: it would get the flag */
@@ -4726,7 +5073,17 @@ static void gen_vardecl(Asm *a, Node *n, int li) {
       unsupported(a, n->tok, "more values than this array holds");
       return;
     }
-    if (init && init->kind == ND_ARRAYLIT) {
+    StructI *es = struct_find(a, a->lelemst[li]);
+    if (a->lown[li] == OWN_ARRAY) emit_local_release(a, li); /* run again: last time's */
+    if (init && init->kind == ND_ARRAYLIT && es) { /* elements of a struct type */
+      long long cnt = alen > init->nkids ? alen : init->nkids;
+      bfmt(&a->text, "\tadd\tx0, x29, #%d\n\tstr\tx0, [sp, #-16]!\n", off + 16);
+      gen_array_elems(a, init, slice_elem_type(dt), cnt);
+      bput(&a->text, "\tldr\tx0, [sp], #16\n");
+      bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off);
+      mov_imm(a, "x1", cnt);
+      bfmt(&a->text, "\tstr\tx1, [x29, #%d]\n", off + 8);
+    } else if (init && init->kind == ND_ARRAYLIT) {
       int backing = off + 16; /* backing region follows the {ptr,len} header */
       for (int i = 0; i < init->nkids; i++) {
         if (a->lelemf[li]) {
@@ -4753,7 +5110,7 @@ static void gen_vardecl(Asm *a, Node *n, int li) {
       int backing = off + 16;
       gen_slice(a, init);                 /* {ptr,len} → x0,x1 */
       bfmt(&a->text, "\tadd\tx3, x29, #%d\n", backing);
-      emit_array_copy(a, a->larr[li]);
+      emit_array_copy_s(a, a->larr[li], es, 1); /* released above: the copy's own */
       bfmt(&a->text, "\tadd\tx0, x29, #%d\n\tstr\tx0, [x29, #%d]\n", backing, off);
       mov_imm(a, "x1", a->larr[li]);
       bfmt(&a->text, "\tstr\tx1, [x29, #%d]\n", off + 8);
@@ -4766,6 +5123,10 @@ static void gen_vardecl(Asm *a, Node *n, int li) {
        * them (§3). Storing {NULL, 0} instead made `.len` 0 and every index
        * a read through a null pointer. */
       int backing = off + 16;
+      if (es) { /* N structs' words */
+        bfmt(&a->text, "\tadd\tx1, x29, #%d\n", backing);
+        emit_words_zero(a, alen * struct_words(a, es));
+      } else
       for (long long i = 0; i < alen; i++)
         bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", backing + (int)i * 8);
       bfmt(&a->text, "\tadd\tx0, x29, #%d\n\tstr\tx0, [x29, #%d]\n", backing, off);
@@ -4956,6 +5317,28 @@ static void gen_stmt(Asm *a, Node *n) {
         StructI *s = st.len ? struct_find(a, st) : NULL;
         int fi = s ? field_index(s, mem->tok) : -1;
         Node *fty = fi >= 0 ? s->ftype[fi] : NULL;
+        if (fty && type_is_slice(fty) && n->tok.kind == TOK_EQ) {
+          /* `g.cells = xs`: a `[N]T` field takes a copy of the elements, a
+           * `[]T` field the view */
+          Node *rhs = n->kids[1];
+          if (!is_slice_expr(a, rhs, NULL, NULL) ||
+              (rhs->kind == ND_ARRAYLIT && fty->kind == ND_TYPE_SLICE)) {
+            unsupported(a, n->tok, "this value for an array field");
+            return;
+          }
+          if (rhs->kind == ND_ARRAYLIT) gen_arraylit_temp(a, rhs, slice_elem_type(fty));
+          else gen_slice(a, rhs);
+          bput(&a->text, "\tstp\tx0, x1, [sp, #-16]!\n");
+          load_struct_addr(a, mem->kids[0]);
+          emit_add_off(a, "x0", field_byte_off(a, s, fi));
+          if (fty->kind == ND_TYPE_SLICE) {
+            bput(&a->text, "\tldp\tx1, x2, [sp], #16\n\tstr\tx1, [x0]\n\tstr\tx2, [x0, #8]\n");
+            return;
+          }
+          bput(&a->text, "\tmov\tx3, x0\n\tldp\tx0, x1, [sp], #16\n");
+          emit_array_copy_s(a, array_decl_len(a, fty), type_struct(a, slice_elem_type(fty)), 2);
+          return;
+        }
         if (fty && (fty->kind == ND_TYPE_ARRAY || fty->kind == ND_TYPE_SLICE ||
                     type_struct(a, fty))) {
           unsupported(a, n->tok, "this assignment to an aggregate field");
@@ -5041,6 +5424,9 @@ static void gen_stmt(Asm *a, Node *n) {
       /* assigning to an array copies the elements into its own storage (§5) */
       if (li >= 0 && a->lslice[li] && n->tok.kind == TOK_EQ) {
         if (!is_slice_expr(a, n->kids[1], NULL, NULL)) { unsupported(a, n->tok, "this slice assignment"); return; }
+        if (n->kids[1]->kind == ND_ARRAYLIT) /* a literal in the local's element type */
+          gen_arraylit_temp(a, n->kids[1], a->ldecl[li] ? slice_elem_type(decl_type(a->ldecl[li])) : NULL);
+        else
         gen_slice(a, n->kids[1]);                       /* {ptr,len} → x0,x1 */
         if (!a->larr[li]) { /* a slice is a view: it takes the new {ptr,len} */
           emit_local_ldst(a, "str", "x0", li, 0);
@@ -5048,7 +5434,7 @@ static void gen_stmt(Asm *a, Node *n) {
           return;
         }
         emit_local_ldst(a, "ldr", "x3", li, 0); /* this array's storage */
-        emit_array_copy(a, a->larr[li]);
+        emit_array_copy_s(a, a->larr[li], struct_find(a, a->lelemst[li]), 2);
         return;
       }
       if (li >= 0 && a->lown[li] == OWN_OPTSTR && n->tok.kind == TOK_EQ) {
@@ -5167,14 +5553,33 @@ static void gen_stmt(Asm *a, Node *n) {
           unsupported(a, n->tok, "this returned slice");
           return;
         }
+        Node *ret_et = slice_elem_type(a->cur_ret_type);
+        if (n->kids[0]->kind == ND_ARRAYLIT && a->cur_sret > 0) {
+          /* `return [k, k * 2, k * 3]`: built in the caller's storage, what
+           * it leaves out zero */
+          int sl = loff(a, decl_find(a, a->cur_fn, sret_name()));
+          if (n->kids[0]->nkids > a->cur_sret) {
+            unsupported(a, n->tok, "more values than this array holds");
+            return;
+          }
+          bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tstr\tx0, [sp, #-16]!\n", sl);
+          gen_array_elems(a, n->kids[0], ret_et, a->cur_sret);
+          bput(&a->text, "\tldr\tx0, [sp], #16\n");
+          mov_imm(a, "x1", a->cur_sret);
+        } else if (n->kids[0]->kind == ND_ARRAYLIT) {
+          /* a `[]T` result is a view, and the literal's storage is this frame */
+          unsupported(a, n->tok, "returning an array literal as a `[]T` (return a `[N]T`)");
+          return;
+        } else {
         /* the value first, then the defers (F47): they may change it */
         gen_slice(a, n->kids[0]);
         if (a->cur_sret > 0) { /* into the caller's storage, saved from x8 */
           int sl = loff(a, decl_find(a, a->cur_fn, sret_name()));
           bfmt(&a->text, "\tldr\tx3, [x29, #%d]\n", sl);
-          emit_array_copy(a, a->cur_sret);
+          emit_array_copy_s(a, a->cur_sret, type_struct(a, ret_et), 1);
           bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n", sl);
           mov_imm(a, "x1", a->cur_sret);
+        }
         }
         bput(&a->text, "\tstp\tx0, x1, [sp, #-16]!\n");
         emit_defers(a, 0);
@@ -5297,19 +5702,28 @@ static void gen_stmt(Asm *a, Node *n) {
       /* for x in <slice>: [elem, index, ptr, len] at the loop var's base */
       if (pat->kind == ND_IDENT && iter->kind != ND_RANGE &&
           is_slice_expr(a, iter, NULL, NULL)) {
-        int base = loff(a, lv);
+        /* [elem, index, ptr, len]; a struct element is its words */
+        StructI *es = lv >= 0 ? struct_find(a, a->lstruct[lv]) : NULL;
+        int ew = es ? struct_words(a, es) : 1;
+        int base = loff(a, lv), ix = base + ew * 8;
         int elemf = lv >= 0 && a->lfloat[lv];
         int s = a->label++, e = a->loops[fi].brk;
-        gen_slice(a, iter); /* ptr→x0, len→x1 */
-        bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", base + 16); /* ptr */
-        bfmt(&a->text, "\tstr\tx1, [x29, #%d]\n", base + 24); /* len */
-        bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", base + 8);  /* index = 0 */
+        if (iter->kind == ND_ARRAYLIT) gen_arraylit_temp(a, iter, NULL);
+        else gen_slice(a, iter); /* ptr→x0, len→x1 */
+        bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", ix + 8); /* ptr */
+        bfmt(&a->text, "\tstr\tx1, [x29, #%d]\n", ix + 16); /* len */
+        bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", ix);  /* index = 0 */
         bfmt(&a->text, "Lfs%d:\n", s);
-        bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tldr\tx1, [x29, #%d]\n\tcmp\tx0, x1\n", base + 8, base + 24);
+        bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tldr\tx1, [x29, #%d]\n\tcmp\tx0, x1\n", ix, ix + 16);
         bfmt(&a->text, "\tb.ge\tLbrk%d\n", e);
         /* elem = ptr[index] */
-        bfmt(&a->text, "\tldr\tx2, [x29, #%d]\n\tldr\tx3, [x29, #%d]\n", base + 16, base + 8);
-        if (elemf) bfmt(&a->text, "\tldr\td0, [x2, x3, lsl #3]\n\tstr\td0, [x29, #%d]\n", base);
+        bfmt(&a->text, "\tldr\tx2, [x29, #%d]\n\tldr\tx3, [x29, #%d]\n", ix + 8, ix);
+        if (es) { /* a copy of the element, its strings its own */
+          mov_imm(a, "x9", (long long)ew * 8);
+          bfmt(&a->text, "\tmul\tx3, x3, x9\n\tadd\tx0, x2, x3\n\tadd\tx1, x29, #%d\n", base);
+          emit_struct_copy(a, es, a->lown[lv] != OWN_NONE);
+        }
+        else if (elemf) bfmt(&a->text, "\tldr\td0, [x2, x3, lsl #3]\n\tstr\td0, [x29, #%d]\n", base);
         else if (lv >= 0 && a->lown[lv] == OWN_STR) { /* a reference of its own */
           bput(&a->text, "\tldr\tx0, [x2, x3, lsl #3]\n");
           emit_retain(a);
@@ -5320,7 +5734,7 @@ static void gen_stmt(Asm *a, Node *n) {
         gen_block(a, body);
         a->nvis = sv;
         bfmt(&a->text, "Lcnt%d:\n", a->loops[fi].cont);
-        bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tadd\tx0, x0, #1\n\tstr\tx0, [x29, #%d]\n", base + 8, base + 8);
+        bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tadd\tx0, x0, #1\n\tstr\tx0, [x29, #%d]\n", ix, ix);
         bfmt(&a->text, "\tb\tLfs%d\n", s);
         bfmt(&a->text, "Lbrk%d:\n", e);
         loop_close(a, fi);
@@ -5643,11 +6057,13 @@ static void collect_kids(Asm *a, Node *n) {
 /* the locals a struct literal built in place needs: its values' (a nested
  * literal is built in place too), but no slots for itself */
 static void collect_lit_inplace(Asm *a, Node *lit) {
-  for (int i = 1; i < lit->nkids; i++) {
+  for (int i = lit->kind == ND_STRUCTLIT ? 1 : 0; i < lit->nkids; i++) {
     Node *f = lit->kids[i];
     Node *v = f->kind == ND_FIELDINIT && f->nkids ? f->kids[0] : f;
-    if (v->kind == ND_STRUCTLIT && struct_find(a, value_struct(a, v))) collect_lit_inplace(a, v);
-    else collect_locals(a, v);
+    if ((v->kind == ND_STRUCTLIT && struct_find(a, value_struct(a, v))) || v->kind == ND_ARRAYLIT)
+      collect_lit_inplace(a, v); /* an element, or an array field's literal, too */
+    else
+      collect_locals(a, v);
   }
 }
 /* a `let`/`var`: its initializer is read in the enclosing scope, so the new
@@ -5680,7 +6096,8 @@ static void collect_vardecl(Asm *a, Node *n) {
    * block arm's `let` — so classifying this one can see their types */
   if (a->glob_mode)
     ; /* a top-level initializer is data, not code */
-  else if (init && init->kind == ND_STRUCTLIT && struct_find(a, value_struct(a, init)))
+  else if (init && ((init->kind == ND_STRUCTLIT && struct_find(a, value_struct(a, init))) ||
+                     init->kind == ND_ARRAYLIT))
     collect_lit_inplace(a, init); /* built in the local's own words */
   else if (init)
     collect_locals(a, init);
@@ -5716,20 +6133,32 @@ static void collect_vardecl(Asm *a, Node *n) {
     /* a copy of another array value owns storage of its own (§5) */
     long long src = (!alen && init && init->kind != ND_ARRAYLIT) ? array_value_len(a, init) : 0;
     if (src > backing) backing = (int)src;
-    li = decl_add(a, n, n->tok, 2 + backing, (Token){0}, 0);
+    /* an element of a struct type is that struct's words, inline */
+    Node *et = slice_elem_type(type);
+    StructI *es = et ? type_struct(a, et) : init ? slice_elem_struct(a, init) : NULL;
+    int ew = es ? struct_words(a, es) : 1;
+    li = decl_add(a, n, n->tok, 2 + backing * ew, (Token){0}, 0);
     if (li < 0) return;
     a->lslice[li] = 1;
     a->larr[li] = alen ? alen
                 : (init && init->kind == ND_ARRAYLIT && !type) ? init->nkids : src;
-    Node *et = slice_elem_type(type);
+    a->lelemst[li] = es ? es->name : (Token){0};
+    if (es && a->larr[li] > 0 && struct_owns_strings(a, es)) { /* an array value owns them */
+      a->lown[li] = OWN_ARRAY;
+      a->larrbase[li] = 16;
+    }
     a->lelemf[li] = type_is_float(et);
     a->lelemn[li] = type_nty(et);
     a->lelems[li] = type_is_string(et) ||
                     (init && init->kind == ND_ARRAYLIT && init->nkids > 0 &&
                      is_str_expr(a, init->kids[0]));
     a->lelemb[li] = et ? type_is_bool(et) : (init && slice_elem_bool(a, init));
-    if (init && init->kind == ND_ARRAYLIT && init->nkids > 0)
-      a->lelemf[li] = a->lelemf[li] || expr_type(a, init->kids[0]) == T_FLOAT;
+    if (init && init->kind == ND_ARRAYLIT && !et) { /* a float anywhere makes it [N]f64 (F49) */
+      int ef = 0;
+      is_slice_expr(a, init, &ef, NULL);
+      a->lelemf[li] = a->lelemf[li] || ef;
+      a->lelemn[li] = slice_elem_nty(a, init);
+    }
     /* untyped `let sl = xs[1..<3]` inherits the source slice's element class */
     if (!et && init && init->kind != ND_ARRAYLIT) {
       int ef = 0, es = 0;
@@ -5889,9 +6318,12 @@ static void collect_locals(Asm *a, Node *n) {
           li = decl_add(a, n, v, 1, (Token){0}, 0);
           decl_add(a, n, str_cursor_name(n), 1, (Token){0}, 0);
         } else if (iter->kind != ND_RANGE && is_slice_expr(a, iter, NULL, NULL)) {
-          /* for x in slice: reserve [elem, index, ptr, len] off one base */
-          li = decl_add(a, n, v, 4, (Token){0}, 0);
-          if (li >= 0) {
+          /* for x in slice: reserve [elem, index, ptr, len] off one base;
+           * a struct element is its words, a copy the variable owns */
+          StructI *es = slice_elem_struct(a, iter);
+          li = decl_add(a, n, v, es ? struct_words(a, es) + 3 : 4, es ? es->name : (Token){0}, 0);
+          if (li >= 0 && es && struct_owns_strings(a, es)) a->lown[li] = OWN_STRUCT;
+          if (li >= 0 && !es) {
             int ef = 0, es = 0;
             is_slice_expr(a, iter, &ef, &es);
             a->lfloat[li] = ef;
@@ -5909,13 +6341,26 @@ static void collect_locals(Asm *a, Node *n) {
         return;
       }
       break;
-    case ND_RETURN: /* a returned struct literal is built in the caller's storage */
-      if (a->cur_sret_s && n->nkids && n->kids[0]->kind == ND_STRUCTLIT &&
-          struct_find(a, value_struct(a, n->kids[0])) == a->cur_sret_s) {
+    case ND_RETURN: /* a returned struct or array literal is built in the caller's storage */
+      if ((a->cur_sret_s && n->nkids && n->kids[0]->kind == ND_STRUCTLIT &&
+           struct_find(a, value_struct(a, n->kids[0])) == a->cur_sret_s) ||
+          (a->cur_sret > 0 && n->nkids && n->kids[0]->kind == ND_ARRAYLIT)) {
         collect_lit_inplace(a, n->kids[0]);
         return;
       }
       break;
+    case ND_ARRAYLIT: { /* a literal used as a value is built in slots of its own */
+      StructI *es = slice_elem_struct(a, n);
+      int ew = es ? struct_words(a, es) : 1;
+      int li = decl_add(a, n, alit_name(), n->nkids * ew > 0 ? n->nkids * ew : 1, (Token){0}, 0);
+      if (li >= 0 && es && struct_owns_strings(a, es)) {
+        a->lown[li] = OWN_ARRAY;
+        a->lelemst[li] = es->name;
+        a->larr[li] = n->nkids;
+      }
+      collect_lit_inplace(a, n);
+      return;
+    }
     case ND_STRUCTLIT: { /* a literal used as a value is built in slots of its own */
       StructI *s = struct_find(a, value_struct(a, n));
       if (!s) break;
@@ -5926,7 +6371,16 @@ static void collect_locals(Asm *a, Node *n) {
     }
     case ND_CALL: { /* a call returning `[N]T` writes it into N slots of ours */
       long long rn = call_sret_len(a, n);
-      if (rn > 0) decl_add(a, n, sret_name(), (int)rn, (Token){0}, 0);
+      if (rn > 0) { /* N elements of its element's words; structs' strings owned */
+        Node *rt = n->kids[0]->kind == ND_IDENT ? func_ret_type(a, n) : method_ret_type(a, n);
+        StructI *es = type_struct(a, slice_elem_type(rt));
+        int li = decl_add(a, n, sret_name(), (int)rn * (es ? struct_words(a, es) : 1), (Token){0}, 0);
+        if (li >= 0 && es && struct_owns_strings(a, es)) {
+          a->lown[li] = OWN_ARRAY;
+          a->lelemst[li] = es->name;
+          a->larr[li] = rn;
+        }
+      }
       StructI *rs = call_ret_struct(a, n); /* ...and one returning a struct, its words */
       if (rs) {
         int li = decl_add(a, n, sret_name(), struct_words(a, rs), rs->name, 0);
@@ -6290,10 +6744,12 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
       /* slice param: {ptr,len} in 2 regs; a `[N]T` one also owns N slots that
        * the caller's array is copied into at entry (§5: passed by value) */
       long long alen = array_decl_len(a, pt);
-      li = decl_add(a, p, p->tok, 2 + (int)alen, (Token){0}, 0);
+      StructI *es = type_struct(a, slice_elem_type(pt));
+      li = decl_add(a, p, p->tok, 2 + (int)alen * (es ? struct_words(a, es) : 1), (Token){0}, 0);
       if (li >= 0) {
         a->lslice[li] = 1;
         a->larr[li] = alen;
+        a->lelemst[li] = es ? es->name : (Token){0}; /* borrowed: never released */
         Node *et = slice_elem_type(pt);
         a->lelemf[li] = type_is_float(et);
         a->lelemn[li] = type_nty(et);
@@ -6354,6 +6810,7 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
   /* ARC: every slot that owns a string starts empty */
   for (int li = 0; li < a->nlocals; li++) {
     if (!a->lown[li] || a->lglob[li]) continue; /* a global lives on */
+    if (a->lown[li] == OWN_ARRAY) continue; /* below, once the parameters are spilled */
     if (a->lown[li] == OWN_STRUCT) {
       StructI *ss = struct_find(a, a->lstruct[li]);
       int sw[MAXSTRW];
@@ -6410,10 +6867,17 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
     int off = a->offs[li];
     bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tldr\tx1, [x29, #%d]\n", off, off + 8);
     bfmt(&a->text, "\tadd\tx3, x29, #%d\n", off + 16);
-    emit_array_copy(a, a->larr[li]);
+    emit_array_copy_s(a, a->larr[li], struct_find(a, a->lelemst[li]), 0);
     bfmt(&a->text, "\tadd\tx0, x29, #%d\n\tstr\tx0, [x29, #%d]\n", off + 16, off);
     mov_imm(a, "x1", a->larr[li]);
     bfmt(&a->text, "\tstr\tx1, [x29, #%d]\n", off + 8);
+  }
+  /* an array of structs that owns strings starts empty: every word of its
+   * elements (a loop; the parameter registers are spilled by now) */
+  for (int li = 0; li < a->nlocals; li++) {
+    if (a->lown[li] != OWN_ARRAY || a->lglob[li]) continue;
+    bfmt(&a->text, "\tadd\tx1, x29, #%d\n", a->offs[li] + a->larrbase[li]);
+    emit_words_zero(a, a->larr[li] * struct_words(a, struct_find(a, a->lelemst[li])));
   }
   /* a struct parameter is the caller's value: copied in, words only */
   for (int i = 0; i < nparams; i++) {
@@ -6452,6 +6916,7 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
     for (int li = 0; li < a->nlocals; li++) {
       int off = a->offs[li];
       if (a->lglob[li]) continue;
+      if (a->lown[li] == OWN_ARRAY) emit_local_release(a, li);
       if (a->lown[li] == OWN_STR) {
         bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tbl\t_opo_str_release\n", off);
       } else if (a->lown[li] == OWN_OPTSTR) {
