@@ -1574,26 +1574,13 @@ else
   printf "  FAIL  emitted C still contains %s raw opossum numeric literals\n" "$badlit"
   status=1
 fi
-# the SELF-HOSTED backends must agree with the bootstrap on the same literals.
+# the SELF-HOSTED backend must agree with the bootstrap on the same literals.
 # (values stay under 65536: the self-hosted aarch64 backend still emits a single
 #  `mov #imm`, so wider immediates are a separate gap.)
-cat > $SCRATCH/opo_numlit_sh.opo <<'NUMEOF'
-profile app
-func run() -> i32 { return 1_000 + 0o755 + 0b1010 + 0xFF }
-NUMEOF
 cat > $SCRATCH/opo_numlit_shrun.opo <<'NUMEOF'
 func main(ctx: Context) { ctx.io.println(1_000 + 0o755 + 0b1010 + 0xFF) }
 NUMEOF
 shnumwant=$(./build/opo run $SCRATCH/opo_numlit_shrun.opo 2>/dev/null)
-./build/opo run selfhost/codegen.opo $SCRATCH/opo_numlit_sh.opo > $SCRATCH/opo_numlit_sh.c 2>/dev/null || true
-if cc $SCRATCH/opo_numlit_sh.c -o $SCRATCH/opo_numlit_shbin 2>/dev/null &&
-   [ "$($SCRATCH/opo_numlit_shbin)" = "$shnumwant" ]; then
-  printf "  ok    self-hosted C backend agrees on 1_000+0o755+0b1010+0xFF (%s)\n" "$shnumwant"
-else
-  printf "  FAIL  self-hosted C backend numeric literals: got %s want %s\n" \
-    "$($SCRATCH/opo_numlit_shbin 2>/dev/null)" "$shnumwant"
-  status=1
-fi
 if command -v clang >/dev/null 2>&1; then
   cat > $SCRATCH/opo_numlit_sharm.opo <<'NUMEOF'
 profile app
@@ -2606,52 +2593,6 @@ if [ "$sempipe" = "1" ]; then
   printf "  ok    sema analyzes the self-hosted front-end (frontend.opo) with no false positives\n"
 else
   printf "  FAIL  sema on frontend.opo reported problems\n"; status=1
-fi
-shcg=$(./build/opo test selfhost/codegen.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shcg" = "4" ]; then
-  printf "  ok    selfhost/codegen.opo — emits C: int/bool/string/void, control flow, structs, methods\n"
-else
-  printf "  FAIL  selfhost/codegen.opo tests: %s/4 passed\n" "$shcg"; status=1
-fi
-# END-TO-END self-hosted compiler: source → tokens → AST → C → executable
-cat > $SCRATCH/opo_sh_prog.opo <<'PROG'
-profile app
-func fib(n: i32) -> i32 { if n < 2 { return n }
-  return fib(n - 1) + fib(n - 2) }
-func run() -> i32 { return fib(10) }
-PROG
-./build/opo run selfhost/codegen.opo $SCRATCH/opo_sh_prog.opo > $SCRATCH/opo_sh_out.c 2>/dev/null || true
-if cc $SCRATCH/opo_sh_out.c -o $SCRATCH/opo_sh_bin 2>/dev/null && [ "$($SCRATCH/opo_sh_bin)" = "55" ]; then
-  printf "  ok    self-hosted compiler builds a working executable (fib(10)=55, C emitted by opossum)\n"
-else
-  printf "  FAIL  self-hosted codegen end-to-end (fib(10) != 55)\n"; status=1
-fi
-# END-TO-END with structs + methods
-cat > $SCRATCH/opo_sh_pt.opo <<'PROG'
-profile app
-struct Point { x: i32  y: i32
-  func sum(self: *Point) -> i32 { return self.x + self.y }
-  func scale(self: *Point, k: i32) -> i32 { return (self.x + self.y) * k }
-}
-func run() -> i32 { let p = Point{ x: 3, y: 4 }
-  return p.sum() + p.scale(2) }
-PROG
-./build/opo run selfhost/codegen.opo $SCRATCH/opo_sh_pt.opo > $SCRATCH/opo_sh_pt.c 2>/dev/null || true
-if cc $SCRATCH/opo_sh_pt.c -o $SCRATCH/opo_sh_ptbin 2>/dev/null && [ "$($SCRATCH/opo_sh_ptbin)" = "21" ]; then
-  printf "  ok    self-hosted compiler builds a struct/method program (Point sum+scale = 21)\n"
-else
-  printf "  FAIL  self-hosted codegen struct/method end-to-end (!= 21)\n"; status=1
-fi
-# END-TO-END with strings + println
-cat > $SCRATCH/opo_sh_hi.opo <<'PROG'
-profile app
-func run() { println("self-hosted-ok") }
-PROG
-./build/opo run selfhost/codegen.opo $SCRATCH/opo_sh_hi.opo > $SCRATCH/opo_sh_hi.c 2>/dev/null || true
-if cc $SCRATCH/opo_sh_hi.c -o $SCRATCH/opo_sh_hibin 2>/dev/null && [ "$($SCRATCH/opo_sh_hibin)" = "self-hosted-ok" ]; then
-  printf "  ok    self-hosted compiler builds a string/println program\n"
-else
-  printf "  FAIL  self-hosted codegen string/println end-to-end\n"; status=1
 fi
 # NATIVE aarch64 self-hosted backend (no C emitted): opossum → aarch64 asm → binary
 shcgarm=$(./build/opo test selfhost/codegen_arm.opo 2>/dev/null | grep -c "^ok  ")
