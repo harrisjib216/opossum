@@ -186,6 +186,10 @@ typedef struct {
    * done (F7): pairs of (ND_CALL, ND_TYPE_ARGS) */
   Node **gcall;
   int ngcall, capgcall;
+  /* the result type of an expression-bodied lambda, written into it as an
+   * ND_RET when sema is done: pairs of (ND_LAMBDA, type node) */
+  Node **lamret;
+  int nlamret, caplamret;
 } SemaTables;
 
 /* one enclosing loop, for labels and `loop` as a value (§8) */
@@ -2592,12 +2596,51 @@ static void diag_take(Diagnostics *to, const Diagnostic *e) {
  * body is checked again — a copy, as check_instantiation does — with the
  * function type in force, and what only that check finds is reported where it
  * is, in the lambda. */
+/* A backend calls a lambda without knowing what it returns but by its own
+ * guesses: a captured bool printed 1, and a `u8` result added past 255
+ * without a trap. The type sema checked its body with is written into it. */
+static void lam_result_later(Ctx *c, Node *lam, Node *tn) {
+  SemaTables *t = c->t;
+  if (!tn || c->t->inst_depth > 0 || c->d != t->main_d || find_kid_kind(lam, ND_RET)) return;
+  for (int i = 0; i < t->nlamret; i += 2)
+    if (t->lamret[i] == lam) return;
+  if (t->nlamret + 2 > t->caplamret) {
+    t->caplamret = t->caplamret ? t->caplamret * 2 : 16;
+    t->lamret = realloc(t->lamret, (size_t)t->caplamret * sizeof *t->lamret);
+  }
+  t->lamret[t->nlamret++] = lam;
+  t->lamret[t->nlamret++] = clone_type(tn, 0);
+}
+
 static void check_lambda_body(Ctx *c, Node *ftn, Node *lam, const char *what) {
   if (lam->nkids < 2 || c->t->inst_depth >= 4) return;
   Node *want[MAX_CALL_PARAMS];
   int nw = 0;
   for (int i = 0; i < ftn->nkids && nw < MAX_CALL_PARAMS; i++)
     if (ftn->kids[i]->kind != ND_RET) want[nw++] = ftn->kids[i];
+  /* an untyped parameter has the type it is checked with here, and gets it
+   * written in when sema is done, as an annotation (F49): the C backend
+   * declared `(x) => x * 3` held as a `func(i64) -> i64` with a `void x` */
+  if (c->t->inst_depth == 0 && c->d == c->t->main_d) {
+    if (lam->kids[lam->nkids - 1]->kind != ND_BLOCK) lam_result_later(c, lam, fn_type_ret(ftn));
+    Node *lps = lam->kids[0];
+    SemaTables *t = c->t;
+    for (int i = 0, k = 0; i < lps->nkids; i++) {
+      Node *p = lps->kids[i];
+      if (p->kind != ND_PARAM) continue;
+      int dup = decl_type_node(p) != NULL || k >= nw;
+      for (int j = 0; j < t->nannot && !dup; j += 2) dup = t->annot[j] == p;
+      if (!dup) {
+        if (t->nannot + 2 > t->capannot) {
+          t->capannot = t->capannot ? t->capannot * 2 : 16;
+          t->annot = realloc(t->annot, (size_t)t->capannot * sizeof *t->annot);
+        }
+        t->annot[t->nannot++] = p;
+        t->annot[t->nannot++] = clone_type(want[k], 0);
+      }
+      k++;
+    }
+  }
   Node *plain = clone_subst(lam, NULL, 0), *bound = clone_subst(lam, NULL, 0);
   Node *ps = bound->kids[0];
   for (int i = 0, k = 0; i < ps->nkids; i++) {
@@ -5904,6 +5947,11 @@ static void check(Ctx *c, Node *n) {
        * errors are not reported yet), but its constants still take the type
        * they meet: `(x: f32) => x == 0.1` compared an f64 0.1 (§6) */
       if (body && body->kind != ND_BLOCK) quiet_type(&lc, body);
+      if (body && body->kind != ND_BLOCK) {
+        Node *bt = rt ? rt : value_tnode(&lc, body, 0);
+        if (!bt) bt = type_tnode(&lc, quiet_type(&lc, body), n->tok);
+        lam_result_later(c, n, bt);
+      }
       if (rt && body && body->kind != ND_BLOCK) {
         /* `(x: i64) => x` held as a `func(i64) -> i32` */
         check_const_range(&lc, rt, body);
@@ -6390,6 +6438,16 @@ static void apply_folds(SemaTables *t) {
     node_add(callee, t->gcall[i + 1]);
   }
   free(t->gcall);
+  /* an expression-bodied lambda gets its result type: [params, ret, body] */
+  for (int i = 0; i + 1 < t->nlamret; i += 2) {
+    Node *lam = t->lamret[i], *r = node_new(ND_RET, lam->tok);
+    r->file = lam->file;
+    node_add(r, t->lamret[i + 1]);
+    node_add(lam, r);
+    lam->kids[lam->nkids - 1] = lam->kids[lam->nkids - 2];
+    lam->kids[lam->nkids - 2] = r;
+  }
+  free(t->lamret);
   /* a value first, then the conversion around it: a constant that becomes a
    * literal and also takes a type (`10 + 10` → `20` → `i8(20)`) */
   for (int pass = 0; pass < 2; pass++)

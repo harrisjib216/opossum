@@ -57,6 +57,7 @@ static int refused(const char *body) {
 static void test_matches_clang(void) {
   static const struct { const char *line; uint32_t word; } t[] = {
       {"mov x0, #7", 0xD28000E0u},
+      {"blr x9", 0xD63F0120u}, /* a call through a function value */
       {"mov w0, #0", 0x52800000u},
       {"mov x0, #-1", 0x92800000u},
       {"mov x0, #-65536", 0x929FFFE0u},
@@ -225,7 +226,7 @@ static void test_refuses_unencodable(void) {
       "\tcbz\tx0, Lnowhere\n",
       "\tcbnz\tx0, Lnowhere\n",
       "\tcbnz\tsp, L1\nL1:\n",
-      "\tblr\tx8\n",
+      "\tblr\tw8\n",
       "\tbr\tx16\n",
       /* other masks and garbage registers */
       "\tfcmp\td0, #0.0\n",

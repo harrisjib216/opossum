@@ -13694,7 +13694,7 @@ lam_rejects "a block lambda that falls off its end" E0007 8:29 '' '  let k: func
 lam_rejects "a constant result that does not fit func(i64) -> u8" E0044 8:40 '' '  let u: func(i64) -> u8 = (x: i64) => 300'
 lam_rejects "an untyped lambda parameter has the declared type" E0012 8:42 '' '  let p: func(i64) -> i64 = (x) => takes(x)'
 lam_rejects "a call through func(i64) -> i64 returned as an i32" E0012 5:55 'func bad(f: func(i64) -> i64, v: i64) -> i32 { return f(v) }' '  println(1)'
-# what stays legal (C only: the native backend has no lambdas yet)
+# what stays legal (in C, natively and through our own encoder)
 cat > $SCRATCH/opo_lamok.opo <<'PROG'
 func takes(x: i32) -> i64 { return i64(x) }
 func main() {
@@ -13708,12 +13708,14 @@ func main() {
   println(k(n))
 }
 PROG
-fo=$(./build/opo run $SCRATCH/opo_lamok.opo 2>&1 | tr '\n' ' ')
-if [ "$fo" = "63 22 23 " ]; then
-  printf "  ok    C: lambdas of their function type, and calls through one at its result type\n"
-else
-  printf "  FAIL  C: lambda accept probe printed: %s\n" "$fo"; status=1
-fi
+for b in run native obj; do
+  fo=$(./build/opo $b $SCRATCH/opo_lamok.opo 2>&1 | tr '\n' ' ')
+  if [ "$fo" = "63 22 23 " ]; then
+    printf "  ok    %s: lambdas of their function type, and calls through one at its result type\n" "$b"
+  else
+    printf "  FAIL  %s: lambda accept probe printed: %s\n" "$b" "$fo"; status=1
+  fi
+done
 
 echo
 echo "== an if expression's block runs its statements before its value (all backends) =="
@@ -15487,7 +15489,7 @@ strm_rejects "s.toInt() catch 0 (an i64)" 4:17 '  println(takes(s.toInt() catch 
 strm_rejects "s.indexOf(x) orelse 0 (an i64)" 4:17 '  println(takes(s.indexOf("0") orelse 0))'
 
 echo
-echo "== a function-typed parameter takes a function or a lambda (C) =="
+echo "== a function-typed parameter takes a function or a lambda (C, native, obj) =="
 # `apply(f: func(i64) -> i64, …)` emitted `void f`: invalid C, for every caller.
 cat > $SCRATCH/opo_fnparam.opo <<'PROG'
 struct Op { f: func(i64) -> i64 }
@@ -15505,12 +15507,14 @@ func main() {
   println(apply(op.f, 3))
 }
 PROG
-fpo=$(./build/opo run $SCRATCH/opo_fnparam.opo 2>&1 | tr '\n' ' ')
-if [ "$fpo" = "42 42 10 8 6 " ]; then
-  printf "  ok    C: functions and lambdas pass through func-typed parameters (42 42 10 8 6)\n"
-else
-  printf "  FAIL  C: func-typed parameter probe printed: %s\n" "$(echo "$fpo" | cut -c1-200)"; status=1
-fi
+for b in run native obj; do
+  fpo=$(./build/opo $b $SCRATCH/opo_fnparam.opo 2>&1 | tr '\n' ' ')
+  if [ "$fpo" = "42 42 10 8 6 " ]; then
+    printf "  ok    %s: functions and lambdas pass through func-typed parameters (42 42 10 8 6)\n" "$b"
+  else
+    printf "  FAIL  %s: func-typed parameter probe printed: %s\n" "$b" "$(echo "$fpo" | cut -c1-200)"; status=1
+  fi
+done
 
 echo
 echo "== extend methods (§9) run in every backend (C, native, obj) =="
@@ -15821,6 +15825,217 @@ func main(ctx: Context) {
 }
 PROG
 nf3 "&& and || print as bools" "true|false|false true|" $SCRATCH/opo_andor.opo
+
+echo
+echo "== lambdas and function values run natively, as in C (C, native, obj) =="
+# Native had no lambdas: `let f = (x) => …` was E9001, and so was any call
+# through a `func(A) -> R` parameter. A lambda is now a function of its own,
+# and what it captures (an integer or bool local, as C allows) is copied when
+# it is made and passed ahead of the arguments; a function value is a code
+# address called with `blr`.
+cat > $SCRATCH/opo_lam.opo <<'PROG'
+profile app
+func apply(f: func(i64) -> i64, v: i64) -> i64 { return f(v) }
+func dbl(x: i64) -> i64 { return x * 2 }
+func pick() -> func(i64) -> i64 { return dbl }
+struct Op { f: func(i64) -> i64 }
+struct P {
+  x: i64
+  y: i64
+}
+enum Color { red, green }
+func main(ctx: Context) {
+  let inc = (x: i64) => x + 1
+  let half = (x: f64) => x / 2.0
+  let big = (x: i64) => x > 10
+  let shout = (s: string) => format("{}!", s)
+  let k = 7
+  let flag = true
+  let addk = (x: i64) => x + k
+  let both = (x: i64) => flag && x > 0
+  let same = (x: i64) => flag
+  let h: func(i64) -> i64 = dbl
+  let op = Op{ f: dbl }
+  ctx.io.println(format("{} {} {} {}", inc(4), half(5.0), big(11), shout("hey")))
+  ctx.io.println(format("{} {} {}", addk(3), both(1), same(0)))
+  ctx.io.println(format("{} {} {} {} {}", apply(dbl, 21), apply(inc, 41), apply(h, 5), apply(pick(), 4), apply(op.f, 3)))
+  var n = 1
+  let addn = (x: i64) => x + n
+  n = 100
+  ctx.io.println(format("{} {}", addn(0), n))
+  let typed: func(i64) -> i64 = (x) => x * 3
+  ctx.io.println(typed(14))
+  let base = 100
+  if true {
+    let f = (v: i64) => v + base
+    ctx.io.println(f(1))
+  }
+  if true {
+    let f = (v: i64) => v * 2
+    ctx.io.println(f(21))
+  }
+  for i in 0..<3 {
+    let g = (x: i64) => x * 10 + i
+    ctx.io.println(g(i))
+  }
+  let px = (p: P) => p.x * p.y
+  let pp = P{ x: 6, y: 7 }
+  ctx.io.println(px(pp))
+  let mix = (a: i64, b: f64, c: i64) => f64(a + c) * b
+  let col = (x: i64) => Color.green
+  ctx.io.println(format("{} {}", mix(1, 0.5, 2), col(1) == Color.green))
+}
+PROG
+nf3 "lambdas, captures, function values and func-typed parameters" \
+  "5 2.5 true hey!|10 true true|42 42 10 8 6|1 100|42|101|42|0|11|22|42|1.5 true|" $SCRATCH/opo_lam.opo
+# a string a lambda makes is handed over and freed, as a function's is
+cat > $SCRATCH/opo_lam_arc.opo <<'PROG'
+profile app
+func work() -> string {
+  let greet = (s: string, n: i64) => format("{}#{}", s, n)
+  let msg = greet("hi", 3)
+  let two = greet(format("{}{}", "a", "b"), 4)
+  let id = (s: string) => s
+  let kept = id(msg)
+  let shout = (s: string) => format("{}!", s)
+  var acc = ""
+  for i in 0..<3 {
+    acc = shout(acc)
+  }
+  return format("{} {} {} {} {}", msg, two, kept, id("same"), acc)
+}
+func show() -> i64 {
+  let s = work()
+  return s.len
+}
+func main(ctx: Context) {
+  ctx.io.println(show())
+  ctx.io.println(strLive())
+}
+PROG
+nf3 "a lambda's string results are freed" "23|0|" $SCRATCH/opo_lam_arc.opo
+# a lambda or function value has its result's type: a captured bool printed 1
+# in C, and a `u8` result added past 255 without a trap (C only; native has
+# them from the first)
+lam_trap() {  # $1 = label, $2 = line:col, $3 = program
+  printf '%s\n' "$3" > $SCRATCH/opo_lamtrap.opo
+  for b in run native; do
+    set +e
+    ./build/opo $b $SCRATCH/opo_lamtrap.opo > $SCRATCH/lamtrap.out 2> $SCRATCH/lamtrap.err
+    lrc=$?
+    set -e
+    if [ "$lrc" != "0" ] && [ ! -s $SCRATCH/lamtrap.out ] && \
+       grep -q "^opossum: integer overflow in \`+\` on u8 at $SCRATCH/opo_lamtrap.opo:$2" $SCRATCH/lamtrap.err; then
+      printf "  ok    %s: %s traps (u8 overflow at %s)\n" "$b" "$1" "$2"
+    else
+      printf "  FAIL  %s: %s: rc %s, out %s, err %s\n" "$b" "$1" "$lrc" "$(tr '\n' ' ' < $SCRATCH/lamtrap.out)" "$(tr '\n' ' ' < $SCRATCH/lamtrap.err)"; status=1
+    fi
+  done
+}
+lam_trap "a lambda's captured u8, plus 100" 4:16 'func main() {
+  let n: u8 = 200
+  let f = (x: i64) => n
+  println(f(1) + 100)
+}'
+lam_trap "a lambda's u8 result, plus 100" 4:13 'func main() {
+  let f = (x: u8) => x
+  let y = f(200)
+  println(y + 100)
+}'
+lam_trap "a func(u8) -> u8 parameter's result, plus 100" 1:46 'func use(k: func(u8) -> u8) { println(k(200) + 100) }
+func small(x: u8) -> u8 { return x }
+func main() { use(small) }'
+# what C cannot hoist is E9001 in both backends: it was a crash (a capturing
+# lambda passed as a function value), or invalid C
+lam_rejects() {  # $1 = label, $2 = C line:col, $3 = native line:col, $4 = program
+  printf '%s\n' "$4" > $SCRATCH/opo_lamrej.opo
+  for b in run native; do
+    want=$2; [ "$b" = "native" ] && want=$3
+    if ./build/opo $b $SCRATCH/opo_lamrej.opo > $SCRATCH/lamrej.txt 2>&1; then
+      printf "  FAIL  %s: %s was accepted\n" "$b" "$1"; status=1
+    elif grep -q "opo_lamrej.opo:$want: error\[E9001\]" $SCRATCH/lamrej.txt && \
+         ! grep -q "error:.*opo_gen\|Undefined symbols" $SCRATCH/lamrej.txt; then
+      printf "  ok    %s: %s is E9001 at %s\n" "$b" "$1" "$want"
+    else
+      printf "  FAIL  %s: %s: %s\n" "$b" "$1" "$(tr '\n' ' ' < $SCRATCH/lamrej.txt | cut -c1-300)"; status=1
+    fi
+  done
+}
+lam_rejects "a capturing lambda passed as a function value" 5:17 5:17 'func apply(f: func(i64) -> i64, v: i64) -> i64 { return f(v) }
+func main() {
+  let k = 3
+  let f = (x: i64) => x + k
+  println(apply(f, 1))
+}'
+lam_rejects "a capturing lambda copied into another local" 4:11 4:11 'func main() {
+  let k = 3
+  let f = (x: i64) => x + k
+  let g = f
+  println(g(1))
+}'
+lam_rejects "a lambda capturing an f64" 3:7 3:7 'func main() {
+  let r = 2.5
+  let f = (x: f64) => x * r
+  println(f(2.0))
+}'
+lam_rejects "a lambda capturing a string" 3:7 3:7 'func main() {
+  let s = "hi"
+  let f = (x: i64) => s
+  println(f(0))
+}'
+lam_rejects "a lambda capturing an optional" 3:7 3:7 'func main() {
+  let o: i64? = 4
+  let f = (x: i64) => o
+  println(f(1) orelse 0)
+}'
+lam_rejects "a lambda with a block body" 2:23 2:11 'func main() {
+  let f = (x: i64) => {
+    return x + 1
+  }
+  println(f(1))
+}'
+lam_rejects "a lambda that reads self" 4:13 4:34 'struct P {
+  x: i64
+  func m(self) -> i64 {
+    let f = (k: i64) => k + self.x
+    return f(1)
+  }
+}
+func main() {
+  let p = P{ x: 2 }
+  println(p.m())
+}'
+lam_rejects "a lambda that calls another lambda" 3:11 3:23 'func main() {
+  let f = (x: i64) => x + 1
+  let g = (x: i64) => f(x) * 2
+  println(g(1))
+}'
+lam_rejects "a function assigned to a capturing lambda's local" 6:3 6:3 'func dbl(x: i64) -> i64 { return x * 2 }
+func main() {
+  let k = 1
+  var f = (x: i64) => x + k
+  println(f(5))
+  f = dbl
+  println(f(5))
+}'
+# a lambda local without captures holds a code address, which can change
+printf 'profile app\nfunc dbl(x: i64) -> i64 { return x * 2 }\nfunc main(ctx: Context) {\n  var f = (x: i64) => x + 1\n  ctx.io.println(f(5))\n  f = dbl\n  ctx.io.println(f(5))\n}\n' \
+  > $SCRATCH/opo_lam_re.opo
+nf3 "a lambda local given another function" "6|10|" $SCRATCH/opo_lam_re.opo
+# bare metal: a lambda, a capture and a call through a function value (blr)
+cat > $SCRATCH/opo_lam_bare.opo <<'PROG'
+profile core
+func apply(f: func(i64) -> i64, v: i64) -> i64 { return f(v) }
+func dbl(x: i64) -> i64 { return x * 2 }
+func main() {
+  let k = 5
+  let addk = (x: i64) => x + k
+  let inc = (x: i64) => x + 1
+  println(addk(10))
+  println(apply(inc, apply(dbl, 20)))
+}
+PROG
+nf_elf "a lambda, a capture and a call through a function value" "15|41|" $SCRATCH/opo_lam_bare.opo
 
 echo
 echo "== a payload binding that shadows a local has its own type =="

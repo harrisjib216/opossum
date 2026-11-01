@@ -684,6 +684,10 @@ static void encode(Asm *a, const char *line) {
     OUT(0x1A9F07E0u | sf(d) | ((uint32_t)(cc ^ 1) << 12) | (uint32_t)d.n);
   }
 
+  if (!strcmp(mn, "blr")) { /* BLR Xn: a call through a function value */
+    if (o.n != 1 || !gpr(o.op[0], &n, 0, 0) || n.k != 'x') BAD("blr takes an X register");
+    OUT(0xD63F0000u | ((uint32_t)n.n << 5));
+  }
   if (!strcmp(mn, "bl")) { /* BL sym (BRANCH26 reloc) */
     if (o.n == 1 && strlen(o.op[0]) >= NAMEMAX) BAD("a symbol name longer than " NAMEMAX_STR " characters");
     if (o.n != 1 || !valid_name(o.op[0], strlen(o.op[0]))) BAD("bl takes one symbol");

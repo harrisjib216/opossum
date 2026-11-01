@@ -120,6 +120,19 @@ typedef struct {
   int ext_only;
 } StructI;
 
+/* A lambda bound by `let`/`var` (§7), hoisted into a function of its own,
+ * `__opo_lamN`, emitted after the function it is written in. What it
+ * captures (C's rule: an integer or bool local of the enclosing body) is
+ * copied into the local's slots when the lambda is made, and passed ahead of
+ * the arguments at each call: captures are by value, as in C. */
+typedef struct {
+  Node *lam;     /* the ND_LAMBDA */
+  Node *fn;      /* the function made of it: (captures…, params…) -> R */
+  Node *ftype;   /* its type as the program sees it: func(params…) -> R */
+  Token caps[8]; /* the captured locals, in order */
+  int ncap;
+} LamI;
+
 typedef struct {
   Buf text;   /* .text section (code) */
   Buf cstr;   /* __cstring section (string literals) */
@@ -194,6 +207,11 @@ typedef struct {
   int lelemb[MAXLOCAL];    /* 1 if the slice's element is a bool */
   Token lnty[MAXLOCAL];    /* the local's sized numeric type ({0} if untyped) */
   Token lenum[MAXLOCAL];   /* the plain enum a local holds a case of ({0} if none) */
+  /* A function value (§7): a `func(A) -> R` parameter or local, or a local
+   * bound to a lambda. lfnt is its function type, as ND_TYPE_FUNC (param
+   * types, then ND_RET); llam is 1 + the index of its lambda in `lams`. */
+  Node *lfnt[MAXLOCAL];
+  int llam[MAXLOCAL];
   Token lelemn[MAXLOCAL];  /* the slice element's sized numeric type */
   Token loptn[MAXLOCAL];   /* an optional local's payload numeric type */
   Node *loptt[MAXLOCAL];   /* ...and its payload type node (NULL if unknown) */
@@ -206,6 +224,9 @@ typedef struct {
   int laddr[MAXLOCAL];     /* `&` is taken of it: a store through the pointer
                             * writes only the pointee's width (F2) */
   int nlocals;
+  LamI lams[64]; /* the lambdas, in the order they are met */
+  int nlam;
+  int lam_done;  /* how many of them are emitted */
   /* Lexical scope (F32): every declaration owns a frame slot, and a name
    * resolves to the innermost declaration in scope. `vis` is the stack of
    * locals in scope, innermost last; a block, loop, arm or binding construct
@@ -321,6 +342,8 @@ static int decl_add(Asm *a, Node *decl, Token name, int slots, Token stype, int 
   a->lelemb[a->nlocals] = 0;
   a->lnty[a->nlocals] = (Token){0};
   a->lenum[a->nlocals] = (Token){0};
+  a->lfnt[a->nlocals] = NULL;
+  a->llam[a->nlocals] = 0;
   a->lelemn[a->nlocals] = (Token){0};
   a->loptn[a->nlocals] = (Token){0};
   a->loptt[a->nlocals] = NULL;
@@ -410,6 +433,12 @@ static Node *decl_type(Node *d) {
         k == ND_TYPE_SLICE || k == ND_TYPE_ARRAY || k == ND_TYPE_MANYPTR)
       return d->kids[i];
   }
+  return NULL;
+}
+/* the ND_TYPE_FUNC a declaration is typed with (`f: func(i64) -> i64`), or NULL */
+static Node *fn_type_kid(Node *d) {
+  for (int i = 0; d && i < d->nkids; i++)
+    if (d->kids[i]->kind == ND_TYPE_FUNC) return d->kids[i];
   return NULL;
 }
 static int type_is_float(Node *t) {
@@ -904,10 +933,24 @@ static int local_str(Asm *a, Token name) {
 }
 static int func_returns_string(Asm *a, Token name);
 static long long array_decl_len(Asm *a, Node *t);
+/* A call whose callee is a local — a function value or a lambda (§7)? Sets
+ * *ret to its result type (NULL for none), which a function of the same name
+ * must not decide. */
+static int local_call(Asm *a, Node *call, Node **ret) {
+  *ret = NULL;
+  if (call->kind != ND_CALL || call->kids[0]->kind != ND_IDENT) return 0;
+  int li = local_idx(a, call->kids[0]->tok);
+  if (li < 0) return 0;
+  Node *ft = a->lfnt[li];
+  for (int k = 0; ft && k < ft->nkids; k++)
+    if (ft->kids[k]->kind == ND_RET && ft->kids[k]->nkids) *ret = ft->kids[k]->kids[0];
+  return 1;
+}
 /* the declared return type of a direct call to a known function, or NULL */
 static Node *func_ret_type(Asm *a, Node *call) {
   if (call->kind != ND_CALL || call->kids[0]->kind != ND_IDENT) return NULL;
-  if (local_idx(a, call->kids[0]->tok) >= 0) return NULL; /* a local hides it */
+  Node *lr;
+  if (local_call(a, call, &lr)) return lr; /* a local hides it */
   for (int i = 0; i < a->nfn; i++)
     if (tok_eq(a->fnames[i], call->kids[0]->tok)) return a->fret_type[i];
   return NULL;
@@ -1257,6 +1300,8 @@ static Ty expr_type(Asm *a, Node *n) {
         if (fname_is_float(callee->tok)) return T_FLOAT;  /* f32(x)/f64(x) */
         if (fname_is_num(callee->tok)) return T_INT;      /* other T(x) */
         if (name_is(callee->tok, "wrapTruncate")) return T_INT; /* §6 */
+        Node *lr;
+        if (local_call(a, n, &lr)) return type_is_float(lr) ? T_FLOAT : T_INT;
         return func_returns_float(a, callee->tok) ? T_FLOAT : T_INT;
       }
       if (callee->kind == ND_MEMBER) {
@@ -1377,6 +1422,8 @@ static int is_str_expr(Asm *a, Node *n) {
     return 0;
   }
   if (n->kind == ND_CALL && n->kids[0]->kind == ND_IDENT) {
+    Node *lr;
+    if (local_call(a, n, &lr)) return type_is_string(lr);
     if (name_is(n->kids[0]->tok, "format")) return 1;
     return func_returns_string(a, n->kids[0]->tok);
   }
@@ -1462,7 +1509,7 @@ static Token opt_nty(Asm *a, Node *n) {
     int i = local_idx(a, n->tok);
     return (i >= 0 && a->lopt[i]) ? a->loptn[i] : (Token){0};
   }
-  if (n->kind == ND_CALL && n->kids[0]->kind == ND_IDENT)
+  if (n->kind == ND_CALL && n->kids[0]->kind == ND_IDENT && local_idx(a, n->kids[0]->tok) < 0)
     for (int i = 0; i < a->nfn; i++)
       if (tok_eq(a->fnames[i], n->kids[0]->tok)) return a->fret_optn[i];
   int mi;
@@ -1522,6 +1569,8 @@ static Token num_ty(Asm *a, Node *n) {
           Node *t = call_arg_n(n, 0);
           if (t && t->kind == ND_IDENT && numk(t->tok)) return nty_of_name(t->tok);
         }
+        Node *lr;
+        if (local_call(a, n, &lr)) return type_nty(lr);
         return func_ret_nty(a, callee->tok);
       }
       if (callee->kind == ND_MEMBER)
@@ -2316,8 +2365,11 @@ static int is_bool_expr(Asm *a, Node *n) {
            n->tok.kind == TOK_PIPEPIPE;
   /* a call to a bool-returning function renders "true"/"false" too — without
      this the value falls through to %lld and prints 1/0 */
-  if (n->kind == ND_CALL && n->kids[0]->kind == ND_IDENT)
+  if (n->kind == ND_CALL && n->kids[0]->kind == ND_IDENT) {
+    Node *lr;
+    if (local_call(a, n, &lr)) return type_is_bool(lr);
     return func_returns_bool(a, n->kids[0]->tok);
+  }
   if (n->kind == ND_CALL && n->kids[0]->kind == ND_MEMBER)
     return method_returns_bool(a, recv_type(a, n->kids[0]->kids[0]), n->kids[0]->tok);
   if (n->kind == ND_IDENT) { int i = local_idx(a, n->tok); return i >= 0 ? a->lbool[i] : 0; }
@@ -2554,7 +2606,7 @@ static void gen_optional(Asm *a, Node *n) {
       return;
     }
   }
-  if (n->kind == ND_CALL && n->kids[0]->kind == ND_IDENT &&
+  if (n->kind == ND_CALL && n->kids[0]->kind == ND_IDENT && local_idx(a, n->kids[0]->tok) < 0 &&
       func_returns_opt(a, n->kids[0]->tok)) {
     gen_call_func(a, n); /* convention: returns has in x0, val in x1 */
     return;
@@ -2580,7 +2632,7 @@ static int is_opt_expr(Asm *a, Node *n) {
   int mi;
   if (method_opt_ret(a, n, &mi)) return 1;
   return n->kind == ND_CALL && n->kids[0]->kind == ND_IDENT &&
-         func_returns_opt(a, n->kids[0]->tok);
+         local_idx(a, n->kids[0]->tok) < 0 && func_returns_opt(a, n->kids[0]->tok);
 }
 
 /* a print/println call on a capability receiver, e.g. ctx.io.println(x) */
@@ -2801,10 +2853,35 @@ static void gen_call_func(Asm *a, Node *call) {
   Node *callee = call->kids[0];
   unsigned char *pf = NULL;
   int nfp = 0, known = 0;
-  for (int i = 0; i < a->nfn; i++)
+  /* a local of the same name hides the function: a function value (§7) is
+   * called through its code address, a lambda straight at its function with
+   * what it captured ahead of the arguments */
+  int cli = local_idx(a, callee->tok);
+  Node *cft = cli >= 0 ? a->lfnt[cli] : NULL;
+  LamI *clam = cli >= 0 && a->llam[cli] ? &a->lams[a->llam[cli] - 1] : NULL;
+  unsigned char cpf[8] = {0};
+  if (cli >= 0 && !cft) {
+    unsupported(a, callee->tok, "a call of this value");
+    return;
+  }
+  if (cft) {
+    Node *rt = NULL;
+    for (int k = 0; k < cft->nkids; k++) {
+      Node *t = cft->kids[k];
+      if (t->kind == ND_RET) { rt = t->nkids ? t->kids[0] : NULL; continue; }
+      if (nfp < 8) cpf[nfp] = type_is_float(t) || type_is_float_opt(t);
+      nfp++;
+    }
+    if (rt && (rt->kind != ND_TYPE_NAME || is_agg_type(a, rt->tok))) {
+      unsupported(a, callee->tok, "a call through a function value that returns this type");
+      return;
+    }
+    pf = cpf;
+    if (!call_arity_ok(a, call, callee->tok, nfp)) return;
+  }
+  for (int i = 0; cli < 0 && i < a->nfn; i++)
     if (tok_eq(a->fnames[i], callee->tok)) { pf = a->fpf[i]; nfp = a->fnp[i]; known = 1; }
-  /* a local of the same name hides the function */
-  if (known && local_off(a, callee->tok) < 0 && !call_arity_ok(a, call, callee->tok, nfp))
+  if (known && !call_arity_ok(a, call, callee->tok, nfp))
     return;
   Node *ext = extern_decl_of(a, callee->tok);
   if (ext && !extern_call_ok(a, call, ext)) return;
@@ -2818,6 +2895,10 @@ static void gen_call_func(Asm *a, Node *call) {
   }
   /* flat list of pushed words, each with its destination register + class */
   int wreg[32], wf[32], nw = 0, ii = 0, fi = 0, argn = 0;
+  for (int i = 0; clam && i < clam->ncap; i++) { /* captures: the first int args */
+    bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n", a->offs[cli] + 8 * i);
+    push_x0(a); wreg[nw] = ii++; wf[nw++] = 0;
+  }
   for (int i = 1; i < call->nkids; i++) {
     if (call->kids[i]->kind != ND_ARG) continue;
     Node *v = call->kids[i]->kids[call->kids[i]->nkids - 1];
@@ -2841,8 +2922,20 @@ static void gen_call_func(Asm *a, Node *call) {
     }
     argn++;
   }
+  if (cft && (ii > 8 || fi > 8)) {
+    unsupported(a, callee->tok, "a call through a function value with this many arguments");
+    return;
+  }
   for (int i = nw - 1; i >= 0; i--)
     bfmt(&a->text, "\tldr\t%c%d, [sp], #16\n", wf[i] ? 'd' : 'x', wreg[i]);
+  if (clam && clam->ncap) { /* its captures cannot change: call it straight */
+    bfmt(&a->text, "\tbl\t_%.*s\n", clam->fn->tok.len, clam->fn->tok.start);
+    return;
+  }
+  if (cft) {
+    bfmt(&a->text, "\tldr\tx9, [x29, #%d]\n\tblr\tx9\n", a->offs[cli]);
+    return;
+  }
   if (!ext) emit_sret_x8(a, call);
   bfmt(&a->text, "\tbl\t_%.*s\n", callee->tok.len, callee->tok.start);
   if (ext) extern_result(a, ext);
@@ -2994,7 +3087,8 @@ static int nstr_fresh_call(Asm *a, Node *call) {
   Node *c = call->kids[0];
   if (c->kind == ND_IDENT) {
     if (name_is(c->tok, "format") && local_idx(a, c->tok) < 0) return 1;
-    if (local_idx(a, c->tok) >= 0) return 0;
+    Node *lr;
+    if (local_call(a, call, &lr)) return type_is_string(lr); /* as a function's */
     return func_returns_string(a, c->tok);
   }
   if (c->kind == ND_MEMBER) {
@@ -3066,6 +3160,19 @@ static void nstr_arg(Asm *a, Node *v) {
   gen_raw(a, v);
   emit_retain(a);
   nstr_park(a, v);
+}
+
+/* x0 = the address of function `name` (a function value, §7) */
+static void emit_fn_addr(Asm *a, Token name) {
+  bfmt(&a->text, "\tadrp\tx0, _%.*s@PAGE\n\tadd\tx0, x0, _%.*s@PAGEOFF\n", name.len,
+       name.start, name.len, name.start);
+}
+/* Is `name`, read as a value, a function of this program (not a local)? */
+static int is_fn_value_name(Asm *a, Token name) {
+  if (local_idx(a, name) >= 0) return 0;
+  for (int i = 0; i < a->nfn; i++)
+    if (tok_eq(a->fnames[i], name)) return !extern_decl_of(a, name);
+  return 0;
 }
 
 /* a trap reporting `what` at node `n`'s place in the .opo source (an
@@ -3546,8 +3653,13 @@ static void gen_expr_node(Asm *a, Node *n) {
         unsupported(a, n->tok, "a pointer constant whose value is not `ptrFromInt` of a constant");
         return;
       }
+      if (off < 0 && is_fn_value_name(a, n->tok)) { emit_fn_addr(a, n->tok); return; }
       if (off < 0) { unsupported(a, n->tok, "this variable"); return; }
       int oi = local_idx(a, n->tok);
+      if (a->llam[oi] && a->lams[a->llam[oi] - 1].ncap) { /* as C: it cannot be a value */
+        unsupported(a, n->tok, "a capturing lambda used as a value (only a call of it)");
+        return;
+      }
       if (a->lopt[oi]) { /* {has, val}: as one word it read the presence flag */
         unsupported(a, n->tok, "an optional read as a plain value (unwrap it with `orelse` or `if let`)");
         return;
@@ -4190,6 +4302,26 @@ static void gen_vardecl(Asm *a, Node *n, int li) {
   Node *init = vardecl_init(n);
   Node *dt = decl_type(n);
   if (!ptr_sink_ok(a, dt, init)) return;
+  /* a lambda (§7): its code address, or a copy of each value it captures —
+   * taken now, as C's closure environment is */
+  if (li >= 0 && a->llam[li]) {
+    LamI *L = &a->lams[a->llam[li] - 1];
+    if (!L->ncap) {
+      emit_fn_addr(a, L->fn->tok);
+      bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", a->offs[li]);
+    }
+    for (int i = 0; i < L->ncap; i++) {
+      bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n", local_off(a, L->caps[i]));
+      bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", a->offs[li] + 8 * i);
+    }
+    return;
+  }
+  if (li >= 0 && a->lfnt[li]) { /* a function value: a code address */
+    if (init) gen_expr(a, init);
+    else mov_imm(a, "x0", 0);
+    bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", a->offs[li]);
+    return;
+  }
   /* slice local: from an array literal (fill inline backing) or copy of a
    * slice-valued expression */
   if (type_is_slice(dt) || (init && is_slice_expr(a, init, NULL, NULL))) {
@@ -4434,6 +4566,11 @@ static void gen_stmt(Asm *a, Node *n) {
         return;
       }
       if (n->kids[0]->kind != ND_IDENT) { unsupported(a, n->tok, "this assignment target"); return; }
+      int fli = local_idx(a, n->kids[0]->tok);
+      if (fli >= 0 && a->llam[fli] && a->lams[a->llam[fli] - 1].ncap) {
+        unsupported(a, n->kids[0]->tok, "assigning to a capturing lambda");
+        return;
+      }
       int off = local_off(a, n->kids[0]->tok);
       if (off < 0) { unsupported(a, n->kids[0]->tok, "assignment to unknown variable"); return; }
       /* assignment to an optional variable */
@@ -4839,10 +4976,186 @@ static Node *vardecl_init(Node *n) {
   for (int i = 0; i < n->nkids; i++) {
     NodeKind k = n->kids[i]->kind;
     if (k != ND_TYPE_NAME && k != ND_TYPE_PTR && k != ND_TYPE_OPTIONAL &&
-        k != ND_TYPE_SLICE && k != ND_TYPE_ARRAY && k != ND_TYPE_MANYPTR)
+        k != ND_TYPE_SLICE && k != ND_TYPE_ARRAY && k != ND_TYPE_MANYPTR &&
+        k != ND_TYPE_FUNC)
       init = n->kids[i];
   }
   return init;
+}
+
+/* ---- lambdas and function values (§7) ---------------------------------- */
+
+/* a type name node for `name` (a lambda's parameter or result type) */
+static Node *mk_tname(Token at, const char *name) {
+  Token t = at;
+  t.kind = TOK_IDENT;
+  t.start = name;
+  t.len = (int)strlen(name);
+  return node_new(ND_TYPE_NAME, t);
+}
+/* the names a lambda body declares (`let`), which are its own, not captures */
+static void lam_lets(Node *n, Token *out, int *nout, int cap) {
+  if (!n || n->kind == ND_LAMBDA) return;
+  if (n->kind == ND_VARDECL && *nout < cap) out[(*nout)++] = n->tok;
+  for (int i = 0; i < n->nkids; i++) lam_lets(n->kids[i], out, nout, cap);
+}
+/* the enclosing locals a lambda body reads: every value name (not a call's
+ * callee) that is none of its parameters or own `let`s and names a local in
+ * scope where the lambda is written */
+static void lam_caps(Asm *a, Node *n, Node *params, Token *lets, int nlets, LamI *L) {
+  if (!n || n->kind == ND_LAMBDA) return;
+  if (n->kind == ND_CALL && n->kids[0]->kind == ND_IDENT && local_idx(a, n->kids[0]->tok) >= 0)
+    unsupported(a, n->kids[0]->tok, "a lambda that calls a local function value");
+  if (n->kind == ND_IDENT && local_idx(a, n->tok) >= 0) {
+    int skip = 0;
+    for (int i = 0; params && i < params->nkids && !skip; i++)
+      skip = tok_eq(params->kids[i]->tok, n->tok);
+    for (int i = 0; i < nlets && !skip; i++) skip = tok_eq(lets[i], n->tok);
+    for (int i = 0; i < L->ncap && !skip; i++) skip = tok_eq(L->caps[i], n->tok);
+    if (!skip) {
+      if (L->ncap == 8) unsupported(a, n->tok, "a lambda that captures more than 8 values");
+      else L->caps[L->ncap++] = n->tok;
+    }
+  }
+  for (int i = 0; i < n->nkids; i++) {
+    if (n->kind == ND_CALL && i == 0 && n->kids[0]->kind == ND_IDENT) continue;
+    lam_caps(a, n->kids[i], params, lets, nlets, L);
+  }
+}
+/* a local holding a value of type `t` (a parameter of a lambda being
+ * classified), its class set as gen_function sets a parameter's */
+static int lam_param_local(Asm *a, Node *p, Node *t) {
+  Token st = t && t->kind == ND_TYPE_NAME && is_agg_type(a, t->tok) ? t->tok : (Token){0};
+  int li = decl_add(a, p, p->tok, 1, st, st.len > 0);
+  if (li < 0 || st.len) return li;
+  a->lfloat[li] = type_is_float(t);
+  a->lstr[li] = type_is_string(t);
+  a->lbool[li] = type_is_bool(t);
+  a->lnty[li] = type_nty(t);
+  if (t && t->kind == ND_TYPE_NAME && enum_find(a, t->tok)) a->lenum[li] = t->tok;
+  return li;
+}
+static Token lam_symbol(int k) {
+  char *s = afmt("__opo_lam%d", k);
+  Token t = {0};
+  t.kind = TOK_IDENT;
+  t.start = s;
+  t.len = (int)strlen(s);
+  return t;
+}
+/* Register the lambda `let n = (params) => body` and make the function it
+ * becomes. It is classified here, where the enclosing locals it reads are in
+ * scope with their classes; its parameters join them for the moment. A brace
+ * body (C refuses it) and a capture C cannot hold are E9001. Returns its
+ * index, or -1. */
+static int lam_register(Asm *a, Node *n, Node *lam) {
+  for (int k = 0; k < a->nlam; k++)
+    if (a->lams[k].lam == lam) return k;
+  Node *params = find_kid(lam, ND_PARAMS);
+  Node *body = lam->kids[lam->nkids - 1];
+  if (body->kind == ND_BLOCK) {
+    unsupported(a, lam->tok, "a lambda with a block body");
+    return -1;
+  }
+  if (a->nlam == 64) {
+    unsupported(a, lam->tok, "more than 64 lambdas in one program");
+    return -1;
+  }
+  int np = params ? params->nkids : 0;
+  Node *want = fn_type_kid(n); /* `let f: func(i64) -> i64 = (x) => …` */
+  LamI *L = &a->lams[a->nlam];
+  memset(L, 0, sizeof *L);
+  L->lam = lam;
+  Token lets[32];
+  int nlets = 0;
+  lam_lets(body, lets, &nlets, 32);
+  lam_caps(a, body, params, lets, nlets, L);
+  /* C holds a capture as a `long long`: an integer or a bool, nothing else */
+  for (int i = 0; i < L->ncap; i++) {
+    int ci = local_idx(a, L->caps[i]);
+    if (ci < 0 || a->lfloat[ci] || a->lstr[ci] || a->lslice[ci] || a->lopt[ci] ||
+        a->lstruct[ci].len || a->lenum[ci].len || a->lfnt[ci] || a->llam[ci] || a->lerr[ci]) {
+      unsupported(a, n->tok, "closures capture only integer/bool values");
+      return -1;
+    }
+  }
+  /* the parameters' types: written, or the declared function type's */
+  Node *pts[8];
+  int wi = 0;
+  if (np > 8) {
+    unsupported(a, lam->tok, "a lambda of more than 8 parameters");
+    return -1;
+  }
+  for (int i = 0; i < np; i++) {
+    Node *t = decl_type(params->kids[i]);
+    if (!t && fn_type_kid(params->kids[i])) {
+      unsupported(a, params->kids[i]->tok, "a lambda parameter of function type");
+      return -1;
+    }
+    while (!t && want && wi < want->nkids && want->kids[wi]->kind == ND_RET) wi++;
+    if (!t && want && wi < want->nkids) t = want->kids[wi];
+    wi++;
+    pts[i] = t ? t : mk_tname(params->kids[i]->tok, "i64");
+  }
+  /* its result's class, with its parameters in scope for the moment */
+  int sv_n = a->nlocals, sv_c = a->cursor, sv_v = a->nvis;
+  for (int i = 0; i < np; i++) vis_push(a, lam_param_local(a, params->kids[i], pts[i]));
+  const char *rname = "i64";
+  Token rtok = {0};
+  int bad = expr_struct(a, body).len || is_slice_expr(a, body, NULL, NULL) ||
+            is_opt_expr(a, body) || (body->kind == ND_IDENT && local_idx(a, body->tok) >= 0 &&
+                                     (a->lfnt[local_idx(a, body->tok)] || a->llam[local_idx(a, body->tok)]));
+  if (is_str_expr(a, body)) rname = "string";
+  else if (expr_type(a, body) == T_FLOAT) rname = is_f32(num_ty(a, body)) ? "f32" : "f64";
+  else if (is_bool_expr(a, body)) rname = "bool";
+  else if (expr_enum(a, body).len) rtok = expr_enum(a, body);
+  else if (num_ty(a, body).len) rtok = num_ty(a, body);
+  a->nlocals = sv_n;
+  a->cursor = sv_c;
+  a->nvis = sv_v;
+  if (bad) {
+    unsupported(a, lam->tok, "a lambda whose result is not a number, bool, string or enum");
+    return -1;
+  }
+  Node *rt = rtok.len ? node_new(ND_TYPE_NAME, rtok) : mk_tname(lam->tok, rname);
+  /* the type sema checked the body with, when it wrote one in, decides */
+  Node *sret = find_kid(lam, ND_RET);
+  if (sret && sret->nkids && sret->kids[0]->kind == ND_TYPE_NAME && !sret->kids[0]->nkids &&
+      !is_agg_type(a, sret->kids[0]->tok))
+    rt = sret->kids[0];
+  /* the function: (captures…, params…) -> R { return body } */
+  Token name = lam_symbol(a->nlam);
+  Node *fn = node_new(ND_FUNC, name);
+  fn->file = lam->file;
+  Node *ps = node_new(ND_PARAMS, lam->tok);
+  Node *ft = node_new(ND_TYPE_FUNC, lam->tok);
+  for (int i = 0; i < L->ncap; i++) {
+    int ci = local_idx(a, L->caps[i]);
+    Node *cp = node_new(ND_PARAM, L->caps[i]);
+    node_add(cp, a->lbool[ci] ? mk_tname(L->caps[i], "bool")
+                 : a->lnty[ci].len ? node_new(ND_TYPE_NAME, a->lnty[ci])
+                                   : mk_tname(L->caps[i], "i64"));
+    node_add(ps, cp);
+  }
+  for (int i = 0; i < np; i++) {
+    Node *pp = node_new(ND_PARAM, params->kids[i]->tok);
+    node_add(pp, pts[i]);
+    node_add(ps, pp);
+    node_add(ft, pts[i]);
+  }
+  Node *ret = node_new(ND_RET, lam->tok), *fret = node_new(ND_RET, lam->tok);
+  node_add(ret, rt);
+  node_add(fret, rt);
+  node_add(ft, fret);
+  Node *blk = node_new(ND_BLOCK, body->tok), *r = node_new(ND_RETURN, body->tok);
+  node_add(r, body);
+  node_add(blk, r);
+  node_add(fn, ps);
+  node_add(fn, ret);
+  node_add(fn, blk);
+  L->fn = fn;
+  L->ftype = ft;
+  return a->nlam++;
 }
 
 /* pre-scan the body to size the frame (params + all locals). It walks the
@@ -4858,6 +5171,26 @@ static void collect_vardecl(Asm *a, Node *n) {
   Node *init = vardecl_init(n);
   Node *type = decl_type(n);
   int vidx;
+  /* a lambda: one slot for its code address, or one per capture (§7) */
+  if (init && init->kind == ND_LAMBDA) {
+    int k = lam_register(a, n, init);
+    int li = decl_add(a, n, n->tok, k >= 0 && a->lams[k].ncap ? a->lams[k].ncap : 1,
+                      (Token){0}, 0);
+    if (li >= 0 && k >= 0) {
+      a->llam[li] = k + 1;
+      a->lfnt[li] = a->lams[k].ftype;
+    }
+    vis_push(a, li);
+    return;
+  }
+  /* a function value, `let h: func(i64) -> i64 = dbl`: its code address */
+  if (fn_type_kid(n)) {
+    if (init) collect_locals(a, init);
+    int li = decl_add(a, n, n->tok, 1, (Token){0}, 0);
+    if (li >= 0) a->lfnt[li] = fn_type_kid(n);
+    vis_push(a, li);
+    return;
+  }
   /* the initializer's own locals first — a switch arm's payload bindings, a
    * block arm's `let` — so classifying this one can see their types */
   if (init) collect_locals(a, init);
@@ -4991,6 +5324,8 @@ static void collect_locals(Asm *a, Node *n) {
   switch (n->kind) {
     case ND_VARDECL:
       collect_vardecl(a, n);
+      return;
+    case ND_LAMBDA: /* its body is a function of its own (lam_register) */
       return;
     case ND_BLOCK: { /* a block is a scope */
       int sv = a->nvis;
@@ -5416,6 +5751,9 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
       int sp = pe && pe->kind == ND_TYPE_NAME && !pe->nkids && is_agg_type(a, pe->tok);
       li = decl_add(a, p, p->tok, 1, sp ? pe->tok : (Token){0}, sp);
       if (li >= 0) a->lptrt[li] = pt;
+    } else if (!pt && fn_type_kid(p)) { /* `f: func(i64) -> i64`: a code address */
+      li = decl_add(a, p, p->tok, 1, (Token){0}, 0);
+      if (li >= 0) a->lfnt[li] = fn_type_kid(p);
     } else if (type_is_slice(pt)) {
       /* slice param: {ptr,len} in 2 regs; a `[N]T` one also owns N slots that
        * the caller's array is copied into at entry (§5: passed by value) */
@@ -5643,6 +5981,11 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
   a->ret_label = NULL;
   free(retlbl);
   free(label);
+}
+
+/* the lambdas the function just emitted made, each a function of its own */
+static void gen_lambdas(Asm *a) {
+  while (a->lam_done < a->nlam) gen_function(a, a->lams[a->lam_done++].fn, (Token){0});
 }
 
 /* ------------------------------------------------------------------ */
@@ -6501,16 +6844,23 @@ char *codegen_asm(Node *root, Diagnostics *out) {
     if (it->kind != ND_STRUCT && it->kind != ND_EXTEND) continue;
     if (it->kind == ND_EXTEND && !extend_target_ok(a, it->tok)) continue;
     for (int j = 0; j < it->nkids; j++)
-      if (it->kids[j]->kind == ND_FUNC) gen_function(a, it->kids[j], it->tok);
+      if (it->kids[j]->kind == ND_FUNC) {
+        gen_function(a, it->kids[j], it->tok);
+        gen_lambdas(a);
+      }
   }
   /* free functions, main last */
   for (int i = 0; i < root->nkids; i++)
     if (root->kids[i]->kind == ND_FUNC && !name_is(root->kids[i]->tok, "main") &&
-        !codegen_is_extern_decl(root->kids[i])) /* defined outside (F34) */
+        !codegen_is_extern_decl(root->kids[i])) { /* defined outside (F34) */
       gen_function(a, root->kids[i], (Token){0});
+      gen_lambdas(a);
+    }
   for (int i = 0; i < root->nkids; i++)
-    if (root->kids[i]->kind == ND_FUNC && name_is(root->kids[i]->tok, "main"))
+    if (root->kids[i]->kind == ND_FUNC && name_is(root->kids[i]->tok, "main")) {
       gen_function(a, root->kids[i], (Token){0});
+      gen_lambdas(a);
+    }
   if (a->used_g && !g_freestanding) bput(&a->text, k_hosted_g_rt);
   /* the bounds-trap reporters (bare metal prints its numbers itself) */
   if (a->used_bounds) {

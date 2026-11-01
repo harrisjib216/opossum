@@ -978,6 +978,8 @@ static Token optmember_field_type(Gen *g, Node *n);
 static int type_node(NodeKind k);
 static Node *param_type(Node *param);
 static const char *lambda_name(Gen *g, Node *lam);
+static int lam_reads_self(Node *n);
+static int lam_calls_local(Gen *g, Node *n);
 static Token coll_elem_of(Gen *g, Node *n);
 static Token expr_struct_name(Gen *g, Node *n);
 static Token expr_enum_name(Gen *g, Node *n);
@@ -1893,6 +1895,10 @@ static Token num_ty(Gen *g, Node *n) {
         Node *t = call_arg_n(n, 0);
         if (t && t->kind == ND_IDENT && num_info(t->tok)) return num_canon(t->tok);
       }
+      /* a call through a lambda or `func(…) -> R` local: its binding's nty is
+       * the result's (a `u8` result added past 255 without a trap) */
+      Binding *fb = callee->kind == ND_IDENT ? var_find(g, callee->tok) : NULL;
+      if (fb) return fb->nty;
       Node *rt = call_ret_type_node(g, n);
       if (rt && rt->kind == ND_TYPE_NAME) return num_canon(rt->tok);
       return (Token){0};
@@ -4002,6 +4008,13 @@ static void gen_expr_node(Gen *g, Node *n) {
         unsupported(g, n->tok, "a function that returns an array, used as a value");
         return;
       }
+      /* a capturing lambda is its environment's pointer, which only a call of
+       * it threads through: passed as a `func(…)` it was called as code and
+       * crashed, and copied into another local it did not compile */
+      if (var_find(g, n->tok) && var_find(g, n->tok)->clos > 0) {
+        unsupported(g, n->tok, "a capturing lambda used as a value (only a call of it)");
+        return;
+      }
       bemit_tok(&g->out, n->tok);
       return;
     case ND_INT: case ND_FLOAT: {
@@ -5409,12 +5422,30 @@ static void gen_stmt_node(Gen *g, Node *n) {
         for (int c = 0; c < ncap; c++) var_set(g, g->lamcap[li][c], TY_INT, (Token){0}, 0);
         Ty rt = infer(g, bodyexpr);
         g->nvars = save;
+        /* the result type sema gave it (a captured bool printed 1, and a u8
+         * result added past 255 without a trap): a call through the local
+         * has it, as one through a `func(…) -> R` binding does */
+        Node *lret = find_kid(init, ND_RET);
+        Node *lrt = lret && lret->nkids ? lret->kids[0] : NULL;
+        Token lnty = lrt && lrt->kind == ND_TYPE_NAME ? lrt->tok : (Token){0};
+        if (lrt && ty_from_typename(lrt) != TY_UNK) rt = ty_from_typename(lrt);
 
+        /* what C cannot hoist: a body that reads `self` (it is not in
+         * scope there), calls a local (a lambda or function value of the
+         * enclosing body), or makes a struct (returned as a `long long`) —
+         * each was invalid C */
+        if (lam_reads_self(bodyexpr) || lam_calls_local(g, bodyexpr) ||
+            expr_struct_name(g, bodyexpr).len) {
+          g->nvars = save;
+          unsupported(g, init->tok, "this lambda (it reads `self`, calls a local or makes a struct)");
+          return;
+        }
         if (ncap) {
           /* guard: captured values are held as long long — scalars only */
           for (int c = 0; c < ncap; c++) {
             Binding *cb = var_find(g, g->lamcap[li][c]);
-            if (cb && (cb->ty == TY_FLOAT || cb->ty == TY_STR || cb->sname.len)) {
+            if (cb && (cb->ty == TY_FLOAT || cb->ty == TY_STR || cb->sname.len ||
+                       cb->opt_elem.len || cb->slice_elem.len || cb->clos || cb->tnode)) {
               unsupported(g, n->tok, "closures capture only integer/bool values");
               return;
             }
@@ -5443,7 +5474,7 @@ static void gen_stmt_node(Gen *g, Node *n) {
           } else {
             unsupported(g, n->tok, "more than 64 capturing lambdas in one function");
           }
-          var_set(g, n->tok, rt, (Token){0}, 0);
+          var_set_n(g, n->tok, rt, (Token){0}, 0, lnty);
           if (g->nvars > 0 && tok_eq(g->vars[g->nvars - 1].name, n->tok))
             g->vars[g->nvars - 1].clos = ci + 1;
           return;
@@ -5463,7 +5494,7 @@ static void gen_stmt_node(Gen *g, Node *n) {
         bemit(&g->out, ") = ");
         bemit(&g->out, ln ? ln : "0");
         bemit(&g->out, ";\n");
-        var_set(g, n->tok, rt, (Token){0}, 0); /* ty = the lambda's return type */
+        var_set_n(g, n->tok, rt, (Token){0}, 0, lnty); /* the lambda's result type */
         return;
       }
       /* ARC box local: `let x = Box.new(v)` / a function returning Box (both
@@ -5856,6 +5887,13 @@ static void gen_stmt_node(Gen *g, Node *n) {
         bemit(&g->out, "(void)(");
         gen_borrow(g, n->kids[1]);
         bemit(&g->out, ");\n");
+        return;
+      }
+      /* a capturing lambda's local is its environment: a function stored
+       * there was called with the environment's captures (or crashed) */
+      if (n->kids[0]->kind == ND_IDENT && var_find(g, n->kids[0]->tok) &&
+          var_find(g, n->kids[0]->tok)->clos > 0) {
+        unsupported(g, n->kids[0]->tok, "assigning to a capturing lambda");
         return;
       }
       /* plain assignment to an optional var wraps the rhs into Opt_<elem> */
@@ -7177,6 +7215,24 @@ static void emit_requires(Gen *g, Node *fn) {
     if (fn->kids[i]->kind == ND_REQUIRES) emit_contract_check(g, fn->kids[i]);
 }
 
+/* does a lambda body read `self`? (a nested lambda's body is its own) */
+static int lam_reads_self(Node *n) {
+  if (!n || n->kind == ND_LAMBDA) return 0;
+  if (n->kind == ND_SELF) return 1;
+  for (int i = 0; i < n->nkids; i++)
+    if (lam_reads_self(n->kids[i])) return 1;
+  return 0;
+}
+/* does it call a local of the enclosing body (a lambda or function value)? */
+static int lam_calls_local(Gen *g, Node *n) {
+  if (!n || n->kind == ND_LAMBDA) return 0;
+  if (n->kind == ND_CALL && n->kids[0]->kind == ND_IDENT && var_find(g, n->kids[0]->tok))
+    return 1;
+  for (int i = 0; i < n->nkids; i++)
+    if (lam_calls_local(g, n->kids[i])) return 1;
+  return 0;
+}
+
 /* the hoisted C name for a lambda node, or NULL if not registered */
 static const char *lambda_name(Gen *g, Node *lam) {
   for (int i = 0; i < g->nlam; i++)
@@ -7251,7 +7307,17 @@ static void compute_lambda_caps(Gen *g, int i, const LamScope *encl) {
     for (int c = 0; c < g->ngbind; c++) if (tok_eq(g->gbind[c].name, t)) { is_const = 1; break; }
     if (is_const && tokset_has(encl->t, encl->n, t)) is_const = 0;
     if (is_const || struct_find(g, t)) continue;
-    if (g->lamncap[i] < 8) g->lamcap[i][g->lamncap[i]++] = t;
+    /* `Color.green` names an enum, and a function passed on is one of the
+     * program's: neither is a value of the enclosing body (each was
+     * captured, and the lambda did not compile) */
+    if (!tokset_has(encl->t, encl->n, t) &&
+        (enum_find(g, t) || tagged_find(g, t) || func_info(g, t)))
+      continue;
+    if (g->lamncap[i] == 8) { /* the ninth was left out, and read as a name */
+      unsupported(g, lam->tok, "a lambda that captures more than 8 values");
+      return;
+    }
+    g->lamcap[i][g->lamncap[i]++] = t;
   }
 }
 
@@ -9062,13 +9128,6 @@ char *codegen_c(Node *root, Diagnostics *out) {
   for (int i = 0; i < root->nkids; i++)
     if (codegen_is_extern_decl(root->kids[i])) gen_extern_decl(g, root->kids[i]);
 
-  /* hoist lambdas assigned to locals into top-level static functions */
-  {
-    LamScope ls = {.n = 0, .in_body = 0};
-    collect_lambdas(g, root, &ls);
-  }
-  gen_lambda_defs(g);
-
   /* forward declarations: free funcs (non-main) + methods */
   for (int i = 0; i < root->nkids; i++) {
     Node *it = root->kids[i];
@@ -9091,6 +9150,15 @@ char *codegen_c(Node *root, Diagnostics *out) {
     }
   }
   bemit(&g->out, "\n");
+
+  /* hoist lambdas assigned to locals into top-level static functions, after
+   * the prototypes: a lambda that called a function of the program called an
+   * undeclared one in clang */
+  {
+    LamScope ls = {.n = 0, .in_body = 0};
+    collect_lambdas(g, root, &ls);
+  }
+  gen_lambda_defs(g);
 
   /* `go` thunks (argument structs + pthread trampolines) */
   gen_go_thunks(g, root);
