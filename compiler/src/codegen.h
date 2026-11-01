@@ -36,6 +36,10 @@ int codegen_is_extern_decl(Node *fn);
  * backend in the message. Returns how many; the caller emits nothing then. */
 int codegen_reject_attrs(Node *root, Diagnostics *out, const char *who, int exports);
 
+/* `comp if` (§13) at the top level: each is replaced by the declarations of
+ * the branch its compile-time condition selects. Both backends run it. */
+void codegen_lower_comptime(Node *root);
+
 enum { CODEGEN_E_UNSUPPORTED = 9001 };
 
 #endif /* OPO_CODEGEN_H */

@@ -8840,7 +8840,7 @@ static const char *RUNTIME =
 
 /* comptime conditional compilation: replace each top-level `comp if` with the
  * items of the branch its (compile-time) condition selects. */
-static void lower_comptime(Node *root) {
+void codegen_lower_comptime(Node *root) {
   int changed = 1;
   while (changed) {
     changed = 0;
@@ -8875,7 +8875,7 @@ char *codegen_c(Node *root, Diagnostics *out) {
   g->root = root;
 
   /* comptime conditional compilation, then generic specialization */
-  lower_comptime(root);
+  codegen_lower_comptime(root);
   monomorphize(root);
   fill_field_defaults(root); /* omitted struct fields → default / zero (F26) */
 

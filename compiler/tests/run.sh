@@ -16038,6 +16038,93 @@ PROG
 nf_elf "a lambda, a capture and a call through a function value" "15|41|" $SCRATCH/opo_lam_bare.opo
 
 echo
+echo "== comp if, folded constants and reflection run natively (C, native, obj) =="
+# lib/comptime.opo was E9001 natively: a constant a `comp if` branch declares
+# (CACHE_LINE) was never selected, and sizeOf, fieldCount and typeName had no
+# lowering. The native backend now keeps the branch C keeps, folds an untyped
+# constant with the compile-time interpreter, and lowers the intrinsics with
+# C's layout.
+nf3 "lib/comptime.opo" "KB=1024 AREA=64 CACHE_LINE=64 SUMSQ=55|Vec3: 12 bytes, 3 fields, name=Vec3|" \
+  ../examples/lib/comptime.opo
+cat > $SCRATCH/opo_refl.opo <<'PROG'
+profile app
+struct A {
+  b: u8
+  x: i64
+  c: bool
+}
+struct B {
+  a: A
+  f: f32
+  s: string
+  arr: [3]u16
+  p: *A
+}
+struct E {
+  k: u8
+  j: u16
+}
+enum Color { red, green }
+const DEBUG = true
+const N = comp 3 * 7
+comp if target.arch == .aarch64 {
+  const WIDE = 8
+  const ARM = true
+} else {
+  const WIDE = 4
+  const ARM = false
+}
+func main(ctx: Context) {
+  ctx.io.println(format("{} {} {} {}", sizeOf(A), alignOf(A), sizeOf(B), alignOf(B)))
+  ctx.io.println(format("{} {} {} {} {}", sizeOf(E), sizeOf(i8), sizeOf(char), sizeOf(string), alignOf(u16)))
+  ctx.io.println(format("{} {} {} {}", fieldCount(A), fieldCount(B), fieldCount(Color), fieldCount(i64)))
+  ctx.io.println(format("{} {} {}", typeName(A), typeName(i64), typeName(Color)))
+  ctx.io.println(format("{} {} {} {}", DEBUG, N, WIDE, ARM))
+  ctx.io.println(ARM)
+  ctx.io.println(WIDE * 2)
+  let t = typeName(B)
+  ctx.io.println(t)
+}
+PROG
+nf3 "sizeOf/alignOf with C's padding, fieldCount, typeName, comp-if constants" \
+  "24 8 56 8|4 1 4 8 2|3 5 0 0|A i64 Color|true 21 8 true|true|16|B|" $SCRATCH/opo_refl.opo
+# sizeOf of a type whose C layout this backend does not compute is E9001: a
+# tagged union, and a struct of more fields than its table holds (32), whose
+# size came out short
+printf 'profile app\nenum Sh { circle(r: f64), sq(s: f64) }\nfunc main(ctx: Context) {\n  ctx.io.println(sizeOf(Sh))\n}\n' > $SCRATCH/opo_refl2.opo
+{ echo 'profile app'; echo 'struct W {'; for i in $(seq 1 33); do echo "  f$i: u8"; done; echo '}'
+  echo 'func main(ctx: Context) {'; echo '  ctx.io.println(sizeOf(W))'; echo '}'; } > $SCRATCH/opo_refl3.opo
+for rf in "opo_refl2:4:25:a tagged union" "opo_refl3:38:25:a struct of 33 fields"; do
+  rp=${rf%%:*}; rl=$(echo "$rf" | cut -d: -f2-3); rw=${rf##*:}
+  if ./build/opo native $SCRATCH/$rp.opo > $SCRATCH/refl2.txt 2>&1; then
+    printf "  FAIL  native: sizeOf of %s was accepted: %s\n" "$rw" "$(tr '\n' ' ' < $SCRATCH/refl2.txt)"; status=1
+  elif grep -q "$rp.opo:$rl: error\[E9001\]" $SCRATCH/refl2.txt; then
+    printf "  ok    native: sizeOf of %s is E9001 at %s, not a guessed size\n" "$rw" "$rl"
+  else
+    printf "  FAIL  native: sizeOf of %s: %s\n" "$rw" "$(tr '\n' ' ' < $SCRATCH/refl2.txt)"; status=1
+  fi
+done
+cat > $SCRATCH/opo_refl_bare.opo <<'PROG'
+profile core
+struct A {
+  b: u8
+  x: i64
+}
+comp if target.arch == .aarch64 {
+  const WIDE = 8
+} else {
+  const WIDE = 4
+}
+func main() {
+  println(sizeOf(A))
+  println(fieldCount(A))
+  println(WIDE)
+  println(typeName(A))
+}
+PROG
+nf_elf "sizeOf, fieldCount, typeName and a comp-if constant" "16|2|8|A|" $SCRATCH/opo_refl_bare.opo
+
+echo
 echo "== a payload binding that shadows a local has its own type =="
 # A switch arm's payload names were never declared, so `sq(r) => …` read an
 # outer `r: i64` instead: `let y = r * 1.5` in the arm was a false E0045.

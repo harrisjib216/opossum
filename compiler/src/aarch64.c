@@ -413,6 +413,8 @@ static Token expr_struct(Asm *a, Node *n) {
   return ptr_struct_of(a, n);
 }
 static Token recv_type(Asm *a, Node *n); /* the type a method call dispatches on */
+static int is_reflect_call(Node *call);
+static int top_const_value(Asm *a, Node *id, CTVal *out);
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
@@ -1425,6 +1427,7 @@ static int is_str_expr(Asm *a, Node *n) {
     Node *lr;
     if (local_call(a, n, &lr)) return type_is_string(lr);
     if (name_is(n->kids[0]->tok, "format")) return 1;
+    if (name_is(n->kids[0]->tok, "typeName") && is_reflect_call(n)) return 1;
     return func_returns_string(a, n->kids[0]->tok);
   }
   if (n->kind == ND_CALL && n->kids[0]->kind == ND_MEMBER) {
@@ -2372,6 +2375,10 @@ static int is_bool_expr(Asm *a, Node *n) {
   }
   if (n->kind == ND_CALL && n->kids[0]->kind == ND_MEMBER)
     return method_returns_bool(a, recv_type(a, n->kids[0]->kids[0]), n->kids[0]->tok);
+  if (n->kind == ND_IDENT && local_idx(a, n->tok) < 0) { /* an untyped bool `const` */
+    CTVal cv;
+    return top_const_value(a, n, &cv) && cv.is_bool;
+  }
   if (n->kind == ND_IDENT) { int i = local_idx(a, n->tok); return i >= 0 ? a->lbool[i] : 0; }
   if (n->kind == ND_INDEX && n->nkids > 1 && n->kids[1]->kind != ND_RANGE)
     return slice_elem_bool(a, n->kids[0]); /* an element of a []bool */
@@ -2818,7 +2825,7 @@ static void extern_result(Asm *a, Node *ext) {
 static int native_lacks_builtin(Token name) {
   static const char *const names[] = {"ptrFromInt", "intFromPtr", "fence", "volatileLoad",
                                       "volatileStore", "bitCast", "sizeOf", "alignOf",
-                                      "typeInfo", "assert"};
+                                      "typeInfo", "assert", "fieldCount", "typeName"};
   for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
     if (name_is(name, names[i])) return 1;
   return 0;
@@ -3167,6 +3174,55 @@ static void emit_fn_addr(Asm *a, Token name) {
   bfmt(&a->text, "\tadrp\tx0, _%.*s@PAGE\n\tadd\tx0, x0, _%.*s@PAGEOFF\n", name.len,
        name.start, name.len, name.start);
 }
+/* An untyped top-level `const` (§3, §13) read where sema left the name — one
+ * a `comp if` branch declares (`CACHE_LINE`): the compile-time value the
+ * interpreter gives it, as the C backend's constant has. A typed one, or one
+ * it cannot evaluate, is not folded here. */
+static int top_const_value(Asm *a, Node *id, CTVal *out) {
+  if (id->kind != ND_IDENT || local_idx(a, id->tok) >= 0 || !a->root) return 0;
+  for (int i = 0; i < a->root->nkids; i++) {
+    Node *d = a->root->kids[i];
+    if (d->kind != ND_VARDECL || !(d->flags & F_CONST) || !tok_eq(d->tok, id->tok)) continue;
+    if (decl_type(d) || fn_type_kid(d) || !vardecl_init(d)) return 0;
+    *out = comptime_eval(a->root, id);
+    return out->ok;
+  }
+  return 0;
+}
+
+/* `fieldCount(T)` and `typeName(T)` (§13) over a bare type name, as the C
+ * backend has them (`sizeOf`/`alignOf` are gen_ptr_builtin's, by c_layout);
+ * 0 when `call` is neither */
+static int is_reflect_call(Node *call) {
+  if (call->kind != ND_CALL || call->kids[0]->kind != ND_IDENT || call_argc(call) != 1) return 0;
+  Token t = call->kids[0]->tok;
+  Node *arg = call_arg_n(call, 0);
+  return arg && arg->kind == ND_IDENT && (name_is(t, "fieldCount") || name_is(t, "typeName"));
+}
+static void gen_reflect(Asm *a, Node *call) {
+  Token t = call->kids[0]->tok, ty = call_arg_n(call, 0)->tok;
+  if (name_is(t, "typeName")) { /* the name as written: a literal */
+    char *q = afmt("\"%.*s\"", ty.len, ty.start);
+    Token lit = ty;
+    lit.kind = TOK_STRING;
+    lit.start = q;
+    lit.len = (int)strlen(q);
+    load_str_addr(a, emit_string(a, lit));
+    return;
+  }
+  if (name_is(t, "fieldCount")) { /* a struct's fields; 0 for anything else */
+    int nf = 0;
+    for (int i = 0; a->root && i < a->root->nkids; i++) {
+      Node *st = a->root->kids[i];
+      if (st->kind != ND_STRUCT || !tok_eq(st->tok, ty)) continue;
+      for (int f = 0; f < st->nkids; f++) nf += st->kids[f]->kind == ND_FIELD;
+      break;
+    }
+    mov_imm(a, "x0", nf);
+    return;
+  }
+}
+
 /* Is `name`, read as a value, a function of this program (not a local)? */
 static int is_fn_value_name(Asm *a, Token name) {
   if (local_idx(a, name) >= 0) return 0;
@@ -3455,6 +3511,16 @@ static long long c_layout_name(Asm *a, Token t, long long *align, int depth) {
     }
   StructI *s = struct_find(a, t);
   if (!s || depth > 8) return 0;
+  /* the table holds 32 fields: a struct of more has no layout here (its
+   * size came out short) */
+  for (int i = 0; a->root && i < a->root->nkids; i++) {
+    Node *st = a->root->kids[i];
+    if (st->kind != ND_STRUCT || !tok_eq(st->tok, t)) continue;
+    int nf = 0;
+    for (int f = 0; f < st->nkids; f++) nf += st->kids[f]->kind == ND_FIELD;
+    if (nf != s->nf) return 0;
+    break;
+  }
   long long off = 0, al = 1;
   for (int f = 0; f < s->nf; f++) {
     long long fa = 0, fs = c_layout(a, s->ftype[f], &fa, depth + 1);
@@ -3654,6 +3720,8 @@ static void gen_expr_node(Asm *a, Node *n) {
         return;
       }
       if (off < 0 && is_fn_value_name(a, n->tok)) { emit_fn_addr(a, n->tok); return; }
+      CTVal cv;
+      if (off < 0 && top_const_value(a, n, &cv)) { mov_imm(a, "x0", cv.v); return; }
       if (off < 0) { unsupported(a, n->tok, "this variable"); return; }
       int oi = local_idx(a, n->tok);
       if (a->llam[oi] && a->lams[a->llam[oi] - 1].ncap) { /* as C: it cannot be a value */
@@ -4001,6 +4069,7 @@ static void gen_expr_node(Asm *a, Node *n) {
         bfmt(&a->text, "Lasrt%d:\n", ok);
         return;
       }
+      if (is_reflect_call(n)) { gen_reflect(a, n); return; }
       /* bare metal prints over the UART in gen_print: it used to be caught
        * here and every value written as a string, so println(42), (true) and
        * (1.5) each read their bits as a pointer and printed an empty line */
@@ -6761,7 +6830,9 @@ char *codegen_asm(Node *root, Diagnostics *out) {
   for (int i = 0; i < root->nkids; i++)
     if (root->kids[i]->kind == ND_PROFILE) a->arc = a->arc && name_is(root->kids[i]->tok, "app");
 
-  /* expand generics into concrete specializations before codegen (same as C) */
+  /* `comp if` keeps the branch its condition selects, then generics are
+   * expanded into concrete specializations (both as in C) */
+  codegen_lower_comptime(root);
   monomorphize(root);
   fill_field_defaults(root); /* omitted struct fields → default / zero (F26) */
 
