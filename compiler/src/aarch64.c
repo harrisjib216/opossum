@@ -169,6 +169,7 @@ typedef struct {
   int used_bare_float; /* bare metal printed a float → emit the %g routine */
   int used_bounds;     /* an index or sub-slice was checked → emit the reporters */
   int used_g;          /* hosted: a float was printed or formatted → emit _opo_g */
+  int addr_in_agg;     /* the program takes `&` of a field or an element (F2) */
   Token errs[64];    /* error variant names; code = index + 1 */
   int nerr;
   int used_errname;  /* an error was rendered → emit the name table */
@@ -193,6 +194,11 @@ typedef struct {
   long long larr[MAXLOCAL]; /* N when the local holds a `[N]T` value (an array,
                              * not a slice view): a copy copies its elements */
   Node *ldecl[MAXLOCAL];   /* the node that declares the local (one slot each) */
+  Node *lptrt[MAXLOCAL];   /* the `*T` / `[*]T` type when the local holds a pointer
+                            * (a `*Struct` also sets lstruct and lptr, so its
+                            * fields read through it) */
+  int laddr[MAXLOCAL];     /* `&` is taken of it: a store through the pointer
+                            * writes only the pointee's width (F2) */
   int nlocals;
   /* Lexical scope (F32): every declaration owns a frame slot, and a name
    * resolves to the innermost declaration in scope. `vis` is the stack of
@@ -312,6 +318,8 @@ static int decl_add(Asm *a, Node *decl, Token name, int slots, Token stype, int 
   a->loptn[a->nlocals] = (Token){0};
   a->loptt[a->nlocals] = NULL;
   a->ldecl[a->nlocals] = decl;
+  a->lptrt[a->nlocals] = NULL;
+  a->laddr[a->nlocals] = 0;
   a->larr[a->nlocals] = 0;
   a->lown[a->nlocals] = OWN_NONE;
   return a->nlocals++;
@@ -357,12 +365,16 @@ static int field_index(StructI *s, Token field) {
     if (tok_eq(s->fields[i], field)) return i;
   return -1;
 }
-/* the struct type of a struct-typed expression (a local var or `self`), or {0} */
+static Token ptr_struct_of(Asm *a, Node *n);
+/* the struct type of a struct-typed expression (a local var or `self`), or {0}.
+ * A pointer to a struct reads its fields through it (§6: `.` auto-derefs), so
+ * `p.x`, `head.next.v` and `(*p).x` name the struct `p` points at. */
 static Token expr_struct(Asm *a, Node *n) {
   int i = -1;
   if (n->kind == ND_SELF) i = local_idx(a, tok_lit("self"));
   else if (n->kind == ND_IDENT) i = local_idx(a, n->tok);
-  return i >= 0 ? a->lstruct[i] : (Token){0};
+  if (i >= 0) return a->lstruct[i];
+  return ptr_struct_of(a, n);
 }
 
 /* ------------------------------------------------------------------ */
@@ -880,6 +892,191 @@ static long long call_sret_len(Asm *a, Node *call) {
   Node *rt = call->kids[0]->kind == ND_IDENT ? func_ret_type(a, call) : method_ret_type(a, call);
   return rt && rt->kind == ND_TYPE_ARRAY ? array_decl_len(a, rt) : 0;
 }
+/* ---- pointers (§11d, F2) -------------------------------------------------
+ * A pointer is an address in one word. What it points at decides how `*p`,
+ * `volatileLoad(p)` and a store through it access memory: at the pointee's own
+ * width, as C does, so a `*volatile u32` is one 32-bit load or store, never
+ * folded with another (nothing here folds anything). Every local is a slot of
+ * its own, so `&x` is its frame address and stays valid for the whole call.
+ * A local, a field and an element are 8-byte slots here: a narrower access
+ * through a pointer touches the slot's low bytes (little-endian), which is the
+ * value itself for an unsigned type, a bool, a 64-bit type or a pointer. */
+static int type_is_ptr(Node *t) {
+  return t && (t->kind == ND_TYPE_PTR || t->kind == ND_TYPE_MANYPTR) && t->nkids > 0;
+}
+/* a type node naming `t`, made once per spelling and kept for the compile */
+static Node *tok_tnode(Token t) {
+  static Node *made[64];
+  static int nmade;
+  for (int i = 0; i < nmade; i++)
+    if (tok_eq(made[i]->tok, t)) return made[i];
+  Node *n = node_new(ND_TYPE_NAME, t);
+  if (nmade < 64) made[nmade++] = n;
+  return n;
+}
+/* `*T` around a type node (for `&x`), made once per pointee */
+static Node *ptr_tnode_of(Node *inner) {
+  static Node *made[64];
+  static int nmade;
+  for (int i = 0; i < nmade; i++)
+    if (made[i]->kids[0] == inner) return made[i];
+  Node *n = node_new(ND_TYPE_PTR, inner->tok);
+  node_add(n, inner);
+  if (nmade < 64) made[nmade++] = n;
+  return n;
+}
+/* the type of local `li`, or NULL when it has none a pointer can point at */
+static Node *local_tnode(Asm *a, int li) {
+  if (li < 0) return NULL;
+  if (a->lptrt[li]) return a->lptrt[li];
+  Node *d = a->ldecl[li];
+  Node *dt = (d && (d->kind == ND_VARDECL || d->kind == ND_PARAM)) ? decl_type(d) : NULL;
+  if (dt) return dt;
+  if (a->lstruct[li].len) return tok_tnode(a->lstruct[li]);
+  if (a->lslice[li] || a->lopt[li] || a->lerr[li]) return NULL;
+  if (a->lnty[li].len) return tok_tnode(a->lnty[li]);
+  if (a->lfloat[li]) return tok_tnode(tok_lit("f64"));
+  if (a->lstr[li]) return tok_tnode(tok_lit("string"));
+  if (a->lbool[li]) return tok_tnode(tok_lit("bool"));
+  return tok_tnode(tok_lit("i64"));
+}
+static Node *ptr_tnode(Asm *a, Node *p);
+static int is_slice_expr(Asm *a, Node *n, int *elemf, int *elems);
+/* the declared type of a place — a local, a field, an element, `*p` — or NULL */
+static Node *place_tnode(Asm *a, Node *e) {
+  switch (e->kind) {
+    case ND_IDENT: return local_tnode(a, local_idx(a, e->tok));
+    case ND_SELF: return local_tnode(a, local_idx(a, tok_lit("self")));
+    case ND_MEMBER: {
+      StructI *s = struct_find(a, expr_struct(a, e->kids[0]));
+      int fi = s ? field_index(s, e->tok) : -1;
+      return fi >= 0 ? s->ftype[fi] : NULL;
+    }
+    case ND_INDEX: {
+      if (e->nkids < 2 || e->kids[1]->kind == ND_RANGE) return NULL;
+      Node *b = e->kids[0];
+      int li = b->kind == ND_IDENT ? local_idx(a, b->tok) : -1;
+      if (li < 0 || !a->lslice[li]) return NULL;
+      Node *d = a->ldecl[li];
+      Node *dt = (d && (d->kind == ND_VARDECL || d->kind == ND_PARAM)) ? decl_type(d) : NULL;
+      if (slice_elem_type(dt)) return slice_elem_type(dt);
+      if (a->lelemn[li].len) return tok_tnode(a->lelemn[li]);
+      if (a->lelemf[li]) return tok_tnode(tok_lit("f64"));
+      if (a->lelems[li]) return tok_tnode(tok_lit("string"));
+      if (a->lelemb[li]) return tok_tnode(tok_lit("bool"));
+      return tok_tnode(tok_lit("i64"));
+    }
+    case ND_UNARY: {
+      if (e->tok.kind != TOK_STAR || !e->nkids) return NULL;
+      Node *pt = ptr_tnode(a, e->kids[0]);
+      return pt ? pt->kids[0] : NULL;
+    }
+    default: return NULL;
+  }
+}
+/* the `*T` / `[*]T` type of a pointer-valued expression, or NULL (not a
+ * pointer, or an untyped `ptrFromInt(n)`) */
+static Node *ptr_tnode(Asm *a, Node *p) {
+  Node *t = NULL;
+  switch (p->kind) {
+    case ND_IDENT: {
+      int li = local_idx(a, p->tok);
+      t = li >= 0 ? a->lptrt[li] : NULL;
+      break;
+    }
+    case ND_MEMBER: case ND_INDEX: t = place_tnode(a, p); break;
+    case ND_CALL:
+      t = p->kids[0]->kind == ND_IDENT ? func_ret_type(a, p) : method_ret_type(a, p);
+      break;
+    case ND_UNARY:
+      if (p->tok.kind == TOK_STAR) t = place_tnode(a, p);
+      else if (p->tok.kind == TOK_AMP && p->nkids) {
+        Node *in = place_tnode(a, p->kids[0]);
+        t = in ? ptr_tnode_of(in) : NULL;
+      }
+      break;
+    default: break;
+  }
+  return type_is_ptr(t) ? t : NULL;
+}
+/* the pointer `*p` and `volatileLoad(p)` read through, or NULL */
+static Node *deref_operand(Node *n) {
+  if (n->kind == ND_UNARY && n->tok.kind == TOK_STAR && n->nkids) return n->kids[0];
+  if (n->kind == ND_CALL && n->kids[0]->kind == ND_IDENT &&
+      name_is(n->kids[0]->tok, "volatileLoad") && n->nkids > 1 &&
+      n->kids[1]->kind == ND_ARG)
+    return n->kids[1]->kids[n->kids[1]->nkids - 1];
+  return NULL;
+}
+/* the type a dereference reads (NULL when the pointer's pointee is unknown) */
+static Node *deref_tnode(Asm *a, Node *n) {
+  Node *p = deref_operand(n);
+  Node *t = p ? ptr_tnode(a, p) : NULL;
+  return t ? t->kids[0] : NULL;
+}
+static Token ptr_struct_of(Asm *a, Node *n) {
+  Node *t = NULL;
+  if (n->kind == ND_UNARY && n->tok.kind == TOK_STAR) t = place_tnode(a, n); /* `(*p).x` */
+  else {
+    Node *pt = ptr_tnode(a, n);
+    if (pt && pt->kind == ND_TYPE_PTR) t = pt->kids[0];
+  }
+  if (t && t->kind == ND_TYPE_NAME && !t->nkids &&
+      (struct_find(a, t->tok) || tagged_find(a, t->tok)))
+    return t->tok;
+  return (Token){0};
+}
+/* how a pointee is read and written: its C width, signedness and class */
+typedef struct {
+  int ok;    /* a type an access through a pointer handles */
+  int size;  /* bytes: 1, 2, 4 or 8 (0 for a struct) */
+  int sign, isf, isstr, isbool;
+  Token nty; /* its sized numeric type ({0} if none) */
+  Token st;  /* a struct pointee's name */
+} PtK;
+static PtK ptee_kind(Asm *a, Node *t) {
+  PtK k = {0};
+  if (!t) return k;
+  if (type_is_ptr(t)) { k.ok = 1; k.size = 8; return k; }
+  if (t->kind != ND_TYPE_NAME || t->nkids) return k;
+  const NumK *nk = numk(t->tok);
+  if (nk) {
+    k.ok = 1; k.size = nk->bits / 8; k.sign = nk->is_signed; k.isf = nk->is_float;
+    k.nty = nty_of_name(t->tok);
+    return k;
+  }
+  if (name_is(t->tok, "bool")) { k.ok = 1; k.size = 1; k.isbool = 1; return k; }
+  if (name_is(t->tok, "string")) { k.ok = 1; k.size = 8; k.isstr = 1; return k; }
+  if (struct_find(a, t->tok)) { k.ok = 1; k.st = t->tok; return k; }
+  return k;
+}
+/* x0 holds an address: load the pointee into x0 (d0 for a float) */
+static void emit_ptee_load(Asm *a, PtK k) {
+  if (k.isf) {
+    bput(&a->text, k.size == 4 ? "\tldr\ts0, [x0]\n\tfcvt\td0, s0\n" : "\tldr\td0, [x0]\n");
+    return;
+  }
+  switch (k.size) {
+    case 1: bput(&a->text, k.sign ? "\tldrb\tw0, [x0]\n\tsxtb\tx0, w0\n" : "\tldrb\tw0, [x0]\n"); break;
+    case 2: bput(&a->text, k.sign ? "\tldrh\tw0, [x0]\n\tsxth\tx0, w0\n" : "\tldrh\tw0, [x0]\n"); break;
+    case 4: bput(&a->text, k.sign ? "\tldr\tw0, [x0]\n\tsxtw\tx0, w0\n" : "\tldr\tw0, [x0]\n"); break;
+    default: bput(&a->text, "\tldr\tx0, [x0]\n"); break;
+  }
+}
+/* store x0 (d0 for a float) at the address in x1, in the pointee's width */
+static void emit_ptee_store(Asm *a, PtK k) {
+  if (k.isf) {
+    bput(&a->text, k.size == 4 ? "\tfcvt\ts0, d0\n\tstr\ts0, [x1]\n" : "\tstr\td0, [x1]\n");
+    return;
+  }
+  switch (k.size) {
+    case 1: bput(&a->text, "\tstrb\tw0, [x1]\n"); break;
+    case 2: bput(&a->text, "\tstrh\tw0, [x1]\n"); break;
+    case 4: bput(&a->text, "\tstr\tw0, [x1]\n"); break;
+    default: bput(&a->text, "\tstr\tx0, [x1]\n"); break;
+  }
+}
+
 /* point x8 at the call site's result storage (just before the `bl`) */
 static void emit_sret_x8(Asm *a, Node *call) {
   if (!call_sret_len(a, call)) return;
@@ -922,12 +1119,20 @@ static int nty_is_float(Token t) {
   const NumK *k = numk(t);
   return k && k->is_float;
 }
+static Node *deref_tnode(Asm *a, Node *n);
+static Node *bitcast_type(Node *n);
 static Ty expr_type(Asm *a, Node *n) {
+  if (n->kind == ND_UNARY || n->kind == ND_CALL) { /* `*p` has its pointee's class */
+    Node *t = n->kind == ND_CALL ? bitcast_type(n) : NULL;
+    if (!t) t = deref_tnode(a, n);
+    if (t) return type_is_float(t) ? T_FLOAT : T_INT;
+  }
   switch (n->kind) {
     case ND_FLOAT: return T_FLOAT;
     case ND_INT: case ND_BOOL: case ND_STRING: return T_INT;
     case ND_IDENT: return local_float(a, n->tok) ? T_FLOAT : T_INT;
-    case ND_UNARY: return n->tok.kind == TOK_BANG ? T_INT : expr_type(a, n->kids[0]);
+    case ND_UNARY: /* `&x` is an address, whatever `x` holds */
+      return n->tok.kind == TOK_BANG || n->tok.kind == TOK_AMP ? T_INT : expr_type(a, n->kids[0]);
     case ND_BINARY: {
       switch (n->tok.kind) {
         case TOK_LT: case TOK_LE: case TOK_GT: case TOK_GE:
@@ -1041,6 +1246,10 @@ static int if_branch_any(Asm *a, Node *n, int (*pred)(Asm *, Node *)) {
 static Node *opt_payload_type(Asm *a, Node *n);
 static int is_str_expr(Asm *a, Node *n) {
   if (n->kind == ND_STRING) return 1;
+  if (n->kind == ND_UNARY || n->kind == ND_CALL) { /* `*p` with `p: *string` */
+    Node *t = deref_tnode(a, n);
+    if (t) return type_is_string(t);
+  }
   if (n->kind == ND_ORELSE) { /* a string? payload, else the default's class */
     Node *pt = opt_payload_type(a, n->kids[0]);
     return pt ? type_is_string(pt) : is_str_expr(a, n->kids[1]);
@@ -1179,6 +1388,11 @@ static Node *opt_payload_type(Asm *a, Node *n) {
 }
 static Token num_ty(Asm *a, Node *n) {
   if (!n) return (Token){0};
+  if (n->kind == ND_UNARY || n->kind == ND_CALL) { /* `*p` has its pointee's width */
+    Node *t = n->kind == ND_CALL ? bitcast_type(n) : NULL;
+    if (!t) t = deref_tnode(a, n);
+    if (t) return type_nty(t);
+  }
   switch (n->kind) {
     case ND_IDENT: {
       int i = local_idx(a, n->tok);
@@ -1310,6 +1524,11 @@ static void gen_as(Asm *a, Node *n, Ty want) {
 static void load_struct_addr(Asm *a, Node *n) {
   int i = n->kind == ND_SELF ? local_idx(a, tok_lit("self"))
         : n->kind == ND_IDENT ? local_idx(a, n->tok) : -1;
+  if (i < 0 && ptr_struct_of(a, n).len) { /* through a pointer: its value is the address */
+    if (n->kind == ND_UNARY && n->tok.kind == TOK_STAR) gen_expr(a, n->kids[0]); /* (*p).x */
+    else gen_expr(a, n);
+    return;
+  }
   if (i < 0) { unsupported(a, n->tok, "address of this value"); return; }
   if (a->lptr[i]) bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n", a->offs[i]); /* slot holds a pointer */
   else bfmt(&a->text, "\tadd\tx0, x29, #%d\n", a->offs[i]);            /* struct is inline */
@@ -1939,6 +2158,10 @@ static void gen_tagged_switch(Asm *a, Node *sw, TaggedI *t) { gen_tagged_switch_
 /* an expression whose natural rendering is "true"/"false" */
 static int is_bool_expr(Asm *a, Node *n) {
   if (n->kind == ND_BOOL) return 1;
+  if (n->kind == ND_UNARY || n->kind == ND_CALL) { /* `*p` with `p: *bool` */
+    Node *t = deref_tnode(a, n);
+    if (t) return type_is_bool(t);
+  }
   if (n->kind == ND_ORELSE) { /* a bool? payload, else the default's class */
     Node *pt = opt_payload_type(a, n->kids[0]);
     return pt ? type_is_bool(pt) : is_bool_expr(a, n->kids[1]);
@@ -2336,6 +2559,7 @@ static int extern_type_ok(Node *t, int is_ret) {
   return is_ret && (name_is(t->tok, "void") || name_is(t->tok, "never"));
 }
 
+static int layout_is_c(Asm *a, Node *t);
 /* a call to an `@extern` function: refuse what cannot be passed the C way */
 static int extern_call_ok(Asm *a, Node *call, Node *ext) {
   if (g_freestanding) {
@@ -2355,7 +2579,33 @@ static int extern_call_ok(Asm *a, Node *call, Node *ext) {
       return 0;
     }
   }
+  /* Outside code reads memory as C lays it out. A struct here keeps each
+   * field in an 8-byte slot, and so does an array each element: a pointer to
+   * such a struct, or into such an array of a narrower type, would hand it
+   * memory it misreads (F2). A pointer to one scalar is the scalar. */
+  for (int i = 0; ps && i < ps->nkids && i < call_argc(call); i++) {
+    Node *pt = decl_type(ps->kids[i]), *v = call_arg_n(call, i);
+    if (!type_is_ptr(pt) || !v) continue;
+    if (!layout_is_c(a, pt->kids[0])) {
+      unsupported(a, v->tok, "passing outside code a pointer to a struct (natively each field "
+                             "is an 8-byte slot, not at C's offset)");
+      return 0;
+    }
+    Node *e = v->kind == ND_UNARY && v->tok.kind == TOK_AMP && v->nkids ? v->kids[0] : NULL;
+    PtK k = ptee_kind(a, pt->kids[0]);
+    if (e && e->kind == ND_INDEX && k.size != 8) {
+      unsupported(a, v->tok, "passing outside code a pointer into an array of a type narrower "
+                             "than 8 bytes (natively each element is an 8-byte slot)");
+      return 0;
+    }
+  }
   Node *ret = find_kid(ext, ND_RET);
+  Node *rpt = ret && ret->nkids && type_is_ptr(ret->kids[0]) ? ret->kids[0] : NULL;
+  if (rpt && !layout_is_c(a, rpt->kids[0])) {
+    unsupported(a, call->kids[0]->tok, "a pointer to a struct from outside code (natively each "
+                                       "field is an 8-byte slot, not at C's offset)");
+    return 0;
+  }
   if (np > 8 || !extern_type_ok(ret && ret->nkids ? ret->kids[0] : NULL, 1)) {
     unsupported(a, ext->tok,
                 np > 8 ? "an @extern function of more than 8 parameters"
@@ -2385,6 +2635,24 @@ static int native_lacks_builtin(Token name) {
   for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
     if (name_is(name, names[i])) return 1;
   return 0;
+}
+
+static int ptr_sink_ok(Asm *a, Node *dt, Node *v);
+/* the declared type of the parameter argument `argn` of `call` binds to
+ * (a method's receiver not counted), or NULL */
+static Node *call_param_type(Asm *a, Node *call, int argn) {
+  Node *c = call->kids[0], *fn = NULL;
+  for (int i = 0; a->root && i < a->root->nkids && !fn; i++) {
+    Node *it = a->root->kids[i];
+    if (c->kind == ND_IDENT && it->kind == ND_FUNC && tok_eq(it->tok, c->tok)) fn = it;
+    if (c->kind == ND_MEMBER && it->kind == ND_STRUCT && tok_eq(it->tok, expr_struct(a, c->kids[0])))
+      for (int j = 0; j < it->nkids; j++)
+        if (it->kids[j]->kind == ND_FUNC && tok_eq(it->kids[j]->tok, c->tok)) fn = it->kids[j];
+  }
+  Node *ps = fn ? find_kid(fn, ND_PARAMS) : NULL;
+  if (!ps) return NULL;
+  int k = argn + (c->kind == ND_MEMBER && ps->nkids && name_is(ps->kids[0]->tok, "self"));
+  return k < ps->nkids ? decl_type(ps->kids[k]) : NULL;
 }
 
 static void gen_call_func(Asm *a, Node *call) {
@@ -2418,6 +2686,7 @@ static void gen_call_func(Asm *a, Node *call) {
   for (int i = 1; i < call->nkids; i++) {
     if (call->kids[i]->kind != ND_ARG) continue;
     Node *v = call->kids[i]->kids[call->kids[i]->nkids - 1];
+    if (!ptr_sink_ok(a, call_param_type(a, call, argn), v)) return;
     if (is_slice_expr(a, v, NULL, NULL)) { /* slice → 2 int regs {ptr,len} */
       gen_slice(a, v);       /* ptr→x0, len→x1 */
       push_x0(a); wreg[nw] = ii++; wf[nw++] = 0;
@@ -2471,6 +2740,7 @@ static void gen_method_call(Asm *a, Node *call) {
   for (int i = 1; i < call->nkids && n < 16; i++) {
     if (call->kids[i]->kind != ND_ARG) continue;
     Node *v = call->kids[i]->kids[call->kids[i]->nkids - 1];
+    if (!ptr_sink_ok(a, call_param_type(a, call, pidx - 1), v)) return;
     if (is_opt_expr(a, v)) {
       unsupported(a, v->tok, "passing an optional value as an argument");
       return;
@@ -2492,6 +2762,8 @@ static void gen_method_call(Asm *a, Node *call) {
 /* the struct/tagged type name of a struct-valued expression, or {0} */
 static Token struct_value_type(Asm *a, Node *n) {
   if (n->kind == ND_STRUCTLIT && n->nkids > 0) return n->kids[0]->tok;
+  /* two pointers are equal when they hold one address, as in C */
+  if (ptr_tnode(a, n)) return (Token){0};
   Token t = expr_struct(a, n);
   if (t.len && (struct_find(a, t) || tagged_find(a, t))) return t;
   return (Token){0};
@@ -2503,8 +2775,11 @@ static Token struct_value_type(Asm *a, Node *n) {
 static void gen_struct_eq(Asm *a, Node *n, Token sa, Token sb) {
   Node *l = n->kids[0], *r = n->kids[1];
   StructI *s = sa.len && sb.len && tok_eq(sa, sb) ? struct_find(a, sa) : NULL;
-  int addressable = (l->kind == ND_IDENT || l->kind == ND_SELF) &&
-                    (r->kind == ND_IDENT || r->kind == ND_SELF);
+  /* `*p == *q` compares the structs two pointers point at */
+#define OPO_EQ_PLACE(e) ((e)->kind == ND_IDENT || (e)->kind == ND_SELF || \
+                         ((e)->kind == ND_UNARY && (e)->tok.kind == TOK_STAR))
+  int addressable = OPO_EQ_PLACE(l) && OPO_EQ_PLACE(r);
+#undef OPO_EQ_PLACE
   if (!s || !addressable) {
     unsupported(a, n->tok, "comparing these struct values");
     return;
@@ -2554,7 +2829,8 @@ static Node *extern_decl_of(Asm *a, Token name);
 /* a kind of expression that can be a string worth a look */
 static int nstr_candidate(NodeKind k) {
   return k == ND_IDENT || k == ND_MEMBER || k == ND_INDEX || k == ND_CALL || k == ND_IF ||
-         k == ND_SWITCH || k == ND_LOOP || k == ND_TRY || k == ND_CATCH || k == ND_ORELSE;
+         k == ND_SWITCH || k == ND_LOOP || k == ND_TRY || k == ND_CATCH || k == ND_ORELSE ||
+         k == ND_UNARY; /* `*p` of a `*string` */
 }
 /* a call to a function of this program that returns a string with a
  * reference of its own (an @extern one's result is copied into a fresh one) */
@@ -2647,6 +2923,367 @@ static void emit_trap_at(Asm *a, const char *what, Node *n) {
   free(msg);
 }
 
+/* ---- pointer expressions (§11d, §15, F2) ---------------------------------- */
+
+/* `bitCast(v, T)`'s T, or NULL */
+static Node *bitcast_type(Node *n) {
+  if (n->kind != ND_CALL || n->kids[0]->kind != ND_IDENT || !name_is(n->kids[0]->tok, "bitCast") ||
+      call_argc(n) != 2)
+    return NULL;
+  Node *t = call_arg_n(n, 1);
+  return t && t->kind == ND_IDENT ? tok_tnode(t->tok) : NULL;
+}
+
+/* Is a `T` laid out here as C lays it out? A scalar is accessed at its own
+ * width wherever it lives. A struct keeps each field in an 8-byte slot, which
+ * is C's layout only when every field is an 8-byte scalar. */
+static int layout_is_c(Asm *a, Node *t) {
+  if (!t || t->kind != ND_TYPE_NAME || t->nkids) return 1;
+  if (tagged_find(a, t->tok)) return 0;
+  StructI *s = struct_find(a, t->tok);
+  if (!s) return 1;
+  for (int f = 0; f < s->nf; f++) {
+    Node *ft = s->ftype[f];
+    const NumK *k = ft && ft->kind == ND_TYPE_NAME ? numk(ft->tok) : NULL;
+    if (!(type_is_ptr(ft) || type_is_string(ft) || (k && k->bits == 64))) return 0;
+  }
+  return 1;
+}
+static int is_ptr_from_int(Node *v) {
+  return v && v->kind == ND_CALL && v->kids[0]->kind == ND_IDENT &&
+         name_is(v->kids[0]->tok, "ptrFromInt");
+}
+/* A pointer value `v` going where a `dt` is declared (a binding, an argument,
+ * a field, a result): `ptrFromInt` to a struct whose fields C packs tighter
+ * than these 8-byte slots would read memory other than C does. Refused. */
+static int ptr_sink_ok(Asm *a, Node *dt, Node *v) {
+  if (!type_is_ptr(dt) || !v) return 1;
+  Node *pe = dt->kids[0];
+  if (is_ptr_from_int(v)) {
+    if (!layout_is_c(a, pe)) {
+      unsupported(a, v->tok, "a pointer to a struct made from an address (natively each field "
+                             "is an 8-byte slot, not at C's offset)");
+      return 0;
+    }
+    return 1;
+  }
+  return 1;
+}
+/* x0 = the address of the place `e` (`&e`). A store through the pointer
+ * writes only the pointee's width, into the low bytes of an 8-byte slot: right
+ * for every type whose slot is that value zero-extended. A signed narrow local
+ * is re-extended wherever it is read (laddr); a signed narrow field or element,
+ * or an `f32` (held as an f64), is refused rather than left half-written. */
+static void gen_addr(Asm *a, Node *e, Token at) {
+  if (e->kind == ND_UNARY && e->tok.kind == TOK_STAR && e->nkids) { /* `&*p` is `p` */
+    gen_expr(a, e->kids[0]);
+    return;
+  }
+  int local = e->kind == ND_IDENT || e->kind == ND_SELF;
+  Node *t = place_tnode(a, e);
+  PtK k = ptee_kind(a, t);
+  if (!k.ok || (!local && k.st.len)) {
+    unsupported(a, at, "taking the address of this value");
+    return;
+  }
+  if (k.isf && k.size == 4) {
+    unsupported(a, at, "taking the address of an `f32` (it is held as an f64)");
+    return;
+  }
+  if (!local && k.sign && !k.isf && k.size < 8) {
+    unsupported(a, at, "taking the address of a signed field or element narrower than 64 bits "
+                       "(it is held in a 64-bit slot)");
+    return;
+  }
+  if (e->kind == ND_INDEX && k.isstr) { /* a store through it would release the old one */
+    unsupported(a, at, "taking the address of a string element");
+    return;
+  }
+  if (local) {
+    int li = local_idx(a, e->kind == ND_SELF ? tok_lit("self") : e->tok);
+    if (li < 0) { unsupported(a, at, "taking the address of this variable"); return; }
+    /* a struct parameter (and `self`) is passed by address: the slot holds it */
+    if (a->lptr[li] && !a->lptrt[li]) bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n", a->offs[li]);
+    else bfmt(&a->text, "\tadd\tx0, x29, #%d\n", a->offs[li]);
+    return;
+  }
+  if (e->kind == ND_MEMBER) {
+    StructI *s = struct_find(a, expr_struct(a, e->kids[0]));
+    int fi = s ? field_index(s, e->tok) : -1;
+    if (fi < 0) { unsupported(a, at, "taking the address of this field"); return; }
+    load_struct_addr(a, e->kids[0]);
+    if (fi) bfmt(&a->text, "\tadd\tx0, x0, #%d\n", fi * 8);
+    return;
+  }
+  if (e->kind == ND_INDEX && e->nkids > 1 && e->kids[1]->kind != ND_RANGE &&
+      is_slice_expr(a, e->kids[0], NULL, NULL) &&
+      !is_str_expr(a, e->kids[0])) {
+    gen_slice(a, e->kids[0]); /* x0 = ptr, x1 = len */
+    bput(&a->text, "\tstp\tx0, x1, [sp, #-16]!\n");
+    gen_expr(a, e->kids[1]);
+    bput(&a->text, "\tmov\tx2, x0\n\tldp\tx0, x1, [sp], #16\n");
+    emit_index_check(a, "x2", "x1", e->tok);
+    bput(&a->text, "\tadd\tx0, x0, x2, lsl #3\n");
+    return;
+  }
+  unsupported(a, at, "taking the address of this value");
+}
+
+/* the pointee of a dereference, or of an untyped address read by a volatile
+ * builtin: C reads a `void *` as a 64-bit word there */
+static PtK deref_kind(Asm *a, Node *t, int vol) {
+  PtK k = ptee_kind(a, t);
+  if (!t && vol) { k.ok = 1; k.size = 8; }
+  return k;
+}
+
+/* `*p` / `volatileLoad(p)`: the pointee into x0 (d0 for a float) */
+static void gen_deref(Asm *a, Node *n, int vol) {
+  Node *p = deref_operand(n);
+  PtK k = deref_kind(a, deref_tnode(a, n), vol);
+  if (!k.ok) { unsupported(a, n->tok, "reading through this pointer"); return; }
+  if (k.st.len) {
+    unsupported(a, n->tok, "a struct read whole through a pointer (read its fields: `p.x`)");
+    return;
+  }
+  if (vol && k.isstr) { unsupported(a, n->tok, "a volatile string"); return; }
+  gen_expr(a, p);
+  emit_ptee_load(a, k);
+}
+
+/* `*p = v`, `*p op= v` and `volatileStore(p, v)`: the value goes out in the
+ * pointee's width, as one store */
+static void gen_struct_store_at(Asm *a, StructI *s, Node *lit);
+static void gen_store_through(Asm *a, Node *p, Node *v, TokenKind op, Token at, int vol) {
+  Node *pt = ptr_tnode(a, p);
+  PtK k = deref_kind(a, pt ? pt->kids[0] : NULL, vol);
+  if (pt && !ptr_sink_ok(a, pt->kids[0], v)) return;
+  if (!k.ok) { unsupported(a, at, "a store through this pointer"); return; }
+  if (k.st.len) {
+    StructI *s = struct_find(a, k.st);
+    if (op != TOK_EQ || vol || v->kind != ND_STRUCTLIT || !s ||
+        !tok_eq(v->kids[0]->tok, k.st)) {
+      unsupported(a, at, "storing a whole struct through a pointer (store a struct literal, "
+                         "or its fields)");
+      return;
+    }
+    gen_expr(a, p);
+    push_x0(a);
+    gen_struct_store_at(a, s, v);
+    bput(&a->text, "\tadd\tsp, sp, #16\n");
+    return;
+  }
+  if (k.isstr) {
+    if (vol || op != TOK_EQ) { unsupported(a, at, "this store of a string through a pointer"); return; }
+    nstr_own(a, v); /* the new string first: it may be the old one */
+    push_x0(a);
+    gen_expr(a, p);
+    if (a->arc) { /* the place owns its string: the old one goes */
+      a->used_strrt = 1;
+      push_x0(a);
+      bput(&a->text, "\tldr\tx0, [x0]\n\tbl\t_opo_str_release\n\tldr\tx1, [sp], #16\n");
+    } else {
+      bput(&a->text, "\tmov\tx1, x0\n");
+    }
+    bput(&a->text, "\tldr\tx0, [sp], #16\n");
+    emit_ptee_store(a, k);
+    return;
+  }
+  if (op == TOK_EQ) {
+    gen_as(a, v, k.isf ? T_FLOAT : T_INT);
+    if (k.isf) { emit_round_f32(a, k.nty); push_d0(a); }
+    else { emit_narrow(a, k.nty); push_x0(a); }
+    gen_expr(a, p);
+    bput(&a->text, "\tmov\tx1, x0\n");
+    bput(&a->text, k.isf ? "\tldr\td0, [sp], #16\n" : "\tldr\tx0, [sp], #16\n");
+    emit_ptee_store(a, k);
+    return;
+  }
+  gen_expr(a, p);
+  push_x0(a); /* the address, at [sp] */
+  if (k.isf) {
+    gen_as(a, v, T_FLOAT);
+    bput(&a->text, "\tfmov\td1, d0\n\tldr\tx0, [sp]\n");
+    emit_ptee_load(a, k);
+    switch (op) {
+      case TOK_PLUSEQ: bput(&a->text, "\tfadd\td0, d0, d1\n"); break;
+      case TOK_MINUSEQ: bput(&a->text, "\tfsub\td0, d0, d1\n"); break;
+      case TOK_STAREQ: bput(&a->text, "\tfmul\td0, d0, d1\n"); break;
+      case TOK_SLASHEQ: bput(&a->text, "\tfdiv\td0, d0, d1\n"); break;
+      default: unsupported(a, at, "this compound assignment"); return;
+    }
+    emit_round_f32(a, k.nty);
+  } else {
+    gen_expr(a, v);
+    bput(&a->text, "\tmov\tx1, x0\n\tldr\tx0, [sp]\n");
+    emit_ptee_load(a, k); /* clobbers x0 only */
+    emit_int_binop(a, op, k.nty, at);
+  }
+  bput(&a->text, "\tldr\tx1, [sp], #16\n");
+  emit_ptee_store(a, k);
+}
+
+/* C's size and alignment of a type named `t` (sizeOf/alignOf, §15): its
+ * struct layout, not this backend's 8-byte slots. 0 when not computed. */
+static long long c_layout(Asm *a, Node *t, long long *align, int depth);
+static long long c_layout_name(Asm *a, Token t, long long *align, int depth) {
+  const NumK *nk = numk(t);
+  if (nk) { *align = nk->bits / 8; return nk->bits / 8; }
+  if (name_is(t, "bool")) { *align = 1; return 1; }
+  if (name_is(t, "string")) { *align = 8; return 8; }
+  for (int i = 0; i < a->nenum; i++)
+    if (tok_eq(a->enums[i].name, t)) { /* a C enum: an int while its values fit one */
+      EnumI *e = &a->enums[i];
+      int fits = 1, nonneg = 1;
+      for (int v = 0; v < e->nv; v++) {
+        if (e->vals[v] < -2147483648LL || e->vals[v] > 2147483647LL) fits = 0;
+        if (e->vals[v] < 0) nonneg = 0;
+        if (e->vals[v] > 4294967295LL) nonneg = 0;
+      }
+      if (!fits && nonneg) fits = 1; /* unsigned int */
+      *align = fits ? 4 : 8;
+      return *align;
+    }
+  StructI *s = struct_find(a, t);
+  if (!s || depth > 8) return 0;
+  long long off = 0, al = 1;
+  for (int f = 0; f < s->nf; f++) {
+    long long fa = 0, fs = c_layout(a, s->ftype[f], &fa, depth + 1);
+    if (!fs) return 0;
+    off = (off + fa - 1) / fa * fa + fs;
+    if (fa > al) al = fa;
+  }
+  *align = al;
+  return (off + al - 1) / al * al;
+}
+static long long c_layout(Asm *a, Node *t, long long *align, int depth) {
+  if (!t) return 0;
+  if (type_is_ptr(t)) { *align = 8; return 8; }
+  if (t->kind == ND_TYPE_ARRAY) { /* a `[N]T` field is inline in C */
+    long long n = array_decl_len(a, t), ea = 0;
+    long long es = n > 0 ? c_layout(a, slice_elem_type(t), &ea, depth + 1) : 0;
+    if (!es) return 0;
+    *align = ea;
+    return n * es;
+  }
+  if (t->kind != ND_TYPE_NAME || t->nkids) return 0;
+  return c_layout_name(a, t->tok, align, depth);
+}
+
+/* the C size in bytes of a bitCast source (C's own `int` for a small integer
+ * literal), or 0 when unknown */
+static int bitcast_src_size(Asm *a, Node *v) {
+  Node *lit = v;
+  if (lit->kind == ND_UNARY && lit->tok.kind == TOK_MINUS && lit->nkids) lit = lit->kids[0];
+  if (lit->kind == ND_INT) {
+    uint64_t u;
+    if (!num_lit_u64(lit->tok.start, lit->tok.len, &u)) return 0;
+    if (lit != v) return u <= 2147483648ULL ? 4 : 8;
+    int based = lit->tok.len > 1 && lit->tok.start[0] == '0' &&
+                (lit->tok.start[1] == 'x' || lit->tok.start[1] == 'o' || lit->tok.start[1] == 'b');
+    return u <= 2147483647ULL || (based && u <= 4294967295ULL) ? 4 : 8;
+  }
+  if (lit->kind == ND_FLOAT) return 8;
+  if (ptr_tnode(a, v)) return 8;
+  if (is_bool_expr(a, v)) return 1;
+  if (is_str_expr(a, v)) return 0;
+  const NumK *k = numk(num_ty(a, v));
+  if (k) return k->bits / 8;
+  if (expr_type(a, v) == T_FLOAT) return 8;
+  return 8; /* an untyped i64 local */
+}
+
+/* Does the program take the address of a field or an element anywhere? Here
+ * those are 8-byte slots, not at C's offsets, so such an address read as an
+ * integer (intFromPtr, bitCast) would differ from C's: `intFromPtr(&r.y) -
+ * intFromPtr(&r.x)` of two `u32` fields is 4 in C and 8 here. */
+static int takes_agg_addr(Node *n, int depth) {
+  if (!n || depth > 400) return 0;
+  if (n->kind == ND_UNARY && n->tok.kind == TOK_AMP && n->nkids &&
+      (n->kids[0]->kind == ND_MEMBER || n->kids[0]->kind == ND_INDEX))
+    return 1;
+  for (int i = 0; i < n->nkids; i++)
+    if (takes_agg_addr(n->kids[i], depth + 1)) return 1;
+  return 0;
+}
+/* ...and so, in such a program, a pointer becomes an integer only when it
+ * cannot point into one: an address from ptrFromInt, or `&x` of a variable */
+static int addr_as_int_ok(Asm *a, Node *p, Token at) {
+  if (!a->addr_in_agg || is_ptr_from_int(p) ||
+      (p->kind == ND_UNARY && p->tok.kind == TOK_AMP && p->nkids &&
+       (p->kids[0]->kind == ND_IDENT || p->kids[0]->kind == ND_SELF)))
+    return 1;
+  unsupported(a, at, "an address read as an integer in a program that takes the address of a "
+                     "field or an element (natively those are 8-byte slots, not at C's offsets)");
+  return 0;
+}
+
+/* a call of a pointer/MMIO builtin (§15), when `n` is one. Returns 1 if it
+ * emitted the call. */
+static int gen_ptr_builtin(Asm *a, Node *n) {
+  Node *c = n->kids[0];
+  if (c->kind != ND_IDENT || local_idx(a, c->tok) >= 0 || extern_decl_of(a, c->tok)) return 0;
+  for (int i = 0; i < a->nfn; i++)
+    if (tok_eq(a->fnames[i], c->tok)) return 0; /* the program's own function */
+  int argc = call_argc(n);
+  Node *a0 = argc > 0 ? call_arg_n(n, 0) : NULL, *a1 = argc > 1 ? call_arg_n(n, 1) : NULL;
+  if (name_is(c->tok, "ptrFromInt") && argc == 1) { gen_as(a, a0, T_INT); return 1; }
+  if (name_is(c->tok, "intFromPtr") && argc == 1) {
+    if (addr_as_int_ok(a, a0, c->tok)) gen_expr(a, a0);
+    return 1;
+  }
+  if (name_is(c->tok, "volatileLoad") && argc == 1) { gen_deref(a, n, 1); return 1; }
+  if (name_is(c->tok, "volatileStore") && argc == 2) {
+    gen_store_through(a, a0, a1, TOK_EQ, c->tok, 1);
+    return 1;
+  }
+  if (name_is(c->tok, "fence") && argc == 0) { bput(&a->text, "\tdmb\tish\n"); return 1; }
+  if ((name_is(c->tok, "sizeOf") || name_is(c->tok, "alignOf")) && argc == 1 &&
+      a0->kind == ND_IDENT) {
+    long long al = 0, sz = c_layout(a, tok_tnode(a0->tok), &al, 0);
+    if (!sz) {
+      unsupported(a, a0->tok, "the size of this type");
+      return 1;
+    }
+    mov_imm(a, "x0", name_is(c->tok, "sizeOf") ? sz : al);
+    return 1;
+  }
+  if (name_is(c->tok, "bitCast") && argc == 2 && a1->kind == ND_IDENT) {
+    const NumK *tk = numk(a1->tok);
+    int ss = bitcast_src_size(a, a0);
+    if (!tk || !ss || is_str_expr(a, a0)) {
+      unsupported(a, c->tok, "this bitCast");
+      return 1;
+    }
+    int ts = tk->bits / 8;
+    if (ptr_tnode(a, a0) && !addr_as_int_ok(a, a0, c->tok)) return 1;
+    if (ss < ts) { /* C copies `ss` bytes and leaves the rest of the result undefined */
+      unsupported(a, c->tok, "a bitCast to a wider type");
+      return 1;
+    }
+    /* the source's bytes into x0 */
+    const NumK *sk = numk(num_ty(a, a0));
+    if (expr_type(a, a0) == T_FLOAT) {
+      gen_as(a, a0, T_FLOAT);
+      if (ss == 4) bput(&a->text, "\tfcvt\ts0, d0\n\tstr\ts0, [sp, #-16]!\n\tldr\tw0, [sp], #16\n");
+      else bput(&a->text, "\tfmov\tx0, d0\n");
+    } else {
+      gen_as(a, a0, T_INT);
+      if (ss < 8) emit_narrow(a, tok_lit(ss == 4 ? "u32" : ss == 2 ? "u16" : "u8"));
+    }
+    (void)sk;
+    /* ...read as T: its low bytes */
+    if (tk->is_float) {
+      if (ts == 4) bput(&a->text, "\tstr\tw0, [sp, #-16]!\n\tldr\ts0, [sp], #16\n\tfcvt\td0, s0\n");
+      else bput(&a->text, "\tfmov\td0, x0\n");
+    } else {
+      emit_narrow(a, nty_of_name(a1->tok));
+    }
+    return 1;
+  }
+  return 0;
+}
+
 static void gen_expr_node(Asm *a, Node *n) {
   switch (n->kind) {
     case ND_UNREACHABLE: /* §17: reaching it is a bug, so it traps */
@@ -2685,9 +3322,13 @@ static void gen_expr_node(Asm *a, Node *n) {
       }
       if (local_float(a, n->tok)) bfmt(&a->text, "\tldr\td0, [x29, #%d]\n", off);
       else bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n", off);
+      /* a store through `&x` wrote only x's width: extend it again */
+      if (a->laddr[oi] && !local_float(a, n->tok)) emit_narrow(a, a->lnty[oi]);
       return;
     }
     case ND_UNARY:
+      if (n->tok.kind == TOK_AMP) { gen_addr(a, n->kids[0], n->tok); return; }
+      if (n->tok.kind == TOK_STAR) { gen_deref(a, n, 0); return; }
       if (n->tok.kind == TOK_MINUS && expr_type(a, n->kids[0]) == T_FLOAT) {
         gen_expr(a, n->kids[0]);
         bput(&a->text, "\tfneg\td0, d0\n");
@@ -2732,6 +3373,13 @@ static void gen_expr_node(Asm *a, Node *n) {
       }
       return;
     case ND_BINARY: {
+      /* arithmetic on a pointer (§11d defines none; C's steps by sizeOf(T)
+       * over C's layout) is refused rather than added up unscaled */
+      if (!cmp_cond(n->tok.kind) && n->tok.kind != TOK_AMPAMP && n->tok.kind != TOK_PIPEPIPE &&
+          (ptr_tnode(a, n->kids[0]) || ptr_tnode(a, n->kids[1]))) {
+        unsupported(a, n->tok, "arithmetic on a pointer");
+        return;
+      }
       /* `opt == v` is present-and-equal, `opt != v` absent-or-different (§10).
        * An optional read as a word is its presence flag, so `o == 1` held for
        * any present `o` and `o == 8080` for none. (`opt == null` tests the
@@ -3074,6 +3722,7 @@ static void gen_expr_node(Asm *a, Node *n) {
           return;
         }
       }
+      if (gen_ptr_builtin(a, n)) return;
       if (gen_print(a, n)) return;
       if (n->kids[0]->kind == ND_IDENT) { gen_call_func(a, n); return; }
       if (n->kids[0]->kind == ND_MEMBER && expr_struct(a, n->kids[0]->kids[0]).len) {
@@ -3165,6 +3814,7 @@ static void gen_struct_store(Asm *a, StructI *s, Node *lit, int off) {
       return;
     }
     set[k] = 1;
+    if (!ptr_sink_ok(a, s->ftype[k], val)) return;
     if (is_opt_expr(a, val)) { /* a field is one word here: it would get the flag */
       unsupported(a, val->tok, "an optional value in a struct field");
       return;
@@ -3186,6 +3836,47 @@ static void gen_struct_store(Asm *a, StructI *s, Node *lit, int off) {
     int k = idx[--nv];
     bput(&a->text, "\tldr\tx0, [sp], #16\n");
     bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off + k * 8);
+  }
+}
+
+/* `*p = S{...}`: the literal's fields into the struct whose address is at
+ * [sp] (a pointer to a struct points at storage laid out as a local's) */
+static void gen_struct_store_at(Asm *a, StructI *s, Node *lit) {
+  int idx[32], nv = 0, pos = 0;
+  char set[32] = {0};
+  for (int i = 1; i < lit->nkids; i++) {
+    Node *f = lit->kids[i];
+    Node *val = f->kind == ND_FIELDINIT ? f->kids[0] : f;
+    int k = f->kind == ND_FIELDINIT ? field_index(s, f->tok) : pos++;
+    if (k < 0 || k >= s->nf || set[k] || nv >= 32) {
+      unsupported(a, f->tok, "this struct literal field");
+      return;
+    }
+    set[k] = 1;
+    if (!ptr_sink_ok(a, s->ftype[k], val)) return;
+    if (is_opt_expr(a, val)) {
+      unsupported(a, val->tok, "an optional value in a struct field");
+      return;
+    }
+    if (s->ffloat[k]) { gen_as(a, val, T_FLOAT); emit_round_f32(a, type_nty(s->ftype[k])); push_d0(a); }
+    else if (s->fstr[k] && a->arc) { nstr_own(a, val); push_x0(a); }
+    else { gen_as(a, val, T_INT); emit_narrow(a, type_nty(s->ftype[k])); push_x0(a); }
+    idx[nv++] = k;
+  }
+  int base = nv * 16; /* the address, under the values */
+  for (int k = 0; a->arc && k < s->nf; k++)
+    if (s->fstr[k]) { /* the strings it held go */
+      a->used_strrt = 1;
+      bfmt(&a->text, "\tldr\tx9, [sp, #%d]\n\tldr\tx0, [x9, #%d]\n\tbl\t_opo_str_release\n",
+           base, k * 8);
+    }
+  bfmt(&a->text, "\tldr\tx9, [sp, #%d]\n", base);
+  for (int k = 0; k < s->nf; k++)
+    if (!set[k]) bfmt(&a->text, "\tstr\txzr, [x9, #%d]\n", k * 8);
+  while (nv > 0) {
+    int k = idx[--nv];
+    bput(&a->text, "\tldr\tx0, [sp], #16\n");
+    bfmt(&a->text, "\tstr\tx0, [x9, #%d]\n", k * 8);
   }
 }
 
@@ -3255,9 +3946,11 @@ static void gen_opt_payload(Asm *a, Node *v, Token pnty) {
 
 /* `let`/`var`: its initializer is evaluated in the enclosing scope (where the
  * name still means any outer declaration), then stored into local `li` */
+static int ptr_sink_ok(Asm *a, Node *dt, Node *v);
 static void gen_vardecl(Asm *a, Node *n, int li) {
   Node *init = vardecl_init(n);
   Node *dt = decl_type(n);
+  if (!ptr_sink_ok(a, dt, init)) return;
   /* slice local: from an array literal (fill inline backing) or copy of a
    * slice-valued expression */
   if (type_is_slice(dt) || (init && is_slice_expr(a, init, NULL, NULL))) {
@@ -3468,6 +4161,7 @@ static void gen_stmt(Asm *a, Node *n) {
           bfmt(&a->text, "\tstr\tx0, [x1, #%d]\n", fi * 8);
           return;
         }
+        if (fi >= 0 && n->tok.kind == TOK_EQ && !ptr_sink_ok(a, s->ftype[fi], n->kids[1])) return;
         if (fi >= 0 && n->tok.kind == TOK_EQ) {
           int isf = s->ffloat[fi];
           gen_as(a, n->kids[1], isf ? T_FLOAT : T_INT);
@@ -3482,11 +4176,21 @@ static void gen_stmt(Asm *a, Node *n) {
         unsupported(a, n->tok, "this assignment target");
         return;
       }
+      /* a store through a pointer: `*p = v`, `*p += v` */
+      if (n->kids[0]->kind == ND_UNARY && n->kids[0]->tok.kind == TOK_STAR && n->kids[0]->nkids) {
+        gen_store_through(a, n->kids[0]->kids[0], n->kids[1], n->tok.kind, n->tok, 0);
+        return;
+      }
       if (n->kids[0]->kind != ND_IDENT) { unsupported(a, n->tok, "this assignment target"); return; }
       int off = local_off(a, n->kids[0]->tok);
       if (off < 0) { unsupported(a, n->kids[0]->tok, "assignment to unknown variable"); return; }
       /* assignment to an optional variable */
       int li = local_idx(a, n->kids[0]->tok);
+      if (li >= 0 && !ptr_sink_ok(a, a->lptrt[li], n->kids[1])) return;
+      if (li >= 0 && a->lptrt[li] && n->tok.kind != TOK_EQ) {
+        unsupported(a, n->tok, "arithmetic on a pointer");
+        return;
+      }
       /* assigning to an array copies the elements into its own storage (§5) */
       if (li >= 0 && a->lslice[li] && n->tok.kind == TOK_EQ) {
         if (!is_slice_expr(a, n->kids[1], NULL, NULL)) { unsupported(a, n->tok, "this slice assignment"); return; }
@@ -3553,6 +4257,7 @@ static void gen_stmt(Asm *a, Node *n) {
         gen_expr(a, n->kids[1]);
         bput(&a->text, "\tmov\tx1, x0\n");
         bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n", off);
+        if (li >= 0 && a->laddr[li]) emit_narrow(a, lnty); /* see ND_IDENT */
         emit_int_binop(a, n->tok.kind, lnty, n->tok);
       }
       if (isf) bfmt(&a->text, "\tstr\td0, [x29, #%d]\n", off);
@@ -3657,6 +4362,8 @@ static void gen_stmt(Asm *a, Node *n) {
           push_x0(a); emit_defers(a, 0); bput(&a->text, "\tldr\tx0, [sp], #16\n");
           bput(&a->text, "\tmov\tx1, x0\n\tmov\tx0, #1\n");
         }
+      } else if (n->nkids > 0 && !ptr_sink_ok(a, a->cur_ret_type, n->kids[0])) {
+        return;
       } else if (n->nkids > 0) {
         /* the value is computed before the defers run (F47): `defer { x = 5 }`
          * then `return x` returned 5, and a returned string a defer released
@@ -3906,6 +4613,18 @@ static void collect_vardecl(Asm *a, Node *n) {
   StructI *s = (init && init->kind == ND_STRUCTLIT) ? struct_find(a, init->kids[0]->tok) : NULL;
   int is_sl = type_is_slice(type) || (init && is_slice_expr(a, init, NULL, NULL));
   int li;
+  if (type_is_ptr(type)) { /* a pointer: one word, the address (F2) */
+    li = decl_add(a, n, n->tok, 1, (Token){0}, 0);
+    if (li < 0) return;
+    a->lptrt[li] = type;
+    Node *pe = type->kind == ND_TYPE_PTR ? type->kids[0] : NULL;
+    if (pe && pe->kind == ND_TYPE_NAME && !pe->nkids && is_agg_type(a, pe->tok)) {
+      a->lstruct[li] = pe->tok; /* its fields read through it */
+      a->lptr[li] = 1;
+    }
+    vis_push(a, li);
+    return;
+  }
   if (tc) {
     li = decl_add(a, n, n->tok, 1 + tc->payload_slots, tc->name, 0); /* {tag, payload...} */
   } else if (is_sl) {
@@ -4002,6 +4721,12 @@ static void collect_tagged_arm(Asm *a, TaggedI *t, Node *arm) {
 }
 static void collect_locals(Asm *a, Node *n) {
   if (!n) return;
+  /* `&x`: a store through the pointer writes only x's width (see ND_IDENT) */
+  if (n->kind == ND_UNARY && n->tok.kind == TOK_AMP && n->nkids &&
+      n->kids[0]->kind == ND_IDENT) {
+    int li = local_idx(a, n->kids[0]->tok);
+    if (li >= 0) a->laddr[li] = 1;
+  }
   /* ARC: a string expression gets a slot of its own to park a fresh value
    * in (or a retained argument), released when it runs again or on return */
   if (a->arc && n->kind != ND_IDENT && nstr_candidate(n->kind) && is_str_expr(a, n)) {
@@ -4422,6 +5147,11 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
       li = decl_add(a, p, p->tok, 1, sname, 1); /* self: pointer to the struct */
     } else if (pt && pt->kind == ND_TYPE_NAME && is_agg_type(a, pt->tok)) {
       li = decl_add(a, p, p->tok, 1, pt->tok, 1); /* struct/tagged param: by pointer */
+    } else if (type_is_ptr(pt)) { /* a pointer parameter: the address (F2) */
+      Node *pe = pt->kind == ND_TYPE_PTR ? pt->kids[0] : NULL;
+      int sp = pe && pe->kind == ND_TYPE_NAME && !pe->nkids && is_agg_type(a, pe->tok);
+      li = decl_add(a, p, p->tok, 1, sp ? pe->tok : (Token){0}, sp);
+      if (li >= 0) a->lptrt[li] = pt;
     } else if (type_is_slice(pt)) {
       /* slice param: {ptr,len} in 2 regs; a `[N]T` one also owns N slots that
        * the caller's array is copied into at entry (§5: passed by value) */
@@ -5442,6 +6172,7 @@ char *codegen_asm(Node *root, Diagnostics *out) {
   for (int i = 0; i < root->nkids; i++)
     if (root->kids[i]->kind == ND_ERRORSET) record_errorset(a, root->kids[i]);
   collect_error_refs(a, root); /* variants thrown without a declared error set */
+  a->addr_in_agg = takes_agg_addr(root, 0);
 
   for (int i = 0; i < root->nkids; i++) {
     Node *it = root->kids[i];

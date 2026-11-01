@@ -332,7 +332,14 @@ static void enc_ldst(Asm *a, const char *line, Ops *o, int isldr, int byte) {
   if (o->n < 2 || !parse_reg(o->op[0], &t) || t.sp) BAD("bad transfer register");
   int size;
   uint32_t uoff, pre, post, roff; /* unsigned-offset, pre/post-index and register-offset bases */
-  if (byte) {
+  if (byte == 2) { /* ldrh/strh: a pointer to a 16-bit pointee (F2) */
+    if (t.k != 'w') BAD("ldrh/strh take a W register");
+    size = 2;
+    uoff = isldr ? 0x79400000u : 0x79000000u;
+    pre  = isldr ? 0x78400C00u : 0x78000C00u;
+    post = isldr ? 0x78400400u : 0x78000400u;
+    roff = 0; /* not emitted: refused below */
+  } else if (byte) {
     if (t.k != 'w') BAD("ldrb/strb take a W register");
     size = 1;
     uoff = isldr ? 0x39400000u : 0x39000000u;
@@ -357,8 +364,14 @@ static void enc_ldst(Asm *a, const char *line, Ops *o, int isldr, int byte) {
     pre  = isldr ? 0xFC400C00u : 0xFC000C00u;
     post = isldr ? 0xFC400400u : 0xFC000400u;
     roff = isldr ? 0xFC606800u : 0xFC206800u;
+  } else if (t.k == 's') { /* an f32 pointee, read and written in single precision */
+    size = 4;
+    uoff = isldr ? 0xBD400000u : 0xBD000000u;
+    pre  = isldr ? 0xBC400C00u : 0xBC000C00u;
+    post = isldr ? 0xBC400400u : 0xBC000400u;
+    roff = isldr ? 0xBC606800u : 0xBC206800u;
   } else {
-    BAD("only X, W and D transfer registers are encoded");
+    BAD("only X, W, D and S transfer registers are encoded");
   }
   Mem m;
   if (!parse_mem(o, 1, &m)) BAD("memory operand must be [Xn], [Xn, #imm], [Xn, #imm]!, [Xn], #imm or [Xn, Xm{, lsl #s}]");
@@ -513,6 +526,7 @@ static void encode(Asm *a, const char *line) {
   }
 
   if (!strcmp(mn, "strb") || !strcmp(mn, "ldrb")) { enc_ldst(a, line, &o, mn[0] == 'l', 1); return; }
+  if (!strcmp(mn, "strh") || !strcmp(mn, "ldrh")) { enc_ldst(a, line, &o, mn[0] == 'l', 2); return; }
   if (!strcmp(mn, "str") || !strcmp(mn, "ldr")) { enc_ldst(a, line, &o, mn[0] == 'l', 0); return; }
   if (!strcmp(mn, "stp") || !strcmp(mn, "ldp")) { enc_pair(a, line, &o, mn[0] == 'l'); return; }
 
@@ -658,6 +672,10 @@ static void encode(Asm *a, const char *line) {
   if (!strcmp(mn, "isb")) {
     if (o.n != 0) BAD("isb takes no operand");
     OUT(0xD5033FDFu);
+  }
+  if (!strcmp(mn, "dmb")) { /* `fence()` (§15): a full barrier, as C's __sync_synchronize */
+    if (o.n != 1 || strcmp(o.op[0], "ish")) BAD("only dmb ish is encoded");
+    OUT(0xD5033BBFu);
   }
 
   if (!strcmp(mn, "cset")) { /* CSINC Rd, ZR, ZR, invert(cond) */

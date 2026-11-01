@@ -5280,7 +5280,10 @@ else
   printf "  FAIL  C pointer field equality: %s\n" "$f2pe"; status=1
 fi
 # natively the pointer builtins were not recognised and went out as calls to
-# _ptrFromInt etc., failing at link time with no location: E9001 now
+# _ptrFromInt etc., failing at link time with no location; then E9001 (22b7e2f).
+# Now they lower: ptrFromInt and intFromPtr are the address itself, a
+# volatile access is one load or store at the pointee's width (64 bits for an
+# untyped address, as C's `void *`), and fence() is `dmb ish`
 cat > $SCRATCH/opo_f2nat.opo <<'PTEOF'
 profile app
 func main(ctx: Context) {
@@ -5292,16 +5295,297 @@ func main(ctx: Context) {
   ctx.io.println(volatileLoad(&w))
 }
 PTEOF
-set +e; ./build/opo native $SCRATCH/opo_f2nat.opo >$SCRATCH/f2nat.txt 2>&1; f2n=$?; set -e
-if [ "$f2n" -ne 0 ] && grep -q 'opo_f2nat.opo:3:13: error\[E9001\].*`ptrFromInt` builtin' $SCRATCH/f2nat.txt &&
-   grep -q 'opo_f2nat.opo:4:18: error\[E9001\].*`intFromPtr` builtin' $SCRATCH/f2nat.txt &&
-   grep -q 'opo_f2nat.opo:5:3: error\[E9001\].*`fence` builtin' $SCRATCH/f2nat.txt &&
-   grep -q 'opo_f2nat.opo:7:3: error\[E9001\].*`volatileStore` builtin' $SCRATCH/f2nat.txt &&
-   grep -q 'opo_f2nat.opo:8:18: error\[E9001\].*`volatileLoad` builtin' $SCRATCH/f2nat.txt &&
-   ! grep -q 'undefined' $SCRATCH/f2nat.txt; then
-  printf "  ok    native: ptrFromInt, intFromPtr, fence and the volatile builtins are located E9001s\n"
+for b in native obj; do
+  f2n=$(./build/opo $b $SCRATCH/opo_f2nat.opo 2>&1 | tr '\n' '|' || true)
+  f2p=$(./build/opo $b $SCRATCH/opo_ptr_test.opo 2>&1 | tr '\n' ' ' || true)
+  f2w=$(./build/opo $b $SCRATCH/opo_f2vol.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$f2n" = "4096|4|" ] && [ "$f2p" = "$ptexp" ] &&
+     [ "$f2w" = "99 20 7 40|99 7|10 99 30 40 30|8|12884901888|" ]; then
+    printf "  ok    %s: ptrFromInt, intFromPtr, fence, bitCast and the volatile builtins at the pointee's width\n" "$b"
+  else
+    printf "  FAIL  %s pointer builtins: %s / %s / %s\n" "$b" "$f2n" "$f2p" "$f2w"; status=1
+  fi
+done
+# `*volatile u32` stores are each one 32-bit store, never merged or dropped
+OPO_TMP_PREFIX=$SCRATCH/f2vasm ./build/opo native $SCRATCH/opo_f2vol.opo >/dev/null 2>&1 || true
+f2vs=$(awk '/^_poke:/{on=1;next} on&&/^Lret_poke:/{exit} on&&/\tstr\t/' $SCRATCH/f2vasm.s 2>/dev/null | grep -c 'str	w0, \[x1\]' || true)
+f2vx=$(awk '/^_poke:/{on=1;next} on&&/^Lret_poke:/{exit} on&&/\tstr\tx[0-9]*, \[x1\]/' $SCRATCH/f2vasm.s 2>/dev/null | grep -c str || true)
+if [ "${f2vs:-0}" -eq 2 ] && [ "${f2vx:-0}" -eq 0 ]; then
+  printf "  ok    native: two stores through a *volatile u32 are two 32-bit stores\n"
 else
-  printf "  FAIL  native pointer builtins: exit %s, %s\n" "$f2n" "$(tr '\n' ' ' < $SCRATCH/f2nat.txt)"; status=1
+  printf "  FAIL  native: poke has %s 32-bit and %s 64-bit stores through the pointer\n" "$f2vs" "$f2vx"; status=1
+fi
+# bitCast reinterprets bits (the low bytes when the target is narrower, as C's
+# memcpy); sizeOf/alignOf are C's layout, not this backend's 8-byte slots
+cat > $SCRATCH/opo_f2lay.opo <<'PTEOF'
+profile app
+enum Color { red, green, blue }
+enum Big { a = 1, b = 5000000000 }
+struct A { x: u8, y: i64, z: u16 }
+struct B { a: A, f: f32, c: bool, k: Color }
+struct C { p: *i64, n: [3]u16, s: string }
+func main(ctx: Context) {
+  let x: i8 = -1
+  let f: f32 = 1.5
+  let u: u32 = 1069547520
+  let w: u64 = 18446744073709551615
+  let d: f64 = -2.0
+  println(format("{} {} {} {}", bitCast(1.5, i64), bitCast(1.5, i32), bitCast(4609434218613702656, f64), bitCast(x, u8)))
+  println(format("{} {} {} {} {}", bitCast(f, u32), bitCast(u, f32), bitCast(w, i64), bitCast(w, i16), bitCast(d, u64)))
+  println(format("{} {} {} {} {}", sizeOf(u8), sizeOf(i16), sizeOf(f32), sizeOf(string), sizeOf(char)))
+  println(format("{} {} {} {} {}", sizeOf(A), alignOf(A), sizeOf(B), alignOf(B), sizeOf(C)))
+  println(format("{} {} {} {} {}", sizeOf(Color), sizeOf(Big), sizeOf(bool), alignOf(f64), sizeOf(usize)))
+}
+PTEOF
+f2lexp="4609434218613702656 0 1.5 255|1069547520 1.5 -1 -1 13835058055282163712|1 2 4 8 4|24 8 40 8 24|4 8 1 8 8|"
+for b in run native obj; do
+  f2lo=$(./build/opo $b $SCRATCH/opo_f2lay.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$f2lo" = "$f2lexp" ]; then
+    printf "  ok    %s: bitCast keeps the bits, sizeOf/alignOf give C's layout\n" "$b"
+  else
+    printf "  FAIL  %s bitCast/sizeOf: %s (want %s)\n" "$b" "$f2lo" "$f2lexp"; status=1
+  fi
+done
+# ...and so they are in the object our own encoder writes (`opo obj`)
+if command -v otool >/dev/null 2>&1; then
+  OPO_TMP_PREFIX=$SCRATCH/f2vobj ./build/opo obj $SCRATCH/opo_f2vol.opo >/dev/null 2>&1 || true
+  otool -tV $SCRATCH/f2vobj.o 2>/dev/null | awk '/^_poke:/{on=1;next} on&&/^_/{exit} on' > $SCRATCH/f2vobj.txt || true
+  f2os=$(grep -c 'str	w0, \[x1\]' $SCRATCH/f2vobj.txt || true)
+  f2ox=$(grep -c 'str	x[0-9]*, \[x1\]' $SCRATCH/f2vobj.txt || true)
+  if [ "${f2os:-0}" -eq 2 ] && [ "${f2ox:-0}" -eq 0 ]; then
+    printf "  ok    obj: the object's poke disassembles to two 32-bit stores through the pointer\n"
+  else
+    printf "  FAIL  obj: poke disassembles to %s 32-bit and %s 64-bit stores\n" "$f2os" "$f2ox"; status=1
+  fi
+else
+  printf "  --    skipped the obj disassembly check (no otool)\n"
+fi
+# F2 natively: `&`, `*p`, pointer parameters, results, locals and fields, a
+# `*Struct` reading its fields through it, and a store through a pointer at the
+# pointee's own width. Every local has a frame slot of its own, so `&x` stays
+# valid for the whole call. They were E9001 ("this unary operator").
+cat > $SCRATCH/opo_f2p.opo <<'PTEOF'
+profile app
+struct P { x: i64, y: i64 }
+struct Node { v: i64, next: *Node }
+struct Box2 { p: *i64 }
+func bump(p: *i64) { *p = *p + 1 }
+func pick(a: *i64, b: *i64, first: bool) -> *i64 {
+  if first { return a }
+  return b
+}
+func moveP(p: *P) { p.x = p.x + 1 }
+func same(p: *P, q: *P) -> bool { return p == q }
+func setS(p: *string, v: string) { *p = v }
+func strs() {
+  var s = format("{}{}", "a", "b")
+  let ps = &s
+  setS(ps, format("{}", "cd"))
+  let u = *ps
+  *ps = "lit"
+  println(format("{} {}", s, u))
+}
+func main(ctx: Context) {
+  strs()
+  println(strLive())
+  var x = 1
+  var y = 2
+  var p = &x
+  var pp = &p
+  **pp = 10
+  *pp = &y
+  *p += 20
+  println(format("{} {}", x, y))
+  *pick(&x, &y, true) = 5
+  bump(pick(&x, &y, false))
+  println(format("{} {} {}", x, y, *p))
+  var tail = Node{ v: 3, next: ptrFromInt(0) }
+  var head = Node{ v: 1, next: &tail }
+  head.next.v = 33
+  let hp = &head
+  println(format("{} {} {}", tail.v, hp.next.v, tail.next == hp.next.next))
+  var bx = Box2{ p: &x }
+  *bx.p = 77
+  println(*bx.p + 1)
+  var a = P{ x: 1, y: 2 }
+  var c = P{ x: 1, y: 2 }
+  let q = &a
+  println(format("{} {} {} {}", q == &a, same(q, &c), *q == *(&c), (*q).y))
+  moveP(q)
+  *(&c) = P{ x: 9, y: 8 }
+  println(format("{} {} {}", a.x, c.x, c.y))
+  var m: [3]u16 = [1, 2, 3]
+  let e = &m[2]
+  *e = 500
+  println(format("{} {}", m[2], *e))
+  var d = 2.5
+  let pd = &d
+  *pd *= 2.0
+  var t = true
+  let pt = &t
+  *pt = !*pt
+  println(format("{} {} {}", d, *pd, *pt))
+}
+PTEOF
+f2pexp="lit cd|0|10 22|5 23 23|33 33 true|78|true false true 2|2 9 8|500 500|5 5 false|"
+for b in run native obj; do
+  f2po=$(./build/opo $b $SCRATCH/opo_f2p.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$f2po" = "$f2pexp" ]; then
+    printf "  ok    %s: &, *p, pointer parameters, results, locals and fields, through *Struct too\n" "$b"
+  else
+    printf "  FAIL  %s pointers: %s (want %s)\n" "$b" "$f2po" "$f2pexp"; status=1
+  fi
+done
+for b in native obj; do
+  f2pe=$(./build/opo $b $SCRATCH/opo_f2pe.opo 2>&1 || true)
+  if [ "$f2pe" = "false false true" ]; then
+    printf "  ok    %s: two pointer fields or results are equal when they hold one address\n" "$b"
+  else
+    printf "  FAIL  %s pointer field equality: %s\n" "$b" "$f2pe"; status=1
+  fi
+done
+# a signed local narrower than 64 bits takes a store of its own width through
+# `&x`; its slot's upper bytes kept the old sign, so it is extended again
+# wherever it is read (300 read back as -65236 without that)
+cat > $SCRATCH/opo_f2sn.opo <<'PTEOF'
+profile app
+func setNeg(p: *i32) { *p = -5 }
+func setI8(p: *i8, v: i8) { *p = v }
+func addTo(p: *i16, v: i16) { *p += v }
+func main(ctx: Context) {
+  var n: i32 = 7
+  var k: i32 = 0
+  while k < 3 {
+    setNeg(&n)
+    n += 1
+    k += 1
+  }
+  var b: i8 = 100
+  setI8(&b, -128)
+  var h: i16 = -300
+  addTo(&h, 600)
+  let a1 = h
+  addTo(&h, -1000)
+  var w: u8 = 255
+  let pw = &w
+  *pw = 7
+  println(format("{} {} {} {} {} {} {}", n, b, b < 0, a1, h, *(&h) * 2, w + 1))
+}
+PTEOF
+for b in run native obj; do
+  snout=$(./build/opo $b $SCRATCH/opo_f2sn.opo 2>&1 || true)
+  if [ "$snout" = "-4 -128 true 300 -700 -1400 8" ]; then
+    printf "  ok    %s: a store through a *i32, *i16 or *i8 is read back with its sign\n" "$b"
+  else
+    printf "  FAIL  %s signed narrow through a pointer: %s\n" "$b" "$snout"; status=1
+  fi
+done
+# what natively would be half-written or misread is refused, located: a store
+# through a pointer writes its pointee's width into an 8-byte slot, an `f32`
+# is held as an f64, and a struct's fields sit in 8-byte slots, not at C's
+# offsets (so ptrFromInt to one, or outside code handed one, would misread it);
+# and arithmetic on a pointer, which §11d does not define, is no unscaled sum
+cat > $SCRATCH/opo_f2ref.opo <<'PTEOF'
+profile app
+struct R { a: u32, b: u32 }
+struct Q { k: i32, w: i64 }
+@extern func memset(p: *u8, c: i32, n: usize) -> *u8
+func main(ctx: Context) {
+  var f: f32 = 1.5
+  let pf = &f
+  var q = Q{ k: 1, w: 2 }
+  let pk = &q.k
+  let r: *R = ptrFromInt(4096)
+  var bs: [4]u8 = [0, 0, 0, 0]
+  let z = memset(&bs[0], 1, 4)
+  var xx: i64 = 1
+  let px = &xx
+  let py: *i64 = px + 1
+}
+PTEOF
+set +e; ./build/opo native $SCRATCH/opo_f2ref.opo >$SCRATCH/f2ref.txt 2>&1; f2rx=$?; set -e
+if [ "$f2rx" -ne 0 ] && grep -q 'opo_f2ref.opo:7:12: error\[E9001\].*address of an `f32`' $SCRATCH/f2ref.txt &&
+   grep -q 'opo_f2ref.opo:9:12: error\[E9001\].*signed field or element narrower' $SCRATCH/f2ref.txt &&
+   grep -q 'opo_f2ref.opo:10:25: error\[E9001\].*pointer to a struct made from an address' $SCRATCH/f2ref.txt &&
+   grep -q 'opo_f2ref.opo:15:21: error\[E9001\].*arithmetic on a pointer' $SCRATCH/f2ref.txt &&
+   grep -q 'opo_f2ref.opo:12:18: error\[E9001\].*pointer into an array of a type narrower' $SCRATCH/f2ref.txt; then
+  printf "  ok    native: a pointer it would half-write or misread is a located E9001\n"
+else
+  printf "  FAIL  native pointer refusals: exit %s, %s\n" "$f2rx" "$(tr '\n' ' ' < $SCRATCH/f2ref.txt)"; status=1
+fi
+# an address inside a struct or an array, read as an integer, would show this
+# backend's 8-byte slots: the fields below are 4 bytes apart in C and 8 here,
+# and stepping one byte from an element reads a neighbour in C, padding here
+cat > $SCRATCH/opo_f2ai.opo <<'PTEOF'
+profile app
+struct R { x: u32, y: u32 }
+func main(ctx: Context) {
+  var r = R{ x: 1, y: 2 }
+  println(intFromPtr(&r.y) - intFromPtr(&r.x))
+  var a: [4]u8 = [1, 2, 3, 4]
+  let p: *u8 = ptrFromInt(intFromPtr(&a[0]) + 1)
+  println(*p)
+}
+PTEOF
+f2aic=$(./build/opo run $SCRATCH/opo_f2ai.opo 2>&1 | tr '\n' '|' || true)
+set +e; ./build/opo native $SCRATCH/opo_f2ai.opo >$SCRATCH/f2ai.txt 2>&1; f2aix=$?; set -e
+if [ "$f2aic" = "4|2|" ] && [ "$f2aix" -ne 0 ] &&
+   grep -q 'opo_f2ai.opo:5:11: error\[E9001\].*address read as an integer' $SCRATCH/f2ai.txt &&
+   grep -q 'opo_f2ai.opo:7:27: error\[E9001\].*address read as an integer' $SCRATCH/f2ai.txt; then
+  printf "  ok    native: an address inside a struct or an array read as an integer is a located E9001 (C: 4, 2)\n"
+else
+  printf "  FAIL  addresses as integers: C %s, native exit %s, %s\n" "$f2aic" "$f2aix" "$(tr '\n' ' ' < $SCRATCH/f2ai.txt)"; status=1
+fi
+# On bare metal (opo elf, QEMU virt): the UART written through a
+# `*volatile u32` from ptrFromInt(0x0900_0000) (each character one 32-bit
+# store) and through a `*volatile u8`; a `*Ring` and its fields; fence()
+cat > $SCRATCH/opo_f2elf.opo <<'PTEOF'
+profile core
+struct Ring {
+  head: u64
+  tail: u64
+}
+func putc(c: byte) {
+  let uart: *volatile u32 = ptrFromInt(0x0900_0000)
+  *uart = u32(c)
+}
+func puts(s: string) {
+  for c in s { putc(c) }
+}
+func bump(p: *u64, by: u64) { *p += by }
+func main() {
+  puts("mmio up\n")
+  let b: *volatile u8 = ptrFromInt(0x0900_0000)
+  volatileStore(b, u8(79))
+  *b = u8(75)
+  volatileStore(b, u8(10))
+  var r = Ring{ head: 1, tail: 2 }
+  let rp = &r
+  bump(&r.head, 40)
+  rp.tail = rp.tail * 21
+  fence()
+  println(r.head + r.tail)
+  println(sizeOf(Ring) + alignOf(u32))
+}
+PTEOF
+if ./build/opo elf $SCRATCH/opo_f2elf.opo -o $SCRATCH/opo_f2elf.elf >$SCRATCH/f2elf_build.txt 2>&1; then
+  if command -v qemu-system-aarch64 >/dev/null 2>&1; then
+    qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel $SCRATCH/opo_f2elf.elf >$SCRATCH/opo_f2elf_q.txt 2>&1 &
+    f2qp=$!
+    sleep 3
+    kill "$f2qp" >/dev/null 2>&1; wait "$f2qp" 2>/dev/null
+    grep -v '^qemu-system-aarch64: ' $SCRATCH/opo_f2elf_q.txt | tr -d '\r' > $SCRATCH/opo_f2elf_got.txt || true
+    printf 'mmio up\nOK\n83\n20\n' > $SCRATCH/opo_f2elf_want.txt
+    if cmp -s $SCRATCH/opo_f2elf_got.txt $SCRATCH/opo_f2elf_want.txt; then
+      printf "  ok    opo elf: the UART through a *volatile u32 and a *volatile u8, a *Ring, under QEMU\n"
+    else
+      printf "  FAIL  opo elf MMIO under QEMU printed: %s\n" "$(tr '\n' '|' < $SCRATCH/opo_f2elf_got.txt)"; status=1
+    fi
+  else
+    printf "  skip  QEMU not installed — the MMIO image not booted\n"
+  fi
+else
+  printf "  FAIL  opo elf refused the MMIO program: %s\n" "$(tr '\n' ' ' < $SCRATCH/f2elf_build.txt)"; status=1
 fi
 
 echo

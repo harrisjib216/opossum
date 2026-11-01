@@ -115,6 +115,22 @@ static void test_matches_clang(void) {
       {"movz x0, #0x30, lsl #16", 0xD2A00600u},
       {"msr cpacr_el1, x0", 0xD5181040u},
       {"isb", 0xD5033FDFu},
+      /* a pointer's pointee at its own width (F2): 16-bit, 32-bit and f32
+       * accesses, and `fence()` */
+      {"ldrh w0, [x0]", 0x79400000u},
+      {"strh w0, [x1]", 0x79000020u},
+      {"ldrh w2, [x3, #4094]", 0x795FFC62u},
+      {"strh w4, [x5, #2]", 0x790004A4u},
+      {"ldr s0, [x0]", 0xBD400000u},
+      {"str s0, [x1]", 0xBD000020u},
+      {"ldr s1, [x2, #16380]", 0xBD7FFC41u},
+      {"ldr s0, [sp], #16", 0xBC4107E0u},
+      {"str s0, [sp, #-16]!", 0xBC1F0FE0u},
+      {"str w0, [sp, #-16]!", 0xB81F0FE0u},
+      {"ldr w0, [sp], #16", 0xB84107E0u},
+      {"ldr w0, [x0]", 0xB9400000u},
+      {"str w0, [x1]", 0xB9000020u},
+      {"dmb ish", 0xD5033BBFu},
       /* ...and the exception vectors and their handler */
       {"msr vbar_el1, x0", 0xD518C000u},
       {"mrs x10, esr_el1", 0xD538520Au},
@@ -194,8 +210,15 @@ static void test_refuses_unencodable(void) {
       "\tldr\tx0, [x0, Lfoo@PAGEOFF]\n",
       "\tldr\tx0, =5\n",
       "\tldr\tx0, [x1, x2, lsl #2]\n",
-      "\tldr\ts0, [x0]\n",
+      "\tldr\tq0, [x0]\n",
       "\tldp\td0, d1, [sp]\n",
+      /* halfword accesses: misaligned or too far, an X register, a register
+       * offset; and a barrier other than `dmb ish` */
+      "\tldrh\tw0, [x0, #4095]\n",
+      "\tstrh\tw0, [x0, #8192]\n",
+      "\tldrh\tx0, [x0]\n",
+      "\tldrh\tw0, [x0, x1]\n",
+      "\tdmb\tsy\n",
       /* branches: undefined target, register forms we do not encode */
       "\tb\tLnowhere\n",
       "\tb.eq\tLnowhere\n",
