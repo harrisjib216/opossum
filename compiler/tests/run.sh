@@ -5727,6 +5727,90 @@ else
 fi
 
 echo
+echo "== native: a whole struct through a pointer =="
+# With a struct laid out in words (nested ones inline) and copied whole,
+# what the pointer lane refused natively is a copy now: `let c = *p` (it was
+# "a struct read whole through a pointer"), `*p = other` and `*p = S{...}`
+# (only a flat literal was stored, field by field), `return *p`, and `&` of a
+# nested struct field or of an element of an array of structs. A pointer to
+# a struct made by ptrFromInt, or handed to outside code, stays E9001 (above):
+# a field still sits in an 8-byte slot, not at C's offset.
+cat > $SCRATCH/opo_nd_pstruct.opo <<'PROG'
+profile app
+struct In {
+  v: i64
+  tag: string = "in"
+}
+struct Bx {
+  inner: In
+  n: i64
+}
+func bump(p: *In, k: i64) {
+  p.v += k
+}
+func peek(p: *Bx) -> Bx {
+  return *p
+}
+func main(ctx: Context) {
+  var b = Bx{ inner: In{ v: 1 }, n: 2 }
+  let p = &b
+  let c = *p
+  p.inner.v = 10
+  ctx.io.println(format("{} {}", c.inner.v, b.inner.v))
+  let pi = &b.inner
+  bump(pi, 5)
+  pi.tag = format("t{}", 1)
+  ctx.io.println(format("{} {}", b.inner.v, b.inner.tag))
+  *p = Bx{ inner: In{ v: 7, tag: "seven" }, n: 3 }
+  ctx.io.println(format("{} {} {}", b.inner.v, b.inner.tag, b.n))
+  var other = Bx{ inner: In{ v: 8 }, n: 4 }
+  *p = other
+  other.n = 40
+  ctx.io.println(format("{} {} {}", b.inner.v, b.n, peek(p).n))
+  var arr = [In{ v: 1 }, In{ v: 2 }, In{ v: 3 }]
+  let pe = &arr[1]
+  bump(pe, 100)
+  ctx.io.println(format("{} {} {}", arr[1].v, arr[2].v, (*pe).v))
+  let d = *pi
+  ctx.io.println(d.v)
+}
+PROG
+nd_runs "copies through a pointer, &nested and &element, a struct literal stored through one" "1 10|15 t1|7 seven 3|8 4 4|102 3 102|8|" $SCRATCH/opo_nd_pstruct.opo run native obj
+sed -e 's/^func main(ctx: Context) {/func body(ctx: Context) {/' $SCRATCH/opo_nd_pstruct.opo > $SCRATCH/opo_nd_pstruct2.opo
+printf 'func main(ctx: Context) {\n  let s0 = strLive()\n  body(ctx)\n  ctx.io.println(strLive() - s0)\n}\n' >> $SCRATCH/opo_nd_pstruct2.opo
+nd_runs "no string a struct stored through a pointer outlives it" "1 10|15 t1|7 seven 3|8 4 4|102 3 102|8|0|" $SCRATCH/opo_nd_pstruct2.opo run native obj
+cat > $SCRATCH/opo_nd_pbare.opo <<'PROG'
+profile core
+struct V {
+  x: i64
+  y: i64
+}
+struct R {
+  lo: V
+  hi: V
+}
+func grow(r: *R, k: i64) {
+  r.hi.x += k
+  r.hi.y += k
+}
+func main() {
+  var r = R{ lo: V{ x: 0, y: 0 }, hi: V{ x: 1, y: 1 } }
+  grow(&r, 4)
+  let p = &r.hi
+  let c = *p
+  p.x = 100
+  println(c.x)
+  println(r.hi.x)
+  var vs = [V{ x: 1, y: 2 }, V{ x: 3, y: 4 }]
+  let q = &vs[1]
+  *q = V{ x: 9, y: 9 }
+  println(vs[1].x + vs[0].y)
+}
+PROG
+nd_runs "a *R parameter, *p of a nested field, *q = V{...} into an array" "5|100|11|" $SCRATCH/opo_nd_pbare.opo run native obj
+nd_elf "whole structs through pointers" "5|100|11|" $SCRATCH/opo_nd_pbare.opo
+
+echo
 echo "== self-hosted backend: arrays and slices =="
 cat > $SCRATCH/opo_sharr.opo <<'SAEOF'
 profile app
