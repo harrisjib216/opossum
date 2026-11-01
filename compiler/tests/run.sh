@@ -7929,6 +7929,77 @@ else
 fi
 
 echo
+echo "== ctx.fs.readAll, ctx.args.get and enumerate() natively (C, native, obj) =="
+# Natively a capability could not be passed on (`run(ctx.fs, ctx.io, p)` was
+# "this field/member access"), readAll was "try/catch on a method call", and
+# ctx.args and `for (i, x) in xs.enumerate()` were E9001. There is one console
+# and one file system, so a capability value is a word nothing reads; readAll
+# reads every byte into a fresh string (error 1 when the file cannot be
+# opened, as in C); args.get gives argv's own bytes; `opo native` and `opo obj`
+# pass their extra arguments on, as `opo run` does. A `catch` block on a call
+# handing back a string no longer retains it a second time (it leaked one).
+cat > $SCRATCH/opo_ncap.opo <<'NCEOF'
+profile app
+func load(fs: FileSystem, io: Console, path: string) -> i64 {
+  let text = fs.readAll(path) catch (e) {
+    io.eprintln(format("cannot read {}: {}", path, e))
+    return -1
+  }
+  var n: i64 = 0
+  for (i, line) in text.splitLines().enumerate() {
+    io.println(format("{}: {} ({})", i, line, line.len))
+    n += 1
+  }
+  return n
+}
+func size(path: string, ctx: Context) throws -> i64 {
+  let s = try ctx.fs.readAll(path)
+  return s.len
+}
+func main(ctx: Context) {
+  let path = ctx.args.get(1) orelse "missing.txt"
+  let extra = ctx.args.get(2) orelse "-"
+  let none = ctx.args.get(9) orelse "absent"
+  ctx.io.println(format("{} {} {}", path, extra, none))
+  let before = strLive()
+  let n = load(ctx.fs, ctx.io, path)
+  ctx.io.println(format("{} lines, {} left", n, strLive() - before))
+  ctx.io.println(size(path, ctx) catch -7)
+  let ws: [2]string = ["x", "yy"]
+  for (k, w) in ws.enumerate() { ctx.io.println(format("{}={}", k, w)) }
+}
+NCEOF
+printf 'alpha\nbeta gamma\r\n\nlast' > $SCRATCH/opo_ncap.txt
+ncexp="$SCRATCH/opo_ncap.txt two absent|0: alpha (5)|1: beta gamma (10)|2:  (0)|3: last (4)|4 lines, 4 left|23|0=x|1=yy|"
+ncmiss="$SCRATCH/nope.txt - absent|-1 lines, 0 left|-7|0=x|1=yy|"
+for be in run native obj; do
+  ncg=$(./build/opo $be $SCRATCH/opo_ncap.opo $SCRATCH/opo_ncap.txt two 2>&1 | tr '\n' '|' || true)
+  ncm=$(./build/opo $be $SCRATCH/opo_ncap.opo $SCRATCH/nope.txt 2>$SCRATCH/ncap.err | tr '\n' '|' || true)
+  if [ "$ncg" = "$ncexp" ] && [ "$ncm" = "$ncmiss" ] &&
+     [ "$(cat $SCRATCH/ncap.err)" = "cannot read $SCRATCH/nope.txt: error" ]; then
+    printf "  ok    %s: readAll through ctx.fs and a FileSystem parameter, args.get, enumerate, a missing file\n" "$be"
+  else
+    printf "  FAIL  %s capabilities: '%s' / '%s' / '%s'\n" "$be" "$ncg" "$ncm" "$(cat $SCRATCH/ncap.err)"; status=1
+  fi
+done
+# examples/app/todo.opo now runs natively: a file of TODO/DONE lines, an empty
+# one and a missing one, compared with opo run
+printf 'TODO: ship it\r\nnoise\n  DONE: write spec  \nTODO:\n' > $SCRATCH/opo_todo_notes.txt
+printf 'nothing here\n' > $SCRATCH/opo_todo_empty.txt
+tdexp="[ ] L1: ship it|[x] L3: write spec|[ ] L4: ||2 open / 3 total|"
+for be in run native obj; do
+  tdg=$(./build/opo $be ../examples/app/todo.opo $SCRATCH/opo_todo_notes.txt 2>&1 | tr '\n' '|' || true)
+  tde=$(./build/opo $be ../examples/app/todo.opo $SCRATCH/opo_todo_empty.txt 2>&1 || true)
+  tdm=$(./build/opo $be ../examples/app/todo.opo $SCRATCH/opo_todo_none.txt 2>&1 || true)
+  if [ "$tdg" = "$tdexp" ] && [ "$tde" = "no todos found 🎉" ] &&
+     [ "$tdm" = "could not read $SCRATCH/opo_todo_none.txt: error" ]; then
+    printf "  ok    %s: examples/app/todo.opo lists, finds none, and reports a missing file\n" "$be"
+  else
+    printf "  FAIL  %s todo.opo: '%s' / '%s' / '%s'\n" "$be" "$tdg" "$tde" "$tdm"; status=1
+  fi
+done
+
+echo
 echo "== try/catch in a printed position renders its value (C backend) =="
 # format("{}", f() catch 0) gave the catch expression no type, so format chose
 # %s and handed printf an integer as a pointer: the program died before its

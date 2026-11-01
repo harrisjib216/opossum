@@ -199,6 +199,7 @@ typedef struct {
   int addr_in_agg;     /* the program takes `&` of a field or an element (F2) */
   int used_collrt;     /* the string library / collection runtime is called */
   int used_coll;       /* a List or Map is allocated → the live count (collLive) */
+  int uses_args;       /* ctx.args is read → main keeps argc and argv */
   Token errs[64];    /* error variant names; code = index + 1 */
   int nerr;
   int used_errname;  /* an error was rendered → emit the name table */
@@ -1739,6 +1740,35 @@ static StructI *list_elem_struct(Asm *a, Node *t) {
 static int list_of_strings(Asm *a, Node *n) { return type_is_string(list_elem(a, n)); }
 static void gen_list(Asm *a, Node *e);
 static void gen_map_call(Asm *a, Node *call);
+static int enum_slice(Asm *a, Node *forn);
+
+/* ---- capabilities (§12): ctx.fs, ctx.io, ctx.args ----------------------- */
+/* Natively there is one console and one file system, so a capability value
+ * (`ctx.fs` passed on, a `FileSystem` or `Console` parameter) is a word that
+ * nothing reads; what matters is which methods a call names. */
+static int ident_typed(Asm *a, Node *e, const char *tn) {
+  int li = e && e->kind == ND_IDENT ? local_idx(a, e->tok) : -1;
+  Node *t = li >= 0 && a->ldecl[li] ? decl_type(a->ldecl[li]) : NULL;
+  return t && t->kind == ND_TYPE_NAME && name_is(t->tok, tn);
+}
+/* `ctx.<member>`, or a local declared a `tn` */
+static int is_cap(Asm *a, Node *e, const char *member, const char *tn) {
+  if (ident_typed(a, e, tn)) return 1;
+  return e && e->kind == ND_MEMBER && name_is(e->tok, member) &&
+         ident_typed(a, e->kids[0], "Context");
+}
+/* `fs.readAll(path)`: throwing, the file's bytes as a fresh string */
+static int is_fs_read(Asm *a, Node *call) {
+  return call && call->kind == ND_CALL && call->kids[0]->kind == ND_MEMBER &&
+         name_is(call->kids[0]->tok, "readAll") &&
+         is_cap(a, call->kids[0]->kids[0], "fs", "FileSystem");
+}
+/* `ctx.args.get(i)`: a string? of the program's i-th argument */
+static int is_args_get(Asm *a, Node *call) {
+  return call && call->kind == ND_CALL && call->kids[0]->kind == ND_MEMBER &&
+         name_is(call->kids[0]->tok, "get") &&
+         is_cap(a, call->kids[0]->kids[0], "args", "Args");
+}
 
 /* ---- the string library (F16): `s.trim()`, `s.split(",")` … ------------- */
 /* What each method of a string gives back, as the C backend's smap has it:
@@ -2005,7 +2035,7 @@ static int is_str_expr(Asm *a, Node *n) {
     if (list_elem(a, n->kids[0])) return list_of_strings(a, n->kids[0]);
     int es = 0; is_slice_expr(a, n->kids[0], NULL, &es); return es;
   }
-  if (str_method_res(a, n) == SR_STR || is_str_join(a, n)) return 1;
+  if (str_method_res(a, n) == SR_STR || is_str_join(a, n) || is_fs_read(a, n)) return 1;
   if (n->kind == ND_MEMBER) {
     Token st = expr_struct(a, n->kids[0]);
     StructI *s = st.len ? struct_find(a, st) : NULL;
@@ -2130,8 +2160,9 @@ static Token opt_nty(Asm *a, Node *n) {
  * string or bool payload (NULL when unknown) */
 static Node *func_ret_type(Asm *a, Node *call);
 static int is_map_get(Asm *a, Node *n);
+static int is_args_get(Asm *a, Node *call);
 static Node *opt_payload_type(Asm *a, Node *n) {
-  if (is_map_get(a, n)) { /* a Map<string, string>'s value */
+  if (is_map_get(a, n) || is_args_get(a, n)) { /* a Map<string, string>'s value, an argument */
     static Node str_t;
     str_t.kind = ND_TYPE_NAME;
     str_t.tok = tok_lit("string");
@@ -3403,6 +3434,13 @@ static void gen_optional(Asm *a, Node *n) {
   }
   if (str_method_res(a, n) == SR_OPT) { gen_str_method(a, n); return; }
   if (is_map_get(a, n)) { gen_map_call(a, n); return; } /* has, a borrowed value */
+  if (is_args_get(a, n)) { /* has, the argument (argv's own bytes) */
+    if (g_freestanding) { unsupported(a, n->tok, "ctx.args in a freestanding program"); return; }
+    a->used_collrt = a->used_strrt = a->uses_args = 1;
+    gen_expr(a, call_arg_n(n, 0));
+    bput(&a->text, "\tbl\t_opo_args_get\n");
+    return;
+  }
   unsupported(a, n->tok, "this optional expression");
 }
 /* Does an expression already yield an optional {has, val} — an optional
@@ -3418,7 +3456,7 @@ static int is_opt_expr(Asm *a, Node *n) {
   }
   int mi;
   if (method_opt_ret(a, n, &mi)) return 1;
-  if (str_method_res(a, n) == SR_OPT || is_map_get(a, n)) return 1;
+  if (str_method_res(a, n) == SR_OPT || is_map_get(a, n) || is_args_get(a, n)) return 1;
   return n->kind == ND_CALL && n->kids[0]->kind == ND_IDENT &&
          local_idx(a, n->kids[0]->tok) < 0 && func_returns_opt(a, n->kids[0]->tok);
 }
@@ -3927,7 +3965,7 @@ static int nstr_fresh_call(Asm *a, Node *call) {
     return func_returns_string(a, c->tok);
   }
   if (c->kind == ND_MEMBER) {
-    if (str_method_res(a, call) == SR_STR || is_str_join(a, call)) return 1;
+    if (str_method_res(a, call) == SR_STR || is_str_join(a, call) || is_fs_read(a, call)) return 1;
     int isf = 0, iss = 0;
     method_ret(a, recv_type(a, c->kids[0]), c->tok, &isf, &iss);
     return iss;
@@ -3944,9 +3982,8 @@ static int nstr_fresh(Asm *a, Node *n) {
     case ND_INDEX: /* `s[lo..<hi]` is a fresh string; a []string element is not */
       return n->nkids > 1 && n->kids[1]->kind == ND_RANGE && is_str_expr(a, n);
     case ND_TRY: return nstr_fresh_call(a, n->kids[0]);
-    case ND_CATCH:
-      return n->kids[n->nkids - 1]->kind != ND_BLOCK && is_str_expr(a, n) &&
-             nstr_fresh_call(a, n->kids[0]);
+    case ND_CATCH: /* the handler's value is owned too, a block's included */
+      return is_str_expr(a, n) && nstr_fresh_call(a, n->kids[0]);
     default: return 0;
   }
 }
@@ -4960,6 +4997,14 @@ static void emit_coll_frees(Asm *a) {
 static void gen_throwing_call(Asm *a, Node *call) {
   int r = str_method_res(a, call);
   if (r == SR_THROW_INT || r == SR_THROW_F64) { gen_str_method(a, call); return; }
+  if (is_fs_read(a, call)) { /* {err, a fresh string of the file's bytes} */
+    if (g_freestanding) { unsupported(a, call->tok, "a file read in a freestanding program"); return; }
+    if (call_argc(call) != 1) { unsupported(a, call->tok, "readAll without exactly one path"); return; }
+    a->used_collrt = a->used_strrt = 1;
+    gen_borrow(a, call_arg_n(call, 0));
+    bput(&a->text, "\tbl\t_opo_fs_read\n");
+    return;
+  }
   gen_call_func(a, call);
 }
 
@@ -5202,6 +5247,10 @@ static void gen_expr_node(Asm *a, Node *n) {
       long long ev;
       if (is_error_ref(n)) { mov_imm(a, "x0", err_code(a, n->tok)); return; }
       if (enum_value(a, n, &ev)) { mov_imm(a, "x0", ev); return; }
+      if (is_cap(a, n, "fs", "FileSystem") || is_cap(a, n, "io", "Console")) {
+        mov_imm(a, "x0", 0); /* a capability passed on: one console, one file system */
+        return;
+      }
       /* .len on a slice (its length slot) or a string: under ARC its header's
        * byte count (_opo_str_blen), as the C backend reads it, so a loop to
        * s.len costs no strlen a turn; a core string is a bare literal */
@@ -5374,7 +5423,23 @@ static void gen_expr_node(Asm *a, Node *n) {
         bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", loff(a, li));
         vis_push(a, li);
       }
-      if (handler->kind == ND_BLOCK) gen_block(a, handler); /* may `return` */
+      if (handler->kind == ND_BLOCK && a->arc && nstr_fresh(a, n)) {
+        /* a string value the call hands over: the block's own value is
+         * owned too, so neither path is retained again (the call's string
+         * was, and leaked: `let t = fs.readAll(p) catch (e) { return }`) */
+        int bsv = a->nvis;
+        for (int i = 0; i + 1 < handler->nkids; i++) gen_stmt(a, handler->kids[i]);
+        Node *last = handler->nkids ? handler->kids[handler->nkids - 1] : NULL;
+        if (last && last->kind == ND_EXPRSTMT) nstr_own(a, last->kids[0]);
+        else if (last && ((last->kind == ND_IF && last->nkids > 2) || last->kind == ND_SWITCH))
+          nstr_own(a, last);
+        else { /* it leaves, or its value is never read: no string */
+          if (last) gen_stmt(a, last);
+          bput(&a->text, "\tmov\tx0, #0\n");
+        }
+        a->nvis = bsv;
+      }
+      else if (handler->kind == ND_BLOCK) gen_block(a, handler); /* may `return` */
       else if (a->arc && nstr_fresh(a, n)) nstr_own(a, handler); /* owned, as the call's is */
       else gen_as(a, handler, isf ? T_FLOAT : T_INT);        /* default value */
       a->nvis = sv;
@@ -6525,8 +6590,16 @@ static void gen_stmt(Asm *a, Node *n) {
        * iterable and a range's bounds still read any outer one of that name */
       int lv = pat->kind == ND_IDENT ? decl_find(a, n, pat->tok) : -1;
       int sv = a->nvis;
+      /* for (i, x) in xs.enumerate(): the slice loop below, with the index
+       * also copied into i each time round */
+      int eix = -1; /* the index's own local */
+      if (enum_slice(a, n)) {
+        eix = decl_find(a, n, pat->kids[0]->tok);
+        lv = decl_find(a, n, pat->kids[1]->tok);
+        iter = iter->kids[0]->kids[0];
+      }
       /* for x in <slice>: [elem, index, ptr, len] at the loop var's base */
-      if (pat->kind == ND_IDENT && iter->kind != ND_RANGE &&
+      if ((pat->kind == ND_IDENT || eix >= 0) && iter->kind != ND_RANGE &&
           is_slice_expr(a, iter, NULL, NULL)) {
         /* [elem, index, ptr, len]; a struct element is its words */
         StructI *es = lv >= 0 ? struct_find(a, a->lstruct[lv]) : NULL;
@@ -6556,6 +6629,10 @@ static void gen_stmt(Asm *a, Node *n) {
           store_owned(a, base);
         }
         else bfmt(&a->text, "\tldr\tx0, [x2, x3, lsl #3]\n\tstr\tx0, [x29, #%d]\n", base);
+        if (eix >= 0) { /* the index (the slot after the element), as its own local */
+          bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tstr\tx0, [x29, #%d]\n", ix, loff(a, eix));
+          vis_push(a, eix);
+        }
         vis_push(a, lv);
         gen_block(a, body);
         a->nvis = sv;
@@ -6976,6 +7053,15 @@ static int ncoll_escapes(Node *n, Token name) {
   return 0;
 }
 
+/* `for (i, x) in xs.enumerate()` over a slice (C lowers it for a slice or an
+ * array; over a List it emits invalid C, so that stays E9001 here) */
+static int enum_slice(Asm *a, Node *forn) {
+  Node *pat = forn->kids[0], *iter = forn->kids[1];
+  return pat->kind == ND_FORPAT && pat->nkids == 2 && iter->kind == ND_CALL &&
+         iter->kids[0]->kind == ND_MEMBER && name_is(iter->kids[0]->tok, "enumerate") &&
+         call_argc(iter) == 0 && is_slice_expr(a, iter->kids[0]->kids[0], NULL, NULL);
+}
+
 /* pre-scan the body to size the frame (params + all locals). It walks the
  * scopes exactly as the generator will, so a name classified here (float,
  * string, slice …) is the declaration the generator later resolves it to. */
@@ -7251,6 +7337,32 @@ static void collect_locals(Asm *a, Node *n) {
       }
       break;
     case ND_FOR:
+      if (n->kids[0]->kind == ND_FORPAT && enum_slice(a, n)) {
+        /* for (i, x) in xs.enumerate(): the index, then x as a slice's loop
+         * variable is laid out: [elem (a struct's words), index, ptr, len] */
+        Node *pat = n->kids[0], *recv = n->kids[1]->kids[0]->kids[0];
+        collect_locals(a, recv);
+        int sv = a->nvis;
+        int ii = decl_add(a, n, pat->kids[0]->tok, 1, (Token){0}, 0);
+        StructI *es = slice_elem_struct(a, recv);
+        int li = decl_add(a, n, pat->kids[1]->tok, es ? struct_words(a, es) + 3 : 4,
+                          es ? es->name : (Token){0}, 0);
+        if (li >= 0 && es && struct_owns_strings(a, es)) a->lown[li] = OWN_STRUCT;
+        if (li >= 0 && !es) {
+          int ef = 0, es = 0;
+          is_slice_expr(a, recv, &ef, &es);
+          a->lfloat[li] = ef;
+          a->lstr[li] = es;
+          a->lbool[li] = slice_elem_bool(a, recv);
+          a->lnty[li] = slice_elem_nty(a, recv);
+          if (a->arc && es) a->lown[li] = OWN_STR;
+        }
+        vis_push(a, ii);
+        vis_push(a, li);
+        for (int i = 2; i < n->nkids; i++) collect_locals(a, n->kids[i]);
+        a->nvis = sv;
+        return;
+      }
       if (n->kids[0]->kind == ND_IDENT) {
         Node *iter = n->kids[1];
         Token v = n->kids[0]->tok;
@@ -7793,6 +7905,9 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
   }
   if (a->cur_sret > 0 || a->cur_sret_s) /* where a `[N]T` or struct result goes */
     bfmt(&a->text, "\tstr\tx8, [x29, #%d]\n", loff(a, decl_find(a, fn, sret_name())));
+  if (is_main && a->uses_args && !g_freestanding) /* ctx.args: main's argc and argv */
+    bput(&a->text, "\tadrp\tx9, _opo_argc@PAGE\n\tadd\tx9, x9, _opo_argc@PAGEOFF\n"
+                   "\tsxtw\tx10, w0\n\tstr\tx10, [x9]\n\tstr\tx1, [x9, #8]\n");
   /* spill incoming register params — int-class from x0.., float-class from d0.. */
   {
     int ii = 0, fi = 0;
@@ -9024,10 +9139,38 @@ static const char *k_list_rt =
   "\tldp\tx19, x20, [sp, #16]\n\tldp\tx29, x30, [sp], #32\n"
   "Lopo_mf_out:\n\tret\n";
 
+/* ctx.fs.readAll and ctx.args.get */
+static const char *k_cap_rt =
+  /* x0 = path → {err, a fresh string of every byte of the file}: error 1 if it
+   * cannot be opened; the header's length counts what fread read */
+  "\t.p2align 2\n\t.globl\t_opo_fs_read\n_opo_fs_read:\n"
+  "\tstp\tx29, x30, [sp, #-48]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
+  "\tstr\tx21, [sp, #32]\n"
+  "\tadrp\tx1, Lopo_rb@PAGE\n\tadd\tx1, x1, Lopo_rb@PAGEOFF\n\tbl\t_fopen\n"
+  "\tcbz\tx0, Lopo_fr_err\n\tmov\tx19, x0\n"
+  "\tmov\tx1, #0\n\tmov\tx2, #2\n\tbl\t_fseek\n"            /* SEEK_END */
+  "\tmov\tx0, x19\n\tbl\t_ftell\n\tcmp\tx0, #0\n\tcsel\tx20, x0, xzr, ge\n"
+  "\tmov\tx0, x19\n\tmov\tx1, #0\n\tmov\tx2, #0\n\tbl\t_fseek\n" /* SEEK_SET */
+  "\tmov\tx0, x20\n\tbl\t_opo_str_alloc\n\tmov\tx21, x0\n"
+  "\tmov\tx1, #1\n\tmov\tx2, x20\n\tmov\tx3, x19\n\tbl\t_fread\n"
+  "\tadd\tx9, x21, x0\n\tstrb\twzr, [x9]\n\tsub\tx9, x21, #24\n\tstr\tx0, [x9, #8]\n"
+  "\tmov\tx0, x19\n\tbl\t_fclose\n\tmov\tx0, #0\n\tmov\tx1, x21\n\tb\tLopo_fr_out\n"
+  "Lopo_fr_err:\n\tmov\tx0, #1\n\tmov\tx1, #0\n"
+  "Lopo_fr_out:\n\tldr\tx21, [sp, #32]\n\tldp\tx19, x20, [sp, #16]\n"
+  "\tldp\tx29, x30, [sp], #48\n\tret\n"
+  /* x0 = i → {has, argv[i]} */
+  "\t.p2align 2\n\t.globl\t_opo_args_get\n_opo_args_get:\n"
+  "\tadrp\tx9, _opo_argc@PAGE\n\tadd\tx9, x9, _opo_argc@PAGEOFF\n\tldr\tx10, [x9]\n"
+  "\tcmp\tx0, x10\n\tb.hs\tLopo_ag_none\n\tldr\tx11, [x9, #8]\n"
+  "\tldr\tx1, [x11, x0, lsl #3]\n\tmov\tx0, #1\n\tret\n"
+  "Lopo_ag_none:\n\tmov\tx0, #0\n\tmov\tx1, #0\n\tret\n";
+
 /* the string library and the collection runtime; _opo_str_blen, which the
  * index and slice checks call, is the string runtime's (emit_str_runtime) */
 static void emit_coll_runtime(Asm *a) {
   bput(&a->text, k_list_rt);
+  bput(&a->text, k_cap_rt);
+  bput(&a->cstr, "Lopo_rb:\n\t.asciz \"rb\"\n");
   bput(&a->text, k_coll_rt);
   bput(&a->cstr, "Lopo_rep_fmt:\n\t.asciz \"opossum: repeat count %lld is out of range at %s\\n\"\n");
 }
@@ -9332,6 +9475,15 @@ static void gen_globals(Asm *a) {
   }
 }
 
+/* does any `x.<m>` appear under n? */
+static int mentions_member(Node *n, const char *m) {
+  if (!n) return 0;
+  if (n->kind == ND_MEMBER && name_is(n->tok, m)) return 1;
+  for (int i = 0; i < n->nkids; i++)
+    if (mentions_member(n->kids[i], m)) return 1;
+  return 0;
+}
+
 char *codegen_asm(Node *root, Diagnostics *out) {
   Asm *a = calloc(1, sizeof(Asm));
   a->d = out;
@@ -9346,6 +9498,7 @@ char *codegen_asm(Node *root, Diagnostics *out) {
    * expanded into concrete specializations (both as in C) */
   codegen_lower_comptime(root);
   monomorphize(root);
+  a->uses_args = mentions_member(root, "args"); /* main keeps argc and argv */
   fill_field_defaults(root); /* omitted struct fields → default / zero (F26) */
 
   /* i128 / u128 / f16 have no 64-bit representation: refuse, never guess */
@@ -9517,6 +9670,8 @@ char *codegen_asm(Node *root, Diagnostics *out) {
   }
   if (a->used_coll || a->used_collrt) /* the live List and Map count (collLive) */
     bput(&out_buf, "\t.section __DATA,__data\n\t.p2align 3\n_opo_coll_live:\n\t.space 8\n");
+  if (a->used_collrt || (a->uses_args && !g_freestanding)) /* main's argc and argv (ctx.args) */
+    bput(&out_buf, "\t.section __DATA,__data\n\t.p2align 3\n_opo_argc:\n\t.space 16\n");
   if (a->used_errname) {
     bput(&out_buf, "\t.section __DATA,__data\n\t.p2align 3\n_opo_errnames:\n");
     bput(&out_buf, "\t.quad Lerrname0\n");

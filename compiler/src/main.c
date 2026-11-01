@@ -584,12 +584,15 @@ static int compile_native(const char *path, const char *out_bin) {
 }
 
 /* compile with the native aarch64 backend and run */
-static int cmd_native(const char *path) {
+static int cmd_native(const char *path, int nargs, char **args) {
   char bin[512];
   tmp_path(bin, sizeof(bin), "_native");
   if (compile_native(path, bin) != 0) return 1;
-  char cmd[600];
-  snprintf(cmd, sizeof(cmd), "'%s'", bin);
+  char cmd[1200];
+  int off = snprintf(cmd, sizeof(cmd), "'%s'", bin);
+  /* extra CLI args go to the program (→ ctx.args), as `opo run` passes them */
+  for (int i = 0; i < nargs && off < (int)sizeof(cmd) - 4; i++)
+    off += snprintf(cmd + off, sizeof(cmd) - (size_t)off, " '%s'", args[i]);
   int status = system(cmd);
   tmp_cleanup(bin);
   if (status == -1) return 1;
@@ -692,12 +695,14 @@ static int cmd_elf(const char *path, const char *out) {
 }
 
 /* compile via our own object emitter (phase C) and run */
-static int cmd_obj(const char *path) {
+static int cmd_obj(const char *path, int nargs, char **args) {
   char bin[512];
   tmp_path(bin, sizeof(bin), "_obj");
   if (compile_obj(path, bin) != 0) return 1;
-  char cmd[600];
-  snprintf(cmd, sizeof(cmd), "'%s'", bin);
+  char cmd[1200];
+  int off = snprintf(cmd, sizeof(cmd), "'%s'", bin);
+  for (int i = 0; i < nargs && off < (int)sizeof(cmd) - 4; i++) /* → ctx.args */
+    off += snprintf(cmd + off, sizeof(cmd) - (size_t)off, " '%s'", args[i]);
   int status = system(cmd);
   tmp_cleanup(bin);
   if (status == -1) return 1;
@@ -797,11 +802,11 @@ int main(int argc, char **argv) {
       usage();
       return 2;
     }
-    return cmd_native(argv[2]);
+    return cmd_native(argv[2], argc - 3, &argv[3]);
   }
   if (strcmp(argv[1], "obj") == 0) {
     if (argc < 3) { usage(); return 2; }
-    return cmd_obj(argv[2]);
+    return cmd_obj(argv[2], argc - 3, &argv[3]);
   }
   if (strcmp(argv[1], "elf") == 0) {
     const char *file = NULL, *out = NULL;
