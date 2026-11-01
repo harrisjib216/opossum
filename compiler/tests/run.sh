@@ -597,7 +597,8 @@ func mk(k: i64) -> P
 { return P{ x: k } }
 func main(ctx: Context) { ctx.io.println(format("{}", mk(1).x)) }'
 # a string a clause makes is freed natively as the body's are: the count of
-# live strings is what it is with the clauses taken out
+# live strings is what it is with the clauses taken out, and what C counts
+# (each statement releases its temporaries, so the printed tag(i) is gone)
 cat > $SCRATCH/opo_ctrstr.opo <<'PROG'
 profile app
 func tag(n: i64) -> string
@@ -618,7 +619,8 @@ PROG
 sed -e '/requires/d' -e '/ensures/d' $SCRATCH/opo_ctrstr.opo > $SCRATCH/opo_ctrstr2.opo
 cs1=$(./build/opo native $SCRATCH/opo_ctrstr.opo 2>&1 | tr '\n' ' ')
 cs2=$(./build/opo native $SCRATCH/opo_ctrstr2.opo 2>&1 | tr '\n' ' ')
-if [ "$cs1" = "$cs2" ] && [ "$cs1" = "t0 t1 t2 live 1 " ]; then
+if [ "$cs1" = "$cs2" ] && [ "$cs1" = "t0 t1 t2 live 0 " ] &&
+   [ "$(./build/opo run $SCRATCH/opo_ctrstr.opo 2>&1 | tr '\n' ' ')" = "$cs1" ]; then
   printf "  ok    native: strings a contract makes are freed: %s\n" "$cs1"
 else
   printf "  FAIL  native: contract strings: '%s' (without the clauses '%s')\n" "$cs1" "$cs2"; status=1
@@ -7998,6 +8000,75 @@ for be in run native obj; do
     printf "  FAIL  %s todo.opo: '%s' / '%s' / '%s'\n" "$be" "$tdg" "$tde" "$tdm"; status=1
   fi
 done
+
+echo
+echo "== a statement releases the strings it parked, as C's statements do (C, native, obj) =="
+# Natively a fresh string read only by its statement (a format() printed, a
+# trim() compared, a call's result passed on) waited in its slot until the
+# function returned, so strLive() in the middle of a function counted every
+# statement's temporaries where C counted none: `println(format(..))` then
+# `strLive()` printed 1 natively and 0 in C. Each statement now releases what
+# it parked when it ends, as C's opo_str_tmp_end does.
+cat > $SCRATCH/opo_stmttmp.opo <<'STEOF'
+profile app
+error E { Bad }
+func f(n: i64) throws -> string {
+  if n < 0 { throw error.Bad }
+  return format("v{}", n)
+}
+func id(s: string) -> string { return s }
+func main(ctx: Context) {
+  let base = strLive()
+  ctx.io.println(format("x{}", 1))
+  ctx.io.println(strLive() - base)
+  let s = "  hello  "
+  ctx.io.println(s.trim().toUpper())
+  ctx.io.println(id(s.trim()).len + s[1..<4].len)
+  ctx.io.println(strLive() - base)
+  var k = 0
+  while s.trim().len > k { k += 2 }
+  for c in s.trim() { k += 1 }
+  if s.trim() == "hello" { k += 100 }
+  let v = f(2) catch (e) { "bad" }
+  let w = f(-1) catch (e) { "bad" }
+  ctx.io.println(format("{} {} {}", k, v, w))
+  ctx.io.println(strLive() - base)
+  var names = List<string>{}
+  for i in 0..<3 { names.append(format("n{}", i)) }
+  ctx.io.println(names.join("+"))
+  ctx.io.println(strLive() - base)
+}
+STEOF
+for be in run native obj; do
+  stg=$(./build/opo $be $SCRATCH/opo_stmttmp.opo 2>&1 | tr '\n' '|' || true)
+  if [ "$stg" = "x1|0|HELLO|8|0|111 v2 bad|1|n0+n1+n2|4|" ]; then
+    printf "  ok    %s: strLive() between statements counts no statement's temporaries\n" "$be"
+  else
+    printf "  FAIL  %s statement temporaries: %s\n" "$be" "$stg"; status=1
+  fi
+done
+# no use-after-free: the native string, List, Map and capability programs
+# above, and this one, under Guard Malloc (it unmaps freed memory)
+if [ -f /usr/lib/libgmalloc.dylib ]; then
+  gmok=0
+  for f in opo_stmttmp opo_strmix opo_strleak opo_nlist opo_nlist2 opo_nlist3 opo_nmap opo_ncap; do
+    want=$(./build/opo native $SCRATCH/$f.opo $SCRATCH/opo_ncap.txt two 2>&1 || true)
+    if OPO_TMP_PREFIX=$SCRATCH/gm_$f ./build/opo native $SCRATCH/$f.opo >/dev/null 2>&1 &&
+       clang -o $SCRATCH/gm_$f.bin $SCRATCH/gm_$f.s >/dev/null 2>&1; then
+      got=$(DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib $SCRATCH/gm_$f.bin $SCRATCH/opo_ncap.txt two 2>&1 \
+            | grep -v '^GuardMalloc\[' || true)
+      if [ "$got" = "$want" ]; then gmok=$((gmok + 1)); else
+        printf "  FAIL  native %s under Guard Malloc printed: %s\n" "$f" "$(echo "$got" | tr '\n' ' ')"; status=1; fi
+    else
+      printf "  FAIL  native %s did not build for Guard Malloc\n" "$f"; status=1
+    fi
+  done
+  if [ "$gmok" = "8" ]; then
+    printf "  ok    native: the string, List, Map and capability programs run clean under Guard Malloc\n"
+  fi
+else
+  printf "  --    skipped Guard Malloc (no /usr/lib/libgmalloc.dylib)\n"
+fi
 
 echo
 echo "== try/catch in a printed position renders its value (C backend) =="

@@ -291,6 +291,11 @@ typedef struct {
   Node *globs[256]; /* the top-level declarations, in order */
   int nglob;
   Buf gdata;       /* their storage and values (__data) */
+  /* the string slots a statement parked into so far (statement temporaries):
+   * the statement releases them at its end, as the C backend's opo_str_tmp_end
+   * does, rather than at the function's return */
+  int pend[MAXLOCAL];
+  int npend;
 } Asm;
 enum { SM_OWN, SM_BORROW, SM_RAW };
 /* a global's "frame offset": out of reach of any real one, so an access that
@@ -4009,7 +4014,10 @@ static void store_owned_li(Asm *a, int li) {
  * same expression runs again, or the function returns */
 static void nstr_park(Asm *a, Node *n) {
   int li = decl_find(a, n, tmp_name());
-  if (li >= 0) store_owned(a, a->offs[li]);
+  if (li < 0) return;
+  store_owned(a, a->offs[li]);
+  for (int i = 0; i < a->npend; i++) if (a->pend[i] == li) return;
+  if (a->npend < MAXLOCAL) a->pend[a->npend++] = li;
 }
 static void gen_expr(Asm *a, Node *n) {
   int mode = a->smode;
@@ -6095,7 +6103,24 @@ static void gen_vardecl(Asm *a, Node *n, int li) {
   return;
 }
 
+static void gen_stmt_node(Asm *a, Node *n);
+/* A statement gives up the strings it parked when it ends, as each C
+ * statement releases its temporaries (`ctx.io.println(format(…))` then
+ * `strLive()` counted the format() result here until the function returned).
+ * A statement that leaves early (`return`, `break`) keeps its slots set; the
+ * next park into one, or the return, releases them. */
 static void gen_stmt(Asm *a, Node *n) {
+  int pm = a->npend;
+  gen_stmt_node(a, n);
+  for (int i = a->npend - 1; i >= pm; i--) {
+    int off = a->offs[a->pend[i]];
+    a->used_strrt = 1;
+    bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tbl\t_opo_str_release\n\tstr\txzr, [x29, #%d]\n",
+         off, off);
+  }
+  a->npend = pm;
+}
+static void gen_stmt_node(Asm *a, Node *n) {
   switch (n->kind) {
     case ND_BLOCK:
       gen_block(a, n);
@@ -7756,6 +7781,7 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
   int is_main = !sname.len && name_is(fn->tok, "main");
   a->nlocals = 0;
   a->nvis = 0;
+  a->npend = 0;
   a->cursor = 16;
   for (int i = 0; i < a->ndefer; i++) free(a->defer_vis[i]);
   a->ndefer = 0;
