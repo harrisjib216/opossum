@@ -5206,6 +5206,79 @@ if [ -s $SCRATCH/f2vol.c ] && clang -std=c11 -O2 -fwrapv -Wno-parentheses-equali
 else
   printf "  FAIL  C: the volatile program's C did not compile at -O2\n"; status=1
 fi
+# F2 (C): `*p` was typed as the pointer, an integer, so `println(*p)` of an
+# f64 printed `2` for 2.5, of a bool `1`, and of an f32 `1`; volatileLoad and
+# bitCast(n, f64) did the same. An unannotated `let p = &x` declared a
+# `long long` (invalid C, and a `&s` of a string was retained); `q.x` through a
+# `*Point` local emitted `.` and `(*q).y` emitted `*q.y`; and two `*Point`
+# parameters compared the structs they pointed at, so `same(&a, &b)` was true
+cat > $SCRATCH/opo_f2c.opo <<'PTEOF'
+profile app
+struct P { x: i64, y: i32 }
+func same(p: *P, q: *P) -> bool { return p == q }
+func setY(p: *P, v: i32) { p.y = v }
+func main(ctx: Context) {
+  var d = 2.5
+  let pd = &d
+  var b = true
+  let pb = &b
+  var f: f32 = 1.25
+  let pf: *f32 = &f
+  println(*pd)
+  println(*pb)
+  println(*pf)
+  ctx.io.println(format("{} {} {} {}", *pd + 1.0, *pb, volatileLoad(pd), bitCast(4609434218613702656, f64)))
+  var u: u8 = 250
+  let pu = &u
+  println(*pu + 5)
+  var s = format("{}{}", "a", "b")
+  let ps = &s
+  *ps = format("{}", "cd")
+  println(s)
+  let t = *ps
+  println(t)
+  var a = P{ x: 1, y: -2 }
+  var c = P{ x: 1, y: -2 }
+  let q = &a
+  q.x = 40
+  setY(q, -7)
+  println((*q).y + 1)
+  println(a.x)
+  println(same(&a, &c))
+  println(same(q, &a))
+  println(q == &a)
+  println(*q == *(&c))
+  println(strLive())
+}
+PTEOF
+f2cexp="2.5|true|1.25|3.5 true 2.5 1.5|255|cd|cd|-6|40|false|true|true|false|1|"
+f2co=$(./build/opo run $SCRATCH/opo_f2c.opo 2>&1 | tr '\n' '|' || true)
+if [ "$f2co" = "$f2cexp" ]; then
+  printf "  ok    C: \`*p\` reads as its pointee (f64, bool, f32, u8, string, struct), \`let p = &x\` is a *T, pointers compare by address\n"
+else
+  printf "  FAIL  C pointee types: %s (want %s)\n" "$f2co" "$f2cexp"; status=1
+fi
+# two pointer fields or results compare their addresses too (C declared a
+# struct copy of each: invalid C)
+cat > $SCRATCH/opo_f2pe.opo <<'PTEOF'
+profile app
+struct Leaf { k: i64 }
+struct Node { v: i64, next: *Leaf }
+func pick(n: *Node) -> *Leaf { return n.next }
+func main(ctx: Context) {
+  var l1 = Leaf{ k: 5 }
+  var l2 = Leaf{ k: 5 }
+  var a = Node{ v: 1, next: &l1 }
+  var b = Node{ v: 1, next: &l2 }
+  println(format("{} {} {}", a.next == b.next, pick(&a) == pick(&b), a.next == pick(&a)))
+}
+PTEOF
+f2pe=$(./build/opo run $SCRATCH/opo_f2pe.opo 2>&1 || true)
+if [ "$f2pe" = "false false true" ]; then
+  printf "  ok    C: two pointer fields or results are equal when they hold one address\n"
+else
+  printf "  FAIL  C pointer field equality: %s\n" "$f2pe"; status=1
+fi
 # natively the pointer builtins were not recognised and went out as calls to
 # _ptrFromInt etc., failing at link time with no location: E9001 now
 cat > $SCRATCH/opo_f2nat.opo <<'PTEOF'

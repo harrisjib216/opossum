@@ -1008,7 +1008,44 @@ static Token switch_value_nty(Gen *g, Node *sw);
 static Ty if_value_ty(Gen *g, Node *n);
 static Token num_ty(Gen *g, Node *n);
 
+/* ---- pointers (§11d, F2) -------------------------------------------------
+ * `*p` and `volatileLoad(p)` read what `p` points at. It was typed as the
+ * pointer itself, an integer, so `println(*p)` of an `f64` printed `2` for
+ * 2.5 and of a `bool` printed `1`. */
+static Node *expr_type_node(Gen *g, Node *n);
+static int call_argc(Node *n);
+static Node *call_arg_n(Node *n, int i);
+static Node *arg_value(Node *arg);
+/* the pointer a dereference reads through (`*p`, `volatileLoad(p)`), or NULL */
+static Node *deref_operand(Node *n) {
+  if (n->kind == ND_UNARY && n->tok.kind == TOK_STAR && n->nkids) return n->kids[0];
+  if (n->kind == ND_CALL && n->kids[0]->kind == ND_IDENT &&
+      name_is(n->kids[0]->tok, "volatileLoad") && n->nkids > 1 &&
+      n->kids[1]->kind == ND_ARG)
+    return arg_value(n->kids[1]);
+  return NULL;
+}
+/* `&x` itself, when the pointer is written as one: `*&x` is an `x` */
+static Node *addr_of_operand(Node *p) {
+  return (p->kind == ND_UNARY && p->tok.kind == TOK_AMP && p->nkids) ? p->kids[0] : NULL;
+}
+/* the type node of what pointer `p` points at, or NULL */
+static Node *pointee_tnode(Gen *g, Node *p) {
+  Node *t = expr_type_node(g, p);
+  return t && (t->kind == ND_TYPE_PTR || t->kind == ND_TYPE_MANYPTR) && t->nkids ? t->kids[0]
+                                                                              : NULL;
+}
+
 static Ty infer(Gen *g, Node *n) {
+  Node *dp = deref_operand(n);
+  if (dp) {
+    Node *x = addr_of_operand(dp);
+    if (x) return infer(g, x);
+    Node *pt = pointee_tnode(g, dp);
+    if (!pt) return TY_INT;
+    if (pt->kind == ND_TYPE_NAME && enum_find(g, pt->tok)) return TY_INT;
+    return ty_from_typename(pt);
+  }
   switch (n->kind) {
     case ND_INT: case ND_CHAR: return TY_INT;
     case ND_FLOAT: return TY_FLOAT;
@@ -1041,8 +1078,15 @@ static Ty infer(Gen *g, Node *n) {
         if (name_is(callee->tok, "sizeOf") || name_is(callee->tok, "alignOf") ||
             name_is(callee->tok, "fieldCount"))
           return TY_INT; /* reflection intrinsics */
-        if (name_is(callee->tok, "intFromPtr") || name_is(callee->tok, "volatileLoad") ||
-            name_is(callee->tok, "ptrFromInt") || name_is(callee->tok, "bitCast"))
+        /* `bitCast(v, T)` is a `T` (it was an integer, so a `bitCast(n, f64)`
+         * printed its bits as one) */
+        if (name_is(callee->tok, "bitCast") && call_argc(n) == 2) {
+          Node *t = call_arg_n(n, 1);
+          if (t && t->kind == ND_IDENT && ty_from_name(t->tok) != TY_UNK)
+            return ty_from_name(t->tok);
+        }
+        if (name_is(callee->tok, "intFromPtr") || name_is(callee->tok, "ptrFromInt") ||
+            name_is(callee->tok, "bitCast"))
           return TY_INT; /* pointer / MMIO intrinsics */
         if ((name_is(callee->tok, "arcLive") || name_is(callee->tok, "rcOf") ||
              name_is(callee->tok, "collLive") || name_is(callee->tok, "strLive")) &&
@@ -1133,6 +1177,8 @@ static Ty infer(Gen *g, Node *n) {
       return t != TY_UNK ? t : infer(g, h);
     }
     case ND_UNARY:
+      /* `&x` is an address, whatever `x` is: a string's was retained */
+      if (n->tok.kind == TOK_AMP) return TY_INT;
       return n->tok.kind == TOK_BANG ? TY_BOOL : infer(g, n->kids[0]);
     case ND_BINARY: {
       if (is_cmp_or_logical(n->tok.kind)) return TY_BOOL;
@@ -1515,6 +1561,16 @@ static Token coll_elem_of(Gen *g, Node *n);
 static Token expr_struct_name(Gen *g, Node *n) {
   if (!n) return (Token){0};
   if (n->kind == ND_STRUCTLIT) return n->kids[0]->tok;
+  Node *dp = deref_operand(n); /* `*p` with `p: *Point` is a Point */
+  if (dp) {
+    Node *x = addr_of_operand(dp);
+    if (x) return expr_struct_name(g, x);
+    Node *pt = pointee_tnode(g, dp);
+    return pt && pt->kind == ND_TYPE_NAME &&
+                   (struct_find(g, pt->tok) || tagged_find(g, pt->tok))
+               ? pt->tok
+               : (Token){0};
+  }
   if (n->kind == ND_IDENT) {
     Binding *b = var_find(g, n->tok);
     if (b && b->sname.len) return b->sname;
@@ -1629,6 +1685,11 @@ static Node *expr_type_node(Gen *g, Node *n) {
     }
     case ND_MEMBER: return field_type_node(g, n);
     case ND_CALL: return call_ret_type_node(g, n);
+    case ND_UNARY: { /* `*pp` with `pp: **T` is a `*T` */
+      if (n->tok.kind != TOK_STAR || !n->nkids) return NULL;
+      Node *t = expr_type_node(g, n->kids[0]);
+      return t && t->kind == ND_TYPE_PTR && t->nkids ? t->kids[0] : NULL;
+    }
     case ND_INDEX: {
       if (n->nkids > 1 && n->kids[1]->kind == ND_RANGE) return NULL; /* a sub-slice */
       Node *bt = expr_type_node(g, n->kids[0]);
@@ -1769,6 +1830,13 @@ static int call_argc(Node *n);
 static Node *call_arg_n(Node *n, int i);
 static Token num_ty(Gen *g, Node *n) {
   if (!n) return (Token){0};
+  Node *dp = deref_operand(n); /* `*p` has its pointee's width: a `*u8` is a u8 */
+  if (dp) {
+    Node *x = addr_of_operand(dp);
+    if (x) return num_ty(g, x);
+    Node *pt = pointee_tnode(g, dp);
+    return pt && pt->kind == ND_TYPE_NAME ? num_canon(pt->tok) : (Token){0};
+  }
   switch (n->kind) {
     case ND_IDENT: {
       Binding *b = var_find(g, n->tok);
@@ -1798,6 +1866,11 @@ static Token num_ty(Gen *g, Node *n) {
       /* an explicit conversion T(x) has type T */
       if (callee->kind == ND_IDENT && call_argc(n) == 1 && num_info(callee->tok))
         return num_canon(callee->tok);
+      /* and `bitCast(v, T)` too */
+      if (callee->kind == ND_IDENT && name_is(callee->tok, "bitCast") && call_argc(n) == 2) {
+        Node *t = call_arg_n(n, 1);
+        if (t && t->kind == ND_IDENT && num_info(t->tok)) return num_canon(t->tok);
+      }
       /* so does `wrapTruncate(T, x)` (§6) */
       if (callee->kind == ND_IDENT && name_is(callee->tok, "wrapTruncate") &&
           call_argc(n) == 2) {
@@ -3111,7 +3184,11 @@ static void gen_member(Gen *g, Node *n) {
    * the braces would otherwise split it */
   if (alen) bemit(&g->out, "((OpoSlice){ (void*)");
   if (deref) { bemit(&g->out, "(*"); gen_raw(g, base); bemit(&g->out, ")"); }
-  else { g->smode = SM_RAW; gen_arr_use(g, base); } /* `make().len` only reads the result */
+  else if (base->kind == ND_UNARY) { /* `(*q).y`: C's `.` binds tighter than `*` */
+    bemit(&g->out, "(");
+    gen_raw(g, base);
+    bemit(&g->out, ")");
+  } else { g->smode = SM_RAW; gen_arr_use(g, base); } /* `make().len` only reads the result */
   bemit(&g->out, ".");
   bemit_tok(&g->out, n->tok);
   if (alen) {
@@ -3227,7 +3304,13 @@ static Token eq_struct_operand(Gen *g, Node *n, int *isptr) {
   if (n->kind == ND_IDENT) {
     Binding *b = var_find(g, n->tok);
     if (b) *isptr = b->is_ptr;
+    /* two `*Point`s are equal when they are one address, as in C: a pointer
+     * parameter compared the structs it pointed at */
+    if (b && b->tnode && b->tnode->kind == ND_TYPE_PTR) return (Token){0};
   }
+  /* ...and so are two pointer fields or results (`a.next == b.next`) */
+  Node *tn = n->kind == ND_IDENT ? NULL : expr_type_node(g, n);
+  if (tn && (tn->kind == ND_TYPE_PTR || tn->kind == ND_TYPE_MANYPTR)) return (Token){0};
   return expr_struct_name(g, n);
 }
 
@@ -5682,7 +5765,14 @@ static void gen_stmt_node(Gen *g, Node *n) {
         if (init) { bemit(&g->out, " = "); gen_expr(g, init); }
         else bemit(&g->out, " = 0"); /* zero-init (§3) */
         bemit(&g->out, ";\n");
-        var_set(g, n->tok, TY_INT, (Token){0}, 0);
+        /* a `*Point` reads its fields through the pointer (`q.x` is `(*q).x`,
+         * as for a pointer parameter), and `*q` knows what it points at */
+        Node *pte = type->nkids ? type->kids[0] : NULL;
+        int sp = type->kind == ND_TYPE_PTR && pte && pte->kind == ND_TYPE_NAME &&
+                 (struct_find(g, pte->tok) || tagged_find(g, pte->tok));
+        var_set(g, n->tok, TY_INT, sp ? pte->tok : (Token){0}, sp);
+        if (g->nvars > 0 && tok_eq(g->vars[g->nvars - 1].name, n->tok))
+          g->vars[g->nvars - 1].tnode = type;
         return;
       }
       if (!ct) { unsupported(g, n->tok, "this variable type"); return; }
@@ -6995,6 +7085,10 @@ static void seed_body(Gen *g, Node *fn, Token sname, int self_is_ptr) {
     if (name_is(p->tok, "self") && sname.len) { ps = sname; }
     var_set_n(g, p->tok, ty_from_typename(pt), ps, ptr,
               (pt && pt->kind == ND_TYPE_NAME) ? pt->tok : (Token){0});
+    /* a pointer parameter keeps its type: `*p` knows what it points at */
+    if (pt && (pt->kind == ND_TYPE_PTR || pt->kind == ND_TYPE_MANYPTR) && g->nvars > 0 &&
+        tok_eq(g->vars[g->nvars - 1].name, p->tok))
+      g->vars[g->nvars - 1].tnode = pt;
   }
 }
 

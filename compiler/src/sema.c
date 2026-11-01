@@ -5025,6 +5025,27 @@ static Node *binding_lit_tnode(Ctx *c, Node *n, Node *typenode, Node *init, int 
   return arr;
 }
 
+/* An unannotated `let p = &x` is a `*T`, and so is any binding whose value
+ * sema types as a pointer (`let q = p`, `let d = uart.data()`). The type is
+ * written into the declaration, as for an array literal (F49), so a backend
+ * declares a pointer: C declared `long long p = &x`, which clang refused. */
+static void binding_ptr_annot(Ctx *c, Node *n, Node *typenode, Node *init) {
+  if (typenode || !init || (n->flags & F_CONST) || c->t->inst_depth > 0) return;
+  Node *pt = value_tnode(c, init, 0);
+  if (!pt || (pt->kind != ND_TYPE_PTR && pt->kind != ND_TYPE_MANYPTR) || !pt->nkids ||
+      tnode_has_tvar(c, pt))
+    return;
+  SemaTables *t = c->t;
+  for (int i = 0; i < t->nannot; i += 2)
+    if (t->annot[i] == n) return;
+  if (t->nannot + 2 > t->capannot) {
+    t->capannot = t->capannot ? t->capannot * 2 : 16;
+    t->annot = realloc(t->annot, (size_t)t->capannot * sizeof *t->annot);
+  }
+  t->annot[t->nannot++] = n;
+  t->annot[t->nannot++] = clone_type(pt, 0);
+}
+
 /* An unannotated binding of an untyped constant (§3, §6). A `let`/`var` takes
  * the default type, which the value has to fit: `let big =
  * 18446744073709551615` is no `i64`, and printed -1. A `const` has no type of
@@ -5356,6 +5377,7 @@ static void check(Ctx *c, Node *n) {
       }
       /* `let xs = [200, 300]` is a `[2]i64` (F49) */
       Node *littn = binding_lit_tnode(c, n, typenode, init, 1);
+      binding_ptr_annot(c, n, typenode, init); /* `let p = &x` is a `*T` */
       define_full(c, n->tok, n->flags, SEMA_E_DUP, binding_type(c, n, typenode, init, ity),
                   typenode ? typenode : littn);
       if ((n->flags & F_CONST) && init) {
@@ -6053,6 +6075,7 @@ static void check_toplevel_binding(Ctx *c, Node *item) {
   check_binding_init(c, item, typenode, init, ity);
   check_untyped_binding(c, item, typenode, init, ity);
   binding_lit_tnode(c, item, typenode, init, 1); /* `let xs = [200, 300]` (F49) */
+  binding_ptr_annot(c, item, typenode, init);
   check_mut_borrow(c, typenode, init);
 }
 
