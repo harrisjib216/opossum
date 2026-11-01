@@ -8555,7 +8555,7 @@ elif grep -q "error\[E9001\]: code generation does not support this many fields"
 else
   printf "  FAIL  huge struct: expected E9001, got: %s\n" "$(head -2 $SCRATCH/hg.txt | tr '\n' ' ')"; status=1
 fi
-fdef_native_loud "a struct with 101 fields" "100 65 100 end|" $SCRATCH/opo_wide.opo
+nd_runs "a struct with 101 fields" "100 65 100 end|" $SCRATCH/opo_wide.opo native obj
 
 echo
 echo "== member access auto-derefs through a pointer field =="
@@ -12135,6 +12135,207 @@ if ./build/opo elf $SCRATCH/opo_sret_bare.opo -o $SCRATCH/opo_sret_bare.elf >/de
 else
   printf "  FAIL  opo elf refused a function returning an array\n"; status=1
 fi
+
+echo
+echo "== native: a function or method returns a struct into the caller's storage =="
+# Returning a struct was E9001 natively, and so was reading a field of one
+# returned (`mk(4).name`). It now goes the way a `[N]T` result does (4ecc0af):
+# the call site reserves the struct's words in its own frame and passes their
+# address in x8; the callee builds or copies the value there (strings with
+# references of their own) and returns the address in x0. The slots own those
+# strings until the call runs again or the caller returns. A static method
+# call, `V.zero()`, passes no receiver, and a method takes a struct or a
+# slice argument as a free function does: a slice went over as one word.
+cat > $SCRATCH/opo_nd_ret.opo <<'PROG'
+profile app
+struct V {
+  x: f64
+  y: f64
+  func add(self, o: V) -> V {
+    return V{ x: self.x + o.x, y: self.y + o.y }
+  }
+  func scaled(self, k: f64) -> V {
+    let r = V{ x: self.x * k, y: self.y * k }
+    return r
+  }
+  func zero() -> V {
+    return V{ x: 0.0, y: 0.0 }
+  }
+}
+struct Named {
+  name: string
+  pos: V
+  n: i64
+}
+func mk(i: i64) -> Named {
+  return Named{ name: format("n{}", i), pos: V{ x: 1.0, y: 2.0 }, n: i }
+}
+func pass(p: Named) -> Named {
+  return p
+}
+func relabel(p: Named, s: string) -> Named {
+  var q = p
+  q.name = s
+  return q
+}
+func sumN(xs: []i64, base: Named) -> i64 {
+  var t = base.n
+  for x in xs { t += x }
+  return t
+}
+func main(ctx: Context) {
+  let a = mk(3)
+  ctx.io.println(format("{} {} {} {}", a.name, a.pos.x, a.pos.y, a.n))
+  ctx.io.println(mk(4).name)
+  ctx.io.println(mk(5).pos.y)
+  let b = pass(mk(6))
+  ctx.io.println(format("{} {}", b.name, relabel(b, "renamed").name))
+  ctx.io.println(b.name)
+  let v = V{ x: 1.0, y: 1.0 }.add(V{ x: 2.0, y: 3.0 }).scaled(2.0)
+  ctx.io.println(format("{} {}", v.x, v.y))
+  let z = V.zero()
+  ctx.io.println(format("{} {}", z.x, z.y))
+  var acc = V.zero()
+  var i = 0
+  while i < 4 {
+    acc = acc.add(mk(i).pos)
+    ctx.io.println(mk(i).name)
+    i += 1
+  }
+  ctx.io.println(format("{} {}", acc.x, acc.y))
+  let xs = [1, 2, 3]
+  ctx.io.println(sumN(xs, mk(10)))
+}
+PROG
+ndret="n3 1 2 3|n4|2|n6 renamed|n6|6 8|0 0|n0|n1|n2|n3|4 8|16|"
+nd_runs "struct results from functions, methods and static methods" "$ndret" $SCRATCH/opo_nd_ret.opo run native obj
+# no string a returned struct carried outlives it (C keeps the one a field
+# read of a call result holds, `mk(4).name`)
+sed -e 's/^func main(ctx: Context) {/func body(ctx: Context) {/' $SCRATCH/opo_nd_ret.opo > $SCRATCH/opo_nd_retarc.opo
+printf 'func main(ctx: Context) {\n  let s0 = strLive()\n  body(ctx)\n  ctx.io.println(strLive() - s0)\n}\n' >> $SCRATCH/opo_nd_retarc.opo
+nd_runs "no string a returned struct held outlives it" "${ndret}0|" $SCRATCH/opo_nd_retarc.opo native obj
+cat > $SCRATCH/opo_nd_ret3.opo <<'PROG'
+struct P {
+  x: i64
+  y: i64
+}
+struct Line {
+  a: P
+  b: P
+  func flip(self) -> Line {
+    return Line{ a: self.b, b: self.a }
+  }
+  func len2(self) -> i64 {
+    let dx = self.b.x - self.a.x
+    let dy = self.b.y - self.a.y
+    return dx * dx + dy * dy
+  }
+}
+func fib(n: i64) -> P {
+  if n == 0 { return P{ x: 0, y: 1 } }
+  let p = fib(n - 1)
+  return P{ x: p.y, y: p.x + p.y }
+}
+func deferred() -> P {
+  var p = P{ x: 1, y: 1 }
+  defer { p.x = 99 }
+  return p
+}
+func midpoint(l: Line) -> P {
+  return P{ x: (l.a.x + l.b.x) / 2, y: (l.a.y + l.b.y) / 2 }
+}
+func mkline(k: i64) -> Line {
+  return Line{ a: P{ x: k, y: 0 }, b: fib(k) }
+}
+func main() {
+  println(fib(10).x)
+  println(deferred().x)
+  let l = mkline(6)
+  println(l.b.y)
+  println(l.flip().a.x)
+  println(midpoint(mkline(8).flip()).y)
+  println(mkline(5).flip().len2())
+  var t = 0
+  for i in 0..<100 {
+    t += midpoint(mkline(i % 10)).x
+  }
+  println(t)
+}
+PROG
+nd_runs "recursion, a defer after the value, chained struct results" "55|1|13|8|17|64|640|" $SCRATCH/opo_nd_ret3.opo run native obj
+nd_elf "struct results, no heap" "55|1|13|8|17|64|640|" $SCRATCH/opo_nd_ret3.opo
+cat > $SCRATCH/opo_nd_margs.opo <<'PROG'
+struct S {
+  k: i64
+  func total(self, xs: []i64) -> i64 {
+    var t = self.k
+    for x in xs { t += x }
+    return t
+  }
+  func make(k: i64, xs: []i64) -> S {
+    var t = k
+    for x in xs { t += x }
+    return S{ k: t }
+  }
+}
+struct V {
+  x: i64
+}
+struct W {
+  k: i64
+  func dot(self, v: V) -> i64 { return self.k * v.x }
+  func scale(self: *W, v: V, f: f64) {
+    self.k = self.k * v.x + i64(f)
+  }
+}
+func main(ctx: Context) {
+  let s = S{ k: 100 }
+  let xs = [1, 2, 3]
+  ctx.io.println(s.total(xs))
+  ctx.io.println(s.total(xs[1..<3]))
+  let w = W{ k: 3 }
+  let v = V{ x: 5 }
+  ctx.io.println(w.dot(v))
+  ctx.io.println(w.dot(V{ x: 7 }))
+  var w2 = W{ k: 2 }
+  w2.scale(v, 2.5)
+  ctx.io.println(w2.k)
+  ctx.io.println(S.make(10, xs).k)
+  ctx.io.println(S.make(1, xs).total(xs))
+}
+PROG
+nd_runs "a method takes slice and struct arguments; a static method returns a struct" "106|105|15|21|12|16|13|" $SCRATCH/opo_nd_margs.opo run native obj
+# what still cannot be lowered is said, where it is
+ndrefuse() {  # $1 = label, $2 = line:col, $3 = message, $4 = program
+  printf '%s\n' "$4" > $SCRATCH/opo_nd_bad.opo
+  if ./build/opo native $SCRATCH/opo_nd_bad.opo > $SCRATCH/nd_bad.txt 2>&1; then
+    printf "  FAIL  native: %s was accepted\n" "$1"; status=1
+  elif grep -qF "opo_nd_bad.opo:$2: error[E9001]: native backend does not support $3" $SCRATCH/nd_bad.txt; then
+    printf "  ok    native: %s is E9001 at %s\n" "$1" "$2"
+  else
+    printf "  FAIL  native: %s: %s\n" "$1" "$(head -2 $SCRATCH/nd_bad.txt | tr '\n' ' ')"; status=1
+  fi
+}
+ndrefuse "a throwing function returning a struct" 5:6 "a throwing function that returns a struct" 'error E { bad }
+struct P {
+  x: i64
+}
+func mk(i: i64) throws -> P {
+  if i < 0 { throw error.bad }
+  return P{ x: i }
+}
+func main(ctx: Context) {
+  let p = mk(3) catch P{ x: 0 }
+  ctx.io.println(p.x)
+}'
+ndrefuse "an if value that is a struct" 6:11 'an `if` value that is not a scalar' 'struct S {
+  n: i64
+}
+func mk(i: i64) -> S { return S{ n: i } }
+func main(ctx: Context) {
+  let v = if true { mk(1) } else { mk(2) }
+  ctx.io.println(v.n)
+}'
 
 echo
 echo "== ARC: strings are reference-counted (C) =="
