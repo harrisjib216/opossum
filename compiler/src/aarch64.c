@@ -113,7 +113,11 @@ typedef struct {
   Node *mret_type[256]; /* the declared return type node (NULL if none) */
   int mnp[256];              /* param count (incl. self) */
   unsigned char mpf[256][8]; /* per-param: 1 if float */
+  unsigned char mself[256];  /* its first parameter is `self` */
   int nm;
+  /* only the methods of an `extend` on an enum: no struct by that name, so
+   * struct_find skips it and methods_find finds it */
+  int ext_only;
 } StructI;
 
 typedef struct {
@@ -189,6 +193,7 @@ typedef struct {
   int lelems[MAXLOCAL];    /* 1 if the slice's element is a string */
   int lelemb[MAXLOCAL];    /* 1 if the slice's element is a bool */
   Token lnty[MAXLOCAL];    /* the local's sized numeric type ({0} if untyped) */
+  Token lenum[MAXLOCAL];   /* the plain enum a local holds a case of ({0} if none) */
   Token lelemn[MAXLOCAL];  /* the slice element's sized numeric type */
   Token loptn[MAXLOCAL];   /* an optional local's payload numeric type */
   Node *loptt[MAXLOCAL];   /* ...and its payload type node (NULL if unknown) */
@@ -315,6 +320,7 @@ static int decl_add(Asm *a, Node *decl, Token name, int slots, Token stype, int 
   a->lelems[a->nlocals] = 0;
   a->lelemb[a->nlocals] = 0;
   a->lnty[a->nlocals] = (Token){0};
+  a->lenum[a->nlocals] = (Token){0};
   a->lelemn[a->nlocals] = (Token){0};
   a->loptn[a->nlocals] = (Token){0};
   a->loptt[a->nlocals] = NULL;
@@ -358,6 +364,12 @@ static Token loop_slot_name(Node *loopn) {
 
 static StructI *struct_find(Asm *a, Token name) {
   for (int i = 0; i < a->nstruct; i++)
+    if (!a->structs[i].ext_only && tok_eq(a->structs[i].name, name)) return &a->structs[i];
+  return NULL;
+}
+/* the method table of a type: a struct's, or that of an `extend` on an enum */
+static StructI *methods_find(Asm *a, Token name) {
+  for (int i = 0; name.len && i < a->nstruct; i++)
     if (tok_eq(a->structs[i].name, name)) return &a->structs[i];
   return NULL;
 }
@@ -377,6 +389,7 @@ static Token expr_struct(Asm *a, Node *n) {
   if (i >= 0) return a->lstruct[i];
   return ptr_struct_of(a, n);
 }
+static Token recv_type(Asm *a, Node *n); /* the type a method call dispatches on */
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
@@ -650,6 +663,34 @@ static void record_enum(Asm *a, Node *en) {
   }
 }
 
+/* a method's return and parameter classes, into its type's table. A method
+ * past the 24th went unrecorded, so its float result was read as an integer
+ * (`m.half()` printed 5 for 2.5); a table that is full refuses the method. */
+static void record_method(Asm *a, StructI *s, Node *m) {
+  if (s->nm >= 256) {
+    unsupported(a, m->tok, "more than 256 methods on one type");
+    return;
+  }
+  Node *ret = find_kid(m, ND_RET);
+  s->mret_float[s->nm] = ret && type_is_float(ret->kids[0]);
+  s->mret_str[s->nm] = ret && type_is_string(ret->kids[0]);
+  s->mret_bool[s->nm] = ret && type_is_bool(ret->kids[0]);
+  s->mret_nty[s->nm] = ret ? type_nty(ret->kids[0]) : (Token){0};
+  s->mret_opt[s->nm] = ret && type_is_optional(ret->kids[0]);
+  s->mret_optn[s->nm] = ret ? opt_payload_nty(ret->kids[0]) : (Token){0};
+  s->mret_optt[s->nm] = (ret && type_is_optional(ret->kids[0]) && ret->kids[0]->nkids)
+                            ? ret->kids[0]->kids[0] : NULL;
+  s->mret_type[s->nm] = ret ? ret->kids[0] : NULL;
+  Node *ps = find_kid(m, ND_PARAMS);
+  int np = ps ? ps->nkids : 0;
+  s->mnp[s->nm] = np;
+  s->mself[s->nm] = np > 0 && name_is(ps->kids[0]->tok, "self");
+  for (int k = 0; k < np && k < 8; k++)
+    s->mpf[s->nm][k] = type_is_float(decl_type(ps->kids[k])) || /* self → 0 */
+                       type_is_float_opt(decl_type(ps->kids[k]));
+  s->methods[s->nm++] = m->tok;
+}
+
 static void record_struct(Asm *a, Node *st) {
   if (a->nstruct >= 32) return;
   StructI *s = &a->structs[a->nstruct++];
@@ -662,27 +703,41 @@ static void record_struct(Asm *a, Node *st) {
       s->fstr[s->nf] = type_is_string(decl_type(m));
       s->ftype[s->nf] = decl_type(m);
       s->fields[s->nf++] = m->tok;
-    } else if (m->kind == ND_FUNC && s->nm < 24) {
-      if (s->nm >= 256) continue;   /* the table was written unbounded before */
-      Node *ret = find_kid(m, ND_RET);
-      s->mret_float[s->nm] = ret && type_is_float(ret->kids[0]);
-      s->mret_str[s->nm] = ret && type_is_string(ret->kids[0]);
-      s->mret_bool[s->nm] = ret && type_is_bool(ret->kids[0]);
-      s->mret_nty[s->nm] = ret ? type_nty(ret->kids[0]) : (Token){0};
-      s->mret_opt[s->nm] = ret && type_is_optional(ret->kids[0]);
-      s->mret_optn[s->nm] = ret ? opt_payload_nty(ret->kids[0]) : (Token){0};
-      s->mret_optt[s->nm] = (ret && type_is_optional(ret->kids[0]) && ret->kids[0]->nkids)
-                                ? ret->kids[0]->kids[0] : NULL;
-      s->mret_type[s->nm] = ret ? ret->kids[0] : NULL;
-      Node *ps = find_kid(m, ND_PARAMS);
-      int np = ps ? ps->nkids : 0;
-      s->mnp[s->nm] = np;
-      for (int k = 0; k < np && k < 8; k++)
-        s->mpf[s->nm][k] = type_is_float(decl_type(ps->kids[k])) || /* self → 0 */
-                           type_is_float_opt(decl_type(ps->kids[k]));
-      s->methods[s->nm++] = m->tok;
+    } else if (m->kind == ND_FUNC) {
+      record_method(a, s, m);
     }
   }
+}
+
+static EnumI *enum_find(Asm *a, Token name) {
+  for (int i = 0; name.len && i < a->nenum; i++)
+    if (tok_eq(a->enums[i].name, name)) return &a->enums[i];
+  return NULL;
+}
+/* Can this backend give `extend T` methods? A struct (local or imported) and
+ * an enum, plain or tagged, can; a builtin type like `i64` cannot (neither
+ * can the C backend call one), so its methods are never emitted. */
+static int extend_target_ok(Asm *a, Token t) {
+  return struct_find(a, t) || enum_find(a, t) || tagged_find(a, t);
+}
+/* `extend T { … }` (§9): its methods join T's table — a struct's own, or a
+ * table of their own for an enum. They were never emitted, so a call to one
+ * failed to link (`_P_sum` undefined). */
+static void record_extend(Asm *a, Node *ext) {
+  if (!extend_target_ok(a, ext->tok)) return;
+  StructI *s = methods_find(a, ext->tok);
+  if (!s) {
+    if (a->nstruct >= 32) {
+      unsupported(a, ext->tok, "this many struct and extended enum types");
+      return;
+    }
+    s = &a->structs[a->nstruct++];
+    s->name = ext->tok;
+    s->nf = s->nm = 0;
+    s->ext_only = 1;
+  }
+  for (int i = 0; i < ext->nkids; i++)
+    if (ext->kids[i]->kind == ND_FUNC) record_method(a, s, ext->kids[i]);
 }
 
 static void record_errorset(Asm *a, Node *es) {
@@ -827,13 +882,13 @@ static int func_returns_bool(Asm *a, Token name) {
 /* find a method's return flags on struct `st` */
 static void method_ret(Asm *a, Token st, Token m, int *isfloat, int *isstr) {
   *isfloat = *isstr = 0;
-  StructI *s = struct_find(a, st);
+  StructI *s = methods_find(a, st);
   if (!s) return;
   for (int i = 0; i < s->nm; i++)
     if (tok_eq(s->methods[i], m)) { *isfloat = s->mret_float[i]; *isstr = s->mret_str[i]; return; }
 }
 static int method_returns_bool(Asm *a, Token st, Token m) {
-  StructI *s = struct_find(a, st);
+  StructI *s = methods_find(a, st);
   if (!s) return 0;
   for (int i = 0; i < s->nm; i++)
     if (tok_eq(s->methods[i], m)) return s->mret_bool[i];
@@ -881,12 +936,46 @@ static Token sret_name(void) { return tok_lit("sret#"); }
 static void gen_method_call(Asm *a, Node *call);
 static Node *method_ret_type(Asm *a, Node *call) {
   if (call->kind != ND_CALL || call->kids[0]->kind != ND_MEMBER) return NULL;
-  StructI *s = struct_find(a, expr_struct(a, call->kids[0]->kids[0]));
+  StructI *s = methods_find(a, recv_type(a, call->kids[0]->kids[0]));
   if (!s) return NULL;
   for (int i = 0; i < s->nm; i++)
     if (tok_eq(s->methods[i], call->kids[0]->tok)) return s->mret_type[i];
   return NULL;
 }
+/* The plain enum an expression holds a case of, or {0}: an enum-typed local,
+ * parameter or `self`, `Enum.case`, or a call declared to return one. */
+static EnumI *enum_find(Asm *a, Token name);
+static Token expr_enum(Asm *a, Node *n) {
+  Token none = {0};
+  if (n->kind == ND_IDENT || n->kind == ND_SELF) {
+    int i = local_idx(a, n->kind == ND_SELF ? tok_lit("self") : n->tok);
+    return i >= 0 ? a->lenum[i] : none;
+  }
+  if (n->kind == ND_MEMBER && n->kids[0]->kind == ND_IDENT &&
+      local_idx(a, n->kids[0]->tok) < 0) {
+    long long v;
+    return enum_value(a, n, &v) ? n->kids[0]->tok : none;
+  }
+  if (n->kind == ND_CALL) {
+    Node *rt = n->kids[0]->kind == ND_IDENT ? func_ret_type(a, n) : method_ret_type(a, n);
+    return rt && rt->kind == ND_TYPE_NAME && !rt->nkids && enum_find(a, rt->tok) ? rt->tok
+                                                                                 : none;
+  }
+  return none;
+}
+/* The type whose method `n.m(…)` calls: a struct or tagged-union local or
+ * `self` (its address is passed), a plain enum value (passed by value), or a
+ * type name itself (`P.origin()`, a method without `self`). */
+static Token recv_type(Asm *a, Node *n) {
+  Token t = expr_struct(a, n);
+  if (t.len) return t;
+  t = expr_enum(a, n);
+  if (t.len) return t;
+  if (n->kind == ND_IDENT && local_idx(a, n->tok) < 0 && methods_find(a, n->tok))
+    return n->tok;
+  return (Token){0};
+}
+
 /* N when `call` returns `[N]T` through x8, else 0 */
 static long long call_sret_len(Asm *a, Node *call) {
   if (!call || call->kind != ND_CALL) return 0;
@@ -1171,7 +1260,7 @@ static Ty expr_type(Asm *a, Node *n) {
         return func_returns_float(a, callee->tok) ? T_FLOAT : T_INT;
       }
       if (callee->kind == ND_MEMBER) {
-        int isf, iss; method_ret(a, expr_struct(a, callee->kids[0]), callee->tok, &isf, &iss);
+        int isf, iss; method_ret(a, recv_type(a, callee->kids[0]), callee->tok, &isf, &iss);
         return isf ? T_FLOAT : T_INT;
       }
       return T_INT;
@@ -1293,7 +1382,7 @@ static int is_str_expr(Asm *a, Node *n) {
   }
   if (n->kind == ND_CALL && n->kids[0]->kind == ND_MEMBER) {
     int isf, iss;
-    method_ret(a, expr_struct(a, n->kids[0]->kids[0]), n->kids[0]->tok, &isf, &iss);
+    method_ret(a, recv_type(a, n->kids[0]->kids[0]), n->kids[0]->tok, &isf, &iss);
     return iss;
   }
   /* `try f()` / `f() catch v` over a string-returning function is a string */
@@ -1339,7 +1428,7 @@ static Token func_ret_nty(Asm *a, Token name) {
   return (Token){0};
 }
 static Token method_ret_nty(Asm *a, Token st, Token m) {
-  StructI *s = struct_find(a, st);
+  StructI *s = methods_find(a, st);
   if (!s) return (Token){0};
   for (int i = 0; i < s->nm; i++)
     if (tok_eq(s->methods[i], m)) return s->mret_nty[i];
@@ -1436,7 +1525,7 @@ static Token num_ty(Asm *a, Node *n) {
         return func_ret_nty(a, callee->tok);
       }
       if (callee->kind == ND_MEMBER)
-        return method_ret_nty(a, expr_struct(a, callee->kids[0]), callee->tok);
+        return method_ret_nty(a, recv_type(a, callee->kids[0]), callee->tok);
       return (Token){0};
     }
     case ND_MEMBER: { /* a struct field's declared type */
@@ -2227,7 +2316,7 @@ static int is_bool_expr(Asm *a, Node *n) {
   if (n->kind == ND_CALL && n->kids[0]->kind == ND_IDENT)
     return func_returns_bool(a, n->kids[0]->tok);
   if (n->kind == ND_CALL && n->kids[0]->kind == ND_MEMBER)
-    return method_returns_bool(a, expr_struct(a, n->kids[0]->kids[0]), n->kids[0]->tok);
+    return method_returns_bool(a, recv_type(a, n->kids[0]->kids[0]), n->kids[0]->tok);
   if (n->kind == ND_IDENT) { int i = local_idx(a, n->tok); return i >= 0 ? a->lbool[i] : 0; }
   if (n->kind == ND_INDEX && n->nkids > 1 && n->kids[1]->kind != ND_RANGE)
     return slice_elem_bool(a, n->kids[0]); /* an element of a []bool */
@@ -2443,7 +2532,7 @@ static void gen_slice(Asm *a, Node *n) {
 static StructI *method_opt_ret(Asm *a, Node *call, int *mi) {
   if (call->kind != ND_CALL || call->kids[0]->kind != ND_MEMBER) return NULL;
   Node *callee = call->kids[0];
-  StructI *s = struct_find(a, expr_struct(a, callee->kids[0]));
+  StructI *s = methods_find(a, recv_type(a, callee->kids[0]));
   if (s)
     for (int i = 0; i < s->nm; i++)
       if (tok_eq(s->methods[i], callee->tok) && s->mret_opt[i]) { *mi = i; return s; }
@@ -2767,20 +2856,39 @@ static void gen_call_func(Asm *a, Node *call) {
 static void gen_method_call(Asm *a, Node *call) {
   Node *callee = call->kids[0];
   Node *recv = callee->kids[0];
-  Token st = expr_struct(a, recv);
+  Token st = recv_type(a, recv);
   unsigned char *pf = NULL;
   int mnp = 0;
-  StructI *s = struct_find(a, st);
-  int known = 0;
+  StructI *s = methods_find(a, st);
+  int known = 0, has_self = 1;
   if (s) for (int i = 0; i < s->nm; i++)
-    if (tok_eq(s->methods[i], callee->tok)) { pf = s->mpf[i]; mnp = s->mnp[i]; known = 1; }
-  /* the receiver is always passed, as the first argument */
-  if (known && !call_arity_ok(a, call, callee->tok, mnp - 1)) return;
+    if (tok_eq(s->methods[i], callee->tok)) {
+      pf = s->mpf[i]; mnp = s->mnp[i]; known = 1; has_self = s->mself[i];
+    }
+  if (!known) {
+    unsupported(a, callee->tok, "this method call");
+    return;
+  }
+  /* `P.origin()` names the type, not a value: a method without `self`, or
+   * one whose `self` is the first argument (`P.sum(p, 4)`, as in C) */
+  int on_type = recv->kind == ND_IDENT && local_idx(a, recv->tok) < 0;
+  int first = 1; /* the first argument node */
+  if (on_type && has_self) {
+    while (first < call->nkids && call->kids[first]->kind != ND_ARG) first++;
+    if (first == call->nkids) { unsupported(a, callee->tok, "this method call"); return; }
+    recv = call->kids[first]->kids[call->kids[first]->nkids - 1];
+    first++;
+    if (!tok_eq(recv_type(a, recv), st)) { unsupported(a, recv->tok, "this receiver"); return; }
+  }
+  /* the receiver, if any, is passed as the first argument */
+  if (!call_arity_ok(a, call, callee->tok, mnp - (has_self && !on_type))) return;
   Node *vals[16];
   int isf[16], reg[16], self[16], n = 0, ii = 0, fi = 0;
-  self[0] = 1; vals[0] = recv; isf[0] = 0; reg[0] = ii++; n = 1; /* self: int arg 0 */
-  int pidx = 1;
-  for (int i = 1; i < call->nkids && n < 16; i++) {
+  if (has_self) { /* self: int arg 0 */
+    self[0] = 1; vals[0] = recv; isf[0] = 0; reg[0] = ii++; n = 1;
+  }
+  int pidx = has_self;
+  for (int i = first; i < call->nkids && n < 16; i++) {
     if (call->kids[i]->kind != ND_ARG) continue;
     Node *v = call->kids[i]->kids[call->kids[i]->nkids - 1];
     if (!ptr_sink_ok(a, call_param_type(a, call, pidx - 1), v)) return;
@@ -2792,7 +2900,8 @@ static void gen_method_call(Asm *a, Node *call) {
     self[n] = 0; vals[n] = v; isf[n] = f; reg[n] = f ? fi++ : ii++; n++; pidx++;
   }
   for (int i = 0; i < n; i++) {
-    if (self[i]) { load_struct_addr(a, vals[i]); push_x0(a); }
+    if (self[i] && !expr_struct(a, vals[i]).len) { gen_expr(a, vals[i]); push_x0(a); } /* an enum case */
+    else if (self[i]) { load_struct_addr(a, vals[i]); push_x0(a); }
     else if (!isf[i] && a->arc && is_str_expr(a, vals[i])) { nstr_arg(a, vals[i]); push_x0(a); }
     else { gen_as(a, vals[i], isf[i] ? T_FLOAT : T_INT); if (isf[i]) push_d0(a); else push_x0(a); }
   }
@@ -2887,7 +2996,7 @@ static int nstr_fresh_call(Asm *a, Node *call) {
   }
   if (c->kind == ND_MEMBER) {
     int isf = 0, iss = 0;
-    method_ret(a, expr_struct(a, c->kids[0]), c->tok, &isf, &iss);
+    method_ret(a, recv_type(a, c->kids[0]), c->tok, &isf, &iss);
     return iss;
   }
   return 0;
@@ -3404,6 +3513,14 @@ static void gen_expr_node(Asm *a, Node *n) {
     case ND_CHAR: /* 'a' / '\n' / '\u{1F600}' / 'é' → the Unicode scalar value */
       mov_imm(a, "x0", (long long)lex_char_value(n->tok));
       return;
+    case ND_SELF: /* a plain enum method's `self` is its case (a struct's is
+                     only ever read through its address) */
+      if (expr_enum(a, n).len) {
+        bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n", local_off(a, tok_lit("self")));
+        return;
+      }
+      unsupported(a, n->tok, "this expression");
+      return;
     case ND_IDENT: {
       int off = local_off(a, n->tok);
       Node *pinit = NULL;
@@ -3844,7 +3961,7 @@ static void gen_expr_node(Asm *a, Node *n) {
       if (gen_ptr_builtin(a, n)) return;
       if (gen_print(a, n)) return;
       if (n->kids[0]->kind == ND_IDENT) { gen_call_func(a, n); return; }
-      if (n->kids[0]->kind == ND_MEMBER && expr_struct(a, n->kids[0]->kids[0]).len) {
+      if (n->kids[0]->kind == ND_MEMBER && recv_type(a, n->kids[0]->kids[0]).len) {
         gen_method_call(a, n);
         return;
       }
@@ -4823,6 +4940,9 @@ static void collect_vardecl(Asm *a, Node *n) {
     a->lstr[li] = type_is_string(type) || (!type && init && is_str_expr(a, init));
     a->lbool[li] = type_is_bool(type) || (!type && init && is_bool_expr(a, init));
     if (a->arc && a->lstr[li]) a->lown[li] = OWN_STR; /* owns its string */
+    a->lenum[li] = type ? (type->kind == ND_TYPE_NAME && enum_find(a, type->tok) ? type->tok
+                                                                                  : (Token){0})
+                 : init ? expr_enum(a, init) : (Token){0};
   }
   vis_push(a, li);
 }
@@ -5275,7 +5395,16 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
     Node *p = params->kids[i];
     Node *pt = decl_type(p);
     int li;
-    if (sname.len && i == 0 && name_is(p->tok, "self")) {
+    if (sname.len && i == 0 && name_is(p->tok, "self") && enum_find(a, sname)) {
+      /* a plain enum's `self` is its case, by value, as any enum argument */
+      if (pt && pt->kind == ND_TYPE_PTR) {
+        unsupported(a, p->tok, "a pointer receiver on an enum method");
+        li = -1;
+      } else {
+        li = decl_add(a, p, p->tok, 1, (Token){0}, 0);
+        if (li >= 0) a->lenum[li] = sname;
+      }
+    } else if (sname.len && i == 0 && name_is(p->tok, "self")) {
       li = decl_add(a, p, p->tok, 1, sname, 1); /* self: pointer to the struct */
     } else if (pt && pt->kind == ND_TYPE_NAME && is_agg_type(a, pt->tok)) {
       li = decl_add(a, p, p->tok, 1, pt->tok, 1); /* struct/tagged param: by pointer */
@@ -5308,6 +5437,7 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
         a->lstr[li] = type_is_string(pt);
         a->lbool[li] = type_is_bool(pt);
         a->lnty[li] = type_is_float_opt(pt) ? opt_payload_nty(pt) : type_nty(pt);
+        if (pt && pt->kind == ND_TYPE_NAME && enum_find(a, pt->tok)) a->lenum[li] = pt->tok;
       }
     }
     vis_push(a, li); /* parameters are in scope for the whole body */
@@ -6302,6 +6432,8 @@ char *codegen_asm(Node *root, Diagnostics *out) {
   for (int i = 0; i < root->nkids; i++)
     if (root->kids[i]->kind == ND_STRUCT) record_struct(a, root->kids[i]);
   for (int i = 0; i < root->nkids; i++)
+    if (root->kids[i]->kind == ND_EXTEND) record_extend(a, root->kids[i]);
+  for (int i = 0; i < root->nkids; i++)
     if (root->kids[i]->kind == ND_ERRORSET) record_errorset(a, root->kids[i]);
   collect_error_refs(a, root); /* variants thrown without a declared error set */
   a->addr_in_agg = takes_agg_addr(root, 0);
@@ -6360,10 +6492,11 @@ char *codegen_asm(Node *root, Diagnostics *out) {
       "Lopo_puts_done:\n\tret\n");
     emit_exception_vectors(a);
   }
-  /* struct methods */
+  /* struct methods, and those an `extend` adds to a struct or an enum */
   for (int i = 0; i < root->nkids; i++) {
     Node *it = root->kids[i];
-    if (it->kind != ND_STRUCT) continue;
+    if (it->kind != ND_STRUCT && it->kind != ND_EXTEND) continue;
+    if (it->kind == ND_EXTEND && !extend_target_ok(a, it->tok)) continue;
     for (int j = 0; j < it->nkids; j++)
       if (it->kids[j]->kind == ND_FUNC) gen_function(a, it->kids[j], it->tok);
   }

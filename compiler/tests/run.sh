@@ -15513,6 +15513,191 @@ else
 fi
 
 echo
+echo "== extend methods (§9) run in every backend (C, native, obj) =="
+# Native never emitted an `extend` block's methods, so calling one failed to
+# link (`_P_sum` undefined), and an enum's were E9001 at the call. A struct's
+# 25th method was never recorded either, so natively its f64 result was read
+# as an integer: `m.half()` printed 5 for 2.5.
+nf3() {  # $1 = label, $2 = expected stdout (lines joined by |), $3 = program file
+  for b in run native obj; do
+    got=$(./build/opo $b "$3" 2>&1 | tr '\n' '|' || true)
+    if [ "$got" = "$2" ]; then
+      printf "  ok    %s: %s\n" "$b" "$1"
+    else
+      printf "  FAIL  %s: %s printed %s (want %s)\n" "$b" "$1" "$got" "$2"; status=1
+    fi
+  done
+}
+nf_elf() {  # $1 = label, $2 = expected UART output (lines joined by |), $3 = program file
+  if ! ./build/opo elf "$3" -o $SCRATCH/nf.elf > $SCRATCH/nf_elf.log 2>&1; then
+    printf "  FAIL  elf: %s: %s\n" "$1" "$(tr '\n' ' ' < $SCRATCH/nf_elf.log)"; status=1
+  elif command -v qemu-system-aarch64 >/dev/null 2>&1; then
+    qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel $SCRATCH/nf.elf >$SCRATCH/nf_q.txt 2>&1 &
+    nfpid=$!
+    sleep 3
+    kill "$nfpid" >/dev/null 2>&1; wait "$nfpid" 2>/dev/null
+    nfgot=$(grep -v '^qemu-system-aarch64: ' $SCRATCH/nf_q.txt | tr -d '\r' | tr '\n' '|' || true)
+    if [ "$nfgot" = "$2" ]; then
+      printf "  ok    elf: %s\n" "$1"
+    else
+      printf "  FAIL  elf: %s printed %s (want %s)\n" "$1" "$nfgot" "$2"; status=1
+    fi
+  else
+    printf "  skip  QEMU not installed — %s not booted\n" "$1"
+  fi
+}
+cat > $SCRATCH/opo_ext.opo <<'PROG'
+profile app
+struct P {
+  x: i64
+  y: i64
+}
+extend P {
+  func sum(self) -> i64 { return self.x + self.y }
+  func scaled(self, k: i64) -> i64 { return self.sum() * k }
+  func bump(self: *P, d: i64) { self.x = self.x + d }
+  func avg(self) -> f64 { return f64(self.sum()) / 2.0 }
+  func name(self) -> string { return format("P({}, {})", self.x, self.y) }
+  func big(self) -> bool { return self.sum() > 10 }
+  func zero() -> i64 { return 0 }
+  func low(self) -> u8 { return u8(self.x) }
+}
+enum Color { red, green, blue }
+extend Color {
+  func code(self) -> i64 {
+    return switch self {
+      Color.red => 1
+      Color.green => 2
+      Color.blue => 3
+    }
+  }
+  func next(self) -> Color {
+    return switch self {
+      Color.red => Color.green
+      Color.green => Color.blue
+      Color.blue => Color.red
+    }
+  }
+  func label(self) -> string {
+    return switch self {
+      Color.red => "r"
+      Color.green => "g"
+      Color.blue => "b"
+    }
+  }
+  func isRed(self) -> bool { return self == Color.red }
+  func fromCode(n: i64) -> Color {
+    if n == 1 { return Color.red }
+    if n == 2 { return Color.green }
+    return Color.blue
+  }
+}
+enum Sh { circle(r: f64), sq(s: f64) }
+extend Sh {
+  func area(self) -> f64 {
+    return switch self {
+      circle(r) => 3.0 * r * r
+      sq(s) => s * s
+    }
+  }
+  func scaled(self, k: f64) -> f64 { return self.area() * k }
+}
+func paint(c: Color) -> string { return c.next().label() }
+func main(ctx: Context) {
+  var p = P{ x: 3, y: 4 }
+  ctx.io.println(p.sum())
+  ctx.io.println(p.scaled(10))
+  p.bump(5)
+  ctx.io.println(format("{} {} {} {} {}", p.sum(), p.avg(), p.name(), p.big(), P.zero()))
+  ctx.io.println(format("{} {}", p.low(), P.scaled(p, 2)))
+  let c = Color.green
+  ctx.io.println(format("{} {} {} {}", c.code(), c.label(), c.isRed(), c.next().code()))
+  let d: Color = Color.fromCode(1)
+  ctx.io.println(format("{} {} {}", d.label(), paint(d), Color.fromCode(3).label()))
+  ctx.io.println(format("{} {}", Color.blue.code(), Color.code(Color.green)))
+  let s = Sh.sq(s: 3.0)
+  ctx.io.println(format("{} {}", s.area(), s.scaled(0.5)))
+  let k = Sh.circle(r: 1.0)
+  ctx.io.println(k.area())
+}
+PROG
+nf3 "extend methods on a struct, a plain enum and a tagged enum" \
+  "7|70|12 6 P(8, 4) true 0|8 24|2 g false 3|r g b|3 2|9 4.5|3|" $SCRATCH/opo_ext.opo
+# an `extend` of a type another module declares: its methods are this
+# program's, the type's own still come from its module
+mkdir -p $SCRATCH/extmod
+cat > $SCRATCH/extmod/geo.opo <<'PROG'
+profile app
+pub struct Pt {
+  pub x: i64
+  pub y: i64
+  pub func sum(self) -> i64 { return self.x + self.y }
+}
+pub enum Dir { north, south }
+PROG
+cat > $SCRATCH/extmod/main.opo <<'PROG'
+profile app
+import { Pt, Dir } from geo
+extend Pt {
+  func prod(self) -> i64 { return self.x * self.y }
+}
+extend Dir {
+  func flip(self) -> Dir {
+    return switch self {
+      Dir.north => Dir.south
+      Dir.south => Dir.north
+    }
+  }
+  func code(self) -> i64 {
+    return switch self {
+      Dir.north => 1
+      Dir.south => 2
+    }
+  }
+}
+func main(ctx: Context) {
+  let p = Pt{ x: 3, y: 4 }
+  ctx.io.println(p.prod() + p.sum())
+  let d = Dir.north
+  let e = d.flip()
+  ctx.io.println(format("{} {}", e.code(), d.flip().flip().code()))
+}
+PROG
+nf3 "extend on an imported struct and enum" "19|2 1|" $SCRATCH/extmod/main.opo
+# a struct of 25 methods: the last one's f64 result is a float natively too
+{ echo 'profile app'; echo 'struct M {'; echo '  v: i64'
+  for i in $(seq 1 24); do echo "  func m$i(self) -> i64 { return self.v + $i }"; done
+  echo '  func half(self) -> f64 { return f64(self.v) / 2.0 }'; echo '}'
+  echo 'func main(ctx: Context) {'; echo '  let m = M{ v: 5 }'
+  echo '  ctx.io.println(format("{} {}", m.half(), m.m24()))'; echo '}'; } > $SCRATCH/opo_m25.opo
+nf3 "the 25th method of a struct keeps its f64 result" "2.5 29|" $SCRATCH/opo_m25.opo
+# bare metal: an extend method is an ordinary function in the image
+cat > $SCRATCH/opo_ext_bare.opo <<'PROG'
+profile core
+enum Color { red, green }
+extend Color {
+  func code(self) -> i64 {
+    return switch self {
+      Color.red => 7
+      Color.green => 9
+    }
+  }
+}
+struct P {
+  x: i64
+}
+extend P {
+  func twice(self) -> i64 { return self.x * 2 }
+}
+func main() {
+  let c = Color.green
+  let p = P{ x: 21 }
+  println(c.code() + p.twice())
+}
+PROG
+nf_elf "an extend method on an enum and a struct" "51|" $SCRATCH/opo_ext_bare.opo
+
+echo
 echo "== a payload binding that shadows a local has its own type =="
 # A switch arm's payload names were never declared, so `sq(r) => …` read an
 # outer `r: i64` instead: `let y = r * 1.5` in the arm was a false E0045.

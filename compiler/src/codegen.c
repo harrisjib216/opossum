@@ -936,6 +936,7 @@ static const char *unop_c(TokenKind k) {
 /* ------------------------------------------------------------------ */
 
 static Token expr_struct_name(Gen *g, Node *n);
+static Token expr_enum_name(Gen *g, Node *n);
 
 /* the struct that a receiver expression has (var of struct type, or a type
  * name used for an associated call). NULL if unknown. */
@@ -950,6 +951,7 @@ static StructInfo *recv_struct(Gen *g, Node *recv) {
   /* a nested receiver — `a.b.c`, `xs[i].c`, `f().c` — resolves through the same
    * inference as any other struct-valued expression */
   Token sn = expr_struct_name(g, recv);
+  if (!sn.len) sn = expr_enum_name(g, recv); /* `Color.blue.code()`: an `extend`ed enum */
   return sn.len ? struct_find(g, sn) : NULL;
 }
 
