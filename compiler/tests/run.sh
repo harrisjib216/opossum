@@ -17004,6 +17004,70 @@ func main(ctx: Context) {
   println(p.x)
 }'
 
+# F52: an integer of any other width (`i3`, `u10` — §15's packed fields) was
+# a 64-bit word with no range check: natively `let y: i3 = 100` printed 100
+# and `show(4000)` with `x: u10` printed 4000; the C backend refused the let
+# with a generic E9001 and the parameter only as invalid C. Every backend now
+# refuses each one, located at its type, as i128/u128/f16 already were; the
+# self-hosted backend at the declaration, and i128/u128/f16 there too.
+cat > $SCRATCH/opo_oddw.opo <<'OWEOF'
+profile app
+func show(x: u10) { println(x) }
+func main(ctx: Context) {
+  let y: i3 = 100
+  println(y)
+  show(4000)
+}
+OWEOF
+owwant="$SCRATCH/opo_oddw.opo:2:14: error[E9001]: the 10-bit integer \`u10\` is not supported yet: every backend holds it in 64 bits with no range check, which would answer wrongly without saying so
+$SCRATCH/opo_oddw.opo:4:10: error[E9001]: the 3-bit integer \`i3\` is not supported yet: every backend holds it in 64 bits with no range check, which would answer wrongly without saying so
+$SCRATCH/opo_oddw.opo: 2 error(s)"
+for owb in run native obj; do
+  set +e
+  owgot=$(./build/opo $owb $SCRATCH/opo_oddw.opo 2>&1)
+  owrc=$?
+  set -e
+  if [ "$owrc" != 0 ] && [ "$owgot" = "$owwant" ]; then
+    printf "  ok    opo %s refuses i3 and u10 at their types, and runs nothing\n" "$owb"
+  else
+    printf "  FAIL  opo %s on i3/u10 (rc %s): %s\n" "$owb" "$owrc" "$(printf '%s' "$owgot" | tr '\n' ' ')"; status=1
+  fi
+done
+printf 'profile core\nfunc main() {\n  let k: u7 = 3\n  println(k)\n}\n' > $SCRATCH/opo_oddw_elf.opo
+set +e
+owe=$(./build/opo elf $SCRATCH/opo_oddw_elf.opo -o $SCRATCH/opo_oddw.elf 2>&1)
+set -e
+if printf '%s' "$owe" | grep -qF "opo_oddw_elf.opo:3:10: error[E9001]: the 7-bit integer \`u7\` is not supported yet" && \
+   [ ! -e $SCRATCH/opo_oddw.elf ]; then
+  printf "  ok    opo elf refuses u7 too, and writes no image\n"
+else
+  printf "  FAIL  opo elf on u7: %s\n" "$(printf '%s' "$owe" | tr '\n' ' ')"; status=1
+fi
+# the usual widths, and a type of the program's own that is spelled like one,
+# are not refused
+printf 'profile app\nstruct u10 { v: i64 }\nfunc main(ctx: Context) {\n  let a: u16 = 7\n  let b: i8 = -3\n  let c = u10{ v: 5 }\n  println(format("{} {} {}", a, b, c.v))\n}\n' > $SCRATCH/opo_oddw_ok.opo
+for owb in run native; do
+  owok=$(./build/opo $owb $SCRATCH/opo_oddw_ok.opo 2>&1)
+  if [ "$owok" = "7 -3 5" ]; then
+    printf "  ok    opo %s: u16, i8 and a struct named u10 are not refused\n" "$owb"
+  else
+    printf "  FAIL  opo %s on usual widths printed: %s\n" "$owb" "$owok"; status=1
+  fi
+done
+printf 'profile app\nfunc show(x: u10) { println(x) }\nfunc main(ctx: Context) {\n  let y: i3 = 100\n  let z: u128 = 5\n  println(y)\n  show(4000)\n}\n' > $SCRATCH/f28_oddw.opo
+set +e
+./build/opo run selfhost/codegen_arm.opo $SCRATCH/f28_oddw.opo > $SCRATCH/f28_oddw.s 2> $SCRATCH/f28_oddw.err
+owsrc=$?
+set -e
+if [ "$owsrc" != 0 ] && [ ! -s $SCRATCH/f28_oddw.s ] && \
+   grep -qF "f28_oddw.opo:2:11: error[E9001]: self-hosted backend does not support the numeric type \`u10\` (a value here is a 64-bit word, with no range check for it)" $SCRATCH/f28_oddw.err && \
+   grep -qF "f28_oddw.opo:4:7: error[E9001]: self-hosted backend does not support the numeric type \`i3\`" $SCRATCH/f28_oddw.err && \
+   grep -qF "f28_oddw.opo:5:7: error[E9001]: self-hosted backend does not support the numeric type \`u128\`" $SCRATCH/f28_oddw.err; then
+  printf "  ok    self-hosted: u10, i3 and u128 are E9001 at their declarations, and nothing is emitted\n"
+else
+  printf "  FAIL  self-hosted odd widths: rc %s, %s\n" "$owsrc" "$(tr '\n' ' ' < $SCRATCH/f28_oddw.err)"; status=1
+fi
+
 echo
 if [ "$status" -eq 0 ]; then
   echo "all good ✅"

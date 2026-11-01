@@ -3830,8 +3830,66 @@ struct Arm {
     self.cursor = 16
   }
 
+  // An integer of a width other than 8, 16, 32 or 64 (`i3`, `u10`, `u128`),
+  // or an f16: every value here is a 64-bit word with no range check for it,
+  // so `let y: i3 = 100` printed 100 (F52). The bootstrap refuses each one
+  // (codegen_reject_wide_numerics); so does this, at its declaration.
+  func oddNum(self: *Arm, t: string) -> bool {
+    if t == "f16" { return true }
+    if t.len < 2 || t.len > 4 || (t[0] != 'i' && t[0] != 'u') || t[1] == '0' { return false }
+    var k = 1
+    while k < t.len {
+      if t[k] < '0' || t[k] > '9' { return false }
+      k = k + 1
+    }
+    return t != "i8" && t != "u8" && t != "i16" && t != "u16" && t != "i32" && t != "u32" &&
+           t != "i64" && t != "u64" && !self.isStructName(t) && !self.isEnumName(t)
+  }
+  func vWidth(self: *Arm, p: *Parser, at: i32, ty: string) {
+    var parts = List<string>{}
+    var from = 0
+    var k = 0
+    while k <= ty.len {
+      if k == ty.len || ty[k] == ',' || ty[k] == '?' {
+        if k > from { parts.append(ty[from..<k]) }
+        from = k + 1
+      }
+      k = k + 1
+    }
+    for t in parts {
+      if self.oddNum(t) {
+        self.bad(p, at, format("the numeric type `{}` (a value here is a 64-bit word, with no range check for it)", t))
+      }
+    }
+  }
+  // vWidth over node i and everything under it
+  func vWidths(self: *Arm, p: *Parser, i: i32) {
+    let wn = p.nodes[i]
+    if wn.kind == NK.param || wn.kind == NK.letd || wn.kind == NK.field || wn.kind == NK.fn {
+      self.vWidth(p, i, wn.typ)
+      self.vWidth(p, i, wn.typ2)
+    } else if wn.kind == NK.structlit {
+      self.vWidth(p, i, wn.typ)
+    } else if wn.kind == NK.call && wn.text.len > 0 {
+      self.vWidth(p, i, wn.text)
+    }
+    var c = wn.first
+    while c != -1 {
+      self.vWidths(p, c)
+      c = p.nodes[c].next
+    }
+  }
   func verify(self: *Arm, p: *Parser, root: i32) {
     var nt: i32 = 0
+    var wc = p.nodes[root].first
+    var afterPacked = false
+    while wc != -1 {
+      // a packed struct's fields are the bit layout §15 gives odd widths
+      // for; the struct itself is refused (`packed struct`, below)
+      if !(afterPacked && p.nodes[wc].kind == NK.structd) { self.vWidths(p, wc) }
+      afterPacked = p.nodes[wc].kind == NK.unsup && p.nodes[wc].text == "packed struct"
+      wc = p.nodes[wc].next
+    }
     var c = p.nodes[root].first
     while c != -1 {
       let n = p.nodes[c]

@@ -546,15 +546,40 @@ static const char *wide_num_name(Token t) {
   if (name_is(t, "f16")) return "f16";
   return NULL;
 }
-static int reject_wide(Node *n, Diagnostics *out) {
+/* An integer of any other width, `i3` or `u10` (§15's packed fields), is the
+ * same failure: the backends held one in 64 bits with no range check, so
+ * `let y: i3 = 100` printed 100 natively (F52) and the C backend refused it
+ * only where clang happened to reject the C. A name the program declares as
+ * a type of its own is not one. */
+static int odd_width_int(Token t) {
+  if (t.len < 2 || t.len > 4 || (t.start[0] != 'i' && t.start[0] != 'u')) return 0;
+  int w = 0;
+  for (int i = 1; i < t.len; i++) {
+    if (t.start[i] < '0' || t.start[i] > '9') return 0;
+    w = w * 10 + (t.start[i] - '0');
+  }
+  if (t.start[1] == '0' || w == 0) return 0;
+  return w != 8 && w != 16 && w != 32 && w != 64 && w != 128;
+}
+static int declares_type(Node *root, Token t) {
+  for (int i = 0; i < root->nkids; i++) {
+    NodeKind k = root->kids[i]->kind;
+    if ((k == ND_STRUCT || k == ND_ENUM || k == ND_UNION || k == ND_ERRORSET || k == ND_PROTOCOL) &&
+        root->kids[i]->tok.len == t.len && memcmp(root->kids[i]->tok.start, t.start, (size_t)t.len) == 0)
+      return 1;
+  }
+  return 0;
+}
+static int reject_wide(Node *root, Node *n, Diagnostics *out) {
   if (!n) return 0;
   const char *w = NULL;
-  Token at = n->tok;
+  Token at = n->tok, name = {0};
   if (n->kind == ND_TYPE_NAME) {
     w = wide_num_name(n->tok);
+    name = n->tok;
   } else if (n->kind == ND_CALL && n->nkids > 0 && n->kids[0]->kind == ND_IDENT) {
     w = wide_num_name(n->kids[0]->tok); /* the conversion form, i128(x) */
-    at = n->kids[0]->tok;
+    at = name = n->kids[0]->tok;
   }
   int bad = 0;
   if (w) {
@@ -562,12 +587,21 @@ static int reject_wide(Node *n, Diagnostics *out) {
              "%s is not supported yet: no backend can represent it, and a "
              "64-bit stand-in would answer wrongly without saying so", w);
     bad = 1;
+  } else if (name.len && odd_width_int(name) && !declares_type(root, name)) {
+    diag_add(out, DIAG_ERROR, CODEGEN_E_UNSUPPORTED, at,
+             "the %d-bit integer `%.*s` is not supported yet: every backend holds it in "
+             "64 bits with no range check, which would answer wrongly without saying so",
+             atoi(name.start + 1), name.len, name.start);
+    bad = 1;
   }
-  for (int i = 0; i < n->nkids; i++) bad |= reject_wide(n->kids[i], out);
+  /* a packed struct's fields are the bit layout §15 gives odd widths for;
+   * codegen_reject_attrs refuses the struct itself */
+  if (n->kind == ND_STRUCT && (n->flags & F_PACKED)) return bad;
+  for (int i = 0; i < n->nkids; i++) bad |= reject_wide(root, n->kids[i], out);
   return bad;
 }
 int codegen_reject_wide_numerics(Node *root, Diagnostics *out) {
-  return reject_wide(root, out);
+  return reject_wide(root, root, out);
 }
 
 static Binding *var_find(Gen *g, Token name) {
