@@ -863,6 +863,7 @@ struct Arm {
     if n.kind == NK.unop {
       if n.text == "!" { return "bool" }
       if n.text == "&" { return self.exprType(p, p.kid(i, 0)) }
+      if n.text == "-" && self.isFloat(self.exprType(p, p.kid(i, 0))) { return self.exprType(p, p.kid(i, 0)) }
       return "i32"
     }
     // if/switch used as expressions have the type of a branch's trailing value
@@ -1803,17 +1804,7 @@ struct Arm {
   // used to reach the output as-is: clang rejects `mov x0, #100000`, and
   // selfhost/assembler.opo kept only its low 16 bits.
   func loadLit(self: *Arm, lit: string, io: Console) {
-    let ch = intLitChunks(lit)
-    if ch[1] == 0 && ch[2] == 0 && ch[3] == 0 {
-      io.println(format("\tmov\tx0, #{}", ch[0]))
-      return
-    }
-    io.println(format("\tmovz\tx0, #{}", ch[0]))
-    var k = 1
-    while k < 4 {
-      if ch[k] != 0 { io.println(format("\tmovk\tx0, #{}, lsl #{}", ch[k], k * 16)) }
-      k = k + 1
-    }
+    loadBits(intLitChunks(lit), io)
   }
 
   // x0 = x0 <op> x1 on doubles (values travel as bit patterns in x registers)
@@ -1914,6 +1905,15 @@ struct Arm {
     if self.isChain(p, i) {                      // a?.f: an optional (see genOpt)
       self.genOpt(p, i, "", io)
       return
+    }
+    if (n.kind == NK.binop || n.kind == NK.unop) && self.isFloatConst(p, i) {
+      // a float constant is exact until it has a type (§6): `0.1 + 0.2` is the
+      // f64 nearest 0.3, as sema folds it for the C backend. Added as two
+      // doubles it was 0.30000000000000004, and `0.1 + 0.2 == 0.3` false.
+      if fcEval(p, i).ok {
+        loadBits(fcFold(p, i, 53), io)
+        return
+      }
     }
     if n.kind == NK.num && self.isFloatLit(n.text) {
       let k = self.fltLabel(i)                   // load the double's bit pattern
@@ -2080,6 +2080,10 @@ struct Arm {
       if n.text == "!" {
         io.println("\tcmp\tx0, #0")                // logical not
         io.println("\tcset\tx0, eq")
+      } else if n.text == "-" && self.isFloat(self.exprType(p, p.kid(i, 0))) {
+        io.println("\tfmov\td0, x0")              // -x on a float value
+        io.println("\tfneg\td0, d0")
+        io.println("\tfmov\tx0, d0")
       } else if n.text == "-" && p.nodes[p.kid(i, 0)].kind == NK.num {
         io.println("\tneg\tx0, x0")                // a negative literal
       } else {
@@ -5454,6 +5458,9 @@ struct Arm {
   func vExpr(self: *Arm, p: *Parser, i: i32) {
     if i < 0 { return }
     let n = p.nodes[i]
+    if (n.kind == NK.binop || n.kind == NK.unop) && self.isFloatConst(p, i) && !fcEval(p, i).ok {
+      self.bad(p, i, "a float constant with an exponent past ±5000 (each one is folded exactly here)")
+    }
     if n.kind == NK.unsup && n.text == "`loop` as a value" {
       self.bad(p, i, n.text)
       self.loopDefers(p, i)
@@ -5549,7 +5556,7 @@ struct Arm {
         let opnd = p.kid(i, 0)
         // -9223372036854775808 negates a literal of 2^63: the i64 minimum
         if !(n.text == "-" && p.nodes[opnd].kind == NK.num) { self.vExpr(p, opnd) }
-        if n.text != "!" && self.isFloat(self.exprType(p, p.kid(i, 0))) {
+        if n.text == "~" && self.isFloat(self.exprType(p, p.kid(i, 0))) {
           self.bad(p, i, format("the prefix `{}` operator on a floating-point value", n.text))
         }
       } else {
@@ -7458,6 +7465,401 @@ func stripSeps(lit: string) -> string {
   return out
 }
 
+// ---- exact float constants (§6) ---------------------------------------------
+// A constant is exact until it has a type, as in Go: `0.1 + 0.2` is 3/10, and
+// becomes the f64 nearest 0.3, which is what the C backend's sema folds it to.
+// Added here as two rounded doubles it was 0.30000000000000004 (`== 0.3` was
+// false, and `1e300 * 1e10 / 1e10` was inf). A constant that meets an f32
+// rounds once, straight to the nearest f32: through the nearest f64 first, two
+// roundings can land on the other neighbour. So a constant is held exactly, as
+// a sign and a ratio of two naturals, and rounded only where it is loaded. A
+// natural is a List of 16-bit limbs, least significant first, with no high
+// zero limb (0 is the empty list).
+struct FConst {
+  ok: bool              // false: not a constant this folds (a name, `%`, …)
+  neg: bool
+  num: List<i64>
+  den: List<i64>
+  isF: bool             // a float (two integer constants divide as integers)
+}
+func fcBad() -> FConst {
+  return FConst{ ok: false, neg: false, num: List<i64>{}, den: bnOf(1), isF: false }
+}
+func bnOf(v: i64) -> List<i64> {        // v >= 0
+  var out = List<i64>{}
+  var x = v
+  while x > 0 {
+    out.append(x % 65536)
+    x = x / 65536
+  }
+  return out
+}
+func bnTrim(a: List<i64>) -> List<i64> {
+  var n = a.len
+  while n > 0 && a[n - 1] == 0 { n = n - 1 }
+  var out = List<i64>{}
+  var j = 0
+  while j < n {
+    out.append(a[j])
+    j = j + 1
+  }
+  return out
+}
+// a * k + d, for 0 <= k <= 65536 and 0 <= d < 65536
+func bnMulAdd(a: List<i64>, k: i64, d: i64) -> List<i64> {
+  var out = List<i64>{}
+  var carry = d
+  var j = 0
+  while j < a.len {
+    let t = a[j] * k + carry
+    out.append(t % 65536)
+    carry = t / 65536
+    j = j + 1
+  }
+  while carry > 0 {
+    out.append(carry % 65536)
+    carry = carry / 65536
+  }
+  return bnTrim(out)
+}
+func bnCmp(a: List<i64>, b: List<i64>) -> i64 {
+  if a.len != b.len {
+    if a.len < b.len { return 0 - 1 }
+    return 1
+  }
+  var j = a.len - 1
+  while j >= 0 {
+    if a[j] != b[j] {
+      if a[j] < b[j] { return 0 - 1 }
+      return 1
+    }
+    j = j - 1
+  }
+  return 0
+}
+func bnAdd(a: List<i64>, b: List<i64>) -> List<i64> {
+  var out = List<i64>{}
+  var carry: i64 = 0
+  var j = 0
+  while j < a.len || j < b.len || carry > 0 {
+    var t = carry
+    if j < a.len { t = t + a[j] }
+    if j < b.len { t = t + b[j] }
+    out.append(t % 65536)
+    carry = t / 65536
+    j = j + 1
+  }
+  return out
+}
+func bnSub(a: List<i64>, b: List<i64>) -> List<i64> {   // a >= b
+  var out = List<i64>{}
+  var borrow: i64 = 0
+  var j = 0
+  while j < a.len {
+    var t = a[j] - borrow
+    if j < b.len { t = t - b[j] }
+    if t < 0 {
+      t = t + 65536
+      borrow = 1
+    } else {
+      borrow = 0
+    }
+    out.append(t)
+    j = j + 1
+  }
+  return bnTrim(out)
+}
+func bnMul(a: List<i64>, b: List<i64>) -> List<i64> {
+  var out = List<i64>{}
+  var k = 0
+  while k < a.len + b.len {
+    out.append(0)
+    k = k + 1
+  }
+  var i = 0
+  while i < a.len {
+    var carry: i64 = 0
+    var j = 0
+    while j < b.len {
+      let t = out[i + j] + a[i] * b[j] + carry
+      out[i + j] = t % 65536
+      carry = t / 65536
+      j = j + 1
+    }
+    out[i + b.len] = carry
+    i = i + 1
+  }
+  return bnTrim(out)
+}
+func bnShl(a: List<i64>, s: i64) -> List<i64> {   // a * 2^s, s >= 0
+  if a.len == 0 { return a }
+  var out = List<i64>{}
+  var k: i64 = 0
+  while k < s / 16 {
+    out.append(0)
+    k = k + 1
+  }
+  var m: i64 = 1
+  var r: i64 = 0
+  while r < s % 16 {
+    m = m * 2
+    r = r + 1
+  }
+  var carry: i64 = 0
+  var j = 0
+  while j < a.len {
+    let t = a[j] * m + carry
+    out.append(t % 65536)
+    carry = t / 65536
+    j = j + 1
+  }
+  if carry > 0 { out.append(carry) }
+  return out
+}
+func bnBits(a: List<i64>) -> i64 {
+  if a.len == 0 { return 0 }
+  var top = a[a.len - 1]
+  var b = (a.len - 1) * 16
+  while top > 0 {
+    b = b + 1
+    top = top / 2
+  }
+  return b
+}
+// floor(n / d), for a quotient below 2^qb (qb <= 62): binary long division
+func bnQuot(n: List<i64>, d: List<i64>, qb: i64) -> i64 {
+  var q: i64 = 0
+  var r: List<i64> = n
+  var b = qb - 1
+  while b >= 0 {
+    let ds = bnShl(d, b)
+    if bnCmp(r, ds) >= 0 {
+      r = bnSub(r, ds)
+      q = q + (1 << b)
+    }
+    b = b - 1
+  }
+  return q
+}
+func fcDigit(c: u8, base: i64) -> i64 {
+  var d: i64 = 0 - 1
+  if c >= '0' && c <= '9' { d = i64(c - '0') }
+  else if c >= 'a' && c <= 'f' { d = i64(c - 'a') + 10 }
+  else if c >= 'A' && c <= 'F' { d = i64(c - 'A') + 10 }
+  if d >= base { return 0 - 1 }
+  return d
+}
+// the exact value of a literal: an integer in any base, a char, or a decimal
+// float (one past 10^±5000 is not folded: sema refuses a literal past about
+// 10^1233, and an f64 holds nothing below 10^-324)
+func fcLit(t: string) -> FConst {
+  if t.len > 1 && t[0] == '-' { return fcNeg(fcLit(t[1..<t.len])) }
+  if t.len > 0 && t[0] == '\'' {
+    return FConst{ ok: true, neg: false, num: bnOf(charOrd(t)), den: bnOf(1), isF: false }
+  }
+  var num = List<i64>{}
+  var den = bnOf(1)
+  var base: i64 = 10
+  var i = 0
+  if t.len >= 2 && t[0] == '0' {
+    if t[1] == 'x' || t[1] == 'X' { base = 16  i = 2 }
+    else if t[1] == 'o' || t[1] == 'O' { base = 8  i = 2 }
+    else if t[1] == 'b' || t[1] == 'B' { base = 2  i = 2 }
+  }
+  var isF = false
+  var e10: i64 = 0
+  var going = true
+  while i < t.len && going {
+    if t[i] != '_' {
+      let d = fcDigit(t[i], base)
+      if d < 0 { going = false } else { num = bnMulAdd(num, base, d) }
+    }
+    if going { i = i + 1 }
+  }
+  if base == 10 && i < t.len && t[i] == '.' {
+    isF = true
+    i = i + 1
+    going = true
+    while i < t.len && going {
+      if t[i] != '_' {
+        let d = fcDigit(t[i], 10)
+        if d < 0 { going = false } else {
+          num = bnMulAdd(num, 10, d)
+          e10 = e10 - 1
+        }
+      }
+      if going { i = i + 1 }
+    }
+  }
+  if base == 10 && i < t.len && (t[i] == 'e' || t[i] == 'E') {
+    isF = true
+    i = i + 1
+    var eneg = false
+    if i < t.len && (t[i] == '+' || t[i] == '-') {
+      eneg = t[i] == '-'
+      i = i + 1
+    }
+    var ev: i64 = 0
+    var ed = 0
+    while i < t.len && ((t[i] >= '0' && t[i] <= '9') || t[i] == '_') {
+      if t[i] != '_' {
+        if ev < 100000 { ev = ev * 10 + i64(t[i] - '0') }
+        ed = ed + 1
+      }
+      i = i + 1
+    }
+    if ed == 0 { return fcBad() }
+    if eneg { e10 = e10 - ev } else { e10 = e10 + ev }
+  }
+  if i != t.len || e10 > 5000 || e10 < 0 - 5000 { return fcBad() }
+  var k: i64 = 0
+  while k < e10 {
+    num = bnMulAdd(num, 10, 0)
+    k = k + 1
+  }
+  while k > e10 {
+    den = bnMulAdd(den, 10, 0)
+    k = k - 1
+  }
+  return FConst{ ok: true, neg: false, num: num, den: den, isF: isF }
+}
+func fcNeg(a: FConst) -> FConst {
+  return FConst{ ok: a.ok, neg: !a.neg, num: a.num, den: a.den, isF: a.isF }
+}
+// a + b, or a - b when sub
+func fcAdd(a: FConst, b: FConst, sub: bool) -> FConst {
+  if !a.ok || !b.ok { return fcBad() }
+  var bneg = b.neg
+  if sub { bneg = !bneg }
+  let x = bnMul(a.num, b.den)
+  let y = bnMul(b.num, a.den)
+  var num = List<i64>{}
+  var neg = a.neg
+  if a.neg == bneg { num = bnAdd(x, y) }
+  else if bnCmp(x, y) >= 0 { num = bnSub(x, y) }
+  else {
+    num = bnSub(y, x)
+    neg = bneg
+  }
+  if num.len == 0 { neg = a.neg && bneg }       // as IEEE: only -0 + -0 is -0
+  return FConst{ ok: true, neg: neg, num: num, den: bnMul(a.den, b.den), isF: a.isF || b.isF }
+}
+func fcMul(a: FConst, b: FConst) -> FConst {
+  if !a.ok || !b.ok { return fcBad() }
+  var neg = a.neg
+  if b.neg { neg = !neg }
+  return FConst{ ok: true, neg: neg, num: bnMul(a.num, b.num), den: bnMul(a.den, b.den), isF: a.isF || b.isF }
+}
+// a / b; two integer constants divide as integers, truncating (§6)
+func fcDiv(a: FConst, b: FConst) -> FConst {
+  if !a.ok || !b.ok || b.num.len == 0 { return fcBad() }
+  var neg = a.neg
+  if b.neg { neg = !neg }
+  if !a.isF && !b.isF {
+    let qb = bnBits(a.num) - bnBits(b.num) + 1
+    if qb > 62 { return fcBad() }
+    var q: i64 = 0
+    if qb > 0 { q = bnQuot(a.num, b.num, qb) }
+    return FConst{ ok: true, neg: neg, num: bnOf(q), den: bnOf(1), isF: false }
+  }
+  return FConst{ ok: true, neg: neg, num: bnMul(a.num, b.den), den: bnMul(a.den, b.num), isF: true }
+}
+// the four 16-bit chunks (least significant first) of an f64's bits
+func fcChunks(sign: i64, bexp: i64, frac: i64) -> List<i64> {
+  var out = List<i64>{}
+  out.append(frac % 65536)
+  out.append((frac / 65536) % 65536)
+  out.append((frac / 4294967296) % 65536)
+  out.append(frac / 281474976710656 + bexp * 16 + sign * 32768)
+  return out
+}
+// c rounded to nearest, ties to even, at `prec` significant bits — 53 for an
+// f64, 24 for an f32, every one of whose values an f64 holds exactly — as the
+// f64 bits of that value (fcChunks). Past the type's largest finite value it
+// is ±inf; sema refuses such a constant.
+func fcBits(c: FConst, prec: i64) -> List<i64> {
+  var emin: i64 = 0 - 1022
+  var emax: i64 = 1023
+  if prec == 24 {
+    emin = 0 - 126
+    emax = 127
+  }
+  var sign: i64 = 0
+  if c.neg && (c.isF || c.num.len > 0) { sign = 1 }
+  if c.num.len == 0 { return fcChunks(sign, 0, 0) }
+  let n: List<i64> = c.num
+  let d: List<i64> = c.den
+  var e = bnBits(n) - bnBits(d)                // 2^e <= n/d < 2^(e+1), after:
+  if e >= 0 {
+    if bnCmp(n, bnShl(d, e)) < 0 { e = e - 1 }
+  } else if bnCmp(bnShl(n, 0 - e), d) < 0 { e = e - 1 }
+  if e > emax { return fcChunks(sign, 2047, 0) }
+  var u = e - (prec - 1)                        // the unit in the last place
+  if u < emin - (prec - 1) { u = emin - (prec - 1) }
+  var nn: List<i64> = n
+  var dd: List<i64> = d
+  if u >= 0 { dd = bnShl(d, u) } else { nn = bnShl(n, 0 - u) }
+  var q = bnQuot(nn, dd, prec + 1)
+  let cr = bnCmp(bnShl(bnSub(nn, bnMul(bnOf(q), dd)), 1), dd)
+  if cr > 0 || (cr == 0 && q % 2 == 1) { q = q + 1 }
+  if q == 0 { return fcChunks(sign, 0, 0) }
+  let lq = bnBits(bnOf(q))
+  let ex = u + lq - 1                           // q * 2^u is in [2^ex, 2^(ex+1))
+  if ex > emax { return fcChunks(sign, 2047, 0) }
+  if ex < 0 - 1022 { return fcChunks(sign, 0, q) }   // an f64 subnormal: u is -1074
+  var frac = q
+  var k = lq
+  while k < 53 {
+    frac = frac * 2
+    k = k + 1
+  }
+  while k > 53 {
+    frac = frac / 2
+    k = k - 1
+  }
+  return fcChunks(sign, ex + 1023, frac - 4503599627370496)
+}
+// the exact value of the constant expression at node i (FConst): a literal,
+// `-` over one, or + - * / over two
+func fcEval(p: *Parser, i: i32) -> FConst {
+  let n = p.nodes[i]
+  if n.kind == NK.num { return fcLit(n.text) }
+  if n.kind == NK.unop && n.text == "-" { return fcNeg(fcEval(p, p.kid(i, 0))) }
+  if n.kind == NK.binop && (n.text == "+" || n.text == "-") {
+    return fcAdd(fcEval(p, p.kid(i, 0)), fcEval(p, p.kid(i, 1)), n.text == "-")
+  }
+  if n.kind == NK.binop && n.text == "*" { return fcMul(fcEval(p, p.kid(i, 0)), fcEval(p, p.kid(i, 1))) }
+  if n.kind == NK.binop && n.text == "/" { return fcDiv(fcEval(p, p.kid(i, 0)), fcEval(p, p.kid(i, 1))) }
+  return fcBad()
+}
+// the f64 bits (fcChunks) of the constant at node i, folded exactly and
+// rounded at `prec` bits (fcBits). As sema folds one for the C backend, a
+// result of zero is +0 unless the constant is a literal or `-` of one:
+// `-0.0` is -0, `0.0 * -1.0` is 0.
+func fcFold(p: *Parser, i: i32, prec: i64) -> List<i64> {
+  var ch = fcBits(fcEval(p, i), prec)
+  var lit = i
+  if p.nodes[lit].kind == NK.unop && p.nodes[lit].text == "-" { lit = p.kid(lit, 0) }
+  if p.nodes[lit].kind != NK.num && ch[0] == 0 && ch[1] == 0 && ch[2] == 0 && ch[3] == 32768 {
+    ch[3] = 0
+  }
+  return ch
+}
+// x0 = a 64-bit pattern, as four 16-bit chunks, least significant first.
+// `mov` carries one chunk, so anything wider is built with movz/movk.
+func loadBits(ch: List<i64>, io: Console) {
+  if ch[1] == 0 && ch[2] == 0 && ch[3] == 0 {
+    io.println(format("\tmov\tx0, #{}", ch[0]))
+    return
+  }
+  io.println(format("\tmovz\tx0, #{}", ch[0]))
+  var k = 1
+  while k < 4 {
+    if ch[k] != 0 { io.println(format("\tmovk\tx0, #{}, lsl #{}", ch[k], k * 16)) }
+    k = k + 1
+  }
+}
+
 // the wider of two float types a value may meet at ("" for none)
 func floatJoin(a: string, b: string) -> string {
   if a == "f32" || b == "f32" { return "f32" }
@@ -8252,6 +8654,11 @@ test "floats: .double constants, FP arithmetic, and int-literal promotion" {
   assert(io.out.contains("fmul\td0, d0, d1"))
   assert(io.out.contains("fcmp\td0, d1"))      // comparisons use the FP unit
   assert(io.out.contains("scvtf\td0, x0"))     // `x + 1` promotes the int literal
+  var io2 = FakeConsole{}
+  emitAsm("func run() -> i32 { let x = 0.1 + 0.2\n let y = -x\n return 0 }", io2)
+  assert(io2.out.contains("movk\tx0, #16339, lsl #48"))   // folded: the f64 nearest 0.3,
+  assert(!io2.out.contains("fadd"))                         // not two doubles added
+  assert(io2.out.contains("fneg\td0, d0"))                 // and -x on a float
 }
 
 test "an integer constant takes the float type it meets: a let, an array literal, an append, an if value" {

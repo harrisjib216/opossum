@@ -21301,6 +21301,54 @@ func main(ctx: Context) {
 PROG
 sh_runs intflt '2|3|9|3.5|2|8|2|5|3.5|6|8|3|3|2|'
 sh_same intflt
+# a float constant is exact until it has a type (§6), as sema folds it for
+# the C backend: `0.1 + 0.2` is the f64 nearest 0.3. Added here as two
+# doubles it was 0.30000000000000004, so every `== 0.3` below was false and
+# `1e300 * 1e10 / 1e10` overflowed to inf; `-0.5` and `-h` were E9001.
+cat > $SCRATCH/f28_fconst.opo <<'PROG'
+profile app
+func main(ctx: Context) {
+  let x: f64 = 0.1 + 0.2
+  println(x == 0.3)
+  let y = 0.1 + 0.2
+  println(y == 0.3)
+  var d: f64 = 0.3
+  println(d == 0.1 + 0.2)
+  println(0.1 + 0.2 == 0.3)
+  let z = 1.0e300 * 1.0e10 / 1.0e10
+  println(z)
+  println(1.0 / 3.0 * 3.0 == 1.0)
+  let e: f64 = 7 / 2 * 1.5
+  println(e)
+  let h = -0.5
+  println(h)
+  println(-h)
+  let m = -(0.1 + 0.2)
+  println(m == -0.3)
+  println(0.1 * 3.0 == 0.3)
+  println(d * (1.0 / 3.0))
+  println(-0.0)
+  println(2.5e-1 - 0.25 == 0.0)
+  println(0.0 * -1.0)
+  println(-1e-1300 * 2.0)
+  println(1e-1200 * 1e1200)
+}
+PROG
+sh_runs fconst 'true|true|true|true|1e+300|true|4.5|-0.5|0.5|true|true|0.1|-0|true|0|0|1|'
+sh_same fconst
+# each one is folded exactly, so one this cannot hold (an exponent past
+# ±5000) is refused where it is, not computed in steps
+printf 'profile app\nfunc main(ctx: Context) {\n  println(1e-6000 * 2.0)\n}\n' > $SCRATCH/f28_fcbig.opo
+set +e
+./build/opo run selfhost/codegen_arm.opo $SCRATCH/f28_fcbig.opo > $SCRATCH/f28_fcbig.s 2> $SCRATCH/f28_fcbig.err
+fcbrc=$?
+set -e
+if [ "$fcbrc" != 0 ] && [ ! -s $SCRATCH/f28_fcbig.s ] && \
+   grep -qF "f28_fcbig.opo:3:19: error[E9001]: self-hosted backend does not support a float constant with an exponent past ±5000 (each one is folded exactly here) yet" $SCRATCH/f28_fcbig.err; then
+  printf "  ok    self-hosted: a float constant it cannot fold is E9001 at the constant\n"
+else
+  printf "  FAIL  self-hosted 1e-6000 * 2.0: rc %s, %s\n" "$fcbrc" "$(tr '\n' ' ' < $SCRATCH/f28_fcbig.err)"; status=1
+fi
 # format(): a `%` in the text is itself. It was copied into snprintf's format
 # as is, so `format("{}% done", n)` printed 7-2138062416one and "%d %s" read
 # arguments that were never passed (the compiler's own "shift count %lld"
