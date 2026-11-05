@@ -7973,15 +7973,15 @@ for body in 'ctx.io.println(xs[k])|index -1 out of bounds for length 2 at $SCRAT
     fi
   done
 done
-# what stays E9001 natively says where: a List field, a Map that is not of strings
+# a List field runs natively now (see "List and Map fields in a struct");
+# what stays E9001 says where: a Map that is not of strings, as the C one is
 printf 'profile app\nstruct G {\n  rows: List<i64>\n}\nfunc main(ctx: Context) {\n  var g = G{ rows: List<i64>{} }\n  g.rows.append(1)\n  ctx.io.println(g.rows.len)\n}\n' > $SCRATCH/opo_nlfield.opo
+nd_runs "a List field appended to" "1|" $SCRATCH/opo_nlfield.opo run native obj
 printf 'profile app\nfunc main(ctx: Context) {\n  var m = Map<string, i64>{}\n  m.put("a", 1)\n  ctx.io.println(m.len)\n}\n' > $SCRATCH/opo_nlmapi.opo
-if ./build/opo native $SCRATCH/opo_nlfield.opo 2>&1 | grep -q "opo_nlfield.opo:6:.*error\[E9001\]" &&
-   ./build/opo native $SCRATCH/opo_nlmapi.opo 2>&1 | grep -q "opo_nlmapi.opo:4:5: error\[E9001\].*a Map whose keys or values are not strings"; then
-  printf "  ok    native: a List field and a Map<string, i64> are located E9001s, as the C one is\n"
+if ./build/opo native $SCRATCH/opo_nlmapi.opo 2>&1 | grep -q "opo_nlmapi.opo:4:5: error\[E9001\].*a Map whose keys or values are not strings"; then
+  printf "  ok    native: a Map<string, i64> is a located E9001, as the C one is\n"
 else
-  printf "  FAIL  native List field / Map<string, i64>: %s / %s\n" "$(./build/opo native $SCRATCH/opo_nlfield.opo 2>&1 | head -1)" \
-    "$(./build/opo native $SCRATCH/opo_nlmapi.opo 2>&1 | head -1)"; status=1
+  printf "  FAIL  native Map<string, i64>: %s\n" "$(./build/opo native $SCRATCH/opo_nlmapi.opo 2>&1 | head -1)"; status=1
 fi
 # a List or Map passed to a method goes in three registers, as to a function
 cat > $SCRATCH/opo_nlmeth.opo <<'NLEOF'
@@ -18777,6 +18777,174 @@ ndrefuse "returning an array literal as a []T" 2:3 'returning an array literal a
 func main(ctx: Context) {
   ctx.io.println(vals(1)[0])
 }'
+
+echo
+echo "== native: List and Map fields in a struct (run, native, obj) =="
+# A List or Map field is its header {p, len, cap} inline in the struct, as an
+# OpoList member is in C: three words. A copy of the struct copies the header,
+# so the copies share the elements (an append through one shows in its own
+# length only); nothing frees a field's storage when its struct goes, in C or
+# natively, so collLive() and strLive() agree. Natively every List or Map
+# field was E9001 (matrix.opo, lib/ini.opo's Config).
+cat > $SCRATCH/opo_nlf1.opo <<'PROG'
+profile app
+struct Bag {
+  name: string
+  xs: List<i64>
+  tags: List<string>
+}
+func mk(n: i64) -> Bag {
+  var b = Bag{ name: "bag", xs: List<i64>{}, tags: List<string>{} }
+  for i in 0..<n {
+    b.xs.append(i * 10)
+    b.tags.append(format("t{}", i))
+  }
+  return b
+}
+func sum(b: Bag) -> i64 {
+  var t: i64 = 0
+  for x in b.xs { t += x }
+  return t
+}
+func main(ctx: Context) {
+  let b = mk(3)
+  ctx.io.println(format("{} {} {} {}", b.name, b.xs.len, b.xs[1], b.tags[2]))
+  var c = b
+  c.xs.append(99)
+  ctx.io.println(format("b {} c {}", b.xs.len, c.xs.len))
+  c.xs[0] = 7
+  c.xs[1] += 5
+  ctx.io.println(format("b0 {} c0 {} b1 {}", b.xs[0], c.xs[0], b.xs[1]))
+  ctx.io.println(format("sum {} {}", sum(b), sum(c)))
+  var ys = List<i64>{}
+  ys.append(1)
+  c.xs = ys
+  let r: List<i64> = c.xs
+  ctx.io.println(format("{} {} {} {}", c.xs.len, r[0], b.tags.join("+"), c.tags.len))
+  ctx.io.println(format("live {} {}", collLive(), strLive()))
+}
+PROG
+nd_runs "a List field: built, appended, indexed, copied (sharing), passed, returned" \
+  "bag 3 10 t2|b 3 c 4|b0 7 c0 7 b1 15|sum 42 141|1 1 t0+t1+t2 3|live 3 3|" \
+  $SCRATCH/opo_nlf1.opo run native obj
+cat > $SCRATCH/opo_nlf2.opo <<'PROG'
+profile app
+struct Config {
+  values: Map<string, string>
+  names: List<string>
+  func get(self, key: string) -> string? { return self.values.get(key) }
+  func set(self: *Config, k: string, v: string) {
+    self.values.put(k, v)
+    self.names.append(k)
+  }
+  func count(self) -> i64 { return self.values.len + self.names.len }
+}
+struct Outer {
+  tag: string
+  cfg: Config
+}
+error E { Bad }
+func mkConfig(k: i64) throws -> Config {
+  if k < 0 { throw error.Bad }
+  var values = Map<string, string>{}
+  values.put("a", format("v{}", k))
+  var names = List<string>{}
+  names.append(format("n{}", k))
+  return Config{ values: values, names: names }
+}
+func show(c: Config) -> string {
+  let v = c.get("a") orelse "none"
+  return format("{}/{}/{}", v, c.names.len, c.count())
+}
+func run(ctx: Context) throws {
+  var c = try mkConfig(1)
+  let d: Config = mkConfig(-1) catch Config{ values: Map<string, string>{}, names: List<string>{} }
+  ctx.io.println(format("{} {}", show(c), show(d)))
+  c.set("b", format("w{}", 2))
+  ctx.io.println(format("{} {} {}", c.get("b") orelse "?", c.names[1], c.count()))
+  var o = Outer{ tag: "t", cfg: c }
+  o.cfg.set("c", "x")
+  ctx.io.println(format("{} {} {}", o.cfg.count(), c.count(), o.cfg.names.join(",")))
+  for nm in o.cfg.names { ctx.io.println(nm) }
+  ctx.io.println(format("live {} {}", collLive(), strLive()))
+}
+func main(ctx: Context) {
+  run(ctx) catch { ctx.io.println("threw") }
+}
+PROG
+nd_runs "Map and List fields through methods, *self, a nested struct and a throwing result" \
+  "v1/1/2 none/0/0|w2 b 4|6 4 n1,b,c|n1|b|c|live 2 3|" $SCRATCH/opo_nlf2.opo run native obj
+cat > $SCRATCH/opo_nlf3.opo <<'PROG'
+profile app
+struct Item { name: string  n: i64 }
+struct Bag {
+  xs: List<i64>
+  items: List<Item>
+  func total(self) -> i64 {
+    var t = 0
+    for x in self.xs { t += x }
+    for it in self.items { t += it.n }
+    return t + self.xs.len
+  }
+}
+func mk(k: i64) -> Bag {
+  var b = Bag{}
+  for i in 0..<k { b.xs.append(i) }
+  b.items.append(Item{ name: format("i{}", k), n: k * 10 })
+  return b
+}
+func main(ctx: Context) {
+  var b = mk(3)
+  let p = &b.xs[2]
+  *p = 40
+  ctx.io.println(format("{} {} {}", b.xs[2], b.items[0].name, b.total()))
+  b.items[0].n = 1
+  var arr: [2]Bag
+  arr[1].xs.append(9)
+  arr[1].xs.append(8)
+  ctx.io.println(format("{} {} {} {}", b.total(), arr[0].xs.len, arr[1].xs.len, arr[1].xs[1]))
+  ctx.io.println(format("live {} {}", collLive(), strLive()))
+}
+PROG
+nd_runs "an omitted List field is empty; List<S> fields, &xs[i] and an array of such structs" \
+  "40 i3 74|45 0 2 8|live 3 1|" $SCRATCH/opo_nlf3.opo run native obj
+printf 'profile core\nstruct Acc {\n  vals: List<i64>\n  names: Map<string, string>\n  func push(self: *Acc, v: i64) { self.vals.append(v) }\n  func put(self: *Acc, k: string, v: string) { self.names.put(k, v) }\n  func sum(self) -> i64 {\n    var t = 0\n    for v in self.vals { t += v }\n    return t\n  }\n}\nfunc main() {\n  var a = Acc{ vals: List<i64>{}, names: Map<string, string>{} }\n  a.push(4)\n  a.push(5)\n  a.put("x", "y")\n  println(a.sum())\n  println(a.names.get("x") orelse "-")\n}\n' \
+  > $SCRATCH/opo_nlf4.opo
+nd_runs "List and Map fields under profile core" "9|y|" $SCRATCH/opo_nlf4.opo run native obj
+mxex2="rows 3, cols 3, m[2][1] = 7|trace 12, total 36, halved 18|"
+nd_runs "examples/matrix.opo (Matrix.rows: List<List<i64>>)" "$mxex2" ../examples/matrix.opo native obj
+# C appends to its copy of a by-value `self` (b.add(1) leaves b.xs.len 0);
+# natively `self` is the caller's address, so the change would reach it
+ndrefuse "an append to a List field of a by-value self" "4:36" \
+  "appending to a List field of a by-value \`self\` (C appends only to its copy; a \`self: *T\` receiver appends to the caller's)" \
+  "$(printf 'profile app\nstruct Bag {\n  xs: List<i64>\n  func add(self, v: i64) { self.xs.append(v) }\n}\nfunc main(ctx: Context) {\n  var b = Bag{ xs: List<i64>{} }\n  b.add(1)\n  ctx.io.println(b.xs.len)\n}')"
+ndrefuse "a put into a Map field of a by-value self" "4:38" \
+  "putting into a Map field of a by-value \`self\` (C puts only into its copy; a \`self: *T\` receiver puts into the caller's)" \
+  "$(printf 'profile app\nstruct Cfg {\n  m: Map<string, string>\n  func set(self, k: string) { self.m.put(k, k) }\n}\nfunc main(ctx: Context) {\n  var c = Cfg{ m: Map<string, string>{} }\n  c.set("a")\n  ctx.io.println(c.m.len)\n}')"
+# C refuses the untyped copy too ("this variable type")
+ndrefuse "an untyped copy of a List field" "5:7" \
+  "an untyped copy of a List or Map field (\`let r = s.xs\`; write its type)" \
+  "$(printf 'profile app\nstruct Bag { xs: List<i64> }\nfunc main(ctx: Context) {\n  let b = Bag{ xs: List<i64>{} }\n  let r = b.xs\n  ctx.io.println(r.len)\n}')"
+if [ -f /usr/lib/libgmalloc.dylib ]; then
+  gmok=0
+  for f in opo_nlf1 opo_nlf2 opo_nlf3; do
+    want=$(./build/opo native $SCRATCH/$f.opo 2>&1 || true)
+    if OPO_TMP_PREFIX=$SCRATCH/gm_$f ./build/opo native $SCRATCH/$f.opo >/dev/null 2>&1 &&
+       clang -o $SCRATCH/gm_$f.bin $SCRATCH/gm_$f.s >/dev/null 2>&1; then
+      got=$(DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib $SCRATCH/gm_$f.bin 2>&1 \
+            | grep -v '^GuardMalloc\[' || true)
+      if [ "$got" = "$want" ]; then gmok=$((gmok + 1)); else
+        printf "  FAIL  native %s under Guard Malloc printed: %s\n" "$f" "$(echo "$got" | tr '\n' ' ')"; status=1; fi
+    else
+      printf "  FAIL  native %s did not build for Guard Malloc\n" "$f"; status=1
+    fi
+  done
+  if [ "$gmok" = "3" ]; then
+    printf "  ok    native: the List and Map field programs run clean under Guard Malloc\n"
+  fi
+else
+  printf "  --    skipped Guard Malloc (no /usr/lib/libgmalloc.dylib)\n"
+fi
 
 echo
 echo "== F28: the self-hosted backend answers right or refuses, never wrong =="

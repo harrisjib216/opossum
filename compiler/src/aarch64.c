@@ -875,11 +875,15 @@ static int struct_words(Asm *a, StructI *s);
 static StructI *type_struct(Asm *a, Node *t) {
   return (t && t->kind == ND_TYPE_NAME && t->nkids == 0) ? struct_find(a, t->tok) : NULL;
 }
+static Node *list_type_elem(Node *t);
+static int map_type(Node *t);
 /* the words a value of type `t` occupies inline: a struct its own, a `[N]T`
- * N times T's, a `[]T` view two ({ptr, len}), anything else one */
+ * N times T's, a `[]T` view two ({ptr, len}), a List or a Map its header
+ * ({p, len, cap}, three), anything else one */
 static int type_words(Asm *a, Node *t) {
   if (!t) return 1;
   if (t->kind == ND_TYPE_SLICE) return 2;
+  if (list_type_elem(t) || map_type(t)) return 3;
   if (t->kind == ND_TYPE_ARRAY) {
     long long n = array_decl_len(a, t);
     long long w = n * type_words(a, slice_elem_type(t));
@@ -1702,16 +1706,18 @@ static Node *list_elem(Asm *a, Node *e) {
       if (e->nkids > 1 && e->kids[1]->kind != ND_RANGE)
         return list_type_elem(list_elem(a, e->kids[0]));
       return NULL;
+    case ND_MEMBER: return list_type_elem(member_field_type(a, e)); /* a List field */
     default: return NULL;
   }
 }
-/* a Map-valued expression: a Map local or parameter, or a literal */
+/* a Map-valued expression: a Map local or parameter, a Map field, or a literal */
 static int is_map_expr(Asm *a, Node *e) {
   if (!e) return 0;
   if (e->kind == ND_IDENT) {
     int i = local_idx(a, e->tok);
     return i >= 0 && a->lmap[i];
   }
+  if (e->kind == ND_MEMBER) return map_type(member_field_type(a, e));
   if (e->kind == ND_CALL)
     return map_type(e->kids[0]->kind == ND_IDENT ? func_ret_type(a, e) : method_ret_type(a, e));
   return map_lit(e);
@@ -4795,8 +4801,42 @@ static void gen_str_index(Asm *a, Node *n) {
 
 /* ---- List and Map values ------------------------------------------------ */
 
+/* x0 = the address of a List or Map field's header: inline in its struct,
+ * three words at the field's offset, as an OpoList member is in C */
+static void coll_field_addr(Asm *a, Node *e) {
+  StructI *bs = struct_find(a, expr_struct(a, e->kids[0]));
+  int fi = bs ? field_index(bs, e->tok) : -1;
+  if (fi < 0) { unsupported(a, e->tok, "this List or Map field"); return; }
+  load_struct_addr(a, e->kids[0]);
+  emit_add_off(a, "x0", field_byte_off(a, bs, fi));
+}
+/* Is the List or Map field `e` held in the copy a value receiver is (`self`
+ * without `*`)? C passes that `self` by value, so an append or a put through
+ * it changes only the copy's header (`b.add(1)` leaves b.xs.len 0); natively
+ * `self` is the caller's address, and the change would reach the caller.
+ * A field reached through a pointer is the pointee's, in both. */
+static int via_value_self(Asm *a, Node *e) {
+  while (e->kind == ND_MEMBER) {
+    Node *b = e->kids[0];
+    if (b->kind == ND_SELF || (b->kind == ND_IDENT && name_is(b->tok, "self"))) {
+      int li = local_idx(a, tok_lit("self"));
+      Node *pd = li >= 0 ? a->ldecl[li] : NULL;
+      Node *pt = pd && pd->kind == ND_PARAM ? decl_type(pd) : NULL;
+      return li >= 0 && a->lptr[li] && !type_is_ptr(pt);
+    }
+    if (ptr_tnode(a, b)) return 0; /* the pointee's field */
+    e = b;
+  }
+  return 0;
+}
+
 /* a List (or Map) value → x0 = p, x1 = len, x2 = cap */
 static void gen_list(Asm *a, Node *e) {
+  if (e->kind == ND_MEMBER && (list_elem(a, e) || is_map_expr(a, e))) { /* a field's header */
+    coll_field_addr(a, e);
+    bput(&a->text, "\tldr\tx2, [x0, #16]\n\tldr\tx1, [x0, #8]\n\tldr\tx0, [x0]\n");
+    return;
+  }
   if (e->kind == ND_IDENT) {
     int off = loff(a, local_idx(a, e->tok));
     bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tldr\tx1, [x29, #%d]\n\tldr\tx2, [x29, #%d]\n",
@@ -4836,14 +4876,19 @@ static void list_elem_addr(Asm *a, Node *n) {
 }
 
 /* x0 = the address of a List's (or Map's) header, to change it in place: a
- * local, or an element of a List<List<T>> (the element, as C appends to it) */
+ * local, an element of a List<List<T>> (the element, as C appends to it), or
+ * a field of a struct (`m.rows`, `self.values`) */
 static int list_addr(Asm *a, Node *e) {
   if (e->kind == ND_IDENT && local_idx(a, e->tok) >= 0) {
     bfmt(&a->text, "\tadd\tx0, x29, #%d\n", loff(a, local_idx(a, e->tok)));
     return 1;
   }
   if (e->kind == ND_INDEX && list_elem(a, e)) { list_elem_addr(a, e); return 1; }
-  unsupported(a, e->tok, "changing this collection (only a local's, or an element of a List, natively)");
+  if (e->kind == ND_MEMBER && (list_elem(a, e) || is_map_expr(a, e))) {
+    coll_field_addr(a, e);
+    return 1;
+  }
+  unsupported(a, e->tok, "changing this collection (only a local's, an element of a List, or a field, natively)");
   return 0;
 }
 
@@ -4939,6 +4984,12 @@ static void gen_list_append(Asm *a, Node *call) {
   if (!esz) { unsupported(a, call->kids[0]->tok, "a List of this element type"); return; }
   if (call_argc(call) != 1) { unsupported(a, call->tok, "append without exactly one value"); return; }
   if (g_freestanding) { unsupported(a, call->tok, "a List in a freestanding program"); return; }
+  if (via_value_self(a, recv)) {
+    unsupported(a, call->kids[0]->tok,
+                "appending to a List field of a by-value `self` (C appends only to its copy; "
+                "a `self: *T` receiver appends to the caller's)");
+    return;
+  }
   a->used_coll = a->used_collrt = a->used_strrt = 1;
   int idx[32], retain;
   int nw = push_elem(a, et, call_arg_n(call, 0), idx, &retain);
@@ -5004,7 +5055,7 @@ static void gen_list_index_assign(Asm *a, Node *n) {
 static int map_strings_only(Asm *a, Node *recv, Token at) {
   int li = recv->kind == ND_IDENT ? local_idx(a, recv->tok) : -1;
   Node *d = li >= 0 ? a->ldecl[li] : NULL;
-  Node *t = d ? decl_type(d) : NULL;
+  Node *t = d ? decl_type(d) : recv->kind == ND_MEMBER ? member_field_type(a, recv) : NULL;
   if (!t && d && d->kind == ND_VARDECL) {
     Node *init = vardecl_init(d);
     t = init && map_lit(init) ? init->kids[0] : NULL;
@@ -5022,6 +5073,12 @@ static void gen_map_call(Asm *a, Node *call) {
   if (!map_strings_only(a, recv, callee->tok)) return;
   a->used_coll = a->used_collrt = a->used_strrt = 1;
   if (name_is(callee->tok, "put") && call_argc(call) == 2) {
+    if (via_value_self(a, recv)) {
+      unsupported(a, callee->tok,
+                  "putting into a Map field of a by-value `self` (C puts only into its copy; "
+                  "a `self: *T` receiver puts into the caller's)");
+      return;
+    }
     nstr_own(a, call_arg_n(call, 0));
     push_x0(a);
     nstr_own(a, call_arg_n(call, 1));
@@ -5365,7 +5422,8 @@ static void gen_expr_node(Asm *a, Node *n) {
       int fi = s ? field_index(s, n->tok) : -1;
       if (fi >= 0) {
         Node *fty = s->ftype[fi];
-        if (type_struct(a, fty) || (fty && (fty->kind == ND_TYPE_ARRAY || fty->kind == ND_TYPE_SLICE))) {
+        if (type_struct(a, fty) || (fty && (fty->kind == ND_TYPE_ARRAY || fty->kind == ND_TYPE_SLICE)) ||
+            list_type_elem(fty) || map_type(fty)) {
           /* an aggregate is not one word: its users take its address */
           unsupported(a, n->tok, "this aggregate field used as a value here");
           return;
@@ -5835,6 +5893,21 @@ static void gen_field_init(Asm *a, StructI *s, int k, Node *val) {
     emit_array_copy_s(a, cnt, type_struct(a, et), 1);
     return;
   }
+  if (list_type_elem(ft) || map_type(ft)) {
+    /* a List or Map field holds its header, as an OpoList member does: a
+     * literal starts it empty; a collection value's header is copied in, and
+     * the two share the elements (that local escapes, so nothing frees them) */
+    if (!(list_type_elem(ft) ? list_elem(a, val) != NULL : is_map_expr(a, val))) {
+      unsupported(a, val->tok, "this value for a List or Map field");
+      return;
+    }
+    gen_list(a, val); /* x0 = p, x1 = len, x2 = cap */
+    bput(&a->text, "\tldr\tx9, [sp]\n");
+    emit_mem(a, "str", "x0", "x9", off);
+    emit_mem(a, "str", "x1", "x9", off + 8);
+    emit_mem(a, "str", "x2", "x9", off + 16);
+    return;
+  }
   if (ft && ft->kind == ND_TYPE_SLICE) { /* a view of a slice the caller owns */
     if (val->kind == ND_ARRAYLIT || !is_slice_expr(a, val, NULL, NULL)) {
       unsupported(a, val->tok, "this value for a `[]T` field");
@@ -6133,6 +6206,11 @@ static void gen_vardecl(Asm *a, Node *n, int li) {
       unsupported(a, n->tok, "an untyped copy of a List or Map (`var b = a`)");
       return;
     }
+    if (init->kind == ND_MEMBER && !decl_type(n)) { /* C refuses its type too */
+      unsupported(a, n->tok, "an untyped copy of a List or Map field (`let r = s.xs`; "
+                             "write its type)");
+      return;
+    }
     gen_list(a, init);
     bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n\tstr\tx1, [x29, #%d]\n\tstr\tx2, [x29, #%d]\n",
          off, off + 8, off + 16);
@@ -6326,6 +6404,22 @@ static void gen_stmt_node(Asm *a, Node *n) {
           }
           bput(&a->text, "\tmov\tx3, x0\n\tldp\tx0, x1, [sp], #16\n");
           emit_array_copy_s(a, array_decl_len(a, fty), type_struct(a, slice_elem_type(fty)), 2);
+          return;
+        }
+        if (fty && (list_type_elem(fty) || map_type(fty))) {
+          /* `g.rows = xs`: the field takes the header, sharing the elements;
+           * the one it held is not freed (C's struct assignment neither) */
+          Node *rhs = n->kids[1];
+          if (n->tok.kind != TOK_EQ ||
+              !(list_type_elem(fty) ? list_elem(a, rhs) != NULL : is_map_expr(a, rhs))) {
+            unsupported(a, n->tok, "this assignment to a List or Map field");
+            return;
+          }
+          gen_list(a, rhs);
+          bput(&a->text, "\tstp\tx0, x1, [sp, #-16]!\n\tstr\tx2, [sp, #-16]!\n");
+          coll_field_addr(a, mem);
+          bput(&a->text, "\tldr\tx2, [sp], #16\n\tldp\tx3, x1, [sp], #16\n"
+                         "\tstr\tx3, [x0]\n\tstr\tx1, [x0, #8]\n\tstr\tx2, [x0, #16]\n");
           return;
         }
         if (fty && (fty->kind == ND_TYPE_ARRAY || fty->kind == ND_TYPE_SLICE ||
