@@ -940,8 +940,10 @@ struct Arm {
       }
       if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" ||
          op == ">=" || op == "&&" || op == "||" { return "bool" }
-      if self.isFloat(self.exprType(p, p.kid(i, 0))) ||
-         self.isFloat(self.exprType(p, p.kid(i, 1))) { return "f64" }
+      let fl = self.exprType(p, p.kid(i, 0))
+      let fr = self.exprType(p, p.kid(i, 1))
+      if fl == "f32" || fr == "f32" { return "f32" }   // `let q = one / three` is an f32
+      if self.isFloat(fl) || self.isFloat(fr) { return "f64" }
       return "i32"
     }
     return "i32"
@@ -1257,6 +1259,11 @@ struct Arm {
       io.println(format("Loptor{}:", id))
       return
     }
+    if self.isFloat(want) && !self.optSrc(p, i) && !self.isRefType(self.exprType(p, i)) {
+      self.genAs(p, i, want, "", io)              // `let o: f32? = 0.1` is an f32's 0.1
+      io.println("\tmov\tx1, #1")
+      return
+    }
     self.genExpr(p, i, io)
     if self.optSrc(p, i) { return }               // a call returning T?: x1 is set
     if self.isRefType(self.exprType(p, i)) {
@@ -1300,18 +1307,45 @@ struct Arm {
       self.genSwitch(p, v, want, io)
       return
     }
-    if p.nodes[v].kind == NK.arraylit { self.arrWant = elem }
+    // a constant that gets a float type gets it exactly, rounded once (§6):
+    // `let f: f32 = 0.1` is the f32 nearest 0.1, not the f64 nearest it. A
+    // plain integer literal converts (coerce), and a plain float one already
+    // loads as its f64.
+    let pk: NK = p.nodes[v].kind
+    if self.isFloat(want) && !(pk == NK.num && (want == "f64" || !self.isFloatLit(p.nodes[v].text))) {
+      if fcEval(p, v).ok {
+        var prec: i64 = 53
+        if want == "f32" { prec = 24 }
+        loadBits(fcFold(p, v, prec), io)
+        return
+      }
+    }
+    if pk == NK.arraylit { self.arrWant = elem }
     self.genExpr(p, v, io)
     self.coerce(p, v, want, io)
   }
-  // an integer constant adapts to a float target (Rect{ width: 3 }). Only a
-  // value KNOWN to be an integer converts: a lambda's result, which this
-  // backend does not type, is left as it is.
+  // x0 = the value in x0 (of node val), as the float `want`. An integer
+  // becomes that float (Rect{ width: 3 }) — rounded once, straight to an f32:
+  // through an f64 first, (2^24+1)*2^29 + 1 rounds twice, to the wrong
+  // neighbour — but only one KNOWN to be an integer: a lambda's result, which
+  // this backend does not type, is not. A float that is not an f32 already
+  // (an f64 constant, an if/switch whose branch is one) is rounded to one.
   func coerce(self: *Arm, p: *Parser, val: i32, want: string, io: Console) {
     if !self.isFloat(want) { return }
     let st = self.numType(p, val)
     if st == "" || self.isIntName(st) {
-      io.println("\tscvtf\td0, x0")
+      var cv = "scvtf"
+      if self.isU64(st) { cv = "ucvtf" }
+      if want == "f32" {
+        io.println(format("\t{}\ts0, x0", cv))
+        io.println("\tfcvt\td0, s0")
+      } else {
+        io.println(format("\t{}\td0, x0", cv))
+      }
+      io.println("\tfmov\tx0, d0")
+    } else if want == "f32" && st != "f32" {
+      io.println("\tfmov\td0, x0")
+      roundF32(io)
       io.println("\tfmov\tx0, d0")
     }
   }
@@ -1807,15 +1841,23 @@ struct Arm {
     loadBits(intLitChunks(lit), io)
   }
 
-  // x0 = x0 <op> x1 on doubles (values travel as bit patterns in x registers)
-  func binOpF(self: *Arm, op: string, io: Console) {
+  // x0 = x0 <op> x1 on floats (values travel as bit patterns in x registers).
+  // An f32 is held as the f64 of the same value, and an f32 operation's exact
+  // result rounded to an f64 and then to an f32 is the f32 nearest it (an
+  // f64's 53 bits are past 2*24+2), so `f32` rounds each result to single
+  // precision: the C backend's `float` answers, where 1.0e20 * 1.0e20 printed
+  // 1e+40 (an f32 overflows to inf) and (1/3) * 3 == 1 held.
+  func binOpF(self: *Arm, op: string, f32: bool, io: Console) {
     io.println("\tfmov\td0, x0")
     io.println("\tfmov\td1, x1")
-    if op == "+" { io.println("\tfadd\td0, d0, d1")  io.println("\tfmov\tx0, d0") }
-    else if op == "-" { io.println("\tfsub\td0, d0, d1")  io.println("\tfmov\tx0, d0") }
-    else if op == "*" { io.println("\tfmul\td0, d0, d1")  io.println("\tfmov\tx0, d0") }
-    else if op == "/" { io.println("\tfdiv\td0, d0, d1")  io.println("\tfmov\tx0, d0") }
-    else {
+    if op == "+" || op == "-" || op == "*" || op == "/" {
+      if op == "+" { io.println("\tfadd\td0, d0, d1") }
+      else if op == "-" { io.println("\tfsub\td0, d0, d1") }
+      else if op == "*" { io.println("\tfmul\td0, d0, d1") }
+      else { io.println("\tfdiv\td0, d0, d1") }
+      if f32 { roundF32(io) }
+      io.println("\tfmov\tx0, d0")
+    } else {
       io.println("\tfcmp\td0, d1")               // comparisons yield an integer 0/1
       if op == "==" { io.println("\tcset\tx0, eq") }
       else if op == "!=" { io.println("\tcset\tx0, ne") }
@@ -2212,23 +2254,25 @@ struct Arm {
       }
       let lt = self.exprType(p, p.kid(i, 0))
       let rt = self.exprType(p, p.kid(i, 1))
-      let flt = self.isFloat(lt) || self.isFloat(rt)
-      self.genExpr(p, p.kid(i, 0), io)
-      if flt && !self.isFloat(lt) {               // an int literal adapts to float
-        io.println("\tscvtf\td0, x0")
-        io.println("\tfmov\tx0, d0")
+      if self.isFloat(lt) || self.isFloat(rt) {
+        // an operand that is an f32 makes the other one (a constant) an f32
+        // and the operation single-precision (§6); an int literal adapts
+        var ft = "f64"
+        if self.numType(p, p.kid(i, 0)) == "f32" || self.numType(p, p.kid(i, 1)) == "f32" { ft = "f32" }
+        self.genAs(p, p.kid(i, 0), ft, "", io)
+        io.println("\tstr\tx0, [sp, #-16]!")     // push left
+        self.genAs(p, p.kid(i, 1), ft, "", io)
+        io.println("\tmov\tx1, x0")
+        io.println("\tldr\tx0, [sp], #16")        // pop left
+        self.binOpF(n.text, ft == "f32", io)
+        return
       }
+      self.genExpr(p, p.kid(i, 0), io)
       io.println("\tstr\tx0, [sp, #-16]!")     // push left
       self.genExpr(p, p.kid(i, 1), io)
-      if flt && !self.isFloat(rt) {
-        io.println("\tscvtf\td0, x0")
-        io.println("\tfmov\tx0, d0")
-      }
       io.println("\tmov\tx1, x0")
       io.println("\tldr\tx0, [sp], #16")        // pop left
-      if flt {
-        self.binOpF(n.text, io)
-      } else if self.isWrapOp(n.text) {
+      if self.isWrapOp(n.text) {
         self.binOp(n.text, io)
         self.wrapTo(self.wrapType(p, i), io)
       } else if self.isArith(n.text) {
@@ -2254,6 +2298,10 @@ struct Arm {
       }
       if self.isPrimType(n.text) && p.kidCount(i) == 1 {
         let ca = p.kid(i, 0)                       // explicit conversion T(x)
+        if self.isFloat(n.text) {
+          self.genAs(p, ca, n.text, "", io)        // f32(x) rounds to single precision
+          return
+        }
         self.genExpr(p, ca, io)
         self.convTo(p, i, n.text, self.numType(p, ca), self.isIntLitArg(p, ca), io)
         return
@@ -2726,7 +2774,7 @@ struct Arm {
   func augOp(self: *Arm, p: *Parser, i: i32, lv: i32, io: Console) {
     let op = p.nodes[i].text[0..<p.nodes[i].text.len - 1]
     if self.isFloat(self.exprType(p, lv)) {
-      self.binOpF(op, io)
+      self.binOpF(op, self.exprType(p, lv) == "f32" || self.numType(p, lv) == "f32", io)
       return
     }
     self.intOp(p, i, op, self.numType(p, lv), io)
@@ -4525,22 +4573,6 @@ struct Arm {
     if self.isIntName(t) && t != "char" { return t }
     return ""
   }
-  // §6, as in Go: an untyped float constant that meets an `f32` in a
-  // comparison, an arithmetic operation or `t op= v` becomes an `f32`, rounded
-  // to nearest, and the operation is single-precision: with `f: f32 = 0.1`,
-  // `f == 0.1` holds and `f * 0.1` rounds as an f32 product. Every float here
-  // is a double (see the `f32(…)` conversion), so `a + b == 0.3` would answer
-  // as f64s do: such a constant is refused, as is an integer constant an
-  // `f32` cannot hold exactly
-  func vF32Meet(self: *Arm, p: *Parser, k: i32, other: i32) {
-    if k < 0 || other < 0 || self.numType(p, other) != "f32" || self.numType(p, k) == "f32" { return }
-    if self.isFloatConst(p, k) {
-      self.bad(p, k, "a float constant meeting an `f32` (§6 makes it an `f32`; this backend keeps every float in double precision)")
-    } else if self.isConstInt(p, k) && (self.bigConst(p, k) || self.constInt(p, k) > 16777216 ||
-                                        self.constInt(p, k) < 0 - 16777216) {
-      self.bad(p, k, "an integer constant an `f32` cannot hold exactly, meeting an `f32` (this backend keeps every float in double precision)")
-    }
-  }
   // an untyped float constant: a float literal, `-` over one, or arithmetic
   // over constants with a float among them
   func isFloatConst(self: *Arm, p: *Parser, i: i32) -> bool {
@@ -5249,7 +5281,6 @@ struct Arm {
       if n.text != "<<=" && n.text != ">>=" {
         self.vInto(p, p.kid(i, 1), lvt)       // `a += b` is `a = a + b`
       }
-      if n.text != "=" && lvt == "f32" { self.vF32Meet(p, p.kid(i, 1), lv) }
       if n.text == "=" && p.nodes[lv].kind == NK.name && !self.isOptName(p.nodes[lv].text) {
         var tt = ""                            // the target's type: declared, or sure
         if self.hasName(self.explNames, p.nodes[lv].text) { tt = lvt }
@@ -5681,8 +5712,6 @@ struct Arm {
       let r0 = p.kid(i, 1)
       if self.isConstInt(p, r0) { self.vConstIn(p, r0, self.numType(p, l0)) }
       else if self.isConstInt(p, l0) { self.vConstIn(p, l0, self.numType(p, r0)) }
-      self.vF32Meet(p, l0, r0)
-      self.vF32Meet(p, r0, l0)
     }
     self.vExpr(p, p.kid(i, 0))
     self.vExpr(p, p.kid(i, 1))
@@ -5770,10 +5799,6 @@ struct Arm {
       let ct = self.exprType(p, p.kid(i, 0))
       if ct == "string" || self.isStructName(ct) || self.isEnumName(ct) {
         self.bad(p, i, format("converting a `{}` to `{}`", ct, n.text))
-      } else if n.text == "f32" {
-        // every float here is a double: f32(0.1) would keep precision an f32
-        // does not have, and compare equal to 0.1 where the C backend says no
-        self.bad(p, i, "converting to `f32` (this backend keeps every float in double precision)")
       } else if self.isFloat(ct) && !self.isFloat(n.text) {
         // the C backend truncates toward zero and range-checks the double;
         // that check is not here, and fcvtzs alone would saturate silently
@@ -7860,6 +7885,13 @@ func loadBits(ch: List<i64>, io: Console) {
   }
 }
 
+// d0 = d0 rounded to single precision, as an f64 again: an f32 is held as
+// the f64 of the same value
+func roundF32(io: Console) {
+  io.println("\tfcvt\ts0, d0")
+  io.println("\tfcvt\td0, s0")
+}
+
 // the wider of two float types a value may meet at ("" for none)
 func floatJoin(a: string, b: string) -> string {
   if a == "f32" || b == "f32" { return "f32" }
@@ -8461,11 +8493,16 @@ test "T(x) is checked like the C backend; wrapTruncate keeps the low bits" {
   var io2 = FakeConsole{}
   emitAsm("func run() -> i32 { let a = u8(200)\n return 0 }", io2)
   assert(!io2.out.contains("does not fit"))
-  // a float source has no range check here, and f32 has no single precision
+  // a float source has no range check here; f32(x) of an f64 rounds to one
   var p = newParser("func run() -> i32 { let f = 2.5\n let a = i32(f)\n let b = f32(f)\n return 0 }")
   let root = p.program()
   let errs = checkProgram(&p, root, false, false)
-  assert(errs.len == 2)
+  assert(errs.len == 1)
+  var io3 = FakeConsole{}
+  emitAsm("func run() -> i32 { let f = 2.5\n let b = f32(f)\n let c = f32(7)\n return 0 }", io3)
+  assert(io3.out.contains("fcvt\ts0, d0"))      // to single precision…
+  assert(io3.out.contains("fcvt\td0, s0"))      // …held as the f64 of that value
+  assert(io3.out.contains("scvtf\ts0, x0"))     // an integer rounds once, to an f32
 }
 
 test "requires is an entry assertion; error.Variant is a value" {
@@ -8706,8 +8743,9 @@ test "a char literal is never mistaken for a float (its text holds a dot)" {
 test "untyped int literals adapt to float targets (fields, args, returns)" {
   var io = FakeConsole{}
   emitAsm("struct R { w: f32, h: f32\n func area(self) -> f32 { return self.w * self.h }\n func scale(self: *R, k: f32) { self.w = self.w * k } }\nfunc run() -> i32 { var r = R{ w: 3, h: 4 }\n r.scale(2)\n return 0 }", io)
-  assert(io.out.contains("scvtf\td0, x0"))       // 3, 4 and the argument 2 are promoted
+  assert(io.out.contains("scvtf\ts0, x0"))       // 3, 4 and the argument 2 become f32s
   assert(io.out.contains("fmul\td0, d0, d1"))
+  assert(io.out.contains("fcvt\ts0, d0"))        // and an f32 product is rounded to one
 }
 
 test "an unannotated `self` receiver takes the enclosing struct's type" {
@@ -8740,7 +8778,7 @@ test "a bool prints as true/false, not 1/0" {
 
 test "tagged unions: construction, tag match, and payload binding" {
   var io = FakeConsole{}
-  // f64 payloads: `3.14 * r` on an f32 is refused here (§6 makes 3.14 an f32)
+  // f64 payloads (an f32 one is in examples/geometry.opo)
   emitAsm("enum G {\n circle(radius: f64)\n rect(width: f64, height: f64)\n}\nfunc areaOf(g: G) -> f64 { return switch g {\n circle(r) => 3.14 * r * r\n rect(w, h) => w * h\n } }\nfunc run() -> i32 { let c = G.circle(radius: 2)\n return 0 }", io)
   assert(io.out.contains("mov\tx0, #24"))       // (1 tag + widest payload 2) * 8
   assert(io.out.contains("str\tx1, [x2]"))      // the tag goes first
@@ -8751,7 +8789,7 @@ test "tagged unions: construction, tag match, and payload binding" {
 test "labelled call arguments drop the label" {
   var io = FakeConsole{}
   emitAsm("enum G { circle(radius: f32) }\nfunc run() -> i32 { let c = G.circle(radius: 2)\n return 0 }", io)
-  assert(io.out.contains("scvtf\td0, x0"))      // the literal 2 reaches the f32 field
+  assert(io.out.contains("scvtf\ts0, x0"))      // the literal 2 reaches the f32 field
 }
 
 test "fs.writeBytes emits a binary file (the toolchain needs to write bytes)" {

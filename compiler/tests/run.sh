@@ -3061,9 +3061,9 @@ PROG
     printf "  FAIL  self-hosted aarch64 defer: got '%s'\n" "$dfout"; status=1
   fi
   # the canonical error-handling and defer examples, compiled by the SELF-HOSTED
-  # backend, must produce exactly what the C compiler produces. (geometry.opo is
-  # refused since §6 made `3.14159 * r` an f32 product: see the f32 section.)
-  for ex in hello fib rect colors optionals errors defer; do
+  # backend, must produce exactly what the C compiler produces (geometry.opo's
+  # `3.14159 * r * r` is an f32 product, rounded as one)
+  for ex in hello fib rect colors optionals errors defer geometry; do
     ./build/opo run selfhost/codegen_arm.opo "../examples/$ex.opo" > "$SCRATCH/opo_arm_ex.s" 2>/dev/null || true
     clang $SCRATCH/opo_arm_ex.s -o $SCRATCH/opo_arm_exbin 2>/dev/null
     set +e
@@ -3187,10 +3187,10 @@ fi
 echo
 echo "== self-hosted aarch64 assembler (opossum, no external assembler) =="
 asmt=$(./build/opo test selfhost/assembler.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$asmt" = "12" ]; then
-  printf "  ok    selfhost/assembler.opo — encoder, operands, sections, IEEE-754 doubles, bitwise, w-forms, sign extensions, msr/mrs/isb, refusals (12)\n"
+if [ "$asmt" = "13" ]; then
+  printf "  ok    selfhost/assembler.opo — encoder, operands, sections, IEEE-754 doubles, bitwise, w-forms, sign extensions, f32 conversions, msr/mrs/isb, refusals (13)\n"
 else
-  printf "  FAIL  selfhost/assembler.opo tests: %s/12 passed\n" "$asmt"; status=1
+  printf "  FAIL  selfhost/assembler.opo tests: %s/13 passed\n" "$asmt"; status=1
 fi
 # 32-bit loads and stores: the size field and the offset scale both come from the
 # `w` operand. They used to be taken from the x form, so `ldr w0, [x9]` assembled
@@ -21593,31 +21593,24 @@ if grep -qF "opo_f32big.opo:5:8: $f32bm" $SCRATCH/f32big.txt && grep -qF "opo_f3
 else
   printf "  FAIL  f32 overflow: %s\n" "$(tr '\n' ' ' < $SCRATCH/f32big.txt)"; status=1
 fi
-# The self-hosted backend keeps every float in double precision, so it cannot
-# make 0.1 an f32 (it already refuses `f32(x)` for that reason): where a float
-# constant meets an f32 it refuses, at the constant, rather than answer as f64s
-# do (`a + b == 0.3` was false there). Handing a constant to an f32 parameter
-# and back still round-trips. examples/geometry.opo (`3.14159 * r * r`) is
-# refused with it.
-shf32msg='error[E9001]: self-hosted backend does not support a float constant meeting an `f32` (§6 makes it an `f32`; this backend keeps every float in double precision) yet'
+# The self-hosted backend holds an f32 as the f64 of the same value and rounds
+# each f32 result to single precision, and a float constant that meets an f32
+# is folded exactly and rounded once, to the nearest f32: the program above
+# answers there as in C, but for its two switches (a float pattern is still
+# E9001 there). It was E9001 at each constant, and before that `a + b == 0.3`
+# printed false. examples/geometry.opo runs again.
+sed '15,19d' $SCRATCH/opo_f32c.opo > $SCRATCH/opo_f32c_sh.opo
 set +e
-./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_f32c.opo > $SCRATCH/opo_f32c_sh.s 2> $SCRATCH/opo_f32c_sh.err
+./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_f32c_sh.opo > $SCRATCH/opo_f32c_sh.s 2> $SCRATCH/opo_f32c_sh.err
 shf32rc=$?
-./build/opo run selfhost/codegen_arm.opo ../examples/geometry.opo > $SCRATCH/opo_geo_sh.s 2> $SCRATCH/opo_geo_sh.err
-shgeorc=$?
 set -e
-if [ "$shf32rc" -ne 0 ] && [ ! -s $SCRATCH/opo_f32c_sh.s ] &&
-   grep -qF "opo_f32c.opo:6:16: $shf32msg" $SCRATCH/opo_f32c_sh.err &&
-   grep -qF "opo_f32c.opo:10:15: $shf32msg" $SCRATCH/opo_f32c_sh.err &&
-   grep -qF "opo_f32c.opo:13:8: $shf32msg" $SCRATCH/opo_f32c_sh.err &&
-   grep -qF "opo_f32c.opo:25:20: $shf32msg" $SCRATCH/opo_f32c_sh.err &&
-   [ "$shgeorc" -ne 0 ] && [ ! -s $SCRATCH/opo_geo_sh.s ] &&
-   grep -qF "geometry.opo:13:23: $shf32msg" $SCRATCH/opo_geo_sh.err &&
-   grep -qF "geometry.opo:15:23: $shf32msg" $SCRATCH/opo_geo_sh.err; then
-  printf "  ok    self-hosted: a float constant meeting an f32 is E9001 at the constant (==, *, +=, a + b == 0.3, geometry.opo)\n"
+clang $SCRATCH/opo_f32c_sh.s -o $SCRATCH/opo_f32c_sh 2>/dev/null || true
+shf32got=$($SCRATCH/opo_f32c_sh 2>&1 | tr '\n' '|') || true
+if [ "$shf32rc" = "0" ] && [ "$shf32got" = "true|false|false|false|true|0.01|true|true|0.1|true|true|true|true|" ]; then
+  printf "  ok    self-hosted: f32 == 0.1 holds, > 0.1 does not; * 0.1, += 0.1, an argument, a return and a + b == 0.3 are f32\n"
 else
-  printf "  FAIL  self-hosted f32 constants: rc %s '%s' / geometry rc %s '%s'\n" "$shf32rc" \
-    "$(head -3 $SCRATCH/opo_f32c_sh.err | tr '\n' ' ')" "$shgeorc" "$(tr '\n' ' ' < $SCRATCH/opo_geo_sh.err)"; status=1
+  printf "  FAIL  self-hosted f32 constants: rc %s, got '%s' (%s)\n" "$shf32rc" "$shf32got" \
+    "$(head -3 $SCRATCH/opo_f32c_sh.err | tr '\n' ' ')"; status=1
 fi
 if command -v clang >/dev/null 2>&1; then
   printf 'profile app\nfunc takesF32(x: f32) -> f32 { return x }\nfunc main(ctx: Context) {\n  let f: f32 = 0.1\n  println(takesF32(0.1))\n  println(takesF32(0.1) == f)\n  println(takesF32(f))\n}\n' > $SCRATCH/opo_f32rt.opo
@@ -21630,6 +21623,144 @@ if command -v clang >/dev/null 2>&1; then
   else
     printf "  FAIL  self-hosted takesF32(0.1): got '%s', C '%s'\n" "$f32rtsh" "$f32rtc"; status=1
   fi
+fi
+# f32 is single precision in the self-hosted backend: every f32 value is
+# held as the f64 of the same value, each + - * / on f32s is rounded to an
+# f32 (fcvt s, d then d, s), an integer converts with one rounding (scvtf s)
+# and f32(x) of an f64 rounds. It computed in double precision: 1.0e20 * 1.0e20
+# printed 1e+40, f64(one / three) * 3.0 was 1.0, and 16777216 + 1 16777217.
+cat > $SCRATCH/f28_f32.opo <<'PROG'
+profile app
+func main(ctx: Context) {
+  let t: f32 = 1.0e20
+  println(t * t)
+  let one: f32 = 1.0
+  let three: f32 = 3.0
+  let q: f32 = one / three
+  println(q * three == one)
+  println(f64(q) * 3.0 == 1.0)
+  var g: f32 = 16777216
+  g += 1
+  println(g == 16777216)
+  let big: i64 = 16777217
+  println(f32(big) == 16777216)
+  let d: f64 = 0.1
+  println(f32(d) == 0.1)
+  println(f64(f32(d)) == d)
+  let h: f32 = -0.1
+  println(-h == 0.1)
+  let xs: [3]f32 = [0.1, 0.2, 0.3]
+  println(xs[0] + xs[1] == xs[2])
+  let s: f32 = 0.1 + 0.2
+  println(s == 0.3)
+  println(q)
+}
+PROG
+sh_runs f32 'inf|true|false|true|true|true|false|true|true|true|0.333333|'
+sh_same f32
+# `let q = one / three` over two f32s is an f32 too, so (1/3) * 3 rounds to
+# 1 as an f32 product. (The C backend, and opo native and obj, declare that
+# q a double — `double q = (one / three);` — and answer false: reported.)
+printf 'profile app\nfunc main(ctx: Context) {\n  let one: f32 = 1.0\n  let three: f32 = 3.0\n  let q = one / three\n  println(q * three == one)\n  println(f64(q) * 3.0 == 1.0)\n}\n' > $SCRATCH/f28_f32q.opo
+sh_runs f32q 'true|false|'
+# a sweep against C's float: + - * / on 480 pairs of f32s (a third of them
+# ties, which round to even), i64 to f32 conversions that an f64 on the way
+# would round twice, and f64 to f32 at midpoints and a hair either side. A
+# C program writes the opossum one, with C's answers in it.
+cat > $SCRATCH/f28_f32gen.c <<'CGEN'
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include <math.h>
+static uint64_t s = 88172645463325252ull;
+static uint32_t rnd(void) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return (uint32_t)(s >> 11); }
+static float mk(uint32_t sign, int e, uint32_t m) {   /* m: 23 fraction bits */
+  uint32_t b = (sign << 31) | ((uint32_t)(e + 127) << 23) | (m & 0x7fffff);
+  float f; memcpy(&f, &b, 4); return f;
+}
+static float rf(void) { return mk(rnd() & 1, (int)(rnd() % 41) - 20, rnd()); }
+int main(void) {
+  int n = 0;
+  printf("profile app\nfunc check(k: i64, ok: bool) { if !ok { println(k) } }\n");
+  printf("func main(ctx: Context) {\n  var a: f32 = 0\n  var b: f32 = 0\n  var n: i64 = 0\n  var d: f64 = 0\n");
+  for (int i = 0; i < 480; i++) {
+    int op = i % 4, kind = (i / 4) % 3;
+    float a = rf(), b = rf();
+    if (kind == 1 && op < 2) {          /* a +- half an ulp (or 3 halves): a tie */
+      int e = (int)(rnd() % 41) - 20;
+      a = mk(rnd() & 1, e, rnd());
+      b = mk(rnd() & 1, e - 24, 0);
+      if (rnd() & 1) b = b * 3.0f;
+    } else if (kind == 1 && op == 2) {  /* m * 1.5 with 3m of 25 bits: a tie */
+      uint32_t m = (1u << 23) + rnd() % ((1u << 24) * 2 / 3 - (1u << 23));
+      m |= 1;
+      a = mk(rnd() & 1, (int)(rnd() % 21) - 10, m);
+      b = mk(rnd() & 1, (int)(rnd() % 21) - 10, 1u << 22);
+    }
+    float r = op == 0 ? a + b : op == 1 ? a - b : op == 2 ? a * b : a / b;
+    printf("  a = %.9g\n  b = %.9g\n  check(%d, a %c b == %.9g)\n", a, b, n, "+-*/"[op], r);
+    n++;
+  }
+  int64_t ints[] = { 16777217, 9007199791611905LL, -9007199791611905LL, 9007199254740993LL,
+                     4611686293305294849LL, 123456789, -2147483647, 9223372036854775807LL };
+  for (int i = 0; i < 8; i++) {
+    printf("  n = %lld\n  check(%d, f32(n) == %.9g)\n", (long long)ints[i], n, (float)ints[i]);
+    n++;
+  }
+  for (int i = 0; i < 40; i++) {
+    float lo = mk(rnd() & 1, (int)(rnd() % 41) - 20, rnd());
+    float hi = nextafterf(lo, lo > 0 ? 1e30f : -1e30f);
+    double mid = ((double)lo + (double)hi) / 2;
+    double d = i % 3 == 0 ? mid : i % 3 == 1 ? nextafter(mid, 1e300) : nextafter(mid, -1e300);
+    printf("  d = %.17g\n  check(%d, f32(d) == %.9g)\n", d, n, (float)d);
+    n++;
+  }
+  printf("  println(%d)\n}\n", n);
+  return 0;
+}
+CGEN
+if command -v clang >/dev/null 2>&1 && clang $SCRATCH/f28_f32gen.c -o $SCRATCH/f28_f32gen -lm 2>/dev/null; then
+  $SCRATCH/f28_f32gen > $SCRATCH/f28_f32sw.opo
+  sh_runs f32sw '528|'
+  sh_same f32sw
+else
+  printf "  --    skipped the f32 sweep (no clang)\n"
+fi
+# the instructions f32 adds (fcvt both ways, scvtf/ucvtf to an S register)
+# assemble to clang's words in a whole program, which then answers right
+cat > $SCRATCH/opo_shf32.opo <<'SHF32EOF'
+profile core
+func half(x: f32) -> f32 { return x / 2.0 }
+func main() {
+  let n: i64 = 16777217
+  let u: u64 = 4000000001
+  let d: f64 = 0.1
+  if half(f32(n)) * 2.0 == 16777216 { println("i64 to f32 ok") }
+  if f32(u) == 4000000000 { println("u64 to f32 ok") }
+  if f32(d) == 0.1 { println("f64 to f32 ok") }
+}
+SHF32EOF
+if command -v clang >/dev/null 2>&1 && command -v otool >/dev/null 2>&1; then
+  rm -f $SCRATCH/opo_shf32.bin
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_shf32.opo > $SCRATCH/opo_shf32.s 2>/dev/null || true
+  ./build/opo run selfhost/assembler.opo $SCRATCH/opo_shf32.s $SCRATCH/opo_shf32.bin >/dev/null 2>&1 || true
+  clang -c $SCRATCH/opo_shf32.s -o $SCRATCH/opo_shf32.o 2>/dev/null || true
+  od -An -tx4 -v $SCRATCH/opo_shf32.bin 2>/dev/null | tr -s ' ' '\n' | grep -v '^$' > $SCRATCH/opo_shf32_ours.txt || true
+  otool -s __TEXT __text $SCRATCH/opo_shf32.o 2>/dev/null | tail -n +3 | awk '{for(i=2;i<=NF;i++) print $i}' > $SCRATCH/opo_shf32_clang.txt
+  clang $SCRATCH/opo_shf32.s -o $SCRATCH/opo_shf32_run 2>/dev/null || true
+  shf32out=$($SCRATCH/opo_shf32_run 2>&1 | tr '\n' '|') || true
+  if grep -q 'fcvt	s0, d0' $SCRATCH/opo_shf32.s && grep -q 'fcvt	d0, s0' $SCRATCH/opo_shf32.s && \
+     grep -q 'scvtf	s0, x0' $SCRATCH/opo_shf32.s && grep -q 'ucvtf	s0, x0' $SCRATCH/opo_shf32.s && \
+     [ -s $SCRATCH/opo_shf32_ours.txt ] && diff -q $SCRATCH/opo_shf32_ours.txt $SCRATCH/opo_shf32_clang.txt >/dev/null 2>&1 && \
+     [ "$shf32out" = "i64 to f32 ok|u64 to f32 ok|f64 to f32 ok|" ]; then
+    printf "  ok    our assembler matches clang on fcvt s/d and scvtf/ucvtf s in a whole f32 program (%s words), which answers right\n" \
+           "$(wc -l < $SCRATCH/opo_shf32_ours.txt | tr -d ' ')"
+  else
+    printf "  FAIL  f32 program: assembler.opo %s, output '%s'\n" \
+           "$([ -s $SCRATCH/opo_shf32.bin ] && echo 'differs from clang' || echo 'refused it')" "$shf32out"; status=1
+  fi
+else
+  printf "  --    skipped the f32 byte comparison (no clang/otool)\n"
 fi
 
 echo
