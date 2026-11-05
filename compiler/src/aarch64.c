@@ -169,6 +169,7 @@ typedef struct {
   Node *cur_ret_type; /* ...its declared return type node (NULL if none) */
   long long cur_sret; /* ...N when it returns `[N]T` into the caller's storage */
   StructI *cur_sret_s; /* ...the struct it returns into the caller's storage */
+  int cur_sret_opt;    /* ...as an `S?`: the struct there when x0 (presence) is 1 */
   Node *cur_fn;       /* ...and its declaration */
   int cur_throws;    /* ...is a throwing fn (returns err in x0, value in x1) */
   Node *defers[64];  /* deferred statements registered in the current function */
@@ -230,6 +231,9 @@ typedef struct {
   Token lelemst[MAXLOCAL];
   int larrbase[MAXLOCAL];  /* OWN_ARRAY: the elements' byte offset in the slot */
   Token loptn[MAXLOCAL];   /* an optional local's payload numeric type */
+  /* an `S?` local, S a struct: {has, S's words inline}; the payload's strings
+   * (OWN_OPTSTRUCT) are its own, and zero while it is absent */
+  Token loptst[MAXLOCAL];
   Node *loptt[MAXLOCAL];   /* ...and its payload type node (NULL if unknown) */
   long long larr[MAXLOCAL]; /* N when the local holds a `[N]T` value (an array,
                              * not a slice view): a copy copies its elements */
@@ -304,7 +308,7 @@ enum { SM_OWN, SM_BORROW, SM_RAW };
 #define GLOB_OFF (-0x40000000)
 /* OWN_ARRAY: `larr` elements of struct `lelemst`, at `larrbase`, each owning
  * its strings (a `[N]string`'s elements are never released, as before) */
-enum { OWN_NONE, OWN_STR, OWN_OPTSTR, OWN_STRUCT, OWN_ARRAY };
+enum { OWN_NONE, OWN_STR, OWN_OPTSTR, OWN_STRUCT, OWN_ARRAY, OWN_OPTSTRUCT };
 
 static int name_is(Token t, const char *w) {
   size_t l = strlen(w);
@@ -396,6 +400,7 @@ static int decl_add(Asm *a, Node *decl, Token name, int slots, Token stype, int 
   a->lelemst[a->nlocals] = (Token){0};
   a->larrbase[a->nlocals] = 0;
   a->loptn[a->nlocals] = (Token){0};
+  a->loptst[a->nlocals] = (Token){0};
   a->loptt[a->nlocals] = NULL;
   a->ldecl[a->nlocals] = decl;
   a->lptrt[a->nlocals] = NULL;
@@ -965,6 +970,7 @@ static int struct_owns_strings(Asm *a, StructI *s) {
 /* the struct type of a struct value that is not a name (expr_struct handles
  * those): a struct literal, or a field of struct type */
 static StructI *call_ret_struct(Asm *a, Node *call);
+static StructI *opt_struct(Asm *a, Node *n);
 static StructI *slice_elem_struct(Asm *a, Node *n);
 static Token value_struct(Asm *a, Node *n) {
   if (n->kind == ND_STRUCTLIT && n->nkids > 0 && struct_find(a, n->kids[0]->tok))
@@ -980,6 +986,10 @@ static Token value_struct(Asm *a, Node *n) {
   if ((n->kind == ND_TRY || n->kind == ND_CATCH) && n->nkids) { /* `try mk()`, `mk() catch …` */
     StructI *cs = call_ret_struct(a, n->kids[0]);
     return cs ? cs->name : (Token){0};
+  }
+  if (n->kind == ND_ORELSE && n->nkids) { /* `f() orelse S{…}` on an `S?` */
+    StructI *os = opt_struct(a, n->kids[0]);
+    return os ? os->name : (Token){0};
   }
   if (n->kind == ND_MEMBER) {
     StructI *bs = struct_find(a, expr_struct(a, n->kids[0]));
@@ -1532,10 +1542,38 @@ static StructI *call_ret_struct(Asm *a, Node *call) {
   return type_struct(a, call->kids[0]->kind == ND_IDENT ? func_ret_type(a, call)
                                                         : method_ret_type(a, call));
 }
+/* S when type `t` is `S?`, S a struct; NULL for anything else */
+static StructI *opt_struct_type(Asm *a, Node *t) {
+  return type_is_optional(t) && t->nkids ? type_struct(a, t->kids[0]) : NULL;
+}
+/* The struct a call returns as an `S?`, or NULL. Its result goes the way a
+ * struct result does, into the call site's slots (their address in x8), and
+ * x0 says whether it is there: the callee writes the struct and returns 1, or
+ * returns 0 (null) and writes nothing. */
+static StructI *call_opt_struct(Asm *a, Node *call) {
+  if (!call || call->kind != ND_CALL) return NULL;
+  return opt_struct_type(a, call->kids[0]->kind == ND_IDENT ? func_ret_type(a, call)
+                                                            : method_ret_type(a, call));
+}
+/* the struct of an `S?`-valued expression — an `S?` local, a call returning
+ * one — or NULL. gen_optional gives it as x0 = present, x1 = the address of
+ * the struct (the local's payload words, the call site's slots). */
+static StructI *opt_struct(Asm *a, Node *n) {
+  if (!n) return NULL;
+  if (n->kind == ND_IDENT) {
+    int i = local_idx(a, n->tok);
+    return i >= 0 && a->lopt[i] ? struct_find(a, a->loptst[i]) : NULL;
+  }
+  return call_opt_struct(a, n);
+}
 /* point x8 at the call site's result storage (just before the `bl`) */
 static void emit_sret_x8(Asm *a, Node *call) {
-  if (!call_sret_len(a, call) && !call_ret_struct(a, call)) return;
+  if (!call_sret_len(a, call) && !call_ret_struct(a, call) && !call_opt_struct(a, call)) return;
   int li = decl_find(a, call, sret_name());
+  if (li < 0) { /* no slots of its own: x8 would point at some other local's */
+    unsupported(a, call->tok, "this call here (its result has no storage)");
+    return;
+  }
   bfmt(&a->text, "\tadd\tx8, x29, #%d\n", loff(a, li));
 }
 static void emit_struct_release(Asm *a, StructI *s);
@@ -1544,6 +1582,7 @@ static void emit_local_release(Asm *a, int li);
  * strings) runs again: its slots give up the strings the last result held */
 static void call_sret_release(Asm *a, Node *call) {
   StructI *rs = call_ret_struct(a, call);
+  if (!rs) rs = call_opt_struct(a, call); /* null left the slots zero */
   int li = (rs || call_sret_len(a, call)) ? decl_find(a, call, sret_name()) : -1;
   if (li < 0 || a->lown[li] == OWN_NONE) return;
   if (a->lown[li] == OWN_ARRAY) { emit_local_release(a, li); return; }
@@ -2404,7 +2443,36 @@ static void gen_struct_try(Asm *a, Node *n);
  * the field's offset), or a struct literal, built in frame slots of its own
  * (the strings it held from the last time it ran released first). */
 static void list_elem_addr(Asm *a, Node *n);
+/* an `orelse` default that leaves instead of giving a value (`throw`,
+ * `unreachable`): it runs as a statement where the optional is absent, as C's
+ * does */
+static void gen_optional(Asm *a, Node *n);
+static int orelse_diverts(Node *def) {
+  return def->kind == ND_THROW || def->kind == ND_UNREACHABLE || def->kind == ND_RETURN;
+}
+static void gen_stmt(Asm *a, Node *n);
+static void gen_divert(Asm *a, Node *def) {
+  if (def->kind == ND_UNREACHABLE) gen_expr(a, def); /* its trap */
+  else gen_stmt(a, def);
+}
 static void load_struct_addr(Asm *a, Node *n) {
+  if (n->kind == ND_ORELSE && opt_struct(a, n->kids[0])) {
+    /* `f() orelse S{…}`: the payload's address when it is there, else the
+     * default's (a literal built in slots of its own); the user copies it */
+    StructI *os = opt_struct(a, n->kids[0]);
+    Node *def = n->kids[1];
+    int dl = a->label++, end = a->label++;
+    if (!orelse_diverts(def) && struct_find(a, expr_struct(a, def)) != os) {
+      unsupported(a, def->tok, "this `orelse` value for a struct");
+      return;
+    }
+    gen_optional(a, n->kids[0]); /* x0 = has, x1 = &S */
+    bfmt(&a->text, "\tcbz\tx0, Lor%d\n\tmov\tx0, x1\n\tb\tLor%d\nLor%d:\n", dl, end, dl);
+    if (orelse_diverts(def)) gen_divert(a, def);
+    else load_struct_addr(a, def);
+    bfmt(&a->text, "Lor%d:\n", end);
+    return;
+  }
   if (n->kind == ND_INDEX && n->nkids > 1 && n->kids[1]->kind != ND_RANGE &&
       list_elem(a, n->kids[0]) && expr_struct(a, n).len) { /* in a List<S>'s storage */
     list_elem_addr(a, n);
@@ -3474,25 +3542,31 @@ static StructI *method_opt_ret(Asm *a, Node *call, int *mi) {
 static void gen_method_call(Asm *a, Node *call); /* fwd */
 static void gen_str_method(Asm *a, Node *call);
 
-/* evaluate an optional-valued expression: presence flag → x0, payload → x1 */
+/* evaluate an optional-valued expression: presence flag → x0, payload → x1
+ * (an `S?`'s payload is a struct: x1 is its address, see opt_struct) */
 static void gen_optional(Asm *a, Node *n) {
   if (n->kind == ND_NULLLIT) { bput(&a->text, "\tmov\tx0, #0\n"); return; }
   if (n->kind == ND_IDENT) {
     int i = local_idx(a, n->tok);
     if (i >= 0 && a->lopt[i]) {
       bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n", a->offs[i]);      /* has */
-      bfmt(&a->text, "\tldr\tx1, [x29, #%d]\n", a->offs[i] + 8);  /* val */
+      if (a->loptst[i].len) bfmt(&a->text, "\tadd\tx1, x29, #%d\n", a->offs[i] + 8); /* &S */
+      else bfmt(&a->text, "\tldr\tx1, [x29, #%d]\n", a->offs[i] + 8);  /* val */
       return;
     }
   }
   if (n->kind == ND_CALL && n->kids[0]->kind == ND_IDENT && local_idx(a, n->kids[0]->tok) < 0 &&
       func_returns_opt(a, n->kids[0]->tok)) {
     gen_call_func(a, n); /* convention: returns has in x0, val in x1 */
+    if (call_opt_struct(a, n)) /* ...an `S?` the struct in this call's slots */
+      bfmt(&a->text, "\tadd\tx1, x29, #%d\n", loff(a, decl_find(a, n, sret_name())));
     return;
   }
   int mi;
   if (method_opt_ret(a, n, &mi)) { /* a method returns it the same way */
     gen_method_call(a, n);
+    if (call_opt_struct(a, n))
+      bfmt(&a->text, "\tadd\tx1, x29, #%d\n", loff(a, decl_find(a, n, sret_name())));
     return;
   }
   if (str_method_res(a, n) == SR_OPT) { gen_str_method(a, n); return; }
@@ -5608,6 +5682,10 @@ static void gen_expr_node(Asm *a, Node *n) {
       return;
     }
     case ND_ORELSE: { /* opt orelse default → present ? opt.val : default */
+      if (opt_struct(a, n->kids[0])) { /* its words: its users take its address */
+        unsupported(a, n->tok, "a struct value here");
+        return;
+      }
       int def = a->label++, end = a->label++;
       /* an f32?/f64? payload word holds a double's bits: the result is in d0 */
       int isf = expr_type(a, n) == T_FLOAT;
@@ -5620,7 +5698,8 @@ static void gen_expr_node(Asm *a, Node *n) {
       if (sown && (n->kids[0]->kind != ND_CALL || is_map_get(a, n->kids[0]))) emit_retain(a);
       bfmt(&a->text, "\tb\tLor%d\n", end);
       bfmt(&a->text, "Lor%d:\n", def);
-      if (sown) nstr_own(a, n->kids[1]);
+      if (orelse_diverts(n->kids[1])) gen_divert(a, n->kids[1]); /* never comes back */
+      else if (sown) nstr_own(a, n->kids[1]);
       else
       gen_as(a, n->kids[1], isf ? T_FLOAT : T_INT);
       bfmt(&a->text, "Lor%d:\n", end);
@@ -5838,6 +5917,57 @@ static void gen_optstr_store(Asm *a, Node *rhs, int off) {
   bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tbl\t_opo_str_release\nLown%d:\n", off + 8, sk);
   bput(&a->text, "\tldp\tx0, x1, [sp], #16\n");
   bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n\tstr\tx1, [x29, #%d]\n", off, off + 8);
+}
+
+static void gen_struct_build(Asm *a, StructI *s, Node *lit);
+/* An `S?` local (`loptst`) takes a new value: null; another `S?` (copied whole
+ * when present); or a struct value, present. Its payload owns its strings
+ * (OWN_OPTSTRUCT): the new ones are retained before the old ones go, and an
+ * absent payload is zero. `inplace`: a literal is built straight into the
+ * payload (a declaration's, whose literal has no slots of its own). */
+static void gen_optstruct_store(Asm *a, int li, Node *rhs, int inplace) {
+  StructI *os = struct_find(a, a->loptst[li]);
+  int off = a->offs[li], own = a->lown[li] == OWN_OPTSTRUCT;
+  if (!rhs || rhs->kind == ND_NULLLIT) {
+    if (own) {
+      bfmt(&a->text, "\tadd\tx0, x29, #%d\n", off + 8);
+      emit_struct_release(a, os); /* zeroes them */
+    }
+    bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", off);
+    return;
+  }
+  if (opt_struct(a, rhs) == os) {
+    int abs = a->label++, done = a->label++;
+    gen_optional(a, rhs); /* x0 = has, x1 = &S */
+    bfmt(&a->text, "\tcbz\tx0, Los%d\n", abs);
+    bfmt(&a->text, "\tmov\tx0, x1\n\tadd\tx1, x29, #%d\n", off + 8);
+    emit_struct_copy(a, os, own);
+    bfmt(&a->text, "\tmov\tx9, #1\n\tstr\tx9, [x29, #%d]\n\tb\tLos%d\nLos%d:\n", off, done, abs);
+    if (own) {
+      bfmt(&a->text, "\tadd\tx0, x29, #%d\n", off + 8);
+      emit_struct_release(a, os);
+    }
+    bfmt(&a->text, "\tstr\txzr, [x29, #%d]\nLos%d:\n", off, done);
+    return;
+  }
+  if (struct_find(a, expr_struct(a, rhs)) != os) {
+    unsupported(a, rhs->tok, "this value for an optional struct");
+    return;
+  }
+  if (inplace && rhs->kind == ND_STRUCTLIT) {
+    if (own) {
+      bfmt(&a->text, "\tadd\tx0, x29, #%d\n", off + 8);
+      emit_struct_release(a, os);
+    }
+    bfmt(&a->text, "\tadd\tx0, x29, #%d\n\tstr\tx0, [sp, #-16]!\n", off + 8);
+    gen_struct_build(a, os, rhs);
+    bput(&a->text, "\tadd\tsp, sp, #16\n");
+  } else {
+    load_struct_addr(a, rhs);
+    bfmt(&a->text, "\tadd\tx1, x29, #%d\n", off + 8);
+    emit_struct_copy(a, os, own);
+  }
+  bfmt(&a->text, "\tmov\tx9, #1\n\tstr\tx9, [x29, #%d]\n", off);
 }
 
 /* zero n words from the address in x1 (clobbers x2, x4) */
@@ -6234,6 +6364,7 @@ static void gen_vardecl(Asm *a, Node *n, int li) {
   if (type_is_optional(dtype) || (init && init->kind == ND_NULLLIT) ||
       (li >= 0 && a->lopt[li])) {
     int off = loff(a, li);
+    if (li >= 0 && a->loptst[li].len) { gen_optstruct_store(a, li, init, 1); return; }
     if (li >= 0 && a->lown[li] == OWN_OPTSTR) { gen_optstr_store(a, init, off); return; }
     if (!init || init->kind == ND_NULLLIT) {
       bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", off);
@@ -6544,6 +6675,10 @@ static void gen_stmt_node(Asm *a, Node *n) {
         gen_optstr_store(a, n->kids[1], off);
         return;
       }
+      if (li >= 0 && a->loptst[li].len && n->tok.kind == TOK_EQ) {
+        gen_optstruct_store(a, li, n->kids[1], 0);
+        return;
+      }
       if (li >= 0 && a->lopt[li] && n->tok.kind == TOK_EQ) {
         if (n->kids[1]->kind == ND_NULLLIT) {
           bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", off);
@@ -6643,6 +6778,25 @@ static void gen_stmt_node(Asm *a, Node *n) {
         StructI *rs = a->cur_sret_s;
         int sl = loff(a, decl_find(a, a->cur_fn, sret_name()));
         Node *v = n->nkids ? n->kids[0] : NULL;
+        if (a->cur_sret_opt && (!v || v->kind == ND_NULLLIT)) { /* `S?`: null, nothing written */
+          emit_defers(a, 0);
+          emit_coll_frees(a);
+          bfmt(&a->text, "\tmov\tx0, #0\n\tb\t%s\n", a->ret_label);
+          return;
+        }
+        if (a->cur_sret_opt && opt_struct(a, v) == rs) { /* another `S?`, passed on */
+          int nul = a->label++;
+          gen_optional(a, v); /* x0 = has, x1 = &S */
+          bfmt(&a->text, "\tcbz\tx0, Lrn%d\n\tmov\tx0, x1\n\tldr\tx1, [x29, #%d]\n", nul, sl);
+          emit_struct_copy(a, rs, 0);
+          bfmt(&a->text, "\tmov\tx0, #1\nLrn%d:\n", nul);
+          push_x0(a);
+          emit_defers(a, 0);
+          bput(&a->text, "\tldr\tx0, [sp], #16\n");
+          emit_coll_frees(a);
+          bfmt(&a->text, "\tb\t%s\n", a->ret_label);
+          return;
+        }
         if (v && v->kind == ND_STRUCTLIT && struct_find(a, value_struct(a, v)) == rs) {
           bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tstr\tx0, [sp, #-16]!\n", sl);
           gen_struct_build(a, rs, v);
@@ -6657,8 +6811,10 @@ static void gen_stmt_node(Asm *a, Node *n) {
         }
         emit_defers(a, 0);
         emit_coll_frees(a); /* the collections in scope here, as C frees them */
-        /* the address in x0; a throwing function's x0 says "no error" (0) */
-        if (a->cur_throws) bfmt(&a->text, "\tmov\tx0, #0\n\tb\t%s\n", a->ret_label);
+        /* the address in x0; a throwing function's x0 says "no error" (0), an
+         * `S?` one's that the struct is there (1) */
+        if (a->cur_sret_opt) bfmt(&a->text, "\tmov\tx0, #1\n\tb\t%s\n", a->ret_label);
+        else if (a->cur_throws) bfmt(&a->text, "\tmov\tx0, #0\n\tb\t%s\n", a->ret_label);
         else bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tb\t%s\n", sl, a->ret_label);
         return;
       }
@@ -6985,6 +7141,11 @@ static void gen_stmt_node(Asm *a, Node *n) {
       int skip = a->label++, end = a->label++;
       gen_optional(a, subj);           /* x0=has, x1=val */
       bfmt(&a->text, "\tcbz\tx0, Lil%d\n", skip);
+      StructI *os = opt_struct(a, subj);
+      if (os) { /* a copy of the struct, its strings its own (the last one's go) */
+        bfmt(&a->text, "\tmov\tx0, x1\n\tadd\tx1, x29, #%d\n", off);
+        emit_struct_copy(a, os, li >= 0 && a->lown[li] != OWN_NONE);
+      } else
       if (li >= 0 && a->lown[li] == OWN_STR) {
         /* the binding takes a reference of its own (the optional's, when a
          * function of ours handed one over) */
@@ -7431,6 +7592,15 @@ static void collect_vardecl(Asm *a, Node *n) {
     int fresh = !init || list_lit_elem(init) || map_lit(init);
     Node *body = a->cur_fn ? find_kid(a->cur_fn, ND_BLOCK) : NULL;
     a->lfree[li] = a->arc && fresh && body && !ncoll_escapes(body, n->tok);
+  } else if (opt_struct_type(a, type) || (!type && opt_struct(a, init))) {
+    /* an `S?`: {has, S's words}; the payload owns its strings, zero when absent */
+    StructI *os = type ? opt_struct_type(a, type) : opt_struct(a, init);
+    li = decl_add(a, n, n->tok, 1 + struct_words(a, os), (Token){0}, 0);
+    if (li < 0) return;
+    a->lopt[li] = 1;
+    a->loptst[li] = os->name;
+    a->loptt[li] = type ? type->kids[0] : tok_tnode(os->name);
+    if (struct_owns_strings(a, os)) a->lown[li] = OWN_OPTSTRUCT;
   } else if (type_is_optional(type) || (init && init->kind == ND_NULLLIT) ||
              (!type && is_opt_expr(a, init))) { /* `let v = f()`, f -> T? */
     li = decl_add(a, n, n->tok, 2, (Token){0}, 0); /* {has, val} */
@@ -7520,8 +7690,12 @@ static void collect_locals(Asm *a, Node *n) {
     case ND_IFLET: { /* [value, then, else?]: the name is in scope in `then` */
       collect_locals(a, n->kids[0]);
       int sv = a->nvis;
-      int li = decl_add(a, n, n->tok, 1, (Token){0}, 0);
-      if (li >= 0) { /* the payload's class: a u64, a string, a bool, a float's bits */
+      StructI *os = opt_struct(a, n->kids[0]); /* an `S?`: the name is a struct local */
+      int li = os ? decl_add(a, n, n->tok, struct_words(a, os), os->name, 0)
+                  : decl_add(a, n, n->tok, 1, (Token){0}, 0);
+      if (li >= 0 && os) {
+        if (struct_owns_strings(a, os)) a->lown[li] = OWN_STRUCT; /* a copy of its own */
+      } else if (li >= 0) { /* the payload's class: a u64, a string, a bool, a float's bits */
         Token e = opt_nty(a, n->kids[0]);
         Node *pt = opt_payload_type(a, n->kids[0]);
         a->lfloat[li] = nty_is_float(e);
@@ -7691,6 +7865,7 @@ static void collect_locals(Asm *a, Node *n) {
         }
       }
       StructI *rs = call_ret_struct(a, n); /* ...and one returning a struct, its words */
+      if (!rs) rs = call_opt_struct(a, n); /* (or an `S?`: the struct when there is one) */
       if (rs) {
         int li = decl_add(a, n, sret_name(), struct_words(a, rs), rs->name, 0);
         if (li >= 0 && struct_owns_strings(a, rs)) a->lown[li] = OWN_STRUCT;
@@ -7921,8 +8096,9 @@ static int ensures_result_local(Asm *a, Node *fn, int is_main) {
     unsupported(a, fn->tok, "`ensures` on a throwing function with this return type");
     return -2;
   }
-  if (rt->kind == ND_TYPE_NAME && is_agg_type(a, rt->tok)) {
-    unsupported(a, fn->tok, "`ensures` on a function returning a struct");
+  if ((rt->kind == ND_TYPE_NAME && is_agg_type(a, rt->tok)) || a->cur_sret_opt) {
+    unsupported(a, fn->tok, a->cur_sret_opt ? "`ensures` on a function returning an optional struct"
+                                            : "`ensures` on a function returning a struct");
     return -2;
   }
   if (list_type_elem(rt) || map_type(rt)) {
@@ -8006,6 +8182,13 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
   a->cur_sret = (ret && ret->kids[0]->kind == ND_TYPE_ARRAY && !a->cur_throws)
                     ? array_decl_len(a, ret->kids[0]) : 0;
   a->cur_sret_s = ret ? type_struct(a, ret->kids[0]) : NULL;
+  a->cur_sret_opt = 0;
+  if (!a->cur_sret_s && ret && opt_struct_type(a, ret->kids[0])) { /* `-> S?` */
+    if (a->cur_throws)
+      unsupported(a, fn->tok, "a throwing function returning an optional struct");
+    a->cur_sret_s = opt_struct_type(a, ret->kids[0]);
+    a->cur_sret_opt = 1;
+  }
   if (a->cur_sret > 0 || a->cur_sret_s)
     decl_add(a, fn, sret_name(), 1, (Token){0}, 0); /* x8, saved */
 
@@ -8127,12 +8310,13 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
   for (int li = 0; li < a->nlocals; li++) {
     if (!a->lown[li] || a->lglob[li]) continue; /* a global lives on */
     if (a->lown[li] == OWN_ARRAY) continue; /* below, once the parameters are spilled */
-    if (a->lown[li] == OWN_STRUCT) {
-      StructI *ss = struct_find(a, a->lstruct[li]);
+    if (a->lown[li] == OWN_STRUCT || a->lown[li] == OWN_OPTSTRUCT) {
+      int opt = a->lown[li] == OWN_OPTSTRUCT; /* {has, S}: the payload's strings */
+      StructI *ss = struct_find(a, opt ? a->loptst[li] : a->lstruct[li]);
       int sw[MAXSTRW];
       int ns = ss ? struct_str_words(a, ss, 0, sw, 0, 0) : 0;
       for (int k = 0; k < ns; k++)
-        bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", a->offs[li] + sw[k] * 8);
+        bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", a->offs[li] + opt * 8 + sw[k] * 8);
     } else {
       bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", a->offs[li]);
       if (a->lown[li] == OWN_OPTSTR) bfmt(&a->text, "\tstr\txzr, [x29, #%d]\n", a->offs[li] + 8);
@@ -8252,12 +8436,13 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
         int sk = a->label++;
         bfmt(&a->text, "\tldr\tx9, [x29, #%d]\n\tcbz\tx9, Lown%d\n", off, sk);
         bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tbl\t_opo_str_release\nLown%d:\n", off + 8, sk);
-      } else if (a->lown[li] == OWN_STRUCT) {
-        StructI *ss = struct_find(a, a->lstruct[li]);
+      } else if (a->lown[li] == OWN_STRUCT || a->lown[li] == OWN_OPTSTRUCT) {
+        int opt = a->lown[li] == OWN_OPTSTRUCT; /* an absent payload's are zero */
+        StructI *ss = struct_find(a, opt ? a->loptst[li] : a->lstruct[li]);
         int sw[MAXSTRW];
         int ns = ss ? struct_str_words(a, ss, 0, sw, 0, 0) : 0;
         for (int k = 0; k < ns; k++)
-          bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tbl\t_opo_str_release\n", off + sw[k] * 8);
+          bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tbl\t_opo_str_release\n", off + opt * 8 + sw[k] * 8);
       }
     }
     bput(&a->text, "\tldr\td0, [sp], #16\n\tldp\tx2, x3, [sp], #16\n\tldp\tx0, x1, [sp], #16\n");

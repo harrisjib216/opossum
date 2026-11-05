@@ -18976,6 +18976,206 @@ nd_runs "the right side of && / || runs only when it decides" \
   $SCRATCH/opo_nsc.opo run native obj
 
 echo
+echo "== native: optional struct results, locals and orelse (run, native, obj) =="
+# `-> S?` goes the way a struct result does: the caller's slots, their address
+# in x8; x0 says whether the callee wrote the struct there (1) or returned null
+# (0, nothing written). An `S?` local is {has, S's words}. `if let`, `orelse`,
+# `== null` and assignment take either. Natively `return S{…}` in an `S?`
+# function was E9001 (lib/refined.opo:13:19, so lib/modules.opo).
+cat > $SCRATCH/opo_nos1.opo <<'PROG'
+profile app
+
+struct V { x: i64  y: f64 }
+
+struct Grid {
+  w: i64
+  func at(self, i: i64) -> V? {
+    if i < 0 || i >= self.w { return null }
+    return V{ x: i * self.w, y: f64(i) / 2.0 }
+  }
+  func first(self) -> V? { return self.at(0) }
+  func pick(self: *Grid, i: i64) -> V? {
+    let v = self.at(i)
+    if v == null { self.w += 1 }
+    return v
+  }
+}
+
+func find(n: i64) -> V? {
+  if n % 2 == 1 { return null }
+  let v = V{ x: n, y: 0.5 }
+  return v
+}
+
+func sum(n: i64) -> i64 {
+  var t: i64 = 0
+  for i in 0..<n {
+    if let v = find(i) { t += v.x } else { t += 100 }
+  }
+  return t
+}
+
+func main(ctx: Context) {
+  let g = Grid{ w: 3 }
+  if let v = g.at(2) { ctx.io.println(format("{} {}", v.x, v.y)) }
+  if let v = g.at(5) { ctx.io.println("no") } else { ctx.io.println("absent") }
+  let f = g.first() orelse V{ x: -1, y: -1.0 }
+  ctx.io.println(format("{} {}", f.x, f.y))
+  let h = g.at(9) orelse V{ x: -1, y: -1.0 }
+  ctx.io.println(format("{} {}", h.x, h.y))
+  let k = find(4) orelse unreachable
+  ctx.io.println(format("{} {}", k.x, k.y))
+  ctx.io.println(format("{} {} {}", sum(5), find(3) == null, g.at(1) != null))
+  var o: V? = null
+  ctx.io.println(o == null)
+  o = V{ x: 7, y: 7.5 }
+  ctx.io.println(o != null)
+  if let w = o { ctx.io.println(w.x) }
+  o = find(1)
+  ctx.io.println(o == null)
+  o = g.at(1)
+  let w2 = o orelse V{ x: 0, y: 0.0 }
+  ctx.io.println(format("{} {}", w2.x, w2.y))
+  var gg = Grid{ w: 2 }
+  let p = gg.pick(5)
+  ctx.io.println(format("{} {}", p == null, gg.w))
+  for i in 0..<3 {
+    var q: V? = find(i)
+    if let z = q { ctx.io.println(z.x) }
+  }
+  let same = (find(2) orelse V{ x: 0, y: 0.0 }) == V{ x: 2, y: 0.5 }
+  ctx.io.println(same)
+}
+PROG
+nd_runs "S? from functions and methods: if let, orelse, == null, an S? local, in a loop" \
+  "6 1|absent|0 0|-1 -1|4 0.5|206 true true|true|true|7|true|3 0.5|true 3|0|2|true|" \
+  $SCRATCH/opo_nos1.opo run native obj
+# The payload's strings: the call site's slots own the callee's, an S? local
+# and an `if let` binding retain their own, and all of them go when the
+# function returns. C prints the same lines, but leaks ten of those strings
+# (the `if let` binding borrows a result nothing releases; `o = null` keeps
+# the old payload's): the native count is the right one.
+cat > $SCRATCH/opo_nos2.opo <<'PROG'
+profile app
+
+struct P {
+  name: string
+  n: i64
+  func mk(n: i64) -> P? {
+    if n == 0 { return null }
+    return P{ name: format("p{}", n), n: n }
+  }
+}
+
+func find(n: i64) -> P? {
+  if n < 0 { return null }
+  let p = P{ name: format("f{}", n), n: n }
+  return p
+}
+
+func pass(n: i64) -> P? { return find(n) }
+
+func body(ctx: Context) {
+  for i in 0..<3 {
+    if let d = P.mk(i) { ctx.io.println(format("{} {}", d.name, d.n)) }
+    let e = find(i - 1) orelse P{ name: "none", n: 0 }
+    ctx.io.println(e.name)
+    var o: P? = pass(i)
+    if let q = o { ctx.io.println(q.name) }
+    o = null
+    o = P{ name: format("o{}", i), n: i }
+    o = o
+    if let q = o { ctx.io.println(q.name) }
+  }
+  ctx.io.println(format("{}", P.mk(0) == null))
+}
+
+func main(ctx: Context) {
+  let s0 = strLive()
+  body(ctx)
+  ctx.io.println(strLive() - s0)
+}
+PROG
+nos2="none|f0|o0|p1 1|f0|f1|o1|p2 2|f1|f2|o2|true|"
+nd_runs "S? payloads that own strings: no string outlives them" "${nos2}0|" $SCRATCH/opo_nos2.opo native obj
+nos2c=$(./build/opo run $SCRATCH/opo_nos2.opo 2>&1 | sed '$d' | tr '\n' '|') || true
+if [ "$nos2c" = "$nos2" ]; then
+  printf "  ok    run: S? payloads that own strings\n"
+else
+  printf "  FAIL  run: S? payloads printed %s (want %s)\n" "$nos2c" "$nos2"; status=1
+fi
+# an `orelse` default that leaves: `throw` (after the defers) or `unreachable`
+cat > $SCRATCH/opo_nos3.opo <<'PROG'
+profile app
+error E { Missing }
+struct V { x: i64 }
+func find(n: i64) -> V? {
+  if n < 0 { return null }
+  return V{ x: n }
+}
+func pos(s: string) throws -> i64 {
+  let i = s.indexOf("=") orelse throw error.Missing
+  return i
+}
+func vx(n: i64) throws -> i64 {
+  defer println("vx done")
+  let v = find(n) orelse throw error.Missing
+  return v.x
+}
+func main(ctx: Context) {
+  ctx.io.println(pos("ab=c") catch -1)
+  ctx.io.println(pos("abc") catch -1)
+  ctx.io.println(vx(4) catch -1)
+  ctx.io.println(vx(-4) catch -1)
+  let k = find(7) orelse unreachable
+  ctx.io.println(k.x)
+  let j = "x=y".indexOf("=") orelse unreachable
+  ctx.io.println(j)
+  let z = find(-1) orelse unreachable
+  ctx.io.println(z.x)
+}
+PROG
+for be in run native obj; do
+  set +e
+  ./build/opo $be $SCRATCH/opo_nos3.opo >$SCRATCH/nos3.out 2>$SCRATCH/nos3.err
+  nos3rc=$?
+  set -e
+  if [ "$nos3rc" != "0" ] && [ "$(tr '\n' '|' < $SCRATCH/nos3.out)" = "2|-1|vx done|4|vx done|-1|7|1|" ] &&
+     grep -qxF "opossum: reached unreachable code at $SCRATCH/opo_nos3.opo:26:27" $SCRATCH/nos3.err; then
+    printf "  ok    %s: orelse throw / orelse unreachable on an i64? and an S?\n" "$be"
+  else
+    printf "  FAIL  %s orelse throw/unreachable: rc %s '%s' '%s'\n" "$be" "$nos3rc" \
+      "$(tr '\n' '|' < $SCRATCH/nos3.out)" "$(tr '\n' ' ' < $SCRATCH/nos3.err)"; status=1
+  fi
+done
+modex="abs = 3|max = 2|min = 4|20/4 = 5|double = 8|"
+nd_runs "examples/lib/modules.opo (NonZero.from -> NonZero?)" "$modex" ../examples/lib/modules.opo native obj
+ndrefuse "a throwing function returning S?" "3:6" "a throwing function returning an optional struct" \
+  "$(printf 'profile app\nstruct V { x: i64 }\nfunc f(n: i64) throws -> V? {\n  return V{ x: n }\n}\nfunc main(ctx: Context) {\n  let v = f(1) catch null\n}')"
+ndrefuse "ensures on a function returning S?" "3:6" "\`ensures\` on a function returning an optional struct" \
+  "$(printf 'profile app\nstruct V { x: i64 }\nfunc f(n: i64) -> V?\n  ensures result != null\n{\n  return V{ x: n }\n}\nfunc main(ctx: Context) {\n  if let v = f(1) { ctx.io.println(v.x) }\n}')"
+if [ -f /usr/lib/libgmalloc.dylib ]; then
+  gmok=0
+  for f in opo_nos1 opo_nos2; do
+    want=$(./build/opo native $SCRATCH/$f.opo 2>&1 || true)
+    if OPO_TMP_PREFIX=$SCRATCH/gm_$f ./build/opo native $SCRATCH/$f.opo >/dev/null 2>&1 &&
+       clang -o $SCRATCH/gm_$f.bin $SCRATCH/gm_$f.s >/dev/null 2>&1; then
+      got=$(DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib $SCRATCH/gm_$f.bin 2>&1 \
+            | grep -v '^GuardMalloc\[' || true)
+      if [ "$got" = "$want" ]; then gmok=$((gmok + 1)); else
+        printf "  FAIL  native %s under Guard Malloc printed: %s\n" "$f" "$(echo "$got" | tr '\n' ' ')"; status=1; fi
+    else
+      printf "  FAIL  native %s did not build for Guard Malloc\n" "$f"; status=1
+    fi
+  done
+  if [ "$gmok" = "2" ]; then
+    printf "  ok    native: the S? programs run clean under Guard Malloc\n"
+  fi
+else
+  printf "  --    skipped Guard Malloc (no /usr/lib/libgmalloc.dylib)\n"
+fi
+
+echo
 echo "== F28: the self-hosted backend answers right or refuses, never wrong =="
 # Each probe below used to compile under selfhost/codegen_arm.opo into a
 # program that exited 0 with the wrong answer. It must now print the right
