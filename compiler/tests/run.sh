@@ -19378,6 +19378,65 @@ nd_runs "_ = a value, a call, a string, a List, an S?, a struct, a throwing stru
   "noisy 3|caught|caught Bad|noisy 1|opt|live 1|" $SCRATCH/opo_ndis.opo run native obj
 
 echo
+echo "== native: \`f() catch null\` is an optional (run, native, obj) =="
+# `return raw.toInt() catch null` (lib/ini.opo's getInt) was E9001 natively.
+# A throwing call of one integer word caught with `null` is an optional:
+# present with the value, absent when it threw.
+cat > $SCRATCH/opo_ncn1.opo <<'PROG'
+profile app
+error E { Odd }
+func half(n: i64) throws -> i64 {
+  if n % 2 == 1 { throw error.Odd }
+  return n / 2
+}
+func flag(n: i64) throws -> bool {
+  if n < 0 { throw error.Odd }
+  return n > 10
+}
+func parse(s: string) -> i64? {
+  return s.toInt() catch null
+}
+func halfOf(n: i64) -> i64? { return half(n) catch null }
+func main(ctx: Context) {
+  ctx.io.println(format("{} {} {}", parse("42") orelse -1, parse("x") orelse -1, parse("7") == 7))
+  if let h = halfOf(10) { ctx.io.println(h) }
+  ctx.io.println(halfOf(3) == null)
+}
+PROG
+nd_runs "return s.toInt() catch null, half(n) catch null, then orelse, if let, == null" \
+  "42 -1 true|5|true|" $SCRATCH/opo_ncn1.opo run native obj
+# C lowers it only as a returned value; natively it is an optional wherever
+# one goes (a `let`, an `if let`, an `orelse`), a bool's included
+cat > $SCRATCH/opo_ncn2.opo <<'PROG'
+profile app
+error E { Odd }
+func half(n: i64) throws -> i64 {
+  if n % 2 == 1 { throw error.Odd }
+  return n / 2
+}
+func flag(n: i64) throws -> bool {
+  if n < 0 { throw error.Odd }
+  return n > 10
+}
+func parse(s: string) -> i64? {
+  return s.toInt() catch null
+}
+func main(ctx: Context) {
+  let a = half(8) catch null
+  let b: i64? = half(7) catch null
+  ctx.io.println(format("{} {}", a orelse -1, b orelse -1))
+  if let c = half(10) catch null { ctx.io.println(c) }
+  ctx.io.println(format("{} {} {}", parse("42") orelse -1, parse("x") orelse -1, parse("7") == 7))
+  ctx.io.println(format("{} {}", (flag(20) catch null) orelse false, (flag(-1) catch null) == null))
+  var u: u8? = null
+  u = u8(250)
+  ctx.io.println(u orelse 0)
+}
+PROG
+nd_runs "catch null bound by let, if let and orelse; a bool payload" \
+  "4 -1|5|42 -1 true|true true|250|" $SCRATCH/opo_ncn2.opo native obj
+
+echo
 echo "== F28: the self-hosted backend answers right or refuses, never wrong =="
 # Each probe below used to compile under selfhost/codegen_arm.opo into a
 # program that exited 0 with the wrong answer. It must now print the right

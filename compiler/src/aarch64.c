@@ -2240,7 +2240,20 @@ static Node *block_value(Node *n); /* fwd */
 /* the payload's numeric type of an optional-valued expression — the forms
  * gen_optional lowers: an optional local, a call of a function returning `T?` */
 static StructI *method_opt_ret(Asm *a, Node *call, int *mi); /* fwd */
+static int is_str_expr(Asm *a, Node *n);
+static int is_opt_expr(Asm *a, Node *n);
+/* `f() catch null` (§10): an optional, present with the call's value and
+ * absent when it threw — natively for a result of one integer or bool word
+ * (`raw.toInt() catch null`, lib/ini.opo), whose value comes back in x1 */
+static int is_catch_null(Asm *a, Node *n) {
+  if (!n || n->kind != ND_CATCH || n->kids[n->nkids - 1]->kind != ND_NULLLIT) return 0;
+  Node *c = n->kids[0];
+  return c->kind == ND_CALL && expr_type(a, c) == T_INT && !is_str_expr(a, c) &&
+         !is_slice_expr(a, c, NULL, NULL) && !expr_struct(a, c).len && !list_elem(a, c) &&
+         !is_map_expr(a, c) && !is_opt_expr(a, c);
+}
 static Token opt_nty(Asm *a, Node *n) {
+  if (is_catch_null(a, n)) return num_ty(a, n->kids[0]);
   if (n->kind == ND_IDENT) {
     int i = local_idx(a, n->tok);
     return (i >= 0 && a->lopt[i]) ? a->loptn[i] : (Token){0};
@@ -2260,6 +2273,10 @@ static Node *func_ret_type(Asm *a, Node *call);
 static int is_map_get(Asm *a, Node *n);
 static int is_args_get(Asm *a, Node *call);
 static Node *opt_payload_type(Asm *a, Node *n) {
+  if (is_catch_null(a, n)) {
+    Node *c = n->kids[0];
+    return c->kids[0]->kind == ND_IDENT ? func_ret_type(a, c) : method_ret_type(a, c);
+  }
   if (is_map_get(a, n) || is_args_get(a, n)) { /* a Map<string, string>'s value, an argument */
     static Node str_t;
     str_t.kind = ND_TYPE_NAME;
@@ -3554,6 +3571,7 @@ static StructI *method_opt_ret(Asm *a, Node *call, int *mi) {
 static void gen_method_call(Asm *a, Node *call); /* fwd */
 static void gen_str_method(Asm *a, Node *call);
 
+static void gen_throwing_call(Asm *a, Node *call);
 /* evaluate an optional-valued expression: presence flag → x0, payload → x1
  * (an `S?`'s payload is a struct: x1 is its address, see opt_struct) */
 static void gen_optional(Asm *a, Node *n) {
@@ -3582,6 +3600,11 @@ static void gen_optional(Asm *a, Node *n) {
     return;
   }
   if (str_method_res(a, n) == SR_OPT) { gen_str_method(a, n); return; }
+  if (is_catch_null(a, n)) { /* {err, value} → {has = err == 0, value} */
+    gen_throwing_call(a, n->kids[0]);
+    bput(&a->text, "\tcmp\tx0, #0\n\tcset\tx0, eq\n");
+    return;
+  }
   if (is_map_get(a, n)) { gen_map_call(a, n); return; } /* has, a borrowed value */
   if (is_args_get(a, n)) { /* has, the argument (argv's own bytes) */
     if (g_freestanding) { unsupported(a, n->tok, "ctx.args in a freestanding program"); return; }
@@ -3606,6 +3629,7 @@ static int is_opt_expr(Asm *a, Node *n) {
   int mi;
   if (method_opt_ret(a, n, &mi)) return 1;
   if (str_method_res(a, n) == SR_OPT || is_map_get(a, n) || is_args_get(a, n)) return 1;
+  if (is_catch_null(a, n)) return 1;
   return n->kind == ND_CALL && n->kids[0]->kind == ND_IDENT &&
          local_idx(a, n->kids[0]->tok) < 0 && func_returns_opt(a, n->kids[0]->tok);
 }
