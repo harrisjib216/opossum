@@ -18947,6 +18947,35 @@ else
 fi
 
 echo
+echo "== native: && and || short-circuit (run, native, obj) =="
+# Both sides of `&&` and `||` were evaluated natively and and-ed: a call on
+# the right ran whatever the left said, and `xs.len > 3 && xs[3] == 1`
+# trapped on a short xs. The right side runs only when it decides.
+cat > $SCRATCH/opo_nsc.opo <<'PROG'
+profile app
+func side(n: i64, r: bool) -> bool {
+  println(format("side {}", n))
+  return r
+}
+func main(ctx: Context) {
+  let xs: []i64 = [1]
+  let a = false && side(1, true)
+  let b = true || side(2, false)
+  let c = true && side(3, false)
+  let d = false || side(4, true)
+  if xs.len > 3 && xs[3] == 1 { println("no") }
+  if xs.len == 1 || xs[5] == 0 { println("short") }
+  var k = 0
+  while k < 3 && side(10 + k, true) { k += 1 }
+  let e = (false && side(5, true)) || (true && side(6, true))
+  println(format("{} {} {} {} {} {}", a, b, c, d, e, k))
+}
+PROG
+nd_runs "the right side of && / || runs only when it decides" \
+  "side 3|side 4|short|side 10|side 11|side 12|side 6|false true false true true 3|" \
+  $SCRATCH/opo_nsc.opo run native obj
+
+echo
 echo "== F28: the self-hosted backend answers right or refuses, never wrong =="
 # Each probe below used to compile under selfhost/codegen_arm.opo into a
 # program that exited 0 with the wrong answer. It must now print the right

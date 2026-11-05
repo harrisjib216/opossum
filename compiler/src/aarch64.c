@@ -5289,6 +5289,19 @@ static void gen_expr_node(Asm *a, Node *n) {
         gen_null_test(a, n);
         return;
       }
+      /* `a && b` evaluates b only when a is true, `a || b` only when a is
+       * false, as C's do. Both sides were evaluated and and-ed, so
+       * `xs.len > 3 && xs[3] == 1` trapped on a short xs, and a call on the
+       * right ran its effects whatever the left said. */
+      if (n->tok.kind == TOK_AMPAMP || n->tok.kind == TOK_PIPEPIPE) {
+        int done = a->label++;
+        gen_expr(a, n->kids[0]);
+        bput(&a->text, "\tcmp\tx0, #0\n\tcset\tx0, ne\n");
+        bfmt(&a->text, "\t%s\tx0, Lsc%d\n", n->tok.kind == TOK_AMPAMP ? "cbz" : "cbnz", done);
+        gen_expr(a, n->kids[1]);
+        bfmt(&a->text, "\tcmp\tx0, #0\n\tcset\tx0, ne\nLsc%d:\n", done);
+        return;
+      }
       /* arithmetic on a pointer (§11d defines none; C's steps by sizeOf(T)
        * over C's layout) is refused rather than added up unscaled */
       if (!cmp_cond(n->tok.kind) && n->tok.kind != TOK_AMPAMP && n->tok.kind != TOK_PIPEPIPE &&
