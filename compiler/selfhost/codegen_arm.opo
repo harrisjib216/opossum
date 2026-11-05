@@ -89,6 +89,8 @@ struct Arm {
   mmName: List<string>
   fpOpt: List<bool>          // parallel to fpFn: the parameter is T? (two registers)
   sfOpt: List<bool>          // parallel to sfStruct: the field is T? (one word, a reference)
+  fpElem: List<string>       // parallel to fpFn: a List/[]T parameter's element type
+  arrWant: string            // the element type declared where the next array literal goes
 
   func nextLbl(self: *Arm) -> i32 { self.lbl = self.lbl + 1  return self.lbl }
   // The label every exit of the current function branches to. A test block is
@@ -172,6 +174,8 @@ struct Arm {
     if n.kind == NK.structlit { return n.typ }
     if n.kind == NK.arraylit {
       if n.first == -1 { return "" }
+      let lft = self.valsFloat(p, i)
+      if lft != "" { return lft }
       let at = self.exprType(p, n.first)
       if self.isIntName(at) {                    // [200, 300] holds i64s
         let nt = self.numType(p, n.first)
@@ -733,6 +737,7 @@ struct Arm {
         self.fpIdx.append(k)
         self.fpType.append(p.nodes[c].typ)
         self.fpOpt.append(p.nodes[c].opt)
+        self.fpElem.append(p.nodes[c].typ2)
         k = k + 1
       }
       c = p.nodes[c].next
@@ -862,6 +867,8 @@ struct Arm {
     }
     // if/switch used as expressions have the type of a branch's trailing value
     if n.kind == NK.ifst {
+      let af = self.valsFloat(p, i)            // `if c { 1 } else { 2.5 }` is an f64
+      if af != "" { return af }
       let b = p.kid(i, 1)
       if b >= 0 { return self.branchType(p, b) }
       return "i32"
@@ -870,6 +877,8 @@ struct Arm {
     // cannot be typed here reads as, so the first arm that says more decides:
     // `else => "outer"` types a switch whose first arm is a block
     if n.kind == NK.switchst {
+      let sf = self.valsFloat(p, i)
+      if sf != "" { return sf }
       var a: i32 = 1
       while a < p.kidCount(i) {
         let bt = self.branchType(p, p.kid(i, a))
@@ -1031,10 +1040,14 @@ struct Arm {
       return self.exprType(p, i)
     }
     if n.kind == NK.ifst {
+      let af = self.valsFloat(p, i)
+      if af != "" { return af }
       let b = p.kid(i, 1)
       if b >= 0 { return self.branchNum(p, b) }
     }
     if n.kind == NK.switchst {
+      let sf = self.valsFloat(p, i)
+      if sf != "" { return sf }
       var a: i32 = 1
       while a < p.kidCount(i) {
         let bt = self.branchNum(p, p.kid(i, a))
@@ -1262,14 +1275,41 @@ struct Arm {
       io.println("\tstr\tx1, [sp, #-16]!")
       return 2
     }
-    self.genExpr(p, a, io)
-    self.coerce(p, a, self.paramType(fn, idx), io)
+    var pe = ""                                  // a List/[]T parameter's element type
+    var k = 0
+    while k < self.fpFn.len {
+      if self.fpFn[k] == fn && self.fpIdx[k] == idx { pe = self.fpElem[k] }
+      k = k + 1
+    }
+    self.genAs(p, a, self.paramType(fn, idx), pe, io)
     io.println("\tstr\tx0, [sp, #-16]!")
     return 1
   }
-  // an untyped int literal adapts to a float target (Rect{ width: 3 })
+  // x0 = the value of v, going where a `want` is declared (a binding, an
+  // argument, a return, a field, an element, `t op= v`). Where that is a List
+  // or []T of `elem`, an array literal holds `elem`s: `sum([1, 2])` for a
+  // []f64 stored 1 and 2 as integers. An if/switch value makes each of its
+  // branches' values a `want`.
+  func genAs(self: *Arm, p: *Parser, v: i32, want: string, elem: string, io: Console) {
+    if self.isFloat(want) && p.nodes[v].kind == NK.ifst {
+      self.genIf(p, v, want, io)
+      return
+    }
+    if self.isFloat(want) && p.nodes[v].kind == NK.switchst {
+      self.genSwitch(p, v, want, io)
+      return
+    }
+    if p.nodes[v].kind == NK.arraylit { self.arrWant = elem }
+    self.genExpr(p, v, io)
+    self.coerce(p, v, want, io)
+  }
+  // an integer constant adapts to a float target (Rect{ width: 3 }). Only a
+  // value KNOWN to be an integer converts: a lambda's result, which this
+  // backend does not type, is left as it is.
   func coerce(self: *Arm, p: *Parser, val: i32, want: string, io: Console) {
-    if self.isFloat(want) && !self.isFloat(self.exprType(p, val)) {
+    if !self.isFloat(want) { return }
+    let st = self.numType(p, val)
+    if st == "" || self.isIntName(st) {
       io.println("\tscvtf\td0, x0")
       io.println("\tfmov\tx0, d0")
     }
@@ -1470,8 +1510,7 @@ struct Arm {
         }
         if v < 0 { v = self.sfDef[k] }
         if v >= 0 {
-          self.genExpr(p, v, io)
-          self.coerce(p, v, ft, io)
+          self.genAs(p, v, ft, self.sfElem[k], io)
           if self.isStructName(ft) && !self.sfPtr[k] && !self.isPtrExpr(p, v) && !self.isNullLit(p, v) {
             self.dupIfShared(p, v, ft, io)        // the field's own copy
           }
@@ -1949,6 +1988,11 @@ struct Arm {
       // same .len, so arrays and slices reuse machinery that already works
       var et = ""
       if n.first != -1 { et = self.exprType(p, n.first) }
+      // each value takes the element type declared where the literal goes,
+      // else the literal's own: `let xs: [2]f64 = [1, 2]` stored integers
+      var ew = self.arrWant
+      self.arrWant = ""
+      if ew == "" { ew = self.valsFloat(p, i) }
       io.println(format("\tmov\tx0, #{}", self.elemSize(et)))
       io.println("\tbl\t_opo_list_new")
       io.println("\tstr\tx0, [sp, #-16]!")
@@ -1956,7 +2000,7 @@ struct Arm {
       while el != -1 {
         io.println("\tldr\tx0, [sp]")
         io.println("\tstr\tx0, [sp, #-16]!")
-        self.genExpr(p, el, io)
+        self.genAs(p, el, ew, "", io)
         io.println("\tmov\tx1, x0")
         io.println("\tldr\tx0, [sp], #16")
         io.println("\tbl\t_opo_list_append")
@@ -2051,9 +2095,9 @@ struct Arm {
     } else if n.kind == NK.ifst {
       // `let k = if c { A } else { B }` — the statement form already leaves the
       // taken branch's trailing expression in x0, so it *is* the value form
-      self.genStmt(p, i, io)
+      self.genIf(p, i, self.valsFloat(p, i), io)
     } else if n.kind == NK.switchst {
-      self.genSwitch(p, i, io)                      // switch is also an expression
+      self.genSwitch(p, i, self.valsFloat(p, i), io)   // switch is also an expression
     } else if n.kind == NK.binop {
       if (n.text == "==" || n.text == "!=") &&
          (self.isNullLit(p, p.kid(i, 0)) || self.isNullLit(p, p.kid(i, 1))) {
@@ -2158,8 +2202,7 @@ struct Arm {
         let id = self.nextLbl()
         self.genOpt(p, p.kid(i, 0), "", io)    // a → x0 payload, x1 presence
         io.println(format("\tcbnz\tx1, Lorelse{}", id))
-        self.genExpr(p, p.kid(i, 1), io)        // else default → x0
-        self.coerce(p, p.kid(i, 1), self.exprType(p, p.kid(i, 0)), io)
+        self.genAs(p, p.kid(i, 1), self.exprType(p, p.kid(i, 0)), "", io)   // else default → x0
         io.println(format("Lorelse{}:", id))
         return
       }
@@ -2333,8 +2376,7 @@ struct Arm {
           var fa = p.nodes[callee].next
           var fi: i32 = 1
           while fa != -1 {                          // payload fields follow it
-            self.genExpr(p, fa, io)
-            self.coerce(p, fa, self.variantFieldType(mname, fi - 1), io)
+            self.genAs(p, fa, self.variantFieldType(mname, fi - 1), "", io)
             self.dupIfShared(p, fa, self.structVal(p, fa), io)   // a payload's own copy
             io.println("\tldr\tx2, [sp]")
             io.println(format("\tstr\tx0, [x2, #{}]", fi * 8))
@@ -2420,7 +2462,9 @@ struct Arm {
         if st == "List" && mname == "append" {
           self.genExpr(p, recv, io)              // list ptr
           io.println("\tstr\tx0, [sp, #-16]!")
-          self.genExpr(p, p.nodes[callee].next, io)   // value argument
+          // the value argument, as an element: `xs.append(4)` on a List<f64>
+          // appended the integer's bits
+          self.genAs(p, p.nodes[callee].next, self.elemType(p, recv), "", io)
           // the element is copied in word by word; a struct holding another
           // struct value (or a List) needs a deep copy first
           let ast = self.structVal(p, p.nodes[callee].next)
@@ -2435,8 +2479,8 @@ struct Arm {
           io.println("\tstr\tx0, [sp, #-16]!")
           self.genExpr(p, p.nodes[callee].next, io)   // key
           io.println("\tstr\tx0, [sp, #-16]!")
-          self.genExpr(p, p.nodes[p.nodes[callee].next].next, io)   // value
           let mvn = p.nodes[p.nodes[callee].next].next
+          self.genAs(p, mvn, self.elemType(p, recv), "", io)   // value, as the Map's value type
           self.dupIfShared(p, mvn, self.structVal(p, mvn), io)   // the Map's own copy
           io.println("\tmov\tx2, x0")
           io.println("\tldr\tx1, [sp], #16")
@@ -2543,7 +2587,9 @@ struct Arm {
         io.println(format("\tstr\tx1, [x29, #{}]", o + 8))
         return
       }
-      self.genExpr(p, it, io)
+      // an integer constant bound to a float becomes that float (`let x: f32
+      // = 2` stored the integer's bits and printed 9.88131e-324)
+      self.genAs(p, it, self.localType(n.text), self.localElem(n.text), io)
       if self.localKind(n.text) == 1 {           // a struct value: copy it in
         self.copyInto(o, self.localType(n.text), io)
         return
@@ -2555,8 +2601,7 @@ struct Arm {
         // a field or element target: compute its address, then store through it
         self.genAddr(p, lv, io)
         io.println("\tstr\tx0, [sp, #-16]!")
-        self.genExpr(p, p.kid(i, 1), io)          // rhs → x0
-        self.coerce(p, p.kid(i, 1), self.exprType(p, lv), io)
+        self.genAs(p, p.kid(i, 1), self.exprType(p, lv), self.elemRaw(p, lv), io)   // rhs → x0
         let lst = self.structVal(p, lv)
         if n.text == "=" && lst != "" && p.nodes[lv].kind == NK.member {
           // a struct field holds its own copy: the value's address used to be
@@ -2590,10 +2635,9 @@ struct Arm {
         io.println(format("\tstr\tx1, [x29, #{}]", oo + 8))
       } else if p.nodes[lv].kind == NK.name {
         let o = self.off(p.nodes[lv].text)
-        self.genExpr(p, p.kid(i, 1), io)        // rhs → x0
         // an int literal stored into a float local becomes that float (it was
         // stored as the integer's bits, and `f = 2` then printed 1e-323)
-        self.coerce(p, p.kid(i, 1), self.localType(p.nodes[lv].text), io)
+        self.genAs(p, p.kid(i, 1), self.localType(p.nodes[lv].text), self.localElem(p.nodes[lv].text), io)
         if n.text == "=" && self.localKind(p.nodes[lv].text) == 1 {
           self.copyInto(o, self.localType(p.nodes[lv].text), io)   // a struct value
         } else if n.text == "=" {
@@ -2618,34 +2662,12 @@ struct Arm {
         self.genOpt(p, p.kid(i, 0), self.fnRet(self.fnName), io)   // x0 payload, x1 presence
         if rst != "" && !self.isFresh(p, p.kid(i, 0)) { self.dupPresent(rst, io) }
       } else if p.kidCount(i) > 0 {
-        self.genExpr(p, p.kid(i, 0), io)
-        self.coerce(p, p.kid(i, 0), self.fnRet(self.fnName), io)
+        self.genAs(p, p.kid(i, 0), self.fnRet(self.fnName), self.fnElem(self.fnName), io)
         if rst != "" && !self.isPtrExpr(p, p.kid(i, 0)) { self.dupIfShared(p, p.kid(i, 0), rst, io) }
       }
       io.println(format("\tb\t{}", self.retLbl()))
     } else if n.kind == NK.ifst {
-      let id = self.nextLbl()
-      if n.text != "" {                          // if-let: bind the payload, test presence
-        self.genOpt(p, p.kid(i, 0), "", io)
-        let bo = self.off(n.text)
-        if bo >= 0 { io.println(format("\tstr\tx0, [x29, #{}]", bo)) }
-        io.println("\tmov\tx0, x1")
-      } else {
-        self.genExpr(p, p.kid(i, 0), io)
-      }
-      if p.kidCount(i) >= 3 {
-        io.println(format("\tcbz\tx0, Lelse{}", id))
-        self.genBlock(p, p.kid(i, 1), io)
-        io.println(format("\tb\tLend{}", id))
-        io.println(format("Lelse{}:", id))
-        let e = p.kid(i, 2)
-        if p.nodes[e].kind == NK.ifst { self.genStmt(p, e, io) } else { self.genBlock(p, e, io) }
-        io.println(format("Lend{}:", id))
-      } else {
-        io.println(format("\tcbz\tx0, Lend{}", id))
-        self.genBlock(p, p.kid(i, 1), io)
-        io.println(format("Lend{}:", id))
-      }
+      self.genIf(p, i, "", io)
     } else if n.kind == NK.whilest {
       let id = self.nextLbl()
       let sid = self.loopId
@@ -2661,7 +2683,7 @@ struct Arm {
       self.loopId = sid
       self.loopKind = sk
     } else if n.kind == NK.switchst {
-      self.genSwitch(p, i, io)                  // switch as a statement
+      self.genSwitch(p, i, "", io)              // switch as a statement
     } else if n.kind == NK.forst {
       self.genFor(p, i, io)
     } else if n.kind == NK.throwst {
@@ -2705,10 +2727,83 @@ struct Arm {
     }
     self.intOp(p, i, op, self.numType(p, lv), io)
   }
+  // if c { A } else { B }, as a statement (want "") or as a value: then the
+  // trailing value of each branch is a `want` (valsFloat). `if c { 1 } else
+  // { 2.5 }` left 1's integer bits in x0 for an f64, and printed 4.9e-324.
+  func genIf(self: *Arm, p: *Parser, i: i32, want: string, io: Console) {
+    let n = p.nodes[i]
+    let id = self.nextLbl()
+    if n.text != "" {                          // if-let: bind the payload, test presence
+      self.genOpt(p, p.kid(i, 0), "", io)
+      let bo = self.off(n.text)
+      if bo >= 0 { io.println(format("\tstr\tx0, [x29, #{}]", bo)) }
+      io.println("\tmov\tx0, x1")
+    } else {
+      self.genExpr(p, p.kid(i, 0), io)
+    }
+    if p.kidCount(i) >= 3 {
+      io.println(format("\tcbz\tx0, Lelse{}", id))
+      self.genBlockVal(p, p.kid(i, 1), want, io)
+      io.println(format("\tb\tLend{}", id))
+      io.println(format("Lelse{}:", id))
+      let e = p.kid(i, 2)
+      if p.nodes[e].kind == NK.ifst { self.genIf(p, e, want, io) } else { self.genBlockVal(p, e, want, io) }
+      io.println(format("Lend{}:", id))
+    } else {
+      io.println(format("\tcbz\tx0, Lend{}", id))
+      self.genBlock(p, p.kid(i, 1), io)
+      io.println(format("Lend{}:", id))
+    }
+  }
+  // a branch's block; with a `want`, its trailing value becomes one
+  func genBlockVal(self: *Arm, p: *Parser, b: i32, want: string, io: Console) {
+    if want == "" || p.nodes[b].kind != NK.block {
+      self.genBlock(p, b, io)
+      return
+    }
+    var c = p.nodes[b].first
+    while c != -1 {
+      let k: NK = p.nodes[c].kind
+      if p.nodes[c].next != -1 { self.genStmt(p, c, io) }
+      else if k == NK.estmt { self.genAs(p, p.kid(c, 0), want, "", io) }
+      else if k == NK.ifst && p.kidCount(c) >= 3 { self.genIf(p, c, want, io) }
+      else if k == NK.switchst { self.genSwitch(p, c, want, io) }
+      else { self.genStmt(p, c, io) }
+      c = p.nodes[c].next
+    }
+  }
+  // the float the values of an if/switch expression or an array literal
+  // meet at, "" when none is a float: `if c { 1 } else { 2.5 }` is an f64
+  // (its 1 becomes 1.0), `[1, 2.5]` holds f64s (it took the first value's
+  // i64, and printed 2.5's bits), and one whose other value is an f32 is f32
+  func valsFloat(self: *Arm, p: *Parser, i: i32) -> string {
+    var ft = ""
+    let k: NK = p.nodes[i].kind
+    if k == NK.ifst {
+      if p.kidCount(i) < 3 { return "" }
+      ft = floatJoin(ft, self.branchNum(p, p.kid(i, 1)))
+      let e = p.kid(i, 2)
+      if p.nodes[e].kind == NK.ifst { ft = floatJoin(ft, self.valsFloat(p, e)) }
+      else { ft = floatJoin(ft, self.branchNum(p, e)) }
+    } else if k == NK.switchst {
+      var a: i32 = 1
+      while a < p.kidCount(i) {
+        ft = floatJoin(ft, self.branchNum(p, p.kid(i, a)))
+        a = a + 1
+      }
+    } else if k == NK.arraylit {
+      var el = p.nodes[i].first
+      while el != -1 {
+        if self.isFloat(self.exprType(p, el)) { ft = floatJoin(ft, floatJoin("f64", self.numType(p, el))) }
+        el = p.nodes[el].next
+      }
+    }
+    return ft
+  }
   // switch <subject> { pat => body … else => body } — integer patterns for now
   // (enum-variant patterns arrive with the enum step). Works as stmt or expr:
   // an expression arm leaves its value in x0.
-  func genSwitch(self: *Arm, p: *Parser, i: i32, io: Console) {
+  func genSwitch(self: *Arm, p: *Parser, i: i32, want: string, io: Console) {
     let id = self.nextLbl()
     let nk = p.kidCount(i)                       // kid 0 = subject, kids 1.. = arms
     self.genExpr(p, p.kid(i, 0), io)            // subject → x0
@@ -2787,9 +2882,9 @@ struct Arm {
       }
       let body = p.kid(arm, p.kidCount(arm) - 1)
       if body >= 0 {
-        if p.nodes[body].kind == NK.block { self.genBlock(p, body, io) }
+        if p.nodes[body].kind == NK.block { self.genBlockVal(p, body, want, io) }
         else if self.isStmtArm(p, body) { self.genStmt(p, body, io) }
-        else { self.genExpr(p, body, io) }
+        else { self.genAs(p, body, want, "", io) }
       }
       io.println(format("\tb\tLswend{}", id))
       a = a + 1
@@ -7357,6 +7452,13 @@ func stripSeps(lit: string) -> string {
   return out
 }
 
+// the wider of two float types a value may meet at ("" for none)
+func floatJoin(a: string, b: string) -> string {
+  if a == "f32" || b == "f32" { return "f32" }
+  if a == "f64" || b == "f64" { return "f64" }
+  return ""
+}
+
 func newArm() -> Arm {
   return Arm{
     scopeNames: List<string>{}, scopeOffs: List<i32>{}, scopeTypes: List<string>{},
@@ -7380,7 +7482,7 @@ func newArm() -> Arm {
     visMut: List<i32>{}, capNames: List<string>{}, mmStruct: List<string>{}, mmName: List<string>{}, fixedArr: List<string>{},
     fnFile: List<string>{}, fnPub: List<bool>{}, sfPub: List<bool>{}, sfFile: List<string>{}, sfDef: List<i32>{},
     tdName: List<string>{}, tdFile: List<string>{}, tdPub: List<bool>{},
-    fpOpt: List<bool>{}, sfOpt: List<bool>{}
+    fpOpt: List<bool>{}, sfOpt: List<bool>{}, fpElem: List<string>{}, arrWant: ""
   }
 }
 
@@ -8144,6 +8246,21 @@ test "floats: .double constants, FP arithmetic, and int-literal promotion" {
   assert(io.out.contains("fmul\td0, d0, d1"))
   assert(io.out.contains("fcmp\td0, d1"))      // comparisons use the FP unit
   assert(io.out.contains("scvtf\td0, x0"))     // `x + 1` promotes the int literal
+}
+
+test "an integer constant takes the float type it meets: a let, an array literal, an append, an if value" {
+  var a = FakeConsole{}
+  emitAsm("func run() -> i32 { let x: f64 = 2\n return 0 }", a)
+  assert(a.out.contains("scvtf\td0, x0"))      // it stored 2's integer bits
+  var b = FakeConsole{}
+  emitAsm("func run() -> i32 { let xs: [2]f64 = [1, 2]\n return 0 }", b)
+  assert(b.out.contains("scvtf\td0, x0"))
+  var c = FakeConsole{}
+  emitAsm("func run() -> i32 { var ys = List<f64>{}\n ys.append(4)\n return 0 }", c)
+  assert(c.out.contains("scvtf\td0, x0"))
+  var d = FakeConsole{}
+  emitAsm("func run() -> i32 { let c = true\n let y: f64 = if c { 1 } else { 2.5 }\n return 0 }", d)
+  assert(d.out.contains("scvtf\td0, x0"))
 }
 
 test "a float prints and formats as %g" {

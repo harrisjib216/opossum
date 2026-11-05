@@ -2689,10 +2689,10 @@ else
 fi
 # NATIVE aarch64 self-hosted backend (no C emitted): opossum → aarch64 asm → binary
 shcgarm=$(./build/opo test selfhost/codegen_arm.opo 2>/dev/null | grep -c "^ok  ")
-if [ "$shcgarm" = "53" ]; then
-  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (53)\n"
+if [ "$shcgarm" = "54" ]; then
+  printf "  ok    selfhost/codegen_arm.opo — native aarch64: self-hosting surface (54)\n"
 else
-  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/53 passed\n" "$shcgarm"; status=1
+  printf "  FAIL  selfhost/codegen_arm.opo tests: %s/54 passed\n" "$shcgarm"; status=1
 fi
 if command -v clang >/dev/null 2>&1; then
   cat > $SCRATCH/opo_arm_prog.opo <<'PROG'
@@ -21245,6 +21245,62 @@ if [ "$owsrc" != 0 ] && [ ! -s $SCRATCH/f28_oddw.s ] && \
 else
   printf "  FAIL  self-hosted odd widths: rc %s, %s\n" "$owsrc" "$(tr '\n' ' ' < $SCRATCH/f28_oddw.err)"; status=1
 fi
+
+# an integer constant meeting a float type becomes that float, wherever it
+# meets one: a binding, an assignment, an argument, a return, a field, an
+# element (an array literal's, an append's, `xs[i] +=`), an optional, an
+# if/switch value and `t op= v`. A typed `let` never converted, and stored
+# the integer's bits: this printed 9.88131e-324|1.4822e-323|9|3.5|2|8|
+# 9.88131e-324|1|4612811918334230529|2.96439e-323|3.95253e-323|1.4822e-323|3|2|
+cat > $SCRATCH/f28_intflt.opo <<'PROG'
+profile app
+struct P { x: f64, y: f64 }
+enum Sh { circle(r: f64) }
+func half(v: f64) -> f64 { return v / 2.0 }
+func two() -> f64 { return 2 }
+func sum(xs: []f64) -> f64 {
+  var s = 0.0
+  for x in xs { s += x }
+  return s
+}
+func main(ctx: Context) {
+  let a: f32 = 2
+  var b: f64 = 3
+  println(a)
+  println(b)
+  b = 4
+  b += 5
+  println(b)
+  println(half(7))
+  println(two())
+  var p = P{ x: 1, y: 0.5 }
+  p.y = 6
+  p.x += 1
+  println(p.x + p.y)
+  let xs: [3]f64 = [1, 2, 3]
+  println(xs[1])
+  var ys = List<f64>{}
+  ys.append(4)
+  ys[0] += 1
+  println(ys[0])
+  let zs = [1, 2.5]
+  println(zs[0] + zs[1])
+  println(sum([1, 2, 3]))
+  let c = true
+  let y: f64 = if c { 1 } else { 2.5 }
+  let k: i64 = 3
+  let w = switch k { 2 => 0.5  else => 7 }
+  println(y + w)
+  let e: f64 = 7 / 2
+  println(e)
+  let o: f64? = 3
+  println(o orelse 1)
+  let s: Sh = Sh.circle(r: 2)
+  switch s { circle(r) => println(r) }
+}
+PROG
+sh_runs intflt '2|3|9|3.5|2|8|2|5|3.5|6|8|3|3|2|'
+sh_same intflt
 
 echo
 echo "== §10: a defer or errdefer in a loop is E0074 (run, native, obj, check, self-hosted) =="
