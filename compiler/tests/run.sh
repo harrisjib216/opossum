@@ -19176,6 +19176,17 @@ else
 fi
 
 echo
+echo "== native: a T? call's result printed is E9001, not its presence flag =="
+# An optional is {has, val}; format() and println read a call's result as one
+# word, its flag: `format("{}", f(3))` printed 1 for f's 21 (and 0 for null),
+# exit 0. (An optional local was refused already.) C hands the struct to %s:
+# it crashes, or clang refuses the program.
+ndrefuse "format() of a call returning i64?" "4:32" "an optional read as a plain value (unwrap it with \`orelse\` or \`if let\`)" \
+  "$(printf 'profile app\nfunc f(n: i64) -> i64? { return n * 7 }\nfunc main(ctx: Context) {\n  ctx.io.println(format("{}", f(3)))\n}')"
+ndrefuse "println of a method's string? result" "6:23" "an optional read as a plain value (unwrap it with \`orelse\` or \`if let\`)" \
+  "$(printf 'profile app\nstruct S {\n  func m(self) -> string? { return "x" }\n}\nfunc main(ctx: Context) {\n  ctx.io.println(S{}.m())\n}')"
+
+echo
 echo "== F28: the self-hosted backend answers right or refuses, never wrong =="
 # Each probe below used to compile under selfhost/codegen_arm.opo into a
 # program that exited 0 with the wrong answer. It must now print the right

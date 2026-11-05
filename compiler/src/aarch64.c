@@ -3275,6 +3275,7 @@ static int emit_format_string(Asm *a, Token f, int *kinds, int na) {
  * (their backing integer) and error names. An aggregate has no rendering: a
  * struct printed its first field and a slice printed its pointer as a number,
  * with nothing to say a value had been lost. */
+static int is_opt_expr(Asm *a, Node *n);
 static int reject_unprintable(Asm *a, Node *n) {
   if (!n) return 0;
   Token st = expr_struct(a, n);
@@ -3283,6 +3284,13 @@ static int reject_unprintable(Asm *a, Node *n) {
   if ((!is_str_expr(a, n) && is_slice_expr(a, n, NULL, NULL)) || list_elem(a, n) ||
       is_map_expr(a, n)) {
     unsupported(a, n->tok, "printing a slice or collection");
+    return 1;
+  }
+  /* an optional is {has, val}: printed as a word it showed its presence flag,
+   * `format("{}", f(3))` a 1 for f's 21 (C hands the struct to %s); a local
+   * was refused already, a call's result was not */
+  if (is_opt_expr(a, n)) {
+    unsupported(a, n->tok, "an optional read as a plain value (unwrap it with `orelse` or `if let`)");
     return 1;
   }
   return 0;
