@@ -91,6 +91,7 @@ struct Arm {
   sfOpt: List<bool>          // parallel to sfStruct: the field is T? (one word, a reference)
   fpElem: List<string>       // parallel to fpFn: a List/[]T parameter's element type
   arrWant: string            // the element type declared where the next array literal goes
+  curFn: i32                 // the function, test or lambda node whose frame is laid out
 
   func nextLbl(self: *Arm) -> i32 { self.lbl = self.lbl + 1  return self.lbl }
   // The label every exit of the current function branches to. A test block is
@@ -910,6 +911,10 @@ struct Arm {
       if n.text == "format" { return "string" }
       if self.isPrimType(n.text) && p.kidCount(i) == 1 { return n.text }
       if n.text == "wrapTruncate" && p.kidCount(i) == 2 { return p.nodes[p.kid(i, 0)].text }
+      if n.text.len > 0 && self.localType(n.text) == "fn" {
+        let lr = self.lamRet(p, n.text)          // a lambda's float result
+        if lr != "" { return lr }
+      }
       if n.text.len > 0 { return self.fnRet(n.text) }
       // method call: recv.m(...) → the method's return type (keyed by method name)
       let callee = n.first
@@ -1019,7 +1024,11 @@ struct Arm {
       if n.text.len > 0 {
         if self.isPrimType(n.text) && p.kidCount(i) == 1 { return n.text }
         if n.text == "wrapTruncate" && p.kidCount(i) == 2 { return p.nodes[p.kid(i, 0)].text }
-        if self.localType(n.text) == "fn" { return "?" }   // a lambda's result is not tracked
+        if self.localType(n.text) == "fn" {
+          let lr = self.lamRet(p, n.text)        // a float result is typed; others are not
+          if lr != "" { return lr }
+          return "?"
+        }
         if self.isDeclaredFn(n.text) {
           let fr = self.methodRet("", n.text)
           if fr == "" { return "void" }
@@ -1283,13 +1292,19 @@ struct Arm {
       io.println("\tstr\tx1, [sp, #-16]!")
       return 2
     }
+    var pt = self.paramType(fn, idx)
+    if pt == "" && self.localType(fn) == "fn" {
+      // a lambda's own parameter: `sq(3)` for (x: f64) passed 3's bits
+      let lam = lamOf(p, self.curFn, fn)
+      if lam >= 0 { pt = lamParam(p, lam, idx) }
+    }
     var pe = ""                                  // a List/[]T parameter's element type
     var k = 0
     while k < self.fpFn.len {
       if self.fpFn[k] == fn && self.fpIdx[k] == idx { pe = self.fpElem[k] }
       k = k + 1
     }
-    self.genAs(p, a, self.paramType(fn, idx), pe, io)
+    self.genAs(p, a, pt, pe, io)
     io.println("\tstr\tx0, [sp, #-16]!")
     return 1
   }
@@ -2779,6 +2794,63 @@ struct Arm {
     }
     self.intOp(p, i, op, self.numType(p, lv), io)
   }
+  // the float a call through the lambda local `name` yields, "" when it is
+  // not one (or the lambda is not found): its expression body's type, or a
+  // `return`'s in a block body, typed in the lambda's own frame — laid out
+  // for the question, then put back. A lambda's result was not typed at
+  // all, so `sq(1.5)` for (x: f64) => x * x printed 2.25's bits as an integer.
+  func lamRet(self: *Arm, p: *Parser, name: string) -> string {
+    let lam = lamOf(p, self.curFn, name)
+    if lam < 0 { return "" }
+    let sv1: List<string> = self.arrNames
+    let sv2: List<string> = self.optNames
+    let sv3: List<string> = self.scopeNames
+    let sv4: List<i32> = self.scopeOffs
+    let sv5: List<string> = self.scopeTypes
+    let sv6: List<i32> = self.scopeKinds
+    let sv7: List<string> = self.scopeElem
+    let sv8: List<bool> = self.scopePtr
+    let sv9: List<string> = self.fixedArr
+    let sv10: List<string> = self.explNames
+    let sv11: List<string> = self.sureNames
+    let sv12: List<string> = self.sureTypes
+    let sv13: List<i32> = self.tmpNodes
+    let sv14: List<i32> = self.tmpOffs
+    let sv15: List<i32> = self.defNodes
+    let sv16: List<i32> = self.defOffs
+    let svc = self.cursor
+    let svf = self.curFn
+    self.resetFrame()
+    self.curFn = lam
+    self.collect(p, lam)
+    let body = p.kid(lam, p.kidCount(lam) - 1)
+    var t = ""
+    if p.nodes[body].kind != NK.block { t = self.numType(p, body) }
+    else {
+      let r = firstRet(p, body)
+      if r >= 0 && p.kidCount(r) > 0 { t = self.numType(p, p.kid(r, 0)) }
+    }
+    self.arrNames = sv1
+    self.optNames = sv2
+    self.scopeNames = sv3
+    self.scopeOffs = sv4
+    self.scopeTypes = sv5
+    self.scopeKinds = sv6
+    self.scopeElem = sv7
+    self.scopePtr = sv8
+    self.fixedArr = sv9
+    self.explNames = sv10
+    self.sureNames = sv11
+    self.sureTypes = sv12
+    self.tmpNodes = sv13
+    self.tmpOffs = sv14
+    self.defNodes = sv15
+    self.defOffs = sv16
+    self.cursor = svc
+    self.curFn = svf
+    if self.isFloat(t) { return t }
+    return ""
+  }
   // if c { A } else { B }, as a statement (want "") or as a value: then the
   // trailing value of each branch is a `want` (valsFloat). `if c { 1 } else
   // { 2.5 }` left 1's integer bits in x0 for an f64, and printed 4.9e-324.
@@ -4128,6 +4200,7 @@ struct Arm {
       self.fnTest = 0
       self.loopKind = 0                          // no loop around it: its own body
       self.resetFrame()
+      self.curFn = lam
       self.collect(p, lam)
       self.vFrame(p, lam)
       self.vOptLayout(p, lam)
@@ -4847,6 +4920,7 @@ struct Arm {
     if structName == "" && n.text == "main" { self.fnName = "opo_usermain" } else { self.fnName = n.text }
     self.fnTest = 0
     self.resetFrame()
+    self.curFn = i
     self.collect(p, i)
     self.vFrame(p, i)
     self.vOptLayout(p, i)
@@ -5166,6 +5240,7 @@ struct Arm {
     self.fnName = "opo_test"
     self.fnTest = k + 1
     self.resetFrame()
+    self.curFn = i
     self.collect(p, i)
     self.vFrame(p, i)
     self.vOptLayout(p, i)
@@ -6068,6 +6143,7 @@ struct Arm {
     self.defNodes = List<i32>{}
     self.defOffs = List<i32>{}
     self.cursor = 16
+    self.curFn = i
     self.collect(p, i)
     var frame = (self.cursor + 15) / 16 * 16
     if frame < 16 { frame = 16 }
@@ -6175,6 +6251,7 @@ struct Arm {
     self.fnName = "opo_test"
     self.fnTest = k + 1
     self.resetFrame()
+    self.curFn = i
     self.collect(p, i)
     var frame = (self.cursor + 15) / 16 * 16
     if frame < 16 { frame = 16 }
@@ -6352,6 +6429,7 @@ struct Arm {
     self.tmpNodes = List<i32>{}
     self.tmpOffs = List<i32>{}
     self.cursor = 16
+    self.curFn = i
     self.collect(p, i)
     var frame = (self.cursor + 15) / 16 * 16
     if frame < 16 { frame = 16 }
@@ -7892,6 +7970,51 @@ func roundF32(io: Console) {
   io.println("\tfcvt\td0, s0")
 }
 
+// the lambda bound by `let name = (…) => …` in the frame of node fnNode, or
+// -1 (a nested lambda's own names are not this frame's)
+func lamOf(p: *Parser, fnNode: i32, name: string) -> i32 {
+  if fnNode < 0 { return 0 - 1 }
+  var c = p.nodes[fnNode].first
+  while c != -1 {
+    if p.nodes[c].kind == NK.letd && p.nodes[c].text == name && p.nodes[c].first != -1 &&
+       p.nodes[p.kid(c, 0)].kind == NK.lambda {
+      return p.kid(c, 0)
+    }
+    if p.nodes[c].kind != NK.lambda {
+      let r = lamOf(p, c, name)
+      if r >= 0 { return r }
+    }
+    c = p.nodes[c].next
+  }
+  return 0 - 1
+}
+// the declared type of lambda lam's parameter idx ("" when it has none)
+func lamParam(p: *Parser, lam: i32, idx: i32) -> string {
+  var k: i32 = 0
+  var c = p.nodes[lam].first
+  while c != -1 {
+    if p.nodes[c].kind == NK.param {
+      if k == idx { return p.nodes[c].typ }
+      k = k + 1
+    }
+    c = p.nodes[c].next
+  }
+  return ""
+}
+// the first `return` in block b, at any depth outside a nested lambda
+func firstRet(p: *Parser, b: i32) -> i32 {
+  var c = p.nodes[b].first
+  while c != -1 {
+    if p.nodes[c].kind == NK.ret { return c }
+    if p.nodes[c].kind != NK.lambda {
+      let r = firstRet(p, c)
+      if r >= 0 { return r }
+    }
+    c = p.nodes[c].next
+  }
+  return 0 - 1
+}
+
 // the wider of two float types a value may meet at ("" for none)
 func floatJoin(a: string, b: string) -> string {
   if a == "f32" || b == "f32" { return "f32" }
@@ -7922,7 +8045,7 @@ func newArm() -> Arm {
     visMut: List<i32>{}, capNames: List<string>{}, mmStruct: List<string>{}, mmName: List<string>{}, fixedArr: List<string>{},
     fnFile: List<string>{}, fnPub: List<bool>{}, sfPub: List<bool>{}, sfFile: List<string>{}, sfDef: List<i32>{},
     tdName: List<string>{}, tdFile: List<string>{}, tdPub: List<bool>{},
-    fpOpt: List<bool>{}, sfOpt: List<bool>{}, fpElem: List<string>{}, arrWant: ""
+    fpOpt: List<bool>{}, sfOpt: List<bool>{}, fpElem: List<string>{}, arrWant: "", curFn: 0 - 1
   }
 }
 
@@ -8401,6 +8524,13 @@ test "emits closures (hoisted lambda + function-pointer local + blr)" {
   assert(io.out.contains("_opo_lam1:"))          // second lambda hoisted
   assert(io.out.contains("adrp\tx0, _opo_lam0@PAGE"))  // fn-pointer local
   assert(io.out.contains("blr\tx9"))             // call through the pointer
+  // a float lambda's call is a float: println(sq(1.5)) prints its %g text
+  // (it printed 2.25's bits as an integer), and `sq(3)` passes 3.0 to its
+  // f64 parameter (it passed 3's bits)
+  var io2 = FakeConsole{}
+  emitAsm("func main(ctx: Context) { let sq = (x: f64) => x * x\n ctx.io.println(sq(1.5))\n let z = sq(3) }", io2)
+  assert(io2.out.contains("bl\t_opo_gstr"))
+  assert(io2.out.contains("scvtf\td0, x0"))
 }
 
 test "compiles two source files together (multi-file token merge)" {

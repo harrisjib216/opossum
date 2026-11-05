@@ -21663,6 +21663,32 @@ sh_same f32
 # q a double — `double q = (one / three);` — and answer false: reported.)
 printf 'profile app\nfunc main(ctx: Context) {\n  let one: f32 = 1.0\n  let three: f32 = 3.0\n  let q = one / three\n  println(q * three == one)\n  println(f64(q) * 3.0 == 1.0)\n}\n' > $SCRATCH/f28_f32q.opo
 sh_runs f32q 'true|false|'
+# a call through a lambda local has the lambda's float result type, and its
+# arguments take the lambda's parameter types. Neither was typed: `sq(1.5)`
+# printed 4612248968380809216 (2.25's bits, as an integer), `sq(2.0) + 1.0`
+# 4.61619e+18, and `sq(3)` passed 3's integer bits.
+cat > $SCRATCH/f28_lam.opo <<'PROG'
+profile app
+func main(ctx: Context) {
+  let sq = (x: f64) => x * x
+  let y: f64 = sq(3.0)
+  println(y)
+  println(sq(1.5))
+  println(sq(2.0) + 1.0)
+  println(sq(3))
+  let w = sq(2.0) * 2.0
+  println(w)
+  println(format("{}", sq(0.5)))
+  let g = (x: f32) => x * 0.1
+  let a: f32 = 3.0
+  println(g(a) == a * 0.1)
+  println(g(a))
+  let n = (k: i64) => k + 1
+  println(n(41))
+}
+PROG
+sh_runs lam '9|2.25|5|9|8|0.25|true|0.3|42|'
+sh_same lam
 # a sweep against C's float: + - * / on 480 pairs of f32s (a third of them
 # ties, which round to even), i64 to f32 conversions that an f64 on the way
 # would round twice, and f64 to f32 at midpoints and a hair either side. A
