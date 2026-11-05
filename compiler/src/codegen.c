@@ -6438,20 +6438,45 @@ static void gen_for(Gen *g, Node *n, int fi) {
       bemit(&g->out, "}\n}\n");
       return;
     }
-    var_set(g, pat->tok, TY_INT, (Token){0}, 0);
-    const char *cmp = (iter->tok.kind == TOK_RANGE_CLOSED) ? "<=" : "<";
-    bemit(&g->out, "for (long long ");
-    bemit_tok(&g->out, pat->tok);
-    bemit(&g->out, " = ");
-    gen_expr(g, iter->kids[0]);
-    bemit(&g->out, "; ");
-    bemit_tok(&g->out, pat->tok);
-    bemit(&g->out, " "); bemit(&g->out, cmp); bemit(&g->out, " ");
-    gen_expr(g, iter->kids[1]);
-    bemit(&g->out, "; ");
-    bemit_tok(&g->out, pat->tok);
-    bemit(&g->out, "++) ");
+    /* The loop variable has the range's type (§8): over `u8` bounds it is a
+     * `u8`, so `i + 1` traps at 255 (it was a long long, and a u64 printed as
+     * negative). Each bound is read once, left to right (`hi` was re-read
+     * every turn). An inclusive range stops at `hi` before stepping past it:
+     * `i <= hi; i++` never ended when `hi` was the type's maximum. */
+    const NumInfo *rk = num_of(g, iter->kids[0]);
+    if (!rk) rk = num_of(g, iter->kids[1]);
+    if (rk && rk->is_float) rk = NULL;
+    const char *rc = rk ? rk->c : "long long";
+    var_set_n(g, pat->tok, TY_INT, (Token){0}, 0, rk ? mk_tok(rk->name) : (Token){0});
+    char lo[32], hi[32], go[32];
+    snprintf(lo, sizeof(lo), "__rl%d", g->tmp++);
+    snprintf(hi, sizeof(hi), "__rh%d", g->tmp++);
+    snprintf(go, sizeof(go), "__rg%d", g->tmp++);
+    bemit(&g->out, "{ ");
+    bemit(&g->out, rc); bemit(&g->out, " "); bemit(&g->out, lo); bemit(&g->out, " = (");
+    bemit(&g->out, rc); bemit(&g->out, ")("); gen_expr(g, iter->kids[0]); bemit(&g->out, "); ");
+    bemit(&g->out, rc); bemit(&g->out, " "); bemit(&g->out, hi); bemit(&g->out, " = (");
+    bemit(&g->out, rc); bemit(&g->out, ")("); gen_expr(g, iter->kids[1]); bemit(&g->out, ");\n");
+    if (iter->tok.kind == TOK_RANGE_CLOSED) {
+      /* for (i = lo, go = lo <= hi; go; go = i != hi, i += go) */
+      bemit(&g->out, rc); bemit(&g->out, " "); bemit_tok(&g->out, pat->tok);
+      bemit(&g->out, " = "); bemit(&g->out, lo); bemit(&g->out, "; bool ");
+      bemit(&g->out, go); bemit(&g->out, " = "); bemit(&g->out, lo);
+      bemit(&g->out, " <= "); bemit(&g->out, hi); bemit(&g->out, ";\nfor (; ");
+      bemit(&g->out, go); bemit(&g->out, "; "); bemit(&g->out, go); bemit(&g->out, " = ");
+      bemit_tok(&g->out, pat->tok); bemit(&g->out, " != "); bemit(&g->out, hi);
+      bemit(&g->out, ", "); bemit_tok(&g->out, pat->tok); bemit(&g->out, " += ");
+      bemit(&g->out, go); bemit(&g->out, ") ");
+    } else {
+      /* i < hi, so i + 1 never passes the type's maximum */
+      bemit(&g->out, "for ("); bemit(&g->out, rc); bemit(&g->out, " ");
+      bemit_tok(&g->out, pat->tok); bemit(&g->out, " = "); bemit(&g->out, lo);
+      bemit(&g->out, "; "); bemit_tok(&g->out, pat->tok); bemit(&g->out, " < ");
+      bemit(&g->out, hi); bemit(&g->out, "; "); bemit_tok(&g->out, pat->tok);
+      bemit(&g->out, "++) ");
+    }
     gen_loop_body(g, body, fi);
+    bemit(&g->out, "}\n");
     return;
 }
 
@@ -6613,8 +6638,11 @@ static void bind_for_var(Gen *g, Node *n) {
     return;
   }
   if (pat->kind != ND_IDENT) return;
-  if (iter->kind == ND_RANGE) {
-    var_set(g, pat->tok, TY_INT, (Token){0}, 0);
+  if (iter->kind == ND_RANGE) { /* the range's type (§8) */
+    const NumInfo *rk = num_of(g, iter->kids[0]);
+    if (!rk) rk = num_of(g, iter->kids[1]);
+    var_set_n(g, pat->tok, TY_INT, (Token){0}, 0,
+              rk && !rk->is_float ? mk_tok(rk->name) : (Token){0});
   } else if (is_chan(g, iter)) {
     Token elem = chan_elem_of(g, iter);
     Token esn = (struct_find(g, elem) || tagged_find(g, elem)) ? elem : (Token){0};

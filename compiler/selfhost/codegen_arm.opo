@@ -2812,18 +2812,35 @@ struct Arm {
       io.println(format("\tstr\tx0, [x29, #{}]", xoff))
       self.genExpr(p, p.kid(iter, 1), io)       // hi → temp on the stack
       io.println("\tstr\tx0, [sp, #-16]!")
+      // a u64 range compares unsigned. `lo..=hi` checks lo <= hi once and
+      // then stops at hi before stepping past it: `x <= hi; x + 1` never
+      // ended when hi was the type's maximum.
+      var uns = self.isU64(self.numType(p, p.kid(iter, 0)))
+      if !uns { uns = self.isU64(self.numType(p, p.kid(iter, 1))) }
+      let closed = p.nodes[iter].text != "..<"
+      if closed {
+        io.println(format("\tldr\tx0, [x29, #{}]", xoff))
+        io.println("\tldr\tx1, [sp]")
+        io.println("\tcmp\tx0, x1")
+        if uns { io.println(format("\tb.hi\tLforend{}", id)) }
+        else { io.println(format("\tb.gt\tLforend{}", id)) }
+      }
       io.println(format("Lfor{}:", id))
-      io.println(format("\tldr\tx0, [x29, #{}]", xoff))
-      io.println("\tldr\tx1, [sp]")             // peek hi
-      io.println("\tcmp\tx0, x1")
-      if p.nodes[iter].text == "..<" {
-        io.println(format("\tb.ge\tLforend{}", id))
-      } else {
-        io.println(format("\tb.gt\tLforend{}", id))
+      if !closed {
+        io.println(format("\tldr\tx0, [x29, #{}]", xoff))
+        io.println("\tldr\tx1, [sp]")             // peek hi
+        io.println("\tcmp\tx0, x1")
+        if uns { io.println(format("\tb.hs\tLforend{}", id)) }
+        else { io.println(format("\tb.ge\tLforend{}", id)) }
       }
       self.genBlock(p, body, io)
       io.println(format("Lforcont{}:", id))
       io.println(format("\tldr\tx0, [x29, #{}]", xoff))   // x = x + 1
+      if closed {
+        io.println("\tldr\tx1, [sp]")
+        io.println("\tcmp\tx0, x1")
+        io.println(format("\tb.eq\tLforend{}", id))
+      }
       io.println("\tadd\tx0, x0, #1")
       io.println(format("\tstr\tx0, [x29, #{}]", xoff))
       io.println(format("\tb\tLfor{}", id))

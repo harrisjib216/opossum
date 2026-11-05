@@ -18598,6 +18598,126 @@ else
 fi
 
 echo
+echo "== a range loop ends at its type's maximum, in its type (run, native, obj, self-hosted) =="
+# `for i in (hi - 1)..=hi` with hi the i64 maximum never ended in any backend:
+# each lowered `..=` to `i <= hi; i++`, and i + 1 wrapped to the minimum. The
+# loop variable was also an i64 (a C long long, a plain native slot) whatever
+# the range's type, so over u8 bounds `i + 1` gave 256 where §8 makes `i` a u8
+# (a trap), and a u64 past 2^63 printed negative; C re-read `hi` every turn.
+# Now `lo..=hi` tests lo <= hi once and stops at hi before stepping past it,
+# `lo..<hi` steps only below hi, each bound is read once, and the comparison
+# and the variable have the range's type and signedness.
+cat > $SCRATCH/opo_rng.opo <<'PROG'
+profile app
+func bound(h: i64) -> i64 {
+  println("bound")
+  return h
+}
+func main() {
+  let i8m: i8 = 127
+  let i16m: i16 = 32767
+  let i32m: i32 = 2147483647
+  let i64m: i64 = 9223372036854775807
+  let u8m: u8 = 255
+  let u16m: u16 = 65535
+  let u32m: u32 = 4294967295
+  let u64m: u64 = 18446744073709551615
+  var guard = 0                      // a wrapping loop ends, wrong
+  for a in (i8m - 1)..=i8m { println(a)  guard += 1  if guard > 40 { break } }
+  for b in (i16m - 1)..=i16m { println(b)  guard += 1  if guard > 40 { break } }
+  for c in (i32m - 1)..=i32m { println(c)  guard += 1  if guard > 40 { break } }
+  for d in (i64m - 1)..=i64m { println(d)  guard += 1  if guard > 40 { break } }
+  for e in (u8m - 1)..=u8m { println(e)  guard += 1  if guard > 40 { break } }
+  for f in (u16m - 1)..=u16m { println(f)  guard += 1  if guard > 40 { break } }
+  for g in (u32m - 1)..=u32m { println(g)  guard += 1  if guard > 40 { break } }
+  for h in (u64m - 1)..=u64m { println(h)  guard += 1  if guard > 40 { break } }
+  let half: u64 = 9223372036854775807
+  for k in half..<(half + 2) { println(k) }
+  for m in 5..<3 { println(m) }
+  for m in 3..<3 { println(m) }
+  for m in 3..=3 { println(m) }
+  for m in 4..=3 { println(m) }
+  let m3: i64 = -3
+  for m in m3..<(m3 + 2) { println(m) }
+  let i8n: i8 = -128
+  for q in i8n..<(i8n + 2) { println(q) }
+  for q in i8n..=(i8n + 1) { println(q) }
+  let u8z: u8 = 0
+  for r in u8z..<u8z { println(r) }
+  for r in u8z..=u8z { println(r) }
+  for s in 0..<bound(2) { println(s) }
+  for s in 0..=bound(1) { println(s) }
+  var n = 0
+  for t in (u8m - 3)..=u8m {
+    if t == 253 { continue }
+    n += 1
+  }
+  println(n)
+  for v in (i64m - 3)..=i64m {
+    if v == i64m - 1 { break }
+    n += 1
+  }
+  println(n)
+  for e in (u8m - 1)..=u8m { println(e + 1) }
+}
+PROG
+cat > $SCRATCH/opo_rng.exp <<'PROG'
+126
+127
+32766
+32767
+2147483646
+2147483647
+9223372036854775806
+9223372036854775807
+254
+255
+65534
+65535
+4294967294
+4294967295
+18446744073709551614
+18446744073709551615
+9223372036854775807
+9223372036854775808
+3
+-3
+-2
+-128
+-127
+-128
+-127
+0
+bound
+0
+1
+bound
+0
+1
+3
+5
+255
+PROG
+rngtrap="opossum: integer overflow in \`+\` on u8 at $SCRATCH/opo_rng.opo:51:40"
+rngchk() {  # $1 = label, $2 = stdout file, $3 = stderr file
+  if diff $SCRATCH/opo_rng.exp $2 >/dev/null && [ "$(cat $3)" = "$rngtrap" ]; then
+    printf "  ok    %s: every width's ..= stops at its maximum, ..< keeps below, hi is read once, u8 + 1 traps\n" "$1"
+  else
+    printf "  FAIL  %s range loops: %s | %s\n" "$1" "$(tr '\n' ' ' < $2 | head -c 300)" "$(cat $3)"; status=1
+  fi
+}
+for b in run native obj; do
+  ./build/opo $b $SCRATCH/opo_rng.opo > $SCRATCH/rng_$b.out 2> $SCRATCH/rng_$b.err || true
+  rngchk "$b" $SCRATCH/rng_$b.out $SCRATCH/rng_$b.err
+done
+if command -v clang >/dev/null 2>&1; then
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_rng.opo > $SCRATCH/opo_rng.s 2>/dev/null || true
+  clang $SCRATCH/opo_rng.s -o $SCRATCH/opo_rng_sh 2>/dev/null || true
+  $SCRATCH/opo_rng_sh > $SCRATCH/rng_sh.out 2> $SCRATCH/rng_sh.err || true
+  rngchk "self-hosted" $SCRATCH/rng_sh.out $SCRATCH/rng_sh.err
+fi
+
+echo
 echo "== an error value prints its name; eprint/eprintln print any value (F27) =="
 # In a `catch (e)`, println(e) printed the error's code (2) in C, natively and
 # self-hosted, though format("{}", e) gives its name; eprintln(e) was invalid C

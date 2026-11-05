@@ -454,6 +454,19 @@ static Token str_cursor_name(Node *forn) {
   return t;
 }
 
+/* the hidden local a range `for` keeps its upper bound in, read once */
+static Token range_hi_name(Node *forn) {
+  char buf[48];
+  snprintf(buf, sizeof(buf), "forhi#%d:%d", forn->tok.line, forn->tok.col);
+  Token t = forn->tok;
+  size_t len = strlen(buf);
+  char *text = malloc(len + 1); /* compared by text; lives for the compile */
+  memcpy(text, buf, len + 1);
+  t.start = text;
+  t.len = (int)len;
+  return t;
+}
+
 /* the hidden local a value-producing `loop` leaves its result in (§8) */
 static Token loop_slot_name(Node *loopn) {
   char buf[48];
@@ -7311,23 +7324,39 @@ static void gen_stmt_node(Asm *a, Node *n) {
         return;
       }
       int off = loff(a, lv);
+      int hoff = local_off(a, range_hi_name(n));
       int s = a->label++, e = a->loops[fi].brk;
-      /* i = lo */
-      gen_expr(a, iter->kids[0]);
+      /* each bound is read once, left to right (`hi` was re-read every
+       * turn), and compared in the range's signedness: a u64 range past
+       * 2^63 compared signed */
+      const NumK *rk = lv >= 0 && a->lnty[lv].len ? int_k(a->lnty[lv]) : NULL;
+      int u = rk && !rk->is_signed;
+      int closed = iter->tok.kind == TOK_RANGE_CLOSED;
+      gen_expr(a, iter->kids[0]); /* i = lo */
       bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", off);
-      bfmt(&a->text, "Lfs%d:\n", s);
-      /* i < hi (or <= for closed) */
-      bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n", off);
-      bput(&a->text, "\tstr\tx0, [sp, #-16]!\n");
       gen_expr(a, iter->kids[1]);
-      bput(&a->text, "\tmov\tx1, x0\n\tldr\tx0, [sp], #16\n\tcmp\tx0, x1\n");
-      bfmt(&a->text, "\tb%s\tLbrk%d\n", iter->tok.kind == TOK_RANGE_CLOSED ? "gt" : "ge", e);
+      bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", hoff);
+      /* lo..<hi: i < hi before each turn, so i + 1 never passes the type's
+       * maximum. lo..=hi: lo <= hi once, then the step stops at hi before
+       * stepping past it — `i <= hi; i++` never ended at the maximum. */
+      if (closed) {
+        bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tldr\tx1, [x29, #%d]\n\tcmp\tx0, x1\n", off, hoff);
+        bfmt(&a->text, "\tb.%s\tLbrk%d\n", u ? "hi" : "gt", e);
+      }
+      bfmt(&a->text, "Lfs%d:\n", s);
+      if (!closed) {
+        bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tldr\tx1, [x29, #%d]\n\tcmp\tx0, x1\n", off, hoff);
+        bfmt(&a->text, "\tb.%s\tLbrk%d\n", u ? "hs" : "ge", e);
+      }
       vis_push(a, lv);
       gen_block(a, body);
       a->nvis = sv;
-      /* i++ — also where `continue` lands, so it runs the step */
+      /* the step — also where `continue` lands, so it runs */
       bfmt(&a->text, "Lcnt%d:\n", a->loops[fi].cont);
-      bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tadd\tx0, x0, #1\n\tstr\tx0, [x29, #%d]\n", off, off);
+      bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n", off);
+      if (closed)
+        bfmt(&a->text, "\tldr\tx1, [x29, #%d]\n\tcmp\tx0, x1\n\tb.eq\tLbrk%d\n", hoff, e);
+      bfmt(&a->text, "\tadd\tx0, x0, #1\n\tstr\tx0, [x29, #%d]\n", off);
       bfmt(&a->text, "\tb\tLfs%d\n", s);
       bfmt(&a->text, "Lbrk%d:\n", e);
       loop_close(a, fi);
@@ -8016,6 +8045,15 @@ static void collect_locals(Asm *a, Node *n) {
           }
         } else {
           li = decl_add(a, n, v, 1, (Token){0}, 0);
+          if (iter->kind == ND_RANGE) {
+            /* the loop variable has the range's type (§8): over `u8` bounds
+             * `i + 1` traps at 255, and a u64 prints unsigned */
+            Token rt = num_ty(a, iter->kids[0]);
+            if (!rt.len) rt = num_ty(a, iter->kids[1]);
+            const NumK *rk = rt.len ? int_k(rt) : NULL;
+            if (li >= 0 && rk) a->lnty[li] = rt;
+            decl_add(a, n, range_hi_name(n), 1, (Token){0}, 0);
+          }
         }
         vis_push(a, li);
         for (int i = 2; i < n->nkids; i++) collect_locals(a, n->kids[i]);
