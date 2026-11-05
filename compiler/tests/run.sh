@@ -18594,6 +18594,84 @@ else
 fi
 
 echo
+echo "== an error value prints its name; eprint/eprintln print any value (F27) =="
+# In a `catch (e)`, println(e) printed the error's code (2) in C, natively and
+# self-hosted, though format("{}", e) gives its name; eprintln(e) was invalid C
+# (an undeclared opo_eprintln_int), as was any eprint/eprintln of a number, a
+# float or a bool under either profile (F27): the C print family picked its
+# numeric variant by testing the wrong character of its name, and the stderr
+# variants did not exist. Each now prints what println would, on its stream.
+cat > $SCRATCH/opo_errp.opo <<'PROG'
+profile app
+error E { bad, worse }
+func f(x: i32) throws -> i32 {
+  if x > 0 { throw error.worse }
+  return x
+}
+func main(ctx: Context) {
+  let r = f(1) catch (e) {
+    println(e)
+    print(e)
+    println("")
+    println(format("[{}]", e))
+    eprintln(e)
+    eprint(e)
+    eprintln("")
+    ctx.io.println(e)
+    ctx.io.eprintln(e)
+    return
+  }
+  println(r)
+}
+PROG
+errpchk() {  # $1 = label, $2 = stdout file, $3 = stderr file
+  if [ "$(tr '\n' '|' < $2)" = "worse|worse|[worse]|worse|" ] &&
+     [ "$(tr '\n' '|' < $3)" = "worse|worse|worse|" ]; then
+    printf "  ok    %s: println, print, eprintln, eprint and a Console print an error as its name\n" "$1"
+  else
+    printf "  FAIL  %s printed an error as: %s / %s\n" "$1" "$(tr '\n' '|' < $2)" "$(tr '\n' '|' < $3)"; status=1
+  fi
+}
+for b in run native obj; do
+  ./build/opo $b $SCRATCH/opo_errp.opo > $SCRATCH/errp_$b.out 2> $SCRATCH/errp_$b.err || true
+  errpchk "$b" $SCRATCH/errp_$b.out $SCRATCH/errp_$b.err
+done
+if command -v clang >/dev/null 2>&1; then
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_errp.opo > $SCRATCH/opo_errp.s 2>/dev/null || true
+  clang $SCRATCH/opo_errp.s -o $SCRATCH/opo_errp_sh 2>/dev/null || true
+  $SCRATCH/opo_errp_sh > $SCRATCH/errp_sh.out 2> $SCRATCH/errp_sh.err || true
+  errpchk "self-hosted" $SCRATCH/errp_sh.out $SCRATCH/errp_sh.err
+fi
+cat > $SCRATCH/opo_eprn.opo <<'PROG'
+profile app
+func main() {
+  eprint(3)
+  eprintln(42)
+  eprintln(2.5)
+  eprintln(true)
+  eprint(false)
+  let u: u64 = 18446744073709551615
+  eprintln(u)
+  let k: i8 = -7
+  eprintln(k)
+  println("out")
+}
+PROG
+sed 's/^profile app$/profile core/' $SCRATCH/opo_eprn.opo > $SCRATCH/opo_eprnc.opo
+for f in opo_eprn opo_eprnc; do
+  for b in run native obj; do
+    ./build/opo $b $SCRATCH/$f.opo > $SCRATCH/$f.$b.out 2> $SCRATCH/$f.$b.err || true
+    if [ "$(cat $SCRATCH/$f.$b.out)" = "out" ] &&
+       [ "$(tr '\n' '|' < $SCRATCH/$f.$b.err)" = "342|2.5|true|false18446744073709551615|-7|" ]; then
+      printf "  ok    %s %s: eprint/eprintln of an int, f64, bool, u64 and i8 go to stderr\n" "$f" "$b"
+    else
+      printf "  FAIL  %s %s: %s / %s\n" "$f" "$b" "$(tr '\n' '|' < $SCRATCH/$f.$b.out)" \
+        "$(head -c 300 $SCRATCH/$f.$b.err | tr '\n' '|')"; status=1
+    fi
+  done
+done
+
+echo
 echo "== C: an array literal indexed directly =="
 # `println([10, 20, 30][1])` passed sema and failed in clang: the literal's
 # compound literal went unparenthesised into the OPO_AT macro, whose commas

@@ -2272,10 +2272,12 @@ struct Arm {
         // printf reading the raw 0/1 as a char* ("(null)", or a crash on 1)
         if at == "bool" { io.println("\tbl\t_opo_boolstr") }
         if self.isFloat(at) { io.println("\tbl\t_opo_gstr") }  // its %g text (F48)
+        // an error value prints its name, as format("{}", e) does: it printed its code
+        if at == "error" { io.println("\tbl\t_opo_errname") }
         io.println("\tsub\tsp, sp, #16")         // variadic arg on the stack (darwin)
         io.println("\tstr\tx0, [sp]")
         var fl = "Lfmt_dn"
-        if at == "string" || at == "bool" || self.isFloat(at) { if pk == "println" { fl = "Lfmt_sn" } else { fl = "Lfmt_s" } }
+        if at == "string" || at == "bool" || at == "error" || self.isFloat(at) { if pk == "println" { fl = "Lfmt_sn" } else { fl = "Lfmt_s" } }
         else if self.isU64(self.numType(p, arg)) { if pk == "println" { fl = "Lfmt_un" } else { fl = "Lfmt_u" } }
         else { if pk == "println" { fl = "Lfmt_dn" } else { fl = "Lfmt_d" } }
         io.println(format("\tadrp\tx0, {}@PAGE", fl))

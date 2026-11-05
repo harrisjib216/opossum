@@ -3696,13 +3696,21 @@ static int gen_print(Asm *a, Node *call) {
   for (int i = 1; i < call->nkids; i++)
     if (call->kids[i]->kind == ND_ARG) { arg = call->kids[i]->kids[call->kids[i]->nkids - 1]; break; }
   if (reject_unprintable(a, arg)) return 1;
-  int is_str = arg && is_str_expr(a, arg);
+  /* an error value prints its name, as format("{}", e) renders it: it
+     printed its code */
+  int is_errv = arg && format_kind(a, arg) == FK_ERR;
+  int is_str = arg && (is_errv || is_str_expr(a, arg));
   int is_bool = arg && !is_str && is_bool_expr(a, arg);
   int is_flt = arg && !is_str && !is_bool && expr_type(a, arg) == T_FLOAT;
   /* an unsigned value prints its full range (%llu), never as a negative */
   const NumK *pk = (arg && !is_str && !is_bool && !is_flt) ? num_of(a, arg) : NULL;
   int is_uns = pk && !pk->is_signed;
   if (arg) gen_borrow(a, arg); else { mov_imm(a, "x0", 0); is_str = 0; }
+  if (is_errv) { /* the code in x0 → its name, from the table */
+    a->used_errname = 1;
+    bput(&a->text, "\tadrp\tx9, _opo_errnames@PAGE\n\tadd\tx9, x9, _opo_errnames@PAGEOFF\n");
+    bput(&a->text, "\tldr\tx0, [x9, x0, lsl #3]\n");
+  }
   if (is_bool) { /* swap the 0/1 for its name, then print it as a string */
     a->used_bool = 1;
     bput(&a->text, "\tadrp\tx9, Ltrue@PAGE\n\tadd\tx9, x9, Ltrue@PAGEOFF\n");

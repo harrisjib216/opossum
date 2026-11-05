@@ -2682,11 +2682,14 @@ static void gen_call(Gen *g, Node *n) {
     gen_raw(g, recv);
     bemit(&g->out, ", ");
     Ty t = arg ? infer(g, arg) : TY_STR;
+    int iserr = arg && is_err_arg(g, arg);
     /* a number is rendered into a statement temporary (it was never freed) */
-    int numtmp = arg && (t == TY_INT || t == TY_FLOAT) && tmp_open(g);
+    int numtmp = arg && (iserr || t == TY_INT || t == TY_FLOAT) && tmp_open(g);
     /* the texts are string literals with headers, as every string printed
      * is: the printer reads its length from the header (opo_put) */
     if (!arg) gen_str_lit(g, "", 0);
+    /* an error value: its name, as format("{}", e) renders it, not its code */
+    else if (iserr) { bemit(&g->out, "opo_format(\"%s\", opo_err_name("); gen_expr(g, arg); bemit(&g->out, "))"); }
     else if (t == TY_INT && is_unsigned_arg(g, arg)) { bemit(&g->out, "opo_format(\"%llu\", (unsigned long long)("); gen_expr(g, arg); bemit(&g->out, "))"); }
     else if (t == TY_INT) { bemit(&g->out, "opo_format(\"%lld\", (long long)("); gen_expr(g, arg); bemit(&g->out, "))"); }
     else if (t == TY_FLOAT) { bemit(&g->out, "opo_format(\"%s\", opo_g((char[32]){0}, (double)("); gen_expr(g, arg); bemit(&g->out, ")))"); }
@@ -2786,11 +2789,14 @@ static void gen_call(Gen *g, Node *n) {
       if (reject_unprintable(g, arg) || reject_untyped_switch(g, arg)) return;
       Ty t = arg ? infer(g, arg) : TY_STR;
       const NumInfo *nk = arg ? num_of(g, arg) : NULL;
-      const char *suffix = "";
-      if (base[3] != 'e') /* numeric variants are stdout-only */
-        suffix = (t == TY_INT) ? (nk && !nk->is_float && !nk->is_signed ? "_u64" : "_int")
-               : (t == TY_FLOAT) ? "_f64"
-               : (t == TY_BOOL) ? "_bool" : "";
+      /* every variant has a stderr twin: `eprintln(42)` named an
+       * opo_eprintln_int that was never declared (F27). An error value
+       * prints its name, as format("{}", e) does; it printed its code. */
+      const char *suffix =
+          (arg && is_err_arg(g, arg)) ? "_err"
+          : (t == TY_INT) ? (nk && !nk->is_float && !nk->is_signed ? "_u64" : "_int")
+          : (t == TY_FLOAT) ? "_f64"
+          : (t == TY_BOOL) ? "_bool" : "";
       bemit(&g->out, base);
       bemit(&g->out, suffix);
       bemit(&g->out, "(");
@@ -8281,7 +8287,13 @@ static void gen_err_defs(Gen *g) {
     bemit_tok(&g->out, g->errs[i]);
     bemit(&g->out, "\";\n");
   }
-  bemit(&g->out, "  default: return \"error\";\n} }\n\n");
+  bemit(&g->out, "  default: return \"error\";\n} }\n");
+  /* an error value printed: its name, as format("{}", e) renders it */
+  bemit(&g->out,
+        "static void opo_println_err(int c){ printf(\"%s\\n\", opo_err_name(c)); }\n"
+        "static void opo_print_err(int c){ fputs(opo_err_name(c), stdout); }\n"
+        "static void opo_eprintln_err(int c){ fprintf(stderr, \"%s\\n\", opo_err_name(c)); }\n"
+        "static void opo_eprint_err(int c){ fputs(opo_err_name(c), stderr); }\n\n");
 }
 
 /* Res_<T> result structs for throwing functions that return a value */
@@ -8406,6 +8418,10 @@ static const char *RUNTIME =
     "static void opo_print_int(long long v){ printf(\"%lld\", v); }\n"
     "static void opo_println_u64(unsigned long long v){ printf(\"%llu\\n\", v); }\n"
     "static void opo_print_u64(unsigned long long v){ printf(\"%llu\", v); }\n"
+    "static void opo_eprintln_int(long long v){ fprintf(stderr, \"%lld\\n\", v); }\n"
+    "static void opo_eprint_int(long long v){ fprintf(stderr, \"%lld\", v); }\n"
+    "static void opo_eprintln_u64(unsigned long long v){ fprintf(stderr, \"%llu\\n\", v); }\n"
+    "static void opo_eprint_u64(unsigned long long v){ fprintf(stderr, \"%llu\", v); }\n"
     /* --- arithmetic traps (SYNTAX.md 6, 17): a zero divisor, a division that
        has no representable answer and a shift count at or past the width all
        come from a logic error, so they abort with a diagnostic naming the
@@ -8542,6 +8558,10 @@ static const char *RUNTIME =
     "static void opo_print_f64(double v){ char b[32]; fputs(opo_g(b, v), stdout); }\n"
     "static void opo_println_bool(bool v){ printf(\"%s\\n\", v?\"true\":\"false\"); }\n"
     "static void opo_print_bool(bool v){ fputs(v?\"true\":\"false\", stdout); }\n"
+    "static void opo_eprintln_f64(double v){ char b[32]; fprintf(stderr, \"%s\\n\", opo_g(b, v)); }\n"
+    "static void opo_eprint_f64(double v){ char b[32]; fputs(opo_g(b, v), stderr); }\n"
+    "static void opo_eprintln_bool(bool v){ fprintf(stderr, \"%s\\n\", v?\"true\":\"false\"); }\n"
+    "static void opo_eprint_bool(bool v){ fputs(v?\"true\":\"false\", stderr); }\n"
     /* --- traps: a failed assert, a reached `unreachable`, a broken `requires`
        or `ensures`, a switch no arm matched — each a bug, not a recoverable
        error — naming the opossum file:line:col it is for --- */
