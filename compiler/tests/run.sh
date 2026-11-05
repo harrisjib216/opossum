@@ -18553,6 +18553,47 @@ else
 fi
 
 echo
+echo "== sema types every field, method, struct and function, not the first 48 / 256 / 128 / 256 =="
+# Sema's signature tables were fixed arrays: a struct's first 48 fields, 256
+# methods, 128 structs and 256 functions. Past them a field or a call had no
+# type, so `s.last + b` with a 49th field `last: i32` and `b: i64` passed and
+# both backends computed it at i32 (it trapped on an i32 overflow at 2^31 - 1,
+# where an i64 sum is fine). The same cap hid two i32/i64 mixes in
+# selfhost/codegen_arm.opo itself (its `Arm` has 75 fields).
+{
+  printf 'profile app\nstruct Big {\n'
+  i=0; while [ $i -lt 48 ]; do printf '  f%d: i64\n' $i; i=$((i + 1)); done
+  printf '  last: i32\n}\nfunc main() {\n  let s = Big{ '
+  i=0; while [ $i -lt 48 ]; do printf 'f%d: 0, ' $i; i=$((i + 1)); done
+  printf 'last: 2147483647 }\n  let b: i64 = 1\n  println(s.last + b)\n}\n'
+} > $SCRATCH/opo_wide.opo
+{
+  printf 'profile app\n'
+  i=0; while [ $i -lt 300 ]; do printf 'func fn%d() -> i64 { return %d }\n' $i $i; i=$((i + 1)); done
+  printf 'func main() {\n  let k: i32 = 1\n  println(k + fn299())\n}\n'
+} > $SCRATCH/opo_manyfn.opo
+widechk() {  # $1 = label, $2 = file, $3 = line:col
+  set +e
+  ./build/opo check $SCRATCH/$2 > $SCRATCH/wide.txt 2>&1; wc=$?
+  ./build/opo run $SCRATCH/$2 > $SCRATCH/wide_r.txt 2>&1; wr=$?
+  set -e
+  if [ "$wc" -ne 0 ] && [ "$wr" -ne 0 ] && grep -q ': 1 error(s)' $SCRATCH/wide.txt &&
+     grep -qF "$2:$3: error[E0011]: mixing \`i32\` and \`i64\`" $SCRATCH/wide.txt &&
+     grep -qF "$2:$3: error[E0011]" $SCRATCH/wide_r.txt; then
+    printf "  ok    %s is E0011 at %s\n" "$1" "$3"
+  else
+    printf "  FAIL  %s (check %s, run %s): %s\n" "$1" "$wc" "$wr" "$(tr '\n' ' ' < $SCRATCH/wide.txt)"; status=1
+  fi
+}
+widechk "an i32 49th field plus an i64" opo_wide.opo 56:18
+widechk "an i32 plus the i64 result of a program's 300th function" opo_manyfn.opo 304:13
+if ./build/opo check selfhost/codegen_arm.opo 2>&1 | grep -q 'ok (no problems found)'; then
+  printf "  ok    selfhost/codegen_arm.opo checks clean with every Arm field typed\n"
+else
+  printf "  FAIL  selfhost/codegen_arm.opo: %s\n" "$(./build/opo check selfhost/codegen_arm.opo 2>&1 | head -3 | tr '\n' ' ')"; status=1
+fi
+
+echo
 echo "== C: an array literal indexed directly =="
 # `println([10, 20, 30][1])` passed sema and failed in clang: the literal's
 # compound literal went unparenthesised into the OPO_AT macro, whose commas

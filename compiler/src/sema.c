@@ -124,15 +124,18 @@ typedef struct {
   Node *decl;  /* the ND_FUNC node, for per-parameter type nodes */
 } FnSig;
 
+/* The tables grow as needed: a fixed cap (it was 48 fields, 256 methods, 128
+ * structs and enums, 256 functions) left everything past it untyped, so a
+ * 49th field's type mix passed unreported (E0011, E0012). */
 typedef struct {
   Token name;
   struct { Token name; Type type; Node *tnode; int flags; const char *file; }
-      fields[48];
-  int nfields;
+      *fields;
+  int nfields, capfields;
   /* `mut_recv`: the receiver is a mutable `self: *T` — a mutating method */
   struct { Token name; Type ret; Node *decl; int mut_recv; int flags;
-           const char *file; } methods[256];
-  int nmethods;
+           const char *file; } *methods;
+  int nmethods, capmethods;
 } StructSig;
 
 /* an enum (plain or tagged union); its variants are the decl's ND_VARIANT kids */
@@ -151,12 +154,12 @@ typedef struct {
 } Fold;
 
 typedef struct {
-  FnSig fns[256];
-  int nfns;
-  StructSig structs[128];
-  int nstructs;
-  EnumSig enums[128];
-  int nenums;
+  FnSig *fns;
+  int nfns, capfns;
+  StructSig *structs;
+  int nstructs, capstructs;
+  EnumSig *enums;
+  int nenums, capenums;
   Node *root; /* the program, for looking up top-level declarations */
   struct Scope *module; /* the module scope, where a re-checked body starts */
   int inst_depth; /* generic bodies being re-checked under a binding (F29) */
@@ -392,11 +395,22 @@ static int enum_has_variant(EnumSig *e, Token v) {
   return 0;
 }
 
-/* collect every top-level function and struct signature */
+/* room for one more entry in a growable table */
+#define GROW(arr, n, cap)                                                   \
+  do {                                                                      \
+    if ((n) == (cap)) {                                                     \
+      (cap) = (cap) ? (cap) * 2 : 16;                                       \
+      (arr) = realloc((arr), (size_t)(cap) * sizeof *(arr));                \
+    }                                                                       \
+  } while (0)
+
+/* collect every top-level function and struct signature. The tables only grow
+ * here, before any body is checked, so a pointer into them stays valid. */
 static void collect_signatures(Ctx *c, Node *root) {
   for (int i = 0; i < root->nkids; i++) {
     Node *it = root->kids[i];
-    if (it->kind == ND_FUNC && c->t->nfns < 256) {
+    if (it->kind == ND_FUNC) {
+      GROW(c->t->fns, c->t->nfns, c->t->capfns);
       FnSig *f = &c->t->fns[c->t->nfns++];
       f->name = it->tok;
       f->decl = it;
@@ -405,24 +419,31 @@ static void collect_signatures(Ctx *c, Node *root) {
        * concrete after monomorphization, so don't type-check against it here */
       for (int j = 0; j < it->nkids; j++)
         if (it->kids[j]->kind == ND_GENERICS) { f->ret = t_of(T_UNKNOWN); break; }
-    } else if (it->kind == ND_ENUM && c->t->nenums < 128) {
+    } else if (it->kind == ND_ENUM) {
+      GROW(c->t->enums, c->t->nenums, c->t->capenums);
       c->t->enums[c->t->nenums].name = it->tok;
       c->t->enums[c->t->nenums].decl = it;
       c->t->nenums++;
-    } else if ((it->kind == ND_STRUCT || it->kind == ND_EXTEND) &&
-               c->t->nstructs < 128) {
+    } else if (it->kind == ND_STRUCT || it->kind == ND_EXTEND) {
       StructSig *s = struct_lookup(c, it->tok);
-      if (!s) { s = &c->t->structs[c->t->nstructs++]; *s = (StructSig){0}; s->name = it->tok; }
+      if (!s) {
+        GROW(c->t->structs, c->t->nstructs, c->t->capstructs);
+        s = &c->t->structs[c->t->nstructs++];
+        *s = (StructSig){0};
+        s->name = it->tok;
+      }
       for (int j = 0; j < it->nkids; j++) {
         Node *m = it->kids[j];
-        if (m->kind == ND_FIELD && s->nfields < 48) {
+        if (m->kind == ND_FIELD) {
+          GROW(s->fields, s->nfields, s->capfields);
           s->fields[s->nfields].name = m->tok;
           s->fields[s->nfields].tnode = decl_type_node(m);
           s->fields[s->nfields].type = type_of_typenode(decl_type_node(m));
           s->fields[s->nfields].flags = m->flags;
           s->fields[s->nfields].file = m->file;
           s->nfields++;
-        } else if (m->kind == ND_FUNC && s->nmethods < 256) {
+        } else if (m->kind == ND_FUNC) {
+          GROW(s->methods, s->nmethods, s->capmethods);
           Node *recv = self_param(m);
           s->methods[s->nmethods].name = m->tok;
           s->methods[s->nmethods].ret = fn_return_type(m);
@@ -4805,20 +4826,28 @@ static int check_zero_private(Ctx *c, Token at, Node *tn, const char *what) {
 /* `Type{ … }` of a declared struct: every named field exists and is set at
  * most once; positional values come first and do not outnumber the fields.
  * (Omitted fields take their default, or zero — see fill_field_defaults.) */
+static void check_structlit_fields(Ctx *c, Node *n, Node *st, Node **fields, char *set,
+                                   int nf);
 static void check_structlit(Ctx *c, Node *n) {
   Node *head = n->kids[0];
   if (head->kind != ND_IDENT && head->kind != ND_GENERIC && head->kind != ND_MEMBER)
     return;
   Node *st = top_decl(c, ND_STRUCT, head->tok);
   if (!st) return; /* collections, capabilities, unions, … */
-  Node *fields[256];
+  /* sized to the struct: a cap of 256 fields once skipped every check of a
+   * larger struct's literal */
+  Node **fields = malloc(sizeof *fields * (size_t)(st->nkids + 1));
+  char *set = calloc((size_t)st->nkids + 1, 1);
   int nf = 0;
   for (int i = 0; i < st->nkids; i++)
-    if (st->kids[i]->kind == ND_FIELD) {
-      if (nf == 256) return; /* too large to track: stay conservative */
-      fields[nf++] = st->kids[i];
-    }
-  char set[256] = {0};
+    if (st->kids[i]->kind == ND_FIELD) fields[nf++] = st->kids[i];
+  check_structlit_fields(c, n, st, fields, set, nf);
+  free(fields);
+  free(set);
+}
+static void check_structlit_fields(Ctx *c, Node *n, Node *st, Node **fields, char *set,
+                                   int nf) {
+  Node *head = n->kids[0];
   int pos = 0, named = 0;
   Token tn = head->tok;
   for (int i = 1; i < n->nkids; i++) {
@@ -6527,5 +6556,12 @@ int sema_analyze(const char *path, Node *root, Diagnostics *out) {
   scope_free(&module);
   for (int i = 0; i < tables.nmade; i++) node_free(tables.made[i]);
   free(tables.made);
+  for (int i = 0; i < tables.nstructs; i++) {
+    free(tables.structs[i].fields);
+    free(tables.structs[i].methods);
+  }
+  free(tables.structs);
+  free(tables.fns);
+  free(tables.enums);
   return out->error_count;
 }

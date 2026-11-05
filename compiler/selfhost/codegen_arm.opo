@@ -4604,8 +4604,8 @@ struct Arm {
     if r < 0 { return }
     let name = p.nodes[r].text
     var mk = self.visNames.len - 1                // the innermost binding of that name
-    while mk >= self.visBase && self.visNames[mk] != name { mk = mk - 1 }
-    if mk < self.visBase || self.visMut[mk] == 1 { return }
+    while mk >= i64(self.visBase) && self.visNames[mk] != name { mk = mk - 1 }
+    if mk < i64(self.visBase) || self.visMut[mk] == 1 { return }
     let par = self.visMut[mk] == 2
     var who = format("immutable binding `{}`", name)
     var fix = "(declare it with `var`)"
@@ -4850,7 +4850,7 @@ struct Arm {
     if body >= 0 && p.nodes[body].kind == NK.block { self.vScope(p, body) }
   }
   func visHas(self: *Arm, name: string) -> bool {
-    var k = self.visBase
+    var k = i64(self.visBase)
     while k < self.visNames.len {
       if self.visNames[k] == name { return true }
       k = k + 1

@@ -1,5 +1,6 @@
 /* Unit tests for semantic analysis. Built and run by tests/run.sh. */
 #include <stdio.h>
+#include <string.h>
 
 #include "../src/diag.h"
 #include "../src/parser.h"
@@ -38,7 +39,50 @@ static void expect(const char *label, const char *src, int code) {
   node_free(r.root);
 }
 
+/* `n` copies of printf(fmt, i) appended to `buf` (at most `cap` bytes) */
+static void gen_n(char *buf, size_t cap, int n, const char *fmt) {
+  size_t len = strlen(buf);
+  for (int i = 0; i < n && len < cap; i++)
+    len += (size_t)snprintf(buf + len, cap - len, fmt, i, i);
+}
+
+/* Sema's tables were fixed: a struct's first 48 fields, 256 methods, 128
+ * structs, 256 functions; whatever came after had no type, so its mixes
+ * passed (and a struct literal of more than 256 fields went unchecked). */
+static void wide_tables(void) {
+  static char src[200000];
+  src[0] = 0;
+  strcat(src, "struct S {\n");
+  gen_n(src, sizeof src, 60, " f%d: i64\n");
+  strcat(src, " last: i32\n}\nfunc f(s: S, b: i64) -> i64 { return s.last + b }\n");
+  expect("a 61st field is typed", src, SEMA_E_NUM_MIX);
+
+  src[0] = 0;
+  strcat(src, "struct M {\n x: i64\n");
+  gen_n(src, sizeof src, 300, " func m%d(self) -> i64 { return %d }\n");
+  strcat(src, " func last(self) -> i32 { return 1 }\n}\n"
+              "func f(m: M, b: i64) -> i64 { return m.last() + b }\n");
+  expect("a 301st method is typed", src, SEMA_E_NUM_MIX);
+
+  src[0] = 0;
+  gen_n(src, sizeof src, 200, "struct T%d { v%d: i64 }\n");
+  strcat(src, "struct Last { v: i32 }\nfunc f(l: Last, b: i64) -> i64 { return l.v + b }\n");
+  expect("a 201st struct is typed", src, SEMA_E_NUM_MIX);
+
+  src[0] = 0;
+  gen_n(src, sizeof src, 300, "func fn%d() -> i64 { return %d }\n");
+  strcat(src, "func last() -> i32 { return 1 }\nfunc f(b: i64) -> i64 { return last() + b }\n");
+  expect("a 301st function is typed", src, SEMA_E_NUM_MIX);
+
+  src[0] = 0;
+  strcat(src, "struct L {\n");
+  gen_n(src, sizeof src, 300, " f%d: i64\n");
+  strcat(src, "}\nfunc f() -> L { return L{ f0: 1, nope: 2 } }\n");
+  expect("a 300-field struct's literal is checked", src, SEMA_E_NO_FIELD);
+}
+
 int main(void) {
+  wide_tables();
   /* immutable assignment */
   expect("assign to let", "func f() { let x = 1\n x = 2 }", SEMA_E_IMMUTABLE);
   expect("assign to var ok", "func f() { var x = 1\n x = 2 }", 0);
