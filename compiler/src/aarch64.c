@@ -1570,6 +1570,18 @@ static StructI *opt_struct(Asm *a, Node *n) {
   }
   return call_opt_struct(a, n);
 }
+/* `o?.f` (§10) on an `S?`: an optional of field f — present when o is, with
+ * o's field — for a field of one word (a number, a bool, a string, a plain
+ * enum); the struct and the field's index, or NULL */
+static int word_type(Asm *a, Node *t);
+static StructI *optmember_struct(Asm *a, Node *n, int *fi) {
+  if (!n || n->kind != ND_OPTMEMBER || !n->nkids) return NULL;
+  StructI *os = opt_struct(a, n->kids[0]);
+  int k = os ? field_index(os, n->tok) : -1;
+  if (k < 0 || !word_type(a, os->ftype[k])) return NULL;
+  *fi = k;
+  return os;
+}
 /* point x8 at the call site's result storage (just before the `bl`) */
 static void emit_sret_x8(Asm *a, Node *call) {
   if (!call_sret_len(a, call) && !call_ret_struct(a, call) && !call_opt_struct(a, call)) return;
@@ -2262,8 +2274,12 @@ static int is_catch_null(Asm *a, Node *n) {
          !is_slice_expr(a, c, NULL, NULL) && !expr_struct(a, c).len && !list_elem(a, c) &&
          !is_map_expr(a, c) && !is_opt_expr(a, c);
 }
+static StructI *optmember_struct(Asm *a, Node *n, int *fi);
 static Token opt_nty(Asm *a, Node *n) {
   if (is_catch_null(a, n)) return num_ty(a, n->kids[0]);
+  int ofi;
+  StructI *oms = optmember_struct(a, n, &ofi);
+  if (oms) return type_nty(oms->ftype[ofi]);
   if (n->kind == ND_IDENT) {
     int i = local_idx(a, n->tok);
     return (i >= 0 && a->lopt[i]) ? a->loptn[i] : (Token){0};
@@ -2283,6 +2299,9 @@ static Node *func_ret_type(Asm *a, Node *call);
 static int is_map_get(Asm *a, Node *n);
 static int is_args_get(Asm *a, Node *call);
 static Node *opt_payload_type(Asm *a, Node *n) {
+  int ofi;
+  StructI *oms = optmember_struct(a, n, &ofi);
+  if (oms) return oms->ftype[ofi];
   if (is_catch_null(a, n)) {
     Node *c = n->kids[0];
     return c->kids[0]->kind == ND_IDENT ? func_ret_type(a, c) : method_ret_type(a, c);
@@ -3610,6 +3629,16 @@ static void gen_optional(Asm *a, Node *n) {
     return;
   }
   if (str_method_res(a, n) == SR_OPT) { gen_str_method(a, n); return; }
+  int ofi;
+  StructI *oms = optmember_struct(a, n, &ofi);
+  if (oms) { /* o?.f: o's presence, and its field when it is there */
+    int skip = a->label++;
+    gen_optional(a, n->kids[0]); /* x0 = has, x1 = &S */
+    bfmt(&a->text, "\tcbz\tx0, Lom%d\n", skip);
+    emit_mem(a, "ldr", "x1", "x1", field_byte_off(a, oms, ofi)); /* a float's bits */
+    bfmt(&a->text, "Lom%d:\n", skip);
+    return;
+  }
   if (is_catch_null(a, n)) { /* {err, value} → {has = err == 0, value} */
     gen_throwing_call(a, n->kids[0]);
     bput(&a->text, "\tcmp\tx0, #0\n\tcset\tx0, eq\n");
@@ -3640,6 +3669,8 @@ static int is_opt_expr(Asm *a, Node *n) {
   if (method_opt_ret(a, n, &mi)) return 1;
   if (str_method_res(a, n) == SR_OPT || is_map_get(a, n) || is_args_get(a, n)) return 1;
   if (is_catch_null(a, n)) return 1;
+  int ofi;
+  if (optmember_struct(a, n, &ofi)) return 1;
   return n->kind == ND_CALL && n->kids[0]->kind == ND_IDENT &&
          local_idx(a, n->kids[0]->tok) < 0 && func_returns_opt(a, n->kids[0]->tok);
 }
@@ -3841,7 +3872,8 @@ static Node *call_param_type(Asm *a, Node *call, int argn) {
   for (int i = 0; a->root && i < a->root->nkids && !fn; i++) {
     Node *it = a->root->kids[i];
     if (c->kind == ND_IDENT && it->kind == ND_FUNC && tok_eq(it->tok, c->tok)) fn = it;
-    if (c->kind == ND_MEMBER && it->kind == ND_STRUCT && tok_eq(it->tok, recv_type(a, c->kids[0])))
+    if (c->kind == ND_MEMBER && (it->kind == ND_STRUCT || it->kind == ND_EXTEND) &&
+        tok_eq(it->tok, recv_type(a, c->kids[0]))) /* an `extend`'s methods too */
       for (int j = 0; j < it->nkids; j++)
         if (it->kids[j]->kind == ND_FUNC && tok_eq(it->kids[j]->tok, c->tok)) fn = it->kids[j];
   }
@@ -3855,6 +3887,22 @@ static Node *call_param_type(Asm *a, Node *call, int argn) {
 static void gen_slice_arg(Asm *a, Node *call, int argn, Node *v) {
   if (v->kind == ND_ARRAYLIT) gen_arraylit_temp(a, v, slice_elem_type(call_param_type(a, call, argn)));
   else gen_slice(a, v);
+}
+/* An argument for an `S?` parameter: x0 = has, x1 = the address of the S
+ * (the callee copies it in) — null, another `S?`, or an S, present */
+static int gen_optstruct_arg(Asm *a, Node *v, StructI *os) {
+  if (v->kind == ND_NULLLIT) {
+    bput(&a->text, "\tmov\tx0, #0\n\tmov\tx1, #0\n");
+    return 1;
+  }
+  if (opt_struct(a, v) == os) { gen_optional(a, v); return 1; }
+  if (struct_find(a, expr_struct(a, v)) == os) {
+    load_struct_addr(a, v);
+    bput(&a->text, "\tmov\tx1, x0\n\tmov\tx0, #1\n");
+    return 1;
+  }
+  unsupported(a, v->tok, "this value for an optional struct parameter");
+  return 0;
 }
 static void gen_call_func(Asm *a, Node *call) {
   /* only a direct call to a named function lowers to `bl _name`; a method call
@@ -3918,6 +3966,19 @@ static void gen_call_func(Asm *a, Node *call) {
     if (call->kids[i]->kind != ND_ARG) continue;
     Node *v = call->kids[i]->kids[call->kids[i]->nkids - 1];
     if (!ptr_sink_ok(a, call_param_type(a, call, argn), v)) return;
+    /* an `S?` → 2 int regs {has, &S}; through a function value or a lambda,
+     * as its type says (the function it holds takes it that way) */
+    Node *cpt = NULL;
+    for (int k = 0, j = 0; cft && k < cft->nkids && !cpt; k++)
+      if (cft->kids[k]->kind != ND_RET && j++ == argn) cpt = cft->kids[k];
+    StructI *pos = opt_struct_type(a, cft ? cpt : call_param_type(a, call, argn));
+    if (pos) {
+      if (!gen_optstruct_arg(a, v, pos)) return;
+      push_x0(a); wreg[nw] = ii++; wf[nw++] = 0;
+      bput(&a->text, "\tmov\tx0, x1\n"); push_x0(a); wreg[nw] = ii++; wf[nw++] = 0;
+      argn++;
+      continue;
+    }
     if (is_slice_expr(a, v, NULL, NULL)) { /* slice → 2 int regs {ptr,len} */
       gen_slice_arg(a, call, argn, v); /* ptr→x0, len→x1 */
       push_x0(a); wreg[nw] = ii++; wf[nw++] = 0;
@@ -4014,6 +4075,14 @@ static void gen_method_call(Asm *a, Node *call) {
     Node *v = call->kids[i]->kids[call->kids[i]->nkids - 1];
     if (!ptr_sink_ok(a, call_param_type(a, call, pidx - has_self), v)) return;
     if (nw >= 30) { unsupported(a, v->tok, "a call with this many arguments"); return; }
+    StructI *pos = opt_struct_type(a, call_param_type(a, call, pidx - has_self));
+    if (pos) { /* an `S?` → 2 int regs {has, &S} */
+      if (!gen_optstruct_arg(a, v, pos)) return;
+      push_x0(a); wreg[nw] = ii++; wf[nw++] = 0;
+      bput(&a->text, "\tmov\tx0, x1\n"); push_x0(a); wreg[nw] = ii++; wf[nw++] = 0;
+      pidx++;
+      continue;
+    }
     if (list_elem(a, v) || is_map_expr(a, v)) { /* a List or Map: 3 int regs, by value */
       gen_list(a, v);
       push_x0(a); wreg[nw] = ii++; wf[nw++] = 0;
@@ -8377,6 +8446,18 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
         a->lelems[li] = type_is_string(et);
         a->lelemb[li] = type_is_bool(et);
       }
+    } else if (opt_struct_type(a, pt)) {
+      /* an `S?` parameter arrives as {has, the address of the caller's S}
+       * in two integer registers, and is copied in on entry into {has, S's
+       * words} (the word after them keeps the address until then); its
+       * strings are borrowed, as a struct parameter's are */
+      StructI *os = opt_struct_type(a, pt);
+      li = decl_add(a, p, p->tok, 2 + struct_words(a, os), (Token){0}, 0);
+      if (li >= 0) {
+        a->lopt[li] = 1;
+        a->loptst[li] = os->name;
+        a->loptt[li] = pt->kids[0];
+      }
     } else {
       li = decl_add(a, p, p->tok, 1, (Token){0}, 0);
       if (li >= 0) {
@@ -8470,6 +8551,12 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
           bfmt(&a->text, "\tstr\td%d, [x29, #%d]\n", fi, off);
         }
         fi++;
+      } else if (a->loptst[li].len) { /* an `S?`: has, then the S's address */
+        int w = struct_words(a, struct_find(a, a->loptst[li]));
+        if (ii < 8) bfmt(&a->text, "\tstr\tx%d, [x29, #%d]\n", ii, off);
+        ii++;
+        if (ii < 8) bfmt(&a->text, "\tstr\tx%d, [x29, #%d]\n", ii, off + 8 + w * 8);
+        ii++;
       } else if (!a->lptr[li] && struct_find(a, a->lstruct[li])) {
         /* a struct parameter's address, until it is copied in below */
         int w = struct_words(a, struct_find(a, a->lstruct[li]));
@@ -8506,6 +8593,18 @@ static void gen_function(Asm *a, Node *fn, Token sname) {
     if (a->lown[li] != OWN_ARRAY || a->lglob[li]) continue;
     bfmt(&a->text, "\tadd\tx1, x29, #%d\n", a->offs[li] + a->larrbase[li]);
     emit_words_zero(a, a->larr[li] * struct_words(a, struct_find(a, a->lelemst[li])));
+  }
+  /* an `S?` parameter: the S copied in when it is there, words only */
+  for (int i = 0; i < nparams; i++) {
+    int li = decl_find(a, params->kids[i], params->kids[i]->tok);
+    StructI *os = li >= 0 && a->loptst[li].len ? struct_find(a, a->loptst[li]) : NULL;
+    if (!os) continue;
+    int w = struct_words(a, os), skip = a->label++;
+    bfmt(&a->text, "\tldr\tx9, [x29, #%d]\n\tcbz\tx9, Lpo%d\n", a->offs[li], skip);
+    bfmt(&a->text, "\tldr\tx0, [x29, #%d]\n\tadd\tx1, x29, #%d\n", a->offs[li] + 8 + w * 8,
+         a->offs[li] + 8);
+    emit_words_copy(a, w);
+    bfmt(&a->text, "Lpo%d:\n", skip);
   }
   /* a struct parameter is the caller's value: copied in, words only */
   for (int i = 0; i < nparams; i++) {

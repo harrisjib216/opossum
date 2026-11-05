@@ -19506,6 +19506,155 @@ for flag in "" --native --obj; do
 done
 
 echo
+echo "== native: an S? parameter, and o?.f (run, native, obj) =="
+# An `S?` parameter was one word natively and only a present value could
+# be passed (lib/language.opo's portOr). It now arrives as {has, the
+# caller's S's address} in two integer registers and is copied in on entry
+# into {has, S}; an argument may be an `S?` local, a call returning one,
+# null, or an S (present). `o?.f` is an optional of the field, for a field of
+# one word: present when o is.
+cat > $SCRATCH/opo_nop1.opo <<'PROG'
+profile app
+struct Cfg { port: i32  name: string  rate: f64 }
+func portOr(c: Cfg?, dflt: i32) -> i32 {
+  return c?.port orelse dflt
+}
+func nameOf(c: Cfg?) -> string {
+  return c?.name orelse "none"
+}
+func rateOf(c: Cfg?) -> f64 {
+  if let r = c?.rate { return r }
+  return -1.0
+}
+func describe(c: Cfg?) -> string {
+  if c == null { return "null" }
+  if let v = c { return format("{}:{}", v.name, v.port) }
+  return "?"
+}
+func mk(p: i32) -> Cfg { return Cfg{ port: p, name: format("c{}", p), rate: 0.5 } }
+func find(p: i32) -> Cfg? {
+  if p < 0 { return null }
+  return mk(p)
+}
+struct Box {
+  func show(self, c: Cfg?, tag: string) -> string { return format("{} {}", tag, describe(c)) }
+}
+func main(ctx: Context) {
+  var c: Cfg? = Cfg{ port: 8080, name: "opo", rate: 2.5 }
+  var none: Cfg? = null
+  ctx.io.println(format("{} {} {}", portOr(c, 0), portOr(none, -1), portOr(mk(443), 0)))
+  ctx.io.println(format("{} {} {}", nameOf(c), nameOf(none), nameOf(find(7))))
+  ctx.io.println(format("{} {} {}", rateOf(c), rateOf(none), rateOf(find(-1))))
+  ctx.io.println(format("{} {} {}", describe(c), describe(none), describe(Cfg{ port: 1, name: "lit", rate: 0.0 })))
+  let b = Box{}
+  ctx.io.println(b.show(find(3), "t"))
+  ctx.io.println(b.show(none, "u"))
+  ctx.io.println(c?.port == 8080)
+  ctx.io.println(none?.port == null)
+}
+PROG
+nd_runs "S? parameters of functions and methods, o?.f orelse, if let o?.f, == null" \
+  "8080 -1 443|opo none c7|2.5 -1 -1|opo:8080 null lit:1|t c3:3|u null|true|true|" \
+  $SCRATCH/opo_nop1.opo run native obj
+# a bare `null` argument (C refuses it: "a bare null here"), and no string
+# outlives the calls natively (C keeps three)
+cat > $SCRATCH/opo_nop2.opo <<'PROG'
+profile app
+struct Cfg { port: i32  name: string  rate: f64 }
+func portOr(c: Cfg?, dflt: i32) -> i32 {
+  return c?.port orelse dflt
+}
+func nameOf(c: Cfg?) -> string {
+  return c?.name orelse "none"
+}
+func rateOf(c: Cfg?) -> f64 {
+  if let r = c?.rate { return r }
+  return -1.0
+}
+func describe(c: Cfg?) -> string {
+  if c == null { return "null" }
+  if let v = c { return format("{}:{}", v.name, v.port) }
+  return "?"
+}
+func mk(p: i32) -> Cfg { return Cfg{ port: p, name: format("c{}", p), rate: 0.5 } }
+func find(p: i32) -> Cfg? {
+  if p < 0 { return null }
+  return mk(p)
+}
+struct Box {
+  func show(self, c: Cfg?, tag: string) -> string { return format("{} {}", tag, describe(c)) }
+}
+func body(ctx: Context) {
+  var c: Cfg? = Cfg{ port: 8080, name: "opo", rate: 2.5 }
+  var none: Cfg? = null
+  ctx.io.println(format("{} {} {}", portOr(c, 0), portOr(none, -1), portOr(mk(443), 0)))
+  ctx.io.println(format("{} {} {}", nameOf(c), nameOf(none), nameOf(find(7))))
+  ctx.io.println(format("{} {} {}", rateOf(c), rateOf(null), rateOf(find(-1))))
+  ctx.io.println(format("{} {} {}", describe(c), describe(none), describe(Cfg{ port: 1, name: "lit", rate: 0.0 })))
+  let b = Box{}
+  ctx.io.println(b.show(find(3), "t"))
+  ctx.io.println(b.show(null, "u"))
+  ctx.io.println(c?.port == 8080)
+  ctx.io.println(none?.port == null)
+}
+func main(ctx: Context) {
+  let s0 = strLive()
+  body(ctx)
+  ctx.io.println(strLive() - s0)
+}
+PROG
+nd_runs "a null S? argument; no string outlives an S? parameter" \
+  "8080 -1 443|opo none c7|2.5 -1 -1|opo:8080 null lit:1|t c3:3|u null|true|true|0|" \
+  $SCRATCH/opo_nop2.opo native obj
+for flag in "" --native --obj; do
+  set +e
+  ./build/opo test $flag ../examples/lib/language.opo >$SCRATCH/nlang.txt 2>&1
+  nlangrc=$?
+  set -e
+  if [ "$nlangrc" = "0" ] && [ "$(tr '\n' '|' < $SCRATCH/nlang.txt)" = "ok   language surface: discard, multi-line, optional chaining, compound assign|all 1 tests passed|" ]; then
+    printf "  ok    examples/lib/language.opo: opo test %s passes\n" "${flag:-(C)}"
+  else
+    printf "  FAIL  examples/lib/language.opo: opo test %s: rc %s '%s'\n" "${flag:-(C)}" "$nlangrc" \
+      "$(tr '\n' ' ' < $SCRATCH/nlang.txt)"; status=1
+  fi
+done
+# through a function value and a lambda, an S? goes the same way (C refuses
+# both: "this optional chain", and an Opt_Cfg parameter given a Cfg)
+cat > $SCRATCH/opo_nop3.opo <<'PROG'
+profile app
+struct Cfg { port: i32  name: string }
+func portOr(c: Cfg?, dflt: i32) -> i32 { return c?.port orelse dflt }
+func main(ctx: Context) {
+  let f: func(Cfg?, i32) -> i32 = portOr
+  let c: Cfg? = Cfg{ port: 7, name: "x" }
+  let none: Cfg? = null
+  ctx.io.println(f(c, 0))
+  ctx.io.println(f(none, -1))
+  ctx.io.println(f(Cfg{ port: 9, name: "y" }, 0))
+  let g = (o: Cfg?, d: i32) => o?.port orelse d
+  ctx.io.println(g(c, 1))
+  ctx.io.println(g(none, 2))
+}
+PROG
+nd_runs "S? arguments through a function value and a lambda" "7|-1|9|7|2|" $SCRATCH/opo_nop3.opo native obj
+# ...and to a method an `extend` adds (C passes a Cfg to its Opt_Cfg: clang refuses)
+cat > $SCRATCH/opo_nop4.opo <<'PROG'
+profile app
+struct Cfg { port: i32 }
+struct K { n: i64 }
+extend K {
+  func pick(self, c: Cfg?, d: i32) -> i32 { return c?.port orelse d }
+}
+func main(ctx: Context) {
+  let k = K{ n: 1 }
+  ctx.io.println(k.pick(Cfg{ port: 5 }, 0))
+  let none: Cfg? = null
+  ctx.io.println(k.pick(none, 3))
+}
+PROG
+nd_runs "S? arguments to an extend method" "5|3|" $SCRATCH/opo_nop4.opo native obj
+
+echo
 echo "== F28: the self-hosted backend answers right or refuses, never wrong =="
 # Each probe below used to compile under selfhost/codegen_arm.opo into a
 # program that exited 0 with the wrong answer. It must now print the right
