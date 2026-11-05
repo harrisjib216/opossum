@@ -19470,6 +19470,42 @@ else
 fi
 
 echo
+echo "== native: string.fromBytesLossy, and lib/ini.opo's tests natively (run, native, obj) =="
+# string.fromBytesLossy(bytes) was "this call" natively: a fresh string of
+# the bytes, as C's opo_str_from_bytes copies them (a NUL included, in the
+# byte count). With it, Config's Map field, `catch null`, a string? compared
+# and `_ = parse(text) catch {}`, lib/ini.opo's test and its fuzz target run.
+cat > $SCRATCH/opo_nfb.opo <<'PROG'
+profile app
+func text(xs: []byte) -> string { return string.fromBytesLossy(xs) }
+func main(ctx: Context) {
+  let b: []byte = [104, 105, 0, 33]
+  let s = text(b)
+  ctx.io.println(format("{} {}", s.len, s[0..<2]))
+  let t = string.fromBytesLossy(b[0..<2])
+  ctx.io.println(format("{} {}", t, t == "hi"))
+  let e: []byte = []
+  ctx.io.println(string.fromBytesLossy(e).len)
+  ctx.io.println(strLive())
+}
+PROG
+nd_runs "string.fromBytesLossy of a []byte, a sub-slice, an empty one" "4 hi|hi true|0|2|" \
+  $SCRATCH/opo_nfb.opo run native obj
+ninix="ok   parse reads key/value pairs and ignores comments|ok   ini parser survives arbitrary bytes (fuzz: 16 inputs)|all 2 tests passed|"
+for flag in "" --native --obj; do
+  set +e
+  ./build/opo test $flag ../examples/lib/ini.opo >$SCRATCH/nini.txt 2>&1
+  ninirc=$?
+  set -e
+  if [ "$ninirc" = "0" ] && [ "$(tr '\n' '|' < $SCRATCH/nini.txt)" = "$ninix" ]; then
+    printf "  ok    examples/lib/ini.opo: opo test %s passes its test and its fuzz target\n" "${flag:-(C)}"
+  else
+    printf "  FAIL  examples/lib/ini.opo: opo test %s: rc %s '%s'\n" "${flag:-(C)}" "$ninirc" \
+      "$(tr '\n' ' ' < $SCRATCH/nini.txt)"; status=1
+  fi
+done
+
+echo
 echo "== F28: the self-hosted backend answers right or refuses, never wrong =="
 # Each probe below used to compile under selfhost/codegen_arm.opo into a
 # program that exited 0 with the wrong answer. It must now print the right

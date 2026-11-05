@@ -1903,6 +1903,14 @@ static int str_method_res(Asm *a, Node *call) {
   int k = str_method(a, call);
   return k < 0 ? -1 : k_str_methods[k].res;
 }
+/* `string.fromBytesLossy(bytes)`: a fresh string of the bytes, as C's
+ * opo_str_from_bytes copies them (a `[]byte` here holds one byte per word) */
+static int is_from_bytes(Asm *a, Node *call) {
+  return call && call->kind == ND_CALL && call->kids[0]->kind == ND_MEMBER &&
+         name_is(call->kids[0]->tok, "fromBytesLossy") &&
+         call->kids[0]->kids[0]->kind == ND_IDENT && name_is(call->kids[0]->kids[0]->tok, "string") &&
+         local_idx(a, call->kids[0]->kids[0]->tok) < 0 && call_argc(call) == 1;
+}
 /* `xs.join(sep)` over strings: a []string / [N]string, or a List<string> */
 static int is_str_join(Asm *a, Node *call) {
   if (!call || call->kind != ND_CALL || call->kids[0]->kind != ND_MEMBER ||
@@ -2133,7 +2141,9 @@ static int is_str_expr(Asm *a, Node *n) {
     if (list_elem(a, n->kids[0])) return list_of_strings(a, n->kids[0]);
     int es = 0; is_slice_expr(a, n->kids[0], NULL, &es); return es;
   }
-  if (str_method_res(a, n) == SR_STR || is_str_join(a, n) || is_fs_read(a, n)) return 1;
+  if (str_method_res(a, n) == SR_STR || is_str_join(a, n) || is_fs_read(a, n) ||
+      is_from_bytes(a, n))
+    return 1;
   if (n->kind == ND_MEMBER) {
     Token st = expr_struct(a, n->kids[0]);
     StructI *s = st.len ? struct_find(a, st) : NULL;
@@ -4143,7 +4153,9 @@ static int nstr_fresh_call(Asm *a, Node *call) {
     return func_returns_string(a, c->tok);
   }
   if (c->kind == ND_MEMBER) {
-    if (str_method_res(a, call) == SR_STR || is_str_join(a, call) || is_fs_read(a, call)) return 1;
+    if (str_method_res(a, call) == SR_STR || is_str_join(a, call) || is_fs_read(a, call) ||
+        is_from_bytes(a, call))
+      return 1;
     int isf = 0, iss = 0;
     method_ret(a, recv_type(a, c->kids[0]), c->tok, &isf, &iss);
     return iss;
@@ -5867,6 +5879,22 @@ static void gen_expr_node(Asm *a, Node *n) {
         }
       }
       if (gen_print(a, n)) return;
+      if (is_from_bytes(a, n)) { /* a fresh string, one byte from each word */
+        Node *b = call_arg_n(n, 0);
+        if (g_freestanding || !a->arc || !is_slice_expr(a, b, NULL, NULL)) {
+          unsupported(a, n->tok, "this string.fromBytesLossy");
+          return;
+        }
+        int top = a->label++, done = a->label++;
+        a->used_strrt = 1;
+        gen_slice(a, b); /* x0 = the words, x1 = how many */
+        bput(&a->text, "\tstp\tx0, x1, [sp, #-16]!\n\tmov\tx0, x1\n\tbl\t_opo_str_alloc\n"
+                       "\tldp\tx1, x2, [sp], #16\n\tmov\tx3, #0\n");
+        bfmt(&a->text, "Lfb%d:\n\tcmp\tx3, x2\n\tb.ge\tLfb%d\n\tldr\tx4, [x1, x3, lsl #3]\n"
+                       "\tadd\tx5, x0, x3\n\tstrb\tw4, [x5]\n\tadd\tx3, x3, #1\n\tb\tLfb%d\n"
+                       "Lfb%d:\n\tadd\tx5, x0, x2\n\tstrb\twzr, [x5]\n", top, done, top, done);
+        return;
+      }
       if (arena_call(a, n, "deinit") >= 0 && call_argc(n) == 0) { /* free every block */
         a->used_collrt = a->used_strrt = 1;
         bfmt(&a->text, "\tadd\tx0, x29, #%d\n\tbl\t_opo_arena_deinit\n",
