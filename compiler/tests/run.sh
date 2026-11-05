@@ -18718,6 +18718,36 @@ if command -v clang >/dev/null 2>&1; then
 fi
 
 echo
+echo "== an expression-bodied lambda's body is type-checked =="
+# Sema checked such a body quietly: `(x: u8) => x == 300` passed, and so did
+# `(x: i32) => x + base` with base an i64 (examples/lib/language.opo had two).
+# The body is now checked as any expression is.
+cat > $SCRATCH/opo_lambody.opo <<'PROG'
+profile app
+func main() {
+  let base: i64 = 100
+  let f = (x: u8) => x == 300
+  let g = (x: i32) => x + base
+  println(f(3))
+  println(g(5))
+}
+PROG
+set +e
+./build/opo check $SCRATCH/opo_lambody.opo > $SCRATCH/lambody.txt 2>&1; lbc=$?
+./build/opo run $SCRATCH/opo_lambody.opo > $SCRATCH/lambody_r.txt 2>&1; lbr=$?
+./build/opo native $SCRATCH/opo_lambody.opo > $SCRATCH/lambody_n.txt 2>&1; lbn=$?
+set -e
+if [ "$lbc" -ne 0 ] && [ "$lbr" -ne 0 ] && [ "$lbn" -ne 0 ] && grep -q ': 2 error(s)' $SCRATCH/lambody.txt &&
+   grep -qF 'opo_lambody.opo:4:27: error[E0044]: 300 does not fit in `u8`' $SCRATCH/lambody.txt &&
+   grep -qF 'opo_lambody.opo:5:25: error[E0011]: mixing `i32` and `i64`' $SCRATCH/lambody.txt &&
+   grep -qF 'opo_lambody.opo:5:25: error[E0011]' $SCRATCH/lambody_r.txt &&
+   grep -qF 'opo_lambody.opo:5:25: error[E0011]' $SCRATCH/lambody_n.txt; then
+  printf "  ok    a lambda body's out-of-range constant is E0044 and its i32/i64 mix E0011, in check, run and native\n"
+else
+  printf "  FAIL  lambda body (check %s, run %s, native %s): %s\n" "$lbc" "$lbr" "$lbn" "$(tr '\n' ' ' < $SCRATCH/lambody.txt)"; status=1
+fi
+
+echo
 echo "== C: an array literal indexed directly =="
 # `println([10, 20, 30][1])` passed sema and failed in clang: the literal's
 # compound literal went unparenthesised into the OPO_AT macro, whose commas

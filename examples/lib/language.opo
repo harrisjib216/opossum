@@ -49,10 +49,10 @@ test "language surface: discard, multi-line, optional chaining, compound assign"
 
   // capturing closures: a lambda closes over enclosing variables
   let base = 100
-  let addBase = (x: i32) => x + base            // captures `base`
+  let addBase = (x: i32) => i64(x) + base       // captures `base` (an i64)
   assert(addBase(5) == 105)
   let factor = 3
   let bias = 10
-  let affine = (x: i32) => x * factor + bias    // captures two variables
+  let affine = (x: i32) => i64(x) * factor + bias  // captures two variables
   assert(affine(4) == 22)
 }

@@ -5993,10 +5993,11 @@ static void check(Ctx *c, Node *n) {
       define_params(&lc, n->kids[0]);
       Node *body = n->nkids > 1 ? n->kids[1] : NULL;
       check(&lc, body);
-      /* An expression body is not type-checked as a statement is (its
-       * errors are not reported yet), but its constants still take the type
-       * they meet: `(x: f32) => x == 0.1` compared an f64 0.1 (§6) */
-      if (body && body->kind != ND_BLOCK) quiet_type(&lc, body);
+      /* An expression body is type-checked as an expression statement is:
+       * `(x: u8) => x == 300` and `(x: i32) => x + base` with `base: i64`
+       * passed unreported. Its constants take the type they meet:
+       * `(x: f32) => x == 0.1` compared an f64 0.1 (§6). */
+      if (body && body->kind != ND_BLOCK) infer(&lc, body);
       if (body && body->kind != ND_BLOCK) {
         Node *bt = rt ? rt : value_tnode(&lc, body, 0);
         if (!bt) bt = type_tnode(&lc, quiet_type(&lc, body), n->tok);

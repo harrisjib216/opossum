@@ -932,6 +932,17 @@ int main(void) {
          "{ throw error.bad }\n return Color.blue }",
          0);
 
+  /* an expression-bodied lambda is checked as any expression is: its
+   * constants and type mixes were never reported */
+  expect("a lambda body's constant past its type",
+         "func f() { let g = (x: u8) => x == 300 }", SEMA_E_INT_RANGE);
+  expect("a lambda body mixing i32 and a captured i64",
+         "func f() { let base: i64 = 100\n let g = (x: i32) => x + base }", SEMA_E_NUM_MIX);
+  expect("a lambda body with the conversion ok",
+         "func f() -> i64 { let base: i64 = 100\n let g = (x: i32) => i64(x) + base\n"
+         " return g(5) }",
+         0);
+
   if (failures == 0) {
     printf("  all sema unit tests passed\n");
     return 0;
