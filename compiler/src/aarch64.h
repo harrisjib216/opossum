@@ -20,6 +20,10 @@ char *codegen_asm(Node *root, Diagnostics *out);
 /* enable freestanding/bare-metal codegen: a _start entry + UART output, no libc */
 void codegen_set_freestanding(int on);
 
+/* test mode (`opo test --native`): emit a runner `main` over the file's `test`
+ * and `fuzz` blocks instead of the program's own `main` */
+void codegen_asm_set_test_mode(int on);
+
 /* the bare-metal memory map (QEMU `virt` RAM): `opo elf` loads the image at
  * OPO_BARE_LOAD, and _start puts sp at OPO_BARE_STACK_TOP, so the stack is
  * what lies between the top of the image and OPO_BARE_STACK_TOP */

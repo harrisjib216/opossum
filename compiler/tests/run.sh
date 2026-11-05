@@ -19187,6 +19187,151 @@ ndrefuse "println of a method's string? result" "6:23" "an optional read as a pl
   "$(printf 'profile app\nstruct S {\n  func m(self) -> string? { return "x" }\n}\nfunc main(ctx: Context) {\n  ctx.io.println(S{}.m())\n}')"
 
 echo
+echo "== opo test --native / --obj: the test runner, natively (§18) =="
+# `opo test` ran a file's tests only through the C backend. `opo test --native`
+# builds the same runner with our aarch64 code generator (`--obj`: through our
+# own Mach-O emitter too): each test in a child process of its own, "ok
+# <name>" / "FAIL <name>", "all N tests passed" or "N test(s) failed", "no
+# tests to run", a crash named, and each fuzz target run on C's 16 fixed
+# inputs. The three must print the same bytes, on the same streams, with the
+# same exit code.
+cat > $SCRATCH/opo_ntr1.opo <<'PROG'
+profile app
+error E { Bad }
+func half(n: i64) throws -> i64 {
+  if n % 2 == 1 { throw error.Bad }
+  return n / 2
+}
+func sumb(xs: []byte) -> i64 {
+  var t: i64 = 0
+  for b in xs { t += i64(b) }
+  return t
+}
+test "passes" {
+  assert(1 + 1 == 2)
+  println("inside a test")
+}
+test "throws" {
+  let h = try half(3)
+  println(h)
+}
+test "traps" {
+  let xs = [1, 2]
+  var k = 5
+  println(xs[k])
+}
+test "%s %d name with format" {
+  assert(true)
+}
+fuzz "sum stays small" (input: []byte) {
+  let t = sumb(input)
+  assert(t < 64 * 256)
+  if input.len > 3 && input[0] == 255 { println("big first") }
+}
+fuzz "fails on minus" (input: []byte) {
+  if input.len == 2 && input[0] == 45 { assert(false) }
+}
+test "after the fuzz" { assert((half(4) catch 0) == 2) }
+PROG
+cat > $SCRATCH/opo_ntr2.opo <<'PROG'
+profile app
+fuzz "show the inputs" (input: []byte) {
+  var t: i64 = 0
+  var h: u64 = 1469598103934665603
+  for b in input {
+    t += i64(b)
+    h = (h ^ u64(b)) *% 1099511628211
+  }
+  println(format("{} {} {}", input.len, t, h))
+}
+fuzz "a crash names the input" (input: []byte) {
+  if input.len > 20 {
+    let xs = [1]
+    var i = input.len
+    println(xs[i])
+  }
+}
+PROG
+cat > $SCRATCH/opo_ntr3.opo <<'PROG'
+profile app
+func down(n: i64) -> i64 {
+  var buf: [512]i64
+  buf[n % 512] = n
+  return down(n + 1) + buf[(n * 7) % 512]
+}
+test "recursion crashes" {
+  println(down(0))
+}
+test "fine" { assert(true) }
+PROG
+printf 'profile app\nfunc main(ctx: Context) {\n  ctx.io.println(1)\n}\n' > $SCRATCH/opo_ntr4.opo
+ntr1o="inside a test|ok   passes|ok   %s %d name with format|ok   sum stays small (fuzz: 16 inputs)|ok   after the fuzz|"
+ntr1e="FAIL throws|opossum: index 5 out of bounds for length 2 at $SCRATCH/opo_ntr1.opo:23:13|FAIL traps|opossum: assertion failed at $SCRATCH/opo_ntr1.opo:34:41|opossum: fuzz input 5 of 16 failed: \"-1\" (2 bytes)|FAIL fails on minus|3 test(s) failed|"
+ntr2o="0 0 1469598103934665603|1 0 4953163356653287321|1 255 4953155660071889844|1 48 4953216133211441449|2 94 11167561485755139937|1 10 4953169953723056587|6 330 470451906093850831|12 1160 5303239775921854435|5 892 14308645000354149061|1 195 4953089689374197184|11 1220 6128207155115768649|30 3564 50344056072650335|4 636 16178323246272337497|64 8169 7883832087308089128|63 8453 12591418597872019550|6 551 6087233191642733630|ok   show the inputs (fuzz: 16 inputs)|"
+ntr2e="opossum: index 30 out of bounds for length 1 at $SCRATCH/opo_ntr2.opo:15:15|"'opossum: fuzz input 12 of 16 failed: "\xa1m\xf0\xc4\x0ed\xeav*`\x1dKCAx\xf6TMFx\x9d\xf6\xe5>V\x16\x1a\xb5.\xf6" (30 bytes)|FAIL a crash names the input|1 test(s) failed|'
+ntr3o="ok   fine|"
+ntr3e="opossum: the test crashed: Segmentation fault: 11|FAIL recursion crashes|1 test(s) failed|"
+ntr_check() {  # $1 = program, $2 = label, $3 = stdout, $4 = stderr, $5 = exit code
+  for flag in "" --native --obj; do
+    set +e
+    ./build/opo test $flag "$SCRATCH/$1.opo" >$SCRATCH/ntr.out 2>$SCRATCH/ntr.err
+    ntrrc=$?
+    set -e
+    ntro=$(tr '\n' '|' < $SCRATCH/ntr.out)
+    ntre=$(tr '\n' '|' < $SCRATCH/ntr.err)
+    if [ "$ntrrc" = "$5" ] && [ "$ntro" = "$3" ] && [ "$ntre" = "$4" ]; then
+      printf "  ok    opo test %s: %s\n" "${flag:-(C)}" "$2"
+    else
+      printf "  FAIL  opo test %s: %s: rc %s, stdout '%s', stderr '%s'\n" "${flag:-(C)}" "$2" \
+        "$ntrrc" "$ntro" "$ntre"; status=1
+    fi
+  done
+}
+ntr_check opo_ntr1 "a pass, a throw, a trap, a %s name, two fuzz targets, in source order" "$ntr1o" "$ntr1e" 1
+ntr_check opo_ntr2 "C's 16 fuzz inputs, byte for byte, and a failing one named with its escapes" "$ntr2o" "$ntr2e" 1
+ntr_check opo_ntr3 "a test that crashes (not a trap) is named, and the next one runs" "$ntr3o" "$ntr3e" 1
+ntr_check opo_ntr4 "a file with no tests" "no tests to run|" "" 0
+# a file with tests and no main of its own runs them under `opo native` and
+# `opo obj` too, as `opo run` does
+smex="ok   divide cannot be handed a zero|ok   wrapping operators wrap at the type's width|ok   wrapTruncate keeps the low bits a checked conversion would refuse|ok   clamp honors its contract|ok   parsePort separates bad input from bugs|all 5 tests passed|"
+nd_runs "examples/lib/safe_math.opo, which has no main, runs its tests" "$smex" ../examples/lib/safe_math.opo run native obj
+# the examples whose tests the native backend runs: exactly what `opo test` prints
+for ex in lib/safe_math lib/modules lib/stdlib lib/arena lib/comptime lib/typesvalues; do
+  set +e
+  ./build/opo test "../examples/$ex.opo" >$SCRATCH/ntrw.txt 2>&1; ntrwrc=$?
+  ./build/opo test --native "../examples/$ex.opo" >$SCRATCH/ntrn.txt 2>&1; ntrnrc=$?
+  ./build/opo test --obj "../examples/$ex.opo" >$SCRATCH/ntro.txt 2>&1; ntrorc=$?
+  set -e
+  if [ "$ntrwrc" = "0" ] && [ "$ntrnrc" = "0" ] && [ "$ntrorc" = "0" ] &&
+     grep -q '^all [0-9]* tests passed$' $SCRATCH/ntrw.txt &&
+     cmp -s $SCRATCH/ntrw.txt $SCRATCH/ntrn.txt && cmp -s $SCRATCH/ntrw.txt $SCRATCH/ntro.txt; then
+    printf "  ok    examples/%s.opo: opo test --native and --obj print what opo test prints\n" "$ex"
+  else
+    printf "  FAIL  examples/%s.opo tests: C rc %s '%s' / native rc %s '%s' / obj rc %s\n" "$ex" \
+      "$ntrwrc" "$(tr '\n' ' ' < $SCRATCH/ntrw.txt)" "$ntrnrc" "$(tr '\n' ' ' < $SCRATCH/ntrn.txt)" "$ntrorc"; status=1
+  fi
+done
+# what C refuses, natively refused in its words
+printf 'profile app\ntest "prop" forall (a: i64) {\n  assert(a == a)\n}\nfuzz "bad" (x: i64) {\n  assert(x == x)\n}\n' > $SCRATCH/opo_ntr5.opo
+if ./build/opo test --native $SCRATCH/opo_ntr5.opo > $SCRATCH/ntr5.txt 2>&1; then
+  printf "  FAIL  opo test --native accepted a forall test and a fuzz target of an i64\n"; status=1
+elif grep -qF "opo_ntr5.opo:2:6: error[E9001]: native backend does not support a property-based \`forall\` test yet" $SCRATCH/ntr5.txt &&
+     grep -qF "opo_ntr5.opo:5:6: error[E9001]: native backend does not support a fuzz target that does not take one \`[]byte\` input yet" $SCRATCH/ntr5.txt; then
+  printf "  ok    opo test --native: a forall test and a fuzz target of an i64 are E9001, as in C\n"
+else
+  printf "  FAIL  opo test --native forall/fuzz refusals: %s\n" "$(tr '\n' ' ' < $SCRATCH/ntr5.txt)"; status=1
+fi
+# bare metal has no fork and no stdout: a test-only file is refused at its test
+printf 'profile core\ntest "t" { assert(true) }\n' > $SCRATCH/opo_ntr6.opo
+if ./build/opo elf $SCRATCH/opo_ntr6.opo -o $SCRATCH/ntr6.elf > $SCRATCH/ntr6.txt 2>&1; then
+  printf "  FAIL  opo elf built a test-only file\n"; status=1
+elif grep -qF "opo_ntr6.opo:2:6: error[E9001]: native backend does not support tests in a freestanding program yet" $SCRATCH/ntr6.txt; then
+  printf "  ok    opo elf: a file of tests is E9001 at its first test\n"
+else
+  printf "  FAIL  opo elf of a test-only file: %s\n" "$(tr '\n' ' ' < $SCRATCH/ntr6.txt)"; status=1
+fi
+
+echo
 echo "== F28: the self-hosted backend answers right or refuses, never wrong =="
 # Each probe below used to compile under selfhost/codegen_arm.opo into a
 # program that exited 0 with the wrong answer. It must now print the right

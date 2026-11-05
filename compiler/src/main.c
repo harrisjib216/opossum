@@ -709,12 +709,24 @@ static int cmd_obj(const char *path, int nargs, char **args) {
   return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 }
 
-/* compile in test mode (a runner main over the file's `test` blocks) and run */
-static int cmd_test(const char *path) {
+/* compile in test mode (a runner main over the file's `test` blocks) and run.
+ * `backend` picks the compiler that builds it, as the run commands do: NULL
+ * for the C backend (`opo run`'s), "native" for our aarch64 code generator
+ * (`opo native`'s), "obj" for that through our own Mach-O emitter (`opo
+ * obj`'s). The runner prints the same lines whichever builds it. */
+static int cmd_test(const char *path, const char *backend) {
   char bin[512];
   tmp_path(bin, sizeof(bin), "_test");
-  codegen_set_test_mode(1);
-  if (compile_file(path, bin) != 0) return 1;
+  int rc;
+  if (backend) {
+    codegen_asm_set_test_mode(1);
+    rc = strcmp(backend, "obj") == 0 ? compile_obj(path, bin) : compile_native(path, bin);
+    codegen_asm_set_test_mode(0);
+  } else {
+    codegen_set_test_mode(1);
+    rc = compile_file(path, bin);
+  }
+  if (rc != 0) return 1;
   char cmd[600];
   snprintf(cmd, sizeof(cmd), "'%s'", bin);
   int status = system(cmd);
@@ -732,7 +744,9 @@ static void usage(void) {
           "  opo check <file>      parse + analyze; report problems\n"
           "  opo build <file> [-o out]   compile to a native binary\n"
           "  opo run <file>        compile and run\n"
-          "  opo test <file>       compile and run the file's tests\n"
+          "  opo test [--native | --obj] <file>\n"
+          "                        compile and run the file's tests (C backend, or\n"
+          "                        `opo native`'s / `opo obj`'s code generator)\n"
           "  opo native <file>     compile via the native aarch64 backend and run\n"
           "  opo obj <file>        compile via our own Mach-O object emitter and run\n"
           "  opo elf <file> [-o out]     compile a freestanding program to a bare-metal aarch64 ELF\n"
@@ -791,11 +805,15 @@ int main(int argc, char **argv) {
     return cmd_run(argv[2], argc - 3, &argv[3]);
   }
   if (strcmp(argv[1], "test") == 0) {
-    if (argc < 3) {
-      usage();
-      return 2;
+    const char *file = NULL, *backend = NULL;
+    for (int i = 2; i < argc; i++) {
+      if (strcmp(argv[i], "--native") == 0) backend = "native";
+      else if (strcmp(argv[i], "--obj") == 0) backend = "obj";
+      else if (!file) file = argv[i];
+      else { usage(); return 2; }
     }
-    return cmd_test(argv[2]);
+    if (!file) { usage(); return 2; }
+    return cmd_test(file, backend);
   }
   if (strcmp(argv[1], "native") == 0) {
     if (argc < 3) {

@@ -9,6 +9,10 @@
  * a libc main + printf. Set by `opo elf`. */
 static int g_freestanding = 0;
 void codegen_set_freestanding(int on) { g_freestanding = on; }
+/* test mode (`opo test --native`): a runner `main` over the file's `test` and
+ * `fuzz` blocks, in place of the program's own */
+static int g_asm_test = 0;
+void codegen_asm_set_test_mode(int on) { g_asm_test = on; }
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -9612,6 +9616,365 @@ static const char *k_cap_rt =
 
 /* the string library and the collection runtime; _opo_str_blen, which the
  * index and slice checks call, is the string runtime's (emit_str_runtime) */
+/* ---- the test runner (§18): `opo test --native`, `opo test --obj` ------
+ * What the C backend's runner does (k_test_runtime, k_fuzz_runtime), in its
+ * words: each test runs in a child process of its own (a trap or a crash ends
+ * the child, not the runner, so the tests after it still run and the failing
+ * one is named), output flushed around each fork so the lines keep their
+ * order; a crash that is not a trap's abort says so. A fuzz target runs on the
+ * same 16 inputs every time — ten edge cases, then six splitmix64 byte strings
+ * of 1 to 64 bytes — each in a child; a trap or a crash fails it, naming the
+ * input. A `[]byte` here holds one byte per word, so an input is widened to
+ * words before the target sees it. Only libc is called (fork, waitpid, _exit,
+ * fflush, printf, dprintf, snprintf, strsignal, write), so `opo obj` links it
+ * as it is. */
+static const char *k_test_rt =
+  /* w0 = a child's pid → w0 = its exit status, or -1 when a signal ended it */
+  "\t.p2align 2\n\t.globl\t_opo_child_wait\n"
+  "_opo_child_wait:\n"
+  "\tstp\tx29, x30, [sp, #-32]!\n"
+  "\tmov\tx29, sp\n"
+  "\tstr\tx0, [x29, #24]\n"
+  "\tstr\txzr, [x29, #16]\n"
+  "\tadd\tx1, x29, #16\n"
+  "\tmov\tx2, #0\n"
+  "\tbl\t_waitpid\n"
+  "\tldr\tx9, [x29, #24]\n"
+  "\tcmp\tw0, w9\n"
+  "\tb.ne\tLopo_cw_bad\n"
+  "\tldr\tw9, [x29, #16]\n"
+  "\tand\tw10, w9, #127\n"
+  "\tcbnz\tw10, Lopo_cw_sig\n"
+  "\tmov\tw11, #8\n"
+  "\tlsr\tw0, w9, w11\n"
+  "\tand\tw0, w0, #255\n"
+  "\tb\tLopo_cw_out\n"
+  "Lopo_cw_sig:\n"
+  "\tcmp\tw10, #6\n" /* SIGABRT: a trap, which has said why already */
+  "\tb.eq\tLopo_cw_bad\n"
+  "\tmov\tw0, w10\n"
+  "\tbl\t_strsignal\n"
+  "\tsub\tsp, sp, #16\n"
+  "\tstr\tx0, [sp]\n"
+  "\tmov\tx0, #2\n"
+  "\tadrp\tx1, Lopo_t_crash@PAGE\n"
+  "\tadd\tx1, x1, Lopo_t_crash@PAGEOFF\n"
+  "\tbl\t_dprintf\n"
+  "\tadd\tsp, sp, #16\n"
+  "Lopo_cw_bad:\n"
+  "\tmov\tw0, #-1\n"
+  "Lopo_cw_out:\n"
+  "\tldp\tx29, x30, [sp], #32\n"
+  "\tret\n"
+  /* x0 = a test's function → w0 = 0 when it passed, 1 when it threw,
+   * trapped or crashed */
+  "\t.p2align 2\n\t.globl\t_opo_run_test\n"
+  "_opo_run_test:\n"
+  "\tstp\tx29, x30, [sp, #-32]!\n"
+  "\tmov\tx29, sp\n"
+  "\tstr\tx0, [x29, #16]\n"
+  "\tmov\tx0, #0\n"
+  "\tbl\t_fflush\n"
+  "\tbl\t_fork\n"
+  "\tcmp\tw0, #0\n"
+  "\tb.lt\tLopo_rt_here\n"
+  "\tb.eq\tLopo_rt_child\n"
+  "\tbl\t_opo_child_wait\n"
+  "\tcmp\tw0, #0\n"
+  "\tcset\tw0, ne\n"
+  "\tldp\tx29, x30, [sp], #32\n"
+  "\tret\n"
+  "Lopo_rt_child:\n"
+  "\tldr\tx9, [x29, #16]\n"
+  "\tblr\tx9\n"
+  "\tstr\tx0, [x29, #24]\n"
+  "\tmov\tx0, #0\n"
+  "\tbl\t_fflush\n"
+  "\tldr\tx0, [x29, #24]\n"
+  "\tcmp\tx0, #0\n"
+  "\tcset\tw0, ne\n"
+  "\tbl\t__exit\n"
+  "Lopo_rt_here:\n" /* no process to spare: run it here */
+  "\tldr\tx9, [x29, #16]\n"
+  "\tblr\tx9\n"
+  "\tcmp\tx0, #0\n"
+  "\tcset\tw0, ne\n"
+  "\tldp\tx29, x30, [sp], #32\n"
+  "\tret\n";
+static const char *k_fuzz_rt_a =
+  /* x0 = &state → x0 = splitmix64's next value */
+  "\t.p2align 2\n\t.globl\t_opo_sm64\n"
+  "_opo_sm64:\n"
+  "\tldr\tx9, [x0]\n"
+  "\tmovz\tx10, #31765\n"
+  "\tmovk\tx10, #32586, lsl #16\n"
+  "\tmovk\tx10, #31161, lsl #32\n"
+  "\tmovk\tx10, #40503, lsl #48\n"
+  "\tadd\tx9, x9, x10\n"
+  "\tstr\tx9, [x0]\n"
+  "\tmov\tx11, #30\n"
+  "\tlsr\tx10, x9, x11\n"
+  "\teor\tx9, x9, x10\n"
+  "\tmovz\tx10, #58809\n"
+  "\tmovk\tx10, #7396, lsl #16\n"
+  "\tmovk\tx10, #18285, lsl #32\n"
+  "\tmovk\tx10, #48984, lsl #48\n"
+  "\tmul\tx9, x9, x10\n"
+  "\tmov\tx11, #27\n"
+  "\tlsr\tx10, x9, x11\n"
+  "\teor\tx9, x9, x10\n"
+  "\tmovz\tx10, #4587\n"
+  "\tmovk\tx10, #4913, lsl #16\n"
+  "\tmovk\tx10, #18875, lsl #32\n"
+  "\tmovk\tx10, #38096, lsl #48\n"
+  "\tmul\tx9, x9, x10\n"
+  "\tmov\tx11, #31\n"
+  "\tlsr\tx10, x9, x11\n"
+  "\teor\tx0, x9, x10\n"
+  "\tret\n";
+static const char *k_fuzz_rt_b =
+  /* input k (x0) into the 64 bytes at x1 → x0 = its length */
+  "\t.p2align 2\n\t.globl\t_opo_fuzz_input\n"
+  "_opo_fuzz_input:\n"
+  "\tstp\tx29, x30, [sp, #-48]!\n"
+  "\tmov\tx29, sp\n"
+  "\tstr\tx1, [x29, #16]\n"
+  "\tcmp\tx0, #10\n"
+  "\tb.ge\tLopo_fi_rand\n"
+  "\tadrp\tx9, Lopo_fz_fixed@PAGE\n" /* 16 bytes each: the length, the bytes */
+  "\tadd\tx9, x9, Lopo_fz_fixed@PAGEOFF\n"
+  "\tadd\tx9, x9, x0, lsl #4\n"
+  "\tldrb\tw0, [x9]\n"
+  "\tmov\tx2, #0\n"
+  "Lopo_fi_c:\n"
+  "\tcmp\tx2, x0\n"
+  "\tb.ge\tLopo_fi_out\n"
+  "\tadd\tx10, x9, x2\n"
+  "\tldrb\tw11, [x10, #1]\n"
+  "\tadd\tx10, x1, x2\n"
+  "\tstrb\tw11, [x10]\n"
+  "\tadd\tx2, x2, #1\n"
+  "\tb\tLopo_fi_c\n"
+  "Lopo_fi_rand:\n" /* s = k; n = 1 + next % 64; each byte the next's low 8 bits */
+  "\tstr\tx0, [x29, #24]\n"
+  "\tadd\tx0, x29, #24\n"
+  "\tbl\t_opo_sm64\n"
+  "\tand\tx0, x0, #63\n"
+  "\tadd\tx0, x0, #1\n"
+  "\tstr\tx0, [x29, #32]\n"
+  "\tstr\txzr, [x29, #40]\n"
+  "Lopo_fi_r:\n"
+  "\tldr\tx9, [x29, #40]\n"
+  "\tldr\tx10, [x29, #32]\n"
+  "\tcmp\tx9, x10\n"
+  "\tb.ge\tLopo_fi_rd\n"
+  "\tadd\tx0, x29, #24\n"
+  "\tbl\t_opo_sm64\n"
+  "\tldr\tx9, [x29, #40]\n"
+  "\tldr\tx1, [x29, #16]\n"
+  "\tadd\tx1, x1, x9\n"
+  "\tstrb\tw0, [x1]\n"
+  "\tadd\tx9, x9, #1\n"
+  "\tstr\tx9, [x29, #40]\n"
+  "\tb\tLopo_fi_r\n"
+  "Lopo_fi_rd:\n"
+  "\tldr\tx0, [x29, #32]\n"
+  "Lopo_fi_out:\n"
+  "\tldp\tx29, x30, [sp], #48\n"
+  "\tret\n"
+  /* input k (x0), its bytes (x1) and length (x2) → stderr, as C's
+   * opo_fuzz_report writes it: "…fuzz input 5 of 16 failed: \"-1\" (2 bytes)" */
+  "\t.p2align 2\n\t.globl\t_opo_fuzz_report\n"
+  "_opo_fuzz_report:\n"
+  "\tsub\tsp, sp, #608\n"
+  "\tstp\tx29, x30, [sp]\n"
+  "\tmov\tx29, sp\n"
+  "\tstp\tx1, x2, [x29, #16]\n"
+  "\tadd\tx9, x0, #1\n"
+  "\tsub\tsp, sp, #16\n"
+  "\tstr\tx9, [sp]\n"
+  "\tmov\tx9, #16\n"
+  "\tstr\tx9, [sp, #8]\n"
+  "\tadd\tx0, x29, #96\n"
+  "\tmov\tx1, #512\n"
+  "\tadrp\tx2, Lopo_fz_head@PAGE\n"
+  "\tadd\tx2, x2, Lopo_fz_head@PAGEOFF\n"
+  "\tbl\t_snprintf\n"
+  "\tadd\tsp, sp, #16\n"
+  "\tsxtw\tx0, w0\n"
+  "\tstr\tx0, [x29, #32]\n" /* where the next byte goes */
+  "\tstr\txzr, [x29, #40]\n" /* i */
+  "Lopo_fr_l:\n"
+  "\tldr\tx9, [x29, #40]\n"
+  "\tldr\tx10, [x29, #24]\n"
+  "\tcmp\tx9, x10\n"
+  "\tb.ge\tLopo_fr_end\n"
+  "\tldr\tx10, [x29, #16]\n"
+  "\tadd\tx10, x10, x9\n"
+  "\tldrb\tw11, [x10]\n"
+  "\tadd\tx12, x29, #96\n"
+  "\tldr\tx13, [x29, #32]\n"
+  "\tadd\tx12, x12, x13\n"
+  "\tcmp\tw11, #34\n" /* a quote and a backslash are escaped */
+  "\tb.eq\tLopo_fr_bs\n"
+  "\tcmp\tw11, #92\n"
+  "\tb.eq\tLopo_fr_bs\n"
+  "\tcmp\tw11, #10\n"
+  "\tb.eq\tLopo_fr_nl\n"
+  "\tcmp\tw11, #32\n"
+  "\tb.lt\tLopo_fr_hex\n"
+  "\tcmp\tw11, #127\n"
+  "\tb.ge\tLopo_fr_hex\n"
+  "\tstrb\tw11, [x12]\n"
+  "\tadd\tx13, x13, #1\n"
+  "\tb\tLopo_fr_next\n"
+  "Lopo_fr_bs:\n"
+  "\tmov\tw14, #92\n"
+  "\tstrb\tw14, [x12]\n"
+  "\tstrb\tw11, [x12, #1]\n"
+  "\tadd\tx13, x13, #2\n"
+  "\tb\tLopo_fr_next\n"
+  "Lopo_fr_nl:\n"
+  "\tmov\tw14, #92\n"
+  "\tstrb\tw14, [x12]\n"
+  "\tmov\tw14, #110\n"
+  "\tstrb\tw14, [x12, #1]\n"
+  "\tadd\tx13, x13, #2\n"
+  "\tb\tLopo_fr_next\n"
+  "Lopo_fr_hex:\n" /* \xNN, two lowercase hex digits */
+  "\tmov\tw14, #92\n"
+  "\tstrb\tw14, [x12]\n"
+  "\tmov\tw14, #120\n"
+  "\tstrb\tw14, [x12, #1]\n"
+  "\tmov\tw15, #4\n"
+  "\tlsr\tw14, w11, w15\n"
+  "\tadd\tw15, w14, #48\n"
+  "\tadd\tw16, w14, #87\n"
+  "\tcmp\tw14, #10\n"
+  "\tcsel\tw14, w15, w16, lt\n"
+  "\tstrb\tw14, [x12, #2]\n"
+  "\tand\tw14, w11, #15\n"
+  "\tadd\tw15, w14, #48\n"
+  "\tadd\tw16, w14, #87\n"
+  "\tcmp\tw14, #10\n"
+  "\tcsel\tw14, w15, w16, lt\n"
+  "\tstrb\tw14, [x12, #3]\n"
+  "\tadd\tx13, x13, #4\n"
+  "Lopo_fr_next:\n"
+  "\tstr\tx13, [x29, #32]\n"
+  "\tadd\tx9, x9, #1\n"
+  "\tstr\tx9, [x29, #40]\n"
+  "\tb\tLopo_fr_l\n"
+  "Lopo_fr_end:\n"
+  "\tldr\tx10, [x29, #24]\n"
+  "\tadrp\tx11, Lopo_fz_s@PAGE\n"
+  "\tadd\tx11, x11, Lopo_fz_s@PAGEOFF\n"
+  "\tadrp\tx12, Lopo_fz_none@PAGE\n"
+  "\tadd\tx12, x12, Lopo_fz_none@PAGEOFF\n"
+  "\tcmp\tx10, #1\n"
+  "\tcsel\tx11, x12, x11, eq\n"
+  "\tsub\tsp, sp, #16\n"
+  "\tstp\tx10, x11, [sp]\n"
+  "\tldr\tx13, [x29, #32]\n"
+  "\tadd\tx0, x29, #96\n"
+  "\tadd\tx0, x0, x13\n"
+  "\tmov\tx1, #512\n"
+  "\tsub\tx1, x1, x13\n"
+  "\tadrp\tx2, Lopo_fz_tail@PAGE\n"
+  "\tadd\tx2, x2, Lopo_fz_tail@PAGEOFF\n"
+  "\tbl\t_snprintf\n"
+  "\tadd\tsp, sp, #16\n"
+  "\tsxtw\tx0, w0\n"
+  "\tldr\tx13, [x29, #32]\n"
+  "\tadd\tx2, x13, x0\n"
+  "\tmov\tx0, #2\n"
+  "\tadd\tx1, x29, #96\n"
+  "\tbl\t_write\n"
+  "\tldp\tx29, x30, [sp]\n"
+  "\tadd\tsp, sp, #608\n"
+  "\tret\n"
+  /* x0 = a fuzz target (ptr, len) → w0 = 0, or 1 when an input made it trap
+   * or crash (reported). The bytes at [x29, #48], as words at [x29, #112]. */
+  "\t.p2align 2\n\t.globl\t_opo_run_fuzz\n"
+  "_opo_run_fuzz:\n"
+  "\tsub\tsp, sp, #640\n"
+  "\tstp\tx29, x30, [sp]\n"
+  "\tmov\tx29, sp\n"
+  "\tstr\tx0, [x29, #16]\n"
+  "\tstr\txzr, [x29, #24]\n"
+  "Lopo_fz_top:\n"
+  "\tldr\tx0, [x29, #24]\n"
+  "\tcmp\tx0, #16\n"
+  "\tb.ge\tLopo_fz_pass\n"
+  "\tadd\tx1, x29, #48\n"
+  "\tbl\t_opo_fuzz_input\n"
+  "\tstr\tx0, [x29, #32]\n"
+  "\tmov\tx1, #0\n"
+  "Lopo_fz_w:\n"
+  "\tcmp\tx1, x0\n"
+  "\tb.ge\tLopo_fz_wd\n"
+  "\tadd\tx9, x29, #48\n"
+  "\tadd\tx9, x9, x1\n"
+  "\tldrb\tw10, [x9]\n"
+  "\tadd\tx9, x29, #112\n"
+  "\tadd\tx9, x9, x1, lsl #3\n"
+  "\tstr\tx10, [x9]\n"
+  "\tadd\tx1, x1, #1\n"
+  "\tb\tLopo_fz_w\n"
+  "Lopo_fz_wd:\n"
+  "\tmov\tx0, #0\n"
+  "\tbl\t_fflush\n"
+  "\tbl\t_fork\n"
+  "\tcmp\tw0, #0\n"
+  "\tb.lt\tLopo_fz_here\n"
+  "\tb.eq\tLopo_fz_child\n"
+  "\tbl\t_opo_child_wait\n"
+  "\tcbz\tw0, Lopo_fz_next\n"
+  "\tldr\tx0, [x29, #24]\n"
+  "\tadd\tx1, x29, #48\n"
+  "\tldr\tx2, [x29, #32]\n"
+  "\tbl\t_opo_fuzz_report\n"
+  "\tmov\tw0, #1\n"
+  "\tb\tLopo_fz_out\n"
+  "Lopo_fz_child:\n" /* returning or throwing is fine; only a trap fails it */
+  "\tadd\tx0, x29, #112\n"
+  "\tldr\tx1, [x29, #32]\n"
+  "\tldr\tx9, [x29, #16]\n"
+  "\tblr\tx9\n"
+  "\tmov\tx0, #0\n"
+  "\tbl\t_fflush\n"
+  "\tmov\tx0, #0\n"
+  "\tbl\t__exit\n"
+  "Lopo_fz_here:\n" /* no process to spare: run it here */
+  "\tadd\tx0, x29, #112\n"
+  "\tldr\tx1, [x29, #32]\n"
+  "\tldr\tx9, [x29, #16]\n"
+  "\tblr\tx9\n"
+  "Lopo_fz_next:\n"
+  "\tldr\tx0, [x29, #24]\n"
+  "\tadd\tx0, x0, #1\n"
+  "\tstr\tx0, [x29, #24]\n"
+  "\tb\tLopo_fz_top\n"
+  "Lopo_fz_pass:\n"
+  "\tmov\tw0, #0\n"
+  "Lopo_fz_out:\n"
+  "\tldp\tx29, x30, [sp]\n"
+  "\tadd\tsp, sp, #640\n"
+  "\tret\n";
+/* the ten fixed fuzz inputs, 16 bytes each: the length, then the bytes */
+static const char *k_fuzz_fixed =
+  "\t.section __DATA,__data\n\t.p2align 3\nLopo_fz_fixed:\n"
+  "\t.byte 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0\n"               /* "" */
+  "\t.byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0\n"               /* "\0" */
+  "\t.byte 1, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0\n"             /* "\xff" */
+  "\t.byte 1, 48, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0\n"              /* "0" */
+  "\t.byte 2, 45, 49, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0\n"             /* "-1" */
+  "\t.byte 1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0\n"              /* "\n" */
+  "\t.byte 6, 97, 32, 61, 32, 98, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0\n"         /* "a = b\n" */
+  "\t.byte 12, 104, 101, 108, 108, 111, 44, 32, 119, 111, 114, 108, 100, 0, 0, 0\n" /* "hello, world" */
+  "\t.byte 5, 195, 169, 226, 130, 172, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0\n"     /* "é€" */
+  "\t.byte 1, 195, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0\n";            /* "\xc3" */
+
 static void emit_coll_runtime(Asm *a) {
   bput(&a->text, k_list_rt);
   bput(&a->text, k_cap_rt);
@@ -9921,6 +10284,113 @@ static void gen_globals(Asm *a) {
   }
 }
 
+/* A `test` or `fuzz` block as a function of its own, `_opo_test_<k>` /
+ * `_opo_fuzz_<k>`: a throws-void body, as C's gen_test_func makes it, so `try`
+ * and `throw` work (x0 = the error, 0 when it passed) and a failed assert
+ * traps; a fuzz target's `[]byte` input is its parameter. The node shares the
+ * block's children (and is never freed). */
+static void gen_test_block(Asm *a, Node *t, const char *name) {
+  Token tk = t->tok;
+  tk.kind = TOK_IDENT;
+  tk.start = strdup(name);
+  tk.len = (int)strlen(name);
+  Node *fn = node_new(ND_FUNC, tk);
+  fn->flags |= F_THROWS;
+  for (int i = 0; i < t->nkids; i++)
+    if (t->kids[i]->kind == ND_PARAMS || t->kids[i]->kind == ND_BLOCK) node_add(fn, t->kids[i]);
+  gen_function(a, fn, (Token){0});
+  gen_lambdas(a);
+}
+/* a fuzz target takes one `[]byte` (or `[]u8`) input, as C requires */
+static int fuzz_input_ok(Node *t) {
+  Node *ps = find_kid(t, ND_PARAMS);
+  Node *pt = ps && ps->nkids == 1 ? decl_type(ps->kids[0]) : NULL;
+  Node *et = pt && pt->kind == ND_TYPE_SLICE ? slice_elem_type(pt) : NULL;
+  return et && et->kind == ND_TYPE_NAME && !et->nkids &&
+         (name_is(et->tok, "byte") || name_is(et->tok, "u8"));
+}
+/* a test's name (its string literal's bytes) into __cstring as Lopo_tn<k> */
+static void emit_test_name(Asm *a, Token name, int k) {
+  int n;
+  char *bytes = lex_string_bytes(name, &n);
+  bfmt(&a->cstr, "Lopo_tn%d:\n\t.byte ", k);
+  for (int i = 0; i < n; i++) bfmt(&a->cstr, "%u, ", (unsigned char)bytes[i]);
+  bput(&a->cstr, "0\n");
+  free(bytes);
+}
+/* The runner `main`: each test and fuzz target in source order, "ok   <name>"
+ * on stdout or "FAIL <name>" on stderr, then "all N tests passed" (exit 0) or
+ * "N test(s) failed" on stderr (exit 1); "no tests to run" when there are
+ * none. The name is a %s argument, never the format. */
+static void emit_test_main(Asm *a, Node *root) {
+  int nt = 0, nf = 0, n = 0;
+  for (int i = 0; i < root->nkids; i++) {
+    Node *t = root->kids[i];
+    if (t->kind != ND_TEST && t->kind != ND_FUZZ) continue;
+    emit_test_name(a, t->tok, n++);
+  }
+  bput(&a->cstr, "Lopo_t_ok:\n\t.asciz \"ok   %s\\n\"\n"
+                 "Lopo_t_okfz:\n\t.asciz \"ok   %s (fuzz: %d inputs)\\n\"\n"
+                 "Lopo_t_fail:\n\t.asciz \"FAIL %s\\n\"\n"
+                 "Lopo_t_nfail:\n\t.asciz \"%d test(s) failed\\n\"\n"
+                 "Lopo_t_all:\n\t.asciz \"all %d tests passed\\n\"\n"
+                 "Lopo_t_none:\n\t.asciz \"no tests to run\\n\"\n"
+                 "Lopo_t_crash:\n\t.asciz \"opossum: the test crashed: %s\\n\"\n"
+                 "Lopo_fz_head:\n\t.asciz \"opossum: fuzz input %d of %d failed: \\\"\"\n"
+                 "Lopo_fz_tail:\n\t.asciz \"\\\" (%zu byte%s)\\n\"\n"
+                 "Lopo_fz_s:\n\t.asciz \"s\"\n"
+                 "Lopo_fz_none:\n\t.asciz \"\"\n");
+  bput(&a->text, "\t.p2align 2\n\t.globl\t_main\n_main:\n\tstp\tx29, x30, [sp, #-32]!\n\tmov\tx29, sp\n");
+  if (a->uses_args) /* a helper may read ctx.args: main's argc and argv */
+    bput(&a->text, "\tadrp\tx9, _opo_argc@PAGE\n\tadd\tx9, x9, _opo_argc@PAGEOFF\n"
+                   "\tsxtw\tx10, w0\n\tstr\tx10, [x9]\n\tstr\tx1, [x9, #8]\n");
+  if (!n) {
+    bput(&a->text, "\tadrp\tx0, Lopo_t_none@PAGE\n\tadd\tx0, x0, Lopo_t_none@PAGEOFF\n"
+                   "\tbl\t_printf\n\tmov\tw0, #0\n\tldp\tx29, x30, [sp], #32\n\tret\n");
+    return;
+  }
+  bput(&a->text, "\tstr\txzr, [x29, #16]\n"); /* the failures */
+  for (int i = 0, k = 0; i < root->nkids; i++) {
+    Node *t = root->kids[i];
+    if (t->kind != ND_TEST && t->kind != ND_FUZZ) continue;
+    int fz = t->kind == ND_FUZZ;
+    char fn[48];
+    snprintf(fn, sizeof fn, fz ? "_opo_fuzz_%d" : "_opo_test_%d", fz ? nf++ : nt++);
+    bfmt(&a->text, "\tadrp\tx0, %s@PAGE\n\tadd\tx0, x0, %s@PAGEOFF\n\tbl\t%s\n", fn, fn,
+         fz ? "_opo_run_fuzz" : "_opo_run_test");
+    bfmt(&a->text, "\tcbz\tw0, Lopo_tp%d\n", k);
+    bfmt(&a->text, "\tsub\tsp, sp, #16\n\tadrp\tx9, Lopo_tn%d@PAGE\n\tadd\tx9, x9, Lopo_tn%d@PAGEOFF\n"
+                   "\tstr\tx9, [sp]\n\tmov\tx0, #2\n"
+                   "\tadrp\tx1, Lopo_t_fail@PAGE\n\tadd\tx1, x1, Lopo_t_fail@PAGEOFF\n"
+                   "\tbl\t_dprintf\n\tadd\tsp, sp, #16\n", k, k);
+    bfmt(&a->text, "\tldr\tx9, [x29, #16]\n\tadd\tx9, x9, #1\n\tstr\tx9, [x29, #16]\n\tb\tLopo_tx%d\n", k);
+    bfmt(&a->text, "Lopo_tp%d:\n\tsub\tsp, sp, #16\n\tadrp\tx9, Lopo_tn%d@PAGE\n"
+                   "\tadd\tx9, x9, Lopo_tn%d@PAGEOFF\n\tstr\tx9, [sp]\n", k, k, k);
+    if (fz) bput(&a->text, "\tmov\tx9, #16\n\tstr\tx9, [sp, #8]\n");
+    bfmt(&a->text, "\tadrp\tx0, %s@PAGE\n\tadd\tx0, x0, %s@PAGEOFF\n\tbl\t_printf\n"
+                   "\tadd\tsp, sp, #16\nLopo_tx%d:\n", fz ? "Lopo_t_okfz" : "Lopo_t_ok",
+         fz ? "Lopo_t_okfz" : "Lopo_t_ok", k);
+    k++;
+  }
+  bput(&a->text, "\tmov\tx0, #0\n\tbl\t_fflush\n"
+                 "\tldr\tx9, [x29, #16]\n\tcbz\tx9, Lopo_t_allok\n"
+                 "\tsub\tsp, sp, #16\n\tstr\tx9, [sp]\n\tmov\tx0, #2\n"
+                 "\tadrp\tx1, Lopo_t_nfail@PAGE\n\tadd\tx1, x1, Lopo_t_nfail@PAGEOFF\n"
+                 "\tbl\t_dprintf\n\tadd\tsp, sp, #16\n"
+                 "\tmov\tw0, #1\n\tldp\tx29, x30, [sp], #32\n\tret\n"
+                 "Lopo_t_allok:\n\tsub\tsp, sp, #16\n");
+  mov_imm(a, "x9", n);
+  bput(&a->text, "\tstr\tx9, [sp]\n"
+                 "\tadrp\tx0, Lopo_t_all@PAGE\n\tadd\tx0, x0, Lopo_t_all@PAGEOFF\n"
+                 "\tbl\t_printf\n\tadd\tsp, sp, #16\n"
+                 "\tmov\tw0, #0\n\tldp\tx29, x30, [sp], #32\n\tret\n");
+  bput(&a->text, k_test_rt);
+  if (nf) {
+    bput(&a->text, k_fuzz_rt_a);
+    bput(&a->text, k_fuzz_rt_b);
+  }
+}
+
 /* does any `x.<m>` appear under n? */
 static int mentions_member(Node *n, const char *m) {
   if (!n) return 0;
@@ -10040,11 +10510,45 @@ char *codegen_asm(Node *root, Diagnostics *out) {
       gen_function(a, root->kids[i], (Token){0});
       gen_lambdas(a);
     }
-  for (int i = 0; i < root->nkids; i++)
-    if (root->kids[i]->kind == ND_FUNC && name_is(root->kids[i]->tok, "main")) {
-      gen_function(a, root->kids[i], (Token){0});
-      gen_lambdas(a);
+  /* the test runner (§18) is `main` under `opo test --native`, and for a
+   * file with tests or fuzz targets and no `main` of its own, as in C */
+  int ntests = 0, nfuzz = 0, has_main = 0;
+  for (int i = 0; i < root->nkids; i++) {
+    if (root->kids[i]->kind == ND_TEST) ntests++;
+    else if (root->kids[i]->kind == ND_FUZZ) nfuzz++;
+    else if (root->kids[i]->kind == ND_FUNC && name_is(root->kids[i]->tok, "main")) has_main = 1;
+  }
+  int runner = g_asm_test || (!has_main && ntests + nfuzz > 0);
+  if (runner && g_freestanding) { /* no fork, no stdout: at the first test */
+    for (int i = 0; i < root->nkids; i++)
+      if (root->kids[i]->kind == ND_TEST || root->kids[i]->kind == ND_FUZZ) {
+        unsupported(a, root->kids[i]->tok, "tests in a freestanding program");
+        break;
+      }
+    runner = 0;
+  }
+  if (!g_asm_test || !runner)
+    for (int i = 0; i < root->nkids; i++)
+      if (root->kids[i]->kind == ND_FUNC && name_is(root->kids[i]->tok, "main")) {
+        gen_function(a, root->kids[i], (Token){0});
+        gen_lambdas(a);
+      }
+  if (runner) {
+    for (int i = 0, kt = 0, kf = 0; i < root->nkids; i++) {
+      Node *t = root->kids[i];
+      char name[48];
+      if (t->kind == ND_TEST) {
+        snprintf(name, sizeof name, "opo_test_%d", kt++);
+        if (t->flags & F_FORALL) unsupported(a, t->tok, "a property-based `forall` test");
+        else gen_test_block(a, t, name);
+      } else if (t->kind == ND_FUZZ) {
+        snprintf(name, sizeof name, "opo_fuzz_%d", kf++);
+        if (!fuzz_input_ok(t)) unsupported(a, t->tok, "a fuzz target that does not take one `[]byte` input");
+        else gen_test_block(a, t, name);
+      }
     }
+    emit_test_main(a, root);
+  }
   if (a->used_g && !g_freestanding) bput(&a->text, k_hosted_g_rt);
   /* the bounds-trap reporters (bare metal prints its numbers itself) */
   if (a->used_bounds) {
@@ -10132,6 +10636,7 @@ char *codegen_asm(Node *root, Diagnostics *out) {
   }
   /* bare metal: the bottom of the stack is the first byte past the image —
    * __data is laid out last, and this is its last line (see emit_prologue) */
+  if (runner && nfuzz) bput(&out_buf, k_fuzz_fixed); /* the fuzz inputs */
   if (g_freestanding && a->used_bare_float) /* %g's exact rounding (Lopo_gx) */
     bput(&out_buf, "\t.section __DATA,__data\n\t.p2align 3\nLopo_g_bn:\n\t.space 640\n");
   if (g_freestanding)
