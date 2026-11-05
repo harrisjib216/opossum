@@ -18748,6 +18748,67 @@ else
 fi
 
 echo
+echo "== a returned slice of the function's own frame is E0076 (§11d) =="
+# `func vals(k: i64) -> []i64 { return [k, k + 1] }` handed back a view of
+# the frame's array literal: C printed 8475408512 for vals(1)[0], natively
+# only that literal form was refused (E9001) and a local array, a range of
+# one, an array parameter or a local slice bound to one printed garbage in
+# both. A slice is ptr + len (§11d); the storage dies with the call. It is now
+# E0076 at the returned value; a slice of a parameter's, a global's or a
+# pointee's storage, and an array returned as `[N]T`, are fine.
+fvrej() {  # $1 = label, $2 = line:col, $3 = the declarations
+  printf 'profile app\nstruct W { a: [2]i64 }\n%s\nfunc main() {\n  let v = vals(5)\n  println(v[0])\n}\n' "$3" > $SCRATCH/opo_fv.opo
+  set +e
+  ./build/opo check $SCRATCH/opo_fv.opo > $SCRATCH/fv.txt 2>&1; fc=$?
+  ./build/opo run $SCRATCH/opo_fv.opo > $SCRATCH/fv_r.txt 2>&1; fr=$?
+  ./build/opo native $SCRATCH/opo_fv.opo > $SCRATCH/fv_n.txt 2>&1; fn=$?
+  set -e
+  if [ "$fc" -ne 0 ] && [ "$fr" -ne 0 ] && [ "$fn" -ne 0 ] && grep -q ': 1 error(s)' $SCRATCH/fv.txt &&
+     grep -qF "opo_fv.opo:$2: error[E0076]: this returns a slice of \`vals\`'s own storage" $SCRATCH/fv.txt &&
+     grep -qF "opo_fv.opo:$2: error[E0076]" $SCRATCH/fv_r.txt && grep -qF "opo_fv.opo:$2: error[E0076]" $SCRATCH/fv_n.txt; then
+    printf "  ok    returning %s as a []i64 is E0076 at %s (check, run, native)\n" "$1" "$2"
+  else
+    printf "  FAIL  returning %s (check %s, run %s, native %s): %s\n" "$1" "$fc" "$fr" "$fn" "$(tr '\n' ' ' < $SCRATCH/fv.txt)"; status=1
+  fi
+}
+fvrej "an array literal" 3:37 'func vals(k: i64) -> []i64 { return [k, k + 1] }'
+fvrej "a local array" 3:58 'func vals(k: i64) -> []i64 { let xs = [k, k + 1]  return xs }'
+fvrej "a range of a local array" 3:65 'func vals(k: i64) -> []i64 { var a: [2]i64 = [k, k + 1]  return a[0..<2] }'
+fvrej "a local slice bound to a literal" 3:65 'func vals(k: i64) -> []i64 { let xs: []i64 = [k, k + 1]  return xs }'
+fvrej "a local slice of a local array" 3:78 'func vals(k: i64) -> []i64 { let a = [k, k]  let b: []i64 = a[0..<1]  return b }'
+fvrej "an array field of a local struct" 3:61 'func vals(k: i64) -> []i64 { let w = W{ a: [k, k] }  return w.a[0..<2] }'
+cat > $SCRATCH/opo_fvok.opo <<'PROG'
+profile app
+const G: [2]i64 = [5, 6]
+var H: [2]i64 = [7, 8]
+struct W {
+  a: [2]i64
+  func view(self: *W) -> []i64 { return self.a[0..<2] }
+}
+func g1() -> []i64 { return G[0..<2] }
+func h1() -> []i64 { return H }
+func pass(s: []i64) -> []i64 { return s[1..<2] }
+func pass2(s: []i64) -> []i64 {
+  let t = s[0..<1]
+  return t
+}
+func fixed(k: i64) -> [2]i64 { return [k, k] }
+func main() {
+  var w = W{ a: [3, 4] }
+  let v = w.view()
+  println(g1()[0] + h1()[1] + pass(G[0..<2])[0] + pass2(G[0..<2])[0] + fixed(1)[0] + v[1])
+}
+PROG
+for b in run native obj; do
+  fvo=$(./build/opo $b $SCRATCH/opo_fvok.opo 2>&1) || true
+  if [ "$fvo" = "29" ]; then
+    printf "  ok    %s: slices of a global, a parameter and a pointee, and a returned [N]T, still run\n" "$b"
+  else
+    printf "  FAIL  %s: returning a slice that outlives the call printed: %s\n" "$b" "$fvo"; status=1
+  fi
+done
+
+echo
 echo "== C: an array literal indexed directly =="
 # `println([10, 20, 30][1])` passed sema and failed in clang: the literal's
 # compound literal went unparenthesised into the OPO_AT macro, whose commas
@@ -18965,13 +19026,16 @@ PROG
 nd_runs "arrays of structs and array literals on a core profile" "15|20|50|14|34|" $SCRATCH/opo_nd_abare.opo run native obj
 nd_elf "arrays of structs, a returned array literal, a top-level array of structs" "15|20|50|14|34|" $SCRATCH/opo_nd_abare.opo
 # a `[]T` result is a view, and the literal's storage is the callee's frame:
-# C returns that dangling view (`vals(1)[0]` printed 8475408512); native says so
-ndrefuse "returning an array literal as a []T" 2:3 'returning an array literal as a `[]T` (return a `[N]T`)' 'func vals(k: i64) -> []i64 {
-  return [k, k + 1]
-}
-func main(ctx: Context) {
-  ctx.io.println(vals(1)[0])
-}'
+# C returned that dangling view (`vals(1)[0]` printed 8475408512) and native
+# refused it (E9001); sema now refuses it for both, E0076 at the literal
+printf 'func vals(k: i64) -> []i64 {\n  return [k, k + 1]\n}\nfunc main(ctx: Context) {\n  ctx.io.println(vals(1)[0])\n}\n' > $SCRATCH/opo_nd_bad.opo
+if ./build/opo native $SCRATCH/opo_nd_bad.opo > $SCRATCH/nd_bad.txt 2>&1; then
+  printf "  FAIL  native: returning an array literal as a []T was accepted\n"; status=1
+elif grep -qF "opo_nd_bad.opo:2:10: error[E0076]: this returns a slice of \`vals\`'s own storage" $SCRATCH/nd_bad.txt; then
+  printf "  ok    native: returning an array literal as a []T is E0076 at 2:10\n"
+else
+  printf "  FAIL  native: returning an array literal as a []T: %s\n" "$(head -2 $SCRATCH/nd_bad.txt | tr '\n' ' ')"; status=1
+fi
 
 echo
 echo "== native: List and Map fields in a struct (run, native, obj) =="

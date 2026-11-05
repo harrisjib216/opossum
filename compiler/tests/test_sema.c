@@ -943,6 +943,32 @@ int main(void) {
          " return g(5) }",
          0);
 
+  /* a returned slice may not view the function's own frame (§11d) */
+  expect("return an array literal as a slice",
+         "func f(k: i64) -> []i64 { return [k, k + 1] }", SEMA_E_FRAME_VIEW);
+  expect("return a local array as a slice",
+         "func f(k: i64) -> []i64 { var a: [2]i64 = [k, k]\n return a }", SEMA_E_FRAME_VIEW);
+  expect("return a range of a local array",
+         "func f(k: i64) -> []i64 { let a = [k, k]\n return a[0..<1] }", SEMA_E_FRAME_VIEW);
+  expect("return a local slice bound to a literal",
+         "func f(k: i64) -> []i64? { let s: []i64 = [k, k]\n return s }", SEMA_E_FRAME_VIEW);
+  expect("return a range of an array parameter (a value, §5)",
+         "func f(a: [2]i64) -> []i64 { return a[0..<1] }", SEMA_E_FRAME_VIEW);
+  expect("return an array field of a local struct value",
+         "struct W { a: [2]i64 }\nfunc f(k: i64) -> []i64 { let w = W{ a: [k, k] }\n"
+         " return w.a[0..<2] }",
+         SEMA_E_FRAME_VIEW);
+  expect("return an if whose branch is a local array",
+         "func f(k: i64, s: []i64) -> []i64 { let a = [k, k]\n return if k > 0 { a } else { s } }",
+         SEMA_E_FRAME_VIEW);
+  expect("return a slice of storage that outlives the call ok",
+         "const G: [2]i64 = [5, 6]\nstruct W { a: [2]i64\n"
+         " func view(self: *W) -> []i64 { return self.a[0..<2] } }\n"
+         "func f(s: []i64) -> []i64 { let t = s[0..<1]\n return t }\n"
+         "func g() -> []i64 { return G[0..<2] }\n"
+         "func h(k: i64) -> [2]i64 { return [k, k] }",
+         0);
+
   if (failures == 0) {
     printf("  all sema unit tests passed\n");
     return 0;

@@ -95,6 +95,8 @@ enum {
   SEMA_E_GENERIC_UNBOUND = 75, /* a generic call no argument of which decides a type
                                 * variable (`zero()` for `func zero<T>() -> T`) */
   SEMA_E_NO_CASE = 80,        /* `Color.purple`: the enum has no such case */
+  SEMA_E_FRAME_VIEW = 76,     /* a returned slice views the function's own frame
+                               * (an array literal, a local array, …) (§11d) */
 };
 
 #endif /* OPO_SEMA_H */

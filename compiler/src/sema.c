@@ -66,6 +66,9 @@ typedef struct {
    * is range-checked where it lands (a local `const` as much as a top-level
    * one); NULL otherwise */
   Node *cinit;
+  /* a local `let`/`var`'s initializer, so a returned slice can be traced to
+   * the frame storage it views (check_frame_view); NULL otherwise */
+  Node *vinit;
 } Sym;
 
 typedef struct Scope {
@@ -109,6 +112,7 @@ static void scope_add(Scope *s, Token t, int flags, Type type, Node *tnode) {
   s->syms[s->n].file = NULL;
   s->syms[s->n].lambda = NULL;
   s->syms[s->n].cinit = NULL;
+  s->syms[s->n].vinit = NULL;
   s->n++;
 }
 
@@ -4914,6 +4918,93 @@ static void check_structlit_fields(Ctx *c, Node *n, Node *st, Node **fields, cha
   }
 }
 
+/* ---- a returned view of the function's own frame (§11d) ----------------- */
+
+/* The binding `name` resolves to, and whether it is the function's own: a
+ * local or a parameter, not a module-level binding (which outlives every
+ * call). */
+static Sym *frame_sym(Ctx *c, Token name) {
+  for (Scope *s = c->scope; s; s = s->parent) {
+    Sym *r = scope_find_local(s, name);
+    if (r) return (s == c->t->module || !s->parent) ? NULL : r;
+  }
+  return NULL;
+}
+
+/* The storage of this call's frame that `e`, as a slice, views — an array
+ * literal, a local or parameter array `[N]T` (arrays are values, §5), a range
+ * of one, an array field of a local struct value, or a local slice bound to
+ * one of those — or NULL when it views something that outlives the call (a
+ * slice parameter, a module-level array, a pointer's pointee) or sema cannot
+ * tell. In a lambda only a literal is judged: its captures are not its frame. */
+static Node *frame_storage(Ctx *c, Node *e, int depth) {
+  if (!e || depth > 16) return NULL;
+  switch (e->kind) {
+    case ND_ARRAYLIT:
+      return e;
+    case ND_IF: /* `if c { [k, k] } else { s }`: any branch's value */
+      for (int i = 1; i < e->nkids; i++) {
+        Node *v = frame_storage(c, branch_value(e->kids[i]), depth + 1);
+        if (v) return v;
+      }
+      return NULL;
+    case ND_SWITCH:
+      for (int i = 1; i < e->nkids; i++) {
+        Node *arm = e->kids[i];
+        if (arm->kind != ND_ARM || !arm->nkids) continue;
+        Node *v = frame_storage(c, branch_value(arm->kids[arm->nkids - 1]), depth + 1);
+        if (v) return v;
+      }
+      return NULL;
+    case ND_INDEX:
+      if (e->nkids > 1 && e->kids[1]->kind == ND_RANGE)
+        return frame_storage(c, e->kids[0], depth + 1) ? e : NULL;
+      return NULL;
+    case ND_IDENT: {
+      if (c->in_lambda) return NULL;
+      Sym *s = frame_sym(c, e->tok);
+      if (!s || !s->tnode) return NULL;
+      if (s->tnode->kind == ND_TYPE_ARRAY) return e;
+      if (s->tnode->kind == ND_TYPE_SLICE && s->vinit)
+        return frame_storage(c, s->vinit, depth + 1) ? e : NULL;
+      return NULL;
+    }
+    case ND_MEMBER: {
+      if (c->in_lambda || !e->nkids) return NULL;
+      Node *ft = storage_tnode(c, e);
+      if (!ft || ft->kind != ND_TYPE_ARRAY) return NULL;
+      /* down to the root through struct values: a pointer on the way means
+       * the array lives wherever its pointee does */
+      Node *b = e->kids[0];
+      while (b->kind == ND_MEMBER && b->nkids) {
+        Node *bt = storage_tnode(c, b);
+        if (!bt || bt->kind != ND_TYPE_NAME) return NULL;
+        b = b->kids[0];
+      }
+      if (b->kind != ND_IDENT && b->kind != ND_SELF) return NULL;
+      Sym *s = frame_sym(c, b->tok);
+      return s && s->tnode && s->tnode->kind == ND_TYPE_NAME ? e : NULL;
+    }
+    default:
+      return NULL;
+  }
+}
+
+/* `return [k, k + 1]` from a `-> []i64`: a slice is a view, ptr + len (§11d),
+ * and this one would view storage that dies with the call — C and native
+ * printed garbage through it (a use after free, which §17 rules out). */
+static void check_frame_view(Ctx *c, Node *rt, Node *v) {
+  if (rt && rt->kind == ND_TYPE_OPTIONAL && rt->nkids) rt = rt->kids[0];
+  if (!rt || rt->kind != ND_TYPE_SLICE) return;
+  Node *at = frame_storage(c, v, 0);
+  if (!at) return;
+  ERR(c, SEMA_E_FRAME_VIEW, first_tok(at),
+      "this returns a slice of `%.*s`'s own storage, which ends when it returns "
+      "(a slice is a view, §11d): return an array `[N]T`, a `List`, or a slice "
+      "of storage the caller passed in",
+      c->fn_name.len, c->fn_name.start);
+}
+
 /* ---- loops, labels, and `loop` as a value (§8) -------------------------- */
 
 static int label_same(Token a, Token b) {
@@ -5655,6 +5746,10 @@ static void check(Ctx *c, Node *n) {
         Sym *cs = scope_find_local(c->scope, n->tok);
         if (cs && !cs->cinit) cs->cinit = init;
       }
+      if (init) {
+        Sym *vs = scope_find_local(c->scope, n->tok);
+        if (vs) vs->vinit = init;
+      }
       /* `let f = (x: i32) => …`: a call `f(n)` is checked against it (F29) */
       if (!typenode && init && init->kind == ND_LAMBDA) {
         Sym *ls = scope_find_local(c->scope, n->tok);
@@ -5915,6 +6010,7 @@ static void check(Ctx *c, Node *n) {
       return;
     }
     case ND_RETURN: {
+      if (n->nkids > 0) check_frame_view(c, c->fn_ret_tnode, n->kids[0]);
       if (c->fn_never) {
         ERR(c, SEMA_E_NEVER_RETURNS, n->tok,
             "`%.*s` is declared `-> never`, so it cannot `return` (its callers "
