@@ -21596,18 +21596,18 @@ fi
 # The self-hosted backend holds an f32 as the f64 of the same value and rounds
 # each f32 result to single precision, and a float constant that meets an f32
 # is folded exactly and rounded once, to the nearest f32: the program above
-# answers there as in C, but for its two switches (a float pattern is still
-# E9001 there). It was E9001 at each constant, and before that `a + b == 0.3`
-# printed false. examples/geometry.opo runs again.
-sed '15,19d' $SCRATCH/opo_f32c.opo > $SCRATCH/opo_f32c_sh.opo
+# answers there as in C, its switches' float patterns too. It was E9001 at
+# each constant, and before that `a + b == 0.3` printed false.
+# examples/geometry.opo runs again.
+cp $SCRATCH/opo_f32c.opo $SCRATCH/opo_f32c_sh.opo
 set +e
 ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_f32c_sh.opo > $SCRATCH/opo_f32c_sh.s 2> $SCRATCH/opo_f32c_sh.err
 shf32rc=$?
 set -e
 clang $SCRATCH/opo_f32c_sh.s -o $SCRATCH/opo_f32c_sh 2>/dev/null || true
 shf32got=$($SCRATCH/opo_f32c_sh 2>&1 | tr '\n' '|') || true
-if [ "$shf32rc" = "0" ] && [ "$shf32got" = "true|false|false|false|true|0.01|true|true|0.1|true|true|true|true|" ]; then
-  printf "  ok    self-hosted: f32 == 0.1 holds, > 0.1 does not; * 0.1, += 0.1, an argument, a return and a + b == 0.3 are f32\n"
+if [ "$shf32rc" = "0" ] && [ "$shf32got" = "$f32cwant" ]; then
+  printf "  ok    self-hosted: f32 == 0.1 holds, > 0.1 does not; * 0.1, += 0.1, switch patterns, an argument, a return and a + b == 0.3 are f32\n"
 else
   printf "  FAIL  self-hosted f32 constants: rc %s, got '%s' (%s)\n" "$shf32rc" "$shf32got" \
     "$(head -3 $SCRATCH/opo_f32c_sh.err | tr '\n' ' ')"; status=1
@@ -21663,6 +21663,36 @@ sh_same f32
 # q a double — `double q = (one / three);` — and answer false: reported.)
 printf 'profile app\nfunc main(ctx: Context) {\n  let one: f32 = 1.0\n  let three: f32 = 3.0\n  let q = one / three\n  println(q * three == one)\n  println(f64(q) * 3.0 == 1.0)\n}\n' > $SCRATCH/f28_f32q.opo
 sh_runs f32q 'true|false|'
+# a switch over a float compares as floats, each pattern a constant of the
+# subject's type: an integer pattern (`1 =>`) and an integer range compared
+# the float's bits with the integer, and missed; a float pattern was E9001.
+# A NaN is in no range.
+cat > $SCRATCH/f28_fsw.opo <<'PROG'
+profile app
+func classify(x: f64) -> i64 { return switch x { 0.1 => 1  0.2..=0.3 => 2  1..<2 => 5  else => 3 } }
+func main(ctx: Context) {
+  let f: f64 = 1.0
+  switch f {
+    1 => println("one")
+    else => println("other")
+  }
+  let g: f32 = 2.0
+  println(switch g { 0..=3 => "small"  else => "big" })
+  println(classify(0.1))
+  println(classify(0.25))
+  println(classify(0.3))
+  println(classify(0.30000000000000004))
+  println(classify(1.5))
+  println(classify(2.0))
+  let z = 0.0
+  println(classify(z / z))
+  let h: f32 = 0.1
+  println(switch h { 0.1 => "tenth"  else => "other" })
+  println(switch h + 0.2 { 0.3 => "f32 0.3"  else => "other" })
+}
+PROG
+sh_runs fsw 'one|small|1|2|2|3|5|3|3|tenth|f32 0.3|'
+sh_same fsw
 # a call through a lambda local has the lambda's float result type, and its
 # arguments take the lambda's parameter types. Neither was typed: `sq(1.5)`
 # printed 4612248968380809216 (2.25's bits, as an integer), `sq(2.0) + 1.0`

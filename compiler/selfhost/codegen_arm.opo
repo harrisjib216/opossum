@@ -2932,6 +2932,11 @@ struct Arm {
     let nk = p.kidCount(i)                       // kid 0 = subject, kids 1.. = arms
     self.genExpr(p, p.kid(i, 0), io)            // subject → x0
     io.println("\tstr\tx0, [sp, #-16]!")        // save subject
+    // a float subject compares as a float, each pattern a constant of its
+    // type (§6): `1 =>` compared 1.0's bits with the integer 1, and missed
+    let sft = self.numType(p, p.kid(i, 0))
+    var fprec: i64 = 53
+    if sft == "f32" { fprec = 24 }
     var elseArm: i32 = 0 - 1
     var a: i32 = 1
     while a < nk {
@@ -2945,7 +2950,21 @@ struct Arm {
         while q < pc {
           let pat = p.kid(arm, q)
           io.println("\tldr\tx0, [sp]")         // peek subject
-          if p.nodes[pat].kind == NK.range {
+          if self.isFloat(sft) && p.nodes[pat].kind == NK.range {
+            let fskip = self.nextLbl()            // lo <= subject < hi (or <= hi); a NaN is in none
+            loadBits(fcBits(fcLit(p.nodes[p.kid(pat, 0)].text), fprec), io)
+            fcmpSubject(io)
+            io.println(format("\tb.lt\tLpat{}", fskip))
+            loadBits(fcBits(fcLit(p.nodes[p.kid(pat, 1)].text), fprec), io)
+            fcmpSubject(io)
+            if p.nodes[pat].text == "..=" { io.println(format("\tb.ls\tLarm{}_{}", id, a)) }
+            else { io.println(format("\tb.mi\tLarm{}_{}", id, a)) }
+            io.println(format("Lpat{}:", fskip))
+          } else if self.isFloat(sft) {
+            loadBits(fcBits(fcLit(p.nodes[pat].text), fprec), io)   // the pattern, as the subject's type
+            fcmpSubject(io)
+            io.println(format("\tb.eq\tLarm{}_{}", id, a))
+          } else if p.nodes[pat].kind == NK.range {
             let skip = self.nextLbl()             // lo <= subject < hi (or <= hi)
             io.println(format("\tmov\tx1, #{}", p.nodes[p.kid(pat, 0)].text))
             io.println("\tcmp\tx0, x1")
@@ -5491,6 +5510,7 @@ struct Arm {
     self.vExpr(p, subj)
     let st = self.exprType(p, subj)
     let isEnum = self.isEnumName(st)
+    let sft = self.numType(p, subj)
     var covered: i32 = 0
     var hasElse = false
     var a: i32 = 1
@@ -5503,7 +5523,16 @@ struct Arm {
         var q: i32 = 0
         while q < pc {
           let pat = p.kid(arm, q)
-          if p.nodes[pat].kind == NK.range {
+          if self.isFloat(sft) {
+            // over a float, a pattern is a constant compared as one
+            if p.nodes[pat].kind == NK.range {
+              if !fcLit(p.nodes[p.kid(pat, 0)].text).ok || !fcLit(p.nodes[p.kid(pat, 1)].text).ok {
+                self.bad(p, pat, "a range pattern whose bounds are not number literals")
+              }
+            } else if !fcLit(p.nodes[pat].text).ok {
+              self.bad(p, pat, format("the pattern `{}` over a float", p.nodes[pat].text))
+            }
+          } else if p.nodes[pat].kind == NK.range {
             if !self.isIntLit(p.nodes[p.kid(pat, 0)].text) ||
                !self.isIntLit(p.nodes[p.kid(pat, 1)].text) {
               self.bad(p, pat, "a range pattern whose bounds are not plain integer literals")
@@ -8015,6 +8044,15 @@ func firstRet(p: *Parser, b: i32) -> i32 {
   return 0 - 1
 }
 
+// compare the switch subject on the stack with the pattern in x0, as floats
+func fcmpSubject(io: Console) {
+  io.println("\tmov\tx1, x0")
+  io.println("\tldr\tx0, [sp]")
+  io.println("\tfmov\td0, x0")
+  io.println("\tfmov\td1, x1")
+  io.println("\tfcmp\td0, d1")
+}
+
 // the wider of two float types a value may meet at ("" for none)
 func floatJoin(a: string, b: string) -> string {
   if a == "f32" || b == "f32" { return "f32" }
@@ -8446,6 +8484,12 @@ test "emits a switch with integer patterns and else" {
   assert(io.out.contains("cmp\tx0, x1"))
   assert(io.out.contains("b.eq\tLarm"))
   assert(io.out.contains("Lswend"))
+  // over a float, `1 =>` compares as floats (it compared 1.0's bits with 1)
+  var io2 = FakeConsole{}
+  emitAsm("func c(x: f64) -> i32 { return switch x { 1 => 10  0.2..=0.3 => 20  else => 0 } }\nfunc run() -> i32 { return c(1.0) }", io2)
+  assert(io2.out.contains("movk\tx0, #16368, lsl #48"))   // 1.0's bits
+  assert(io2.out.contains("fcmp\td0, d1"))
+  assert(io2.out.contains("b.ls\tLarm"))                  // ..= : a NaN is in no range
 }
 
 test "emits a for-in integer range loop" {
