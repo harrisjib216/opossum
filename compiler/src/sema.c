@@ -5296,6 +5296,26 @@ static void binding_ptr_annot(Ctx *c, Node *n, Node *typenode, Node *init) {
   t->annot[t->nannot++] = clone_type(pt, 0);
 }
 
+/* An unannotated `let q = one / three` with `one, three: f32` is an f32, as
+ * sema types it, and gets `f32` written in as its annotation: both backends
+ * declared it a double, so `q * three == one` multiplied in double precision
+ * and answered false where f32 arithmetic gives true. */
+static void binding_f32_annot(Ctx *c, Node *n, Node *typenode, Node *init, Type ity) {
+  if (typenode || !init || (n->flags & F_CONST) || c->t->inst_depth > 0) return;
+  if (ity.kind != T_FLOAT || ity.untyped || !name_is(ity.name, "f32")) return;
+  Node *tn = type_tnode(c, ity, n->tok);
+  if (!tn) return;
+  SemaTables *t = c->t;
+  for (int i = 0; i < t->nannot; i += 2)
+    if (t->annot[i] == n) return;
+  if (t->nannot + 2 > t->capannot) {
+    t->capannot = t->capannot ? t->capannot * 2 : 16;
+    t->annot = realloc(t->annot, (size_t)t->capannot * sizeof *t->annot);
+  }
+  t->annot[t->nannot++] = n;
+  t->annot[t->nannot++] = clone_type(tn, 0);
+}
+
 /* An unannotated binding of an untyped constant (§3, §6). A `let`/`var` takes
  * the default type, which the value has to fit: `let big =
  * 18446744073709551615` is no `i64`, and printed -1. A `const` has no type of
@@ -5628,6 +5648,7 @@ static void check(Ctx *c, Node *n) {
       /* `let xs = [200, 300]` is a `[2]i64` (F49) */
       Node *littn = binding_lit_tnode(c, n, typenode, init, 1);
       binding_ptr_annot(c, n, typenode, init); /* `let p = &x` is a `*T` */
+      binding_f32_annot(c, n, typenode, init, ity); /* `let q = one / three` */
       define_full(c, n->tok, n->flags, SEMA_E_DUP, binding_type(c, n, typenode, init, ity),
                   typenode ? typenode : littn);
       if ((n->flags & F_CONST) && init) {
@@ -6348,6 +6369,7 @@ static void check_toplevel_binding(Ctx *c, Node *item) {
   check_untyped_binding(c, item, typenode, init, ity);
   binding_lit_tnode(c, item, typenode, init, 1); /* `let xs = [200, 300]` (F49) */
   binding_ptr_annot(c, item, typenode, init);
+  binding_f32_annot(c, item, typenode, init, ity);
   check_mut_borrow(c, typenode, init);
 }
 

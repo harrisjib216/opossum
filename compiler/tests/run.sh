@@ -2575,6 +2575,10 @@ echo "== F3 (native): f32 is single precision, not a double in disguise =="
 # 1e+40), and our own object emitter has to encode the new fcvt pair too.
 # Since §6 makes a float constant that meets an f32 an f32 (decided
 # 2026-11-01), `a == 0.1` compares two f32s and is true in every backend.
+# An unannotated `let q = one / three` is the f32 sema types it: both backends
+# declared it a double, so `q * three == one` and `q + q + q == one` multiplied
+# and added in double precision and were false. In f32 both are true (as C's
+# `float q = 1.0f / 3.0f` gives), so lines 5 and 6 read true.
 cat > $SCRATCH/opo_f32.opo <<'F3EOF'
 profile app
 func mk(x: f32) -> f32 { return x * x }
@@ -2610,8 +2614,8 @@ inf
 inf
 true
 0.333333
-false
-false
+true
+true
 true
 inf
 true
@@ -18670,6 +18674,48 @@ for f in opo_eprn opo_eprnc; do
     fi
   done
 done
+
+echo
+echo "== an unannotated let holding an f32 is an f32 (run, native, obj, self-hosted) =="
+# Sema types `let q = one / three` (one, three: f32) as an f32, but both
+# backends declared it from the value's class alone, a double: `q * three`
+# then multiplied in double precision and `q * three == one` was false where
+# f32 arithmetic gives true. The same for a `var`, and for the f32 a call
+# returns. Sema now writes `f32` in as the binding's annotation.
+cat > $SCRATCH/opo_f32let.opo <<'PROG'
+profile app
+func third(x: f32, d: f32) -> f32 { return x / d }
+func main() {
+  let one: f32 = 1.0
+  let three: f32 = 3.0
+  let q = one / three
+  var w = one / three
+  w = w * three
+  let f = third(one, three)
+  let g = f * three
+  let h: f32 = f * three
+  println(q * three == one)
+  println(w == one)
+  println(g == h)
+  println(q + q + q == one)
+  println(q)
+}
+PROG
+f32lchk() {  # $1 = label, $2 = output
+  if [ "$2" = "true|true|true|true|0.333333|" ]; then
+    printf "  ok    %s: an unannotated let or var of an f32 value computes in f32\n" "$1"
+  else
+    printf "  FAIL  %s: an unannotated f32 let printed %s\n" "$1" "$2"; status=1
+  fi
+}
+for b in run native obj; do
+  f32lchk "$b" "$(./build/opo $b $SCRATCH/opo_f32let.opo 2>&1 | tr '\n' '|')"
+done
+if command -v clang >/dev/null 2>&1; then
+  ./build/opo run selfhost/codegen_arm.opo $SCRATCH/opo_f32let.opo > $SCRATCH/opo_f32let.s 2>/dev/null || true
+  clang $SCRATCH/opo_f32let.s -o $SCRATCH/opo_f32let_sh 2>/dev/null || true
+  f32lchk "self-hosted" "$($SCRATCH/opo_f32let_sh 2>&1 | tr '\n' '|')"
+fi
 
 echo
 echo "== C: an array literal indexed directly =="
