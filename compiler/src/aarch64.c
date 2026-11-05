@@ -2719,6 +2719,7 @@ static int sw_subj_store(Asm *a, Node *sw, int cls) {
 }
 /* compare the subject in its slot with `val`: the flags hold subject vs val
  * (for a string, strcmp's result vs 0) */
+static const char *str_cmp_fn(Asm *a);
 static void sw_subj_cmp(Asm *a, int off, int cls, Node *val) {
   if (cls == SWS_FLOAT) {
     gen_as(a, val, T_FLOAT);
@@ -2731,8 +2732,7 @@ static void sw_subj_cmp(Asm *a, int off, int cls, Node *val) {
     /* a string pattern matches by contents, as `==` does (F46): comparing
      * the addresses missed every subject that was not that very literal.
      * strcmp's int result goes up to bit 63 first (see `==`). */
-    a->used_strcmp = 1;
-    bput(&a->text, "\tbl\t_strcmp\n\tmov\tx1, #32\n\tlsl\tx0, x0, x1\n\tcmp\tx0, #0\n");
+    bfmt(&a->text, "\tbl\t%s\n\tmov\tx1, #32\n\tlsl\tx0, x0, x1\n\tcmp\tx0, #0\n", str_cmp_fn(a));
   } else {
     bput(&a->text, "\tcmp\tx0, x1\n");
   }
@@ -2845,6 +2845,17 @@ static void call_dprintf_err(Asm *a, int fmt_id) {
   bfmt(&a->text, "\tadd\tx1, x1, Lfmt%d@PAGEOFF\n", fmt_id);
   bput(&a->text, "\tbl\t_dprintf\n");
   bput(&a->text, "\tadd\tsp, sp, #16\n");
+}
+
+/* what string `==`, ordering and a string switch call: _opo_str_cmp, which
+ * compares every byte of each (a 0 byte inside one included: strcmp stopped
+ * there, so "a\0b" == "a\0c" was true), or on bare metal, where no string
+ * holds one, our own strcmp. Either answers <0, 0 or >0 in w0/x0. */
+static const char *str_cmp_fn(Asm *a) {
+  a->used_strcmp = 1;
+  if (g_freestanding) return "_strcmp";
+  a->used_strrt = 1;
+  return "_opo_str_cmp";
 }
 
 static const char *cmp_cond(TokenKind k) {
@@ -3317,7 +3328,8 @@ static int emit_format_string(Asm *a, Token f, int *kinds, int na) {
     const char *conv = NULL;
     if (c == '{' && i + 1 < flen && fb[i + 1] == '}') {
       int k = ai < na ? kinds[ai] : FK_INT;
-      conv = (k == FK_FLOAT || k == FK_STR || k == FK_BOOL || k == FK_ERR) ? "%s" /* a float via _opo_g */
+      conv = k == FK_STR ? "%S" /* a string of ours, every byte (_opo_fmt) */
+           : (k == FK_FLOAT || k == FK_BOOL || k == FK_ERR) ? "%s" /* a float via _opo_g */
            : k == FK_UINT ? "%llu" : "%lld";
       ai++; i++;
     } else if (c == '%') {
@@ -3407,23 +3419,12 @@ static void gen_format(Asm *a, Node *call) {
       bfmt(&a->text, "\tstr\tx0, [sp, #%d]\n", i * 8);
     } else { gen_borrow(a, args[i]); bfmt(&a->text, "\tstr\tx0, [sp, #%d]\n", i * 8); }
   }
-  /* measure: n = snprintf(NULL, 0, fmt, ...); size = max(n, 0) + 1 */
-  bput(&a->text, "\tmov\tx0, #0\n\tmov\tx1, #0\n");
-  bfmt(&a->text, "\tadrp\tx2, Lstr%d@PAGE\n\tadd\tx2, x2, Lstr%d@PAGEOFF\n", id, id);
-  bput(&a->text, "\tbl\t_snprintf\n");
-  bput(&a->text, "\tsxtw\tx0, w0\n\tcmp\tx0, #0\n\tcsel\tx0, x0, xzr, ge\n\tadd\tx0, x0, #1\n");
-  bfmt(&a->text, "\tstr\tx0, [sp, #%d]\n", saved);
-  if (a->arc) { /* a heap string with a header (count 1) of size - 1 bytes */
-    a->used_strrt = 1;
-    bput(&a->text, "\tsub\tx0, x0, #1\n\tbl\t_opo_str_alloc\n");
-  } else
-  bput(&a->text, "\tbl\t_malloc\n");
-  bfmt(&a->text, "\tstr\tx0, [sp, #%d]\n", saved + 8);
-  /* render: snprintf(buf, size, fmt, ...) */
-  bfmt(&a->text, "\tldr\tx1, [sp, #%d]\n", saved);
-  bfmt(&a->text, "\tadrp\tx2, Lstr%d@PAGE\n\tadd\tx2, x2, Lstr%d@PAGEOFF\n", id, id);
-  bput(&a->text, "\tbl\t_snprintf\n");
-  bfmt(&a->text, "\tldr\tx0, [sp, #%d]\n", saved + 8);
+  /* _opo_fmt(fmt, the arguments): it measures, allocates (a heap string with
+   * a header under ARC) and renders, writing a string argument whole — snprintf's
+   * %s stopped at a 0 byte inside one */
+  a->used_strrt = 1;
+  bfmt(&a->text, "\tadrp\tx0, Lstr%d@PAGE\n\tadd\tx0, x0, Lstr%d@PAGEOFF\n", id, id);
+  bput(&a->text, "\tmov\tx1, sp\n\tbl\t_opo_fmt\n");
   bfmt(&a->text, "\tadd\tsp, sp, #%d\n", space);
 }
 
@@ -3749,6 +3750,13 @@ static int gen_print(Asm *a, Node *call) {
     bput(&a->text, "\tsub\tsp, sp, #32\n\tmov\tx0, sp\n\tbl\t_opo_g\n");
     call_dprintf_err(a, nl ? 3 : 2);
     bput(&a->text, "\tadd\tsp, sp, #32\n");
+    return 1;
+  }
+  /* a string of ours prints every byte, as many as its length (§5): printf's
+     %s stopped at a 0 byte inside one (read from a file), as C's did (F51) */
+  if (is_str && !is_errv && !is_bool && arg && is_str_expr(a, arg)) {
+    a->used_strrt = 1;
+    bfmt(&a->text, "\tmov\tx1, #%d\n\tmov\tx2, #%d\n\tbl\t_opo_puts\n", nl, err ? 2 : 1);
     return 1;
   }
   int fmt = is_str ? (nl ? 3 : 2) : is_uns ? (nl ? 7 : 6) : (nl ? 1 : 0);
@@ -4183,8 +4191,8 @@ static void emit_struct_eq_fields(Asm *a, StructI *s, long base, int fal) {
       bput(&a->text, "\tldr\tx3, [sp]\n");
       emit_mem(a, "ldr", "x1", "x3", fo);
       if (s->fstr[i]) { /* strcmp's int result, up to bit 63 (see string `==`) */
-        a->used_strcmp = 1;
-        bput(&a->text, "\tbl\t_strcmp\n\tmov\tx1, #32\n\tlsl\tx0, x0, x1\n\tcmp\tx0, #0\n");
+        bfmt(&a->text, "\tbl\t%s\n\tmov\tx1, #32\n\tlsl\tx0, x0, x1\n\tcmp\tx0, #0\n",
+             str_cmp_fn(a));
       } else {
         bput(&a->text, "\tcmp\tx0, x1\n");
       }
@@ -5583,8 +5591,7 @@ static void gen_expr_node(Asm *a, Node *n) {
       if (cmp_cond(n->tok.kind) && is_str_expr(a, n->kids[0]) && is_str_expr(a, n->kids[1])) {
         gen_borrow(a, n->kids[0]); push_x0(a);
         gen_borrow(a, n->kids[1]);
-        a->used_strcmp = 1;
-        bput(&a->text, "\tmov\tx1, x0\n\tldr\tx0, [sp], #16\n\tbl\t_strcmp\n");
+        bfmt(&a->text, "\tmov\tx1, x0\n\tldr\tx0, [sp], #16\n\tbl\t%s\n", str_cmp_fn(a));
         /* strcmp returns a 32-bit int: shift its sign bit up to bit 63 (the
          * upper half of x0 is unspecified), then compare the whole word */
         bput(&a->text, "\tmov\tx1, #32\n\tlsl\tx0, x0, x1\n\tcmp\tx0, #0\n");
@@ -7295,18 +7302,32 @@ static void gen_stmt_node(Asm *a, Node *n) {
         loop_close(a, fi);
         return;
       }
-      /* for c in <string>: each byte as a u8, up to the NUL. The element lives
-       * in the loop var's slot; a hidden slot holds the byte cursor. */
+      /* for c in <string>: each byte as a u8, as many as its length (§5): a 0
+       * byte inside it (one read from a file) ended the loop, as it no longer
+       * does in C (F51). On bare metal, where no string holds one, up to the
+       * NUL. The element lives in the loop var's slot; hidden slots hold the
+       * byte cursor and the end. */
       if (pat->kind == ND_IDENT && iter->kind != ND_RANGE && is_str_expr(a, iter) &&
           !is_slice_expr(a, iter, NULL, NULL)) {
         int base = loff(a, lv);
         int cur = local_off(a, str_cursor_name(n));
+        int endo = local_off(a, range_hi_name(n));
         int s = a->label++, e = a->loops[fi].brk;
         gen_borrow(a, iter); /* ptr → x0 (a fresh one waits in its slot) */
         bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", cur);
+        if (!g_freestanding) {
+          a->used_strrt = 1;
+          bfmt(&a->text, "\tbl\t_opo_str_blen\n\tldr\tx9, [x29, #%d]\n\tadd\tx0, x9, x0\n"
+                         "\tstr\tx0, [x29, #%d]\n", cur, endo);
+        }
         bfmt(&a->text, "Lfs%d:\n", s);
-        bfmt(&a->text, "\tldr\tx2, [x29, #%d]\n\tldrb\tw0, [x2]\n", cur);
-        bfmt(&a->text, "\tcbz\tx0, Lbrk%d\n", e);
+        if (!g_freestanding)
+          bfmt(&a->text, "\tldr\tx2, [x29, #%d]\n\tldr\tx3, [x29, #%d]\n\tcmp\tx2, x3\n"
+                         "\tb.hs\tLbrk%d\n\tldrb\tw0, [x2]\n", cur, endo, e);
+        else {
+          bfmt(&a->text, "\tldr\tx2, [x29, #%d]\n\tldrb\tw0, [x2]\n", cur);
+          bfmt(&a->text, "\tcbz\tx0, Lbrk%d\n", e);
+        }
         bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", base);
         vis_push(a, lv);
         gen_block(a, body);
@@ -8028,6 +8049,7 @@ static void collect_locals(Asm *a, Node *n) {
           /* for c in string: the byte (a plain integer) + a hidden cursor slot */
           li = decl_add(a, n, v, 1, (Token){0}, 0);
           decl_add(a, n, str_cursor_name(n), 1, (Token){0}, 0);
+          decl_add(a, n, range_hi_name(n), 1, (Token){0}, 0); /* the end */
         } else if (iter->kind != ND_RANGE && is_slice_expr(a, iter, NULL, NULL)) {
           /* for x in slice: reserve [elem, index, ptr, len] off one base;
            * a struct element is its words, a copy the variable owns */
@@ -9502,27 +9524,30 @@ static const char *k_coll_rt =
   "\tldp\tx29, x30, [sp], #48\n\tret\n"
   /* trim / trimStart / trimEnd */
   "\t.p2align 2\n\t.globl\t_opo_str_trim\n_opo_str_trim:\n"
-  "\tstp\tx29, x30, [sp, #-32]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
-  "\tmov\tx19, x0\n"
-  "Lopo_tr_lead:\n\tldrb\tw9, [x19]\n\tbl\t_opo_is_ws\n\tcbz\tx10, Lopo_tr_len\n"
+  "\tstp\tx29, x30, [sp, #-48]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
+  "\tstr\tx21, [sp, #32]\n"
+  "\tmov\tx19, x0\n\tbl\t_opo_str_blen\n\tadd\tx21, x19, x0\n"   /* end */
+  "Lopo_tr_lead:\n\tcmp\tx19, x21\n\tb.hs\tLopo_tr_len\n"
+  "\tldrb\tw9, [x19]\n\tbl\t_opo_is_ws\n\tcbz\tx10, Lopo_tr_len\n"
   "\tadd\tx19, x19, #1\n\tb\tLopo_tr_lead\n"
-  "Lopo_tr_len:\n\tmov\tx0, x19\n\tbl\t_strlen\n\tmov\tx20, x0\n"
+  "Lopo_tr_len:\n\tsub\tx20, x21, x19\n"
   "Lopo_tr_tail:\n\tcbz\tx20, Lopo_tr_done\n\tsub\tx9, x20, #1\n\tadd\tx9, x19, x9\n"
   "\tldrb\tw9, [x9]\n\tbl\t_opo_is_ws\n\tcbz\tx10, Lopo_tr_done\n"
   "\tsub\tx20, x20, #1\n\tb\tLopo_tr_tail\n"
   "Lopo_tr_done:\n\tmov\tx0, x19\n\tmov\tx1, x20\n\tbl\t_opo_str_dup_n\n"
-  "\tldp\tx19, x20, [sp, #16]\n\tldp\tx29, x30, [sp], #32\n\tret\n"
+  "\tldr\tx21, [sp, #32]\n\tldp\tx19, x20, [sp, #16]\n\tldp\tx29, x30, [sp], #48\n\tret\n"
   "\t.p2align 2\n\t.globl\t_opo_str_trim_start\n_opo_str_trim_start:\n"
   "\tstp\tx29, x30, [sp, #-32]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
-  "\tmov\tx19, x0\n"
-  "Lopo_ts_lead:\n\tldrb\tw9, [x19]\n\tbl\t_opo_is_ws\n\tcbz\tx10, Lopo_ts_done\n"
+  "\tmov\tx19, x0\n\tbl\t_opo_str_blen\n\tadd\tx20, x19, x0\n"   /* end */
+  "Lopo_ts_lead:\n\tcmp\tx19, x20\n\tb.hs\tLopo_ts_done\n"
+  "\tldrb\tw9, [x19]\n\tbl\t_opo_is_ws\n\tcbz\tx10, Lopo_ts_done\n"
   "\tadd\tx19, x19, #1\n\tb\tLopo_ts_lead\n"
-  "Lopo_ts_done:\n\tmov\tx0, x19\n\tbl\t_strlen\n\tmov\tx1, x0\n\tmov\tx0, x19\n"
+  "Lopo_ts_done:\n\tsub\tx1, x20, x19\n\tmov\tx0, x19\n"
   "\tbl\t_opo_str_dup_n\n"
   "\tldp\tx19, x20, [sp, #16]\n\tldp\tx29, x30, [sp], #32\n\tret\n"
   "\t.p2align 2\n\t.globl\t_opo_str_trim_end\n_opo_str_trim_end:\n"
   "\tstp\tx29, x30, [sp, #-32]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
-  "\tmov\tx19, x0\n\tbl\t_strlen\n\tmov\tx20, x0\n"
+  "\tmov\tx19, x0\n\tbl\t_opo_str_blen\n\tmov\tx20, x0\n"
   "Lopo_te_tail:\n\tcbz\tx20, Lopo_te_done\n\tsub\tx9, x20, #1\n\tadd\tx9, x19, x9\n"
   "\tldrb\tw9, [x9]\n\tbl\t_opo_is_ws\n\tcbz\tx10, Lopo_te_done\n"
   "\tsub\tx20, x20, #1\n\tb\tLopo_te_tail\n"
@@ -9534,18 +9559,23 @@ static const char *k_coll_rt =
   "\tcmp\tw9, #10\n\tb.eq\tLopo_is_ws_out\n\tcmp\tw9, #13\n\tb.eq\tLopo_is_ws_out\n"
   "\tmov\tx10, #0\n"
   "Lopo_is_ws_out:\n\tret\n"
-  /* startsWith: strncmp(s, p, strlen(p)) == 0 (a leaf) */
+  /* startsWith: s is at least as long as p, and its first len(p) bytes are p's */
   "\t.p2align 2\n\t.globl\t_opo_str_starts\n_opo_str_starts:\n"
-  "Lopo_ss_loop:\n\tldrb\tw9, [x1], #1\n\tcbz\tw9, Lopo_ss_yes\n\tldrb\tw10, [x0], #1\n"
-  "\tcmp\tw9, w10\n\tb.ne\tLopo_ss_no\n\tb\tLopo_ss_loop\n"
-  "Lopo_ss_yes:\n\tmov\tx0, #1\n\tret\n"
-  "Lopo_ss_no:\n\tmov\tx0, #0\n\tret\n"
+  "\tstp\tx29, x30, [sp, #-48]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
+  "\tstr\tx21, [sp, #32]\n"
+  "\tmov\tx19, x0\n\tmov\tx20, x1\n\tmov\tx0, x20\n\tbl\t_opo_str_blen\n\tmov\tx21, x0\n"
+  "\tmov\tx0, x19\n\tbl\t_opo_str_blen\n\tcmp\tx21, x0\n\tb.hi\tLopo_ss_no\n"
+  "\tmov\tx0, x19\n\tmov\tx1, x20\n\tmov\tx2, x21\n\tbl\t_memcmp\n\tcbnz\tw0, Lopo_ss_no\n"
+  "\tmov\tx0, #1\n\tb\tLopo_ss_out\n"
+  "Lopo_ss_no:\n\tmov\tx0, #0\n"
+  "Lopo_ss_out:\n\tldr\tx21, [sp, #32]\n\tldp\tx19, x20, [sp, #16]\n"
+  "\tldp\tx29, x30, [sp], #48\n\tret\n"
   /* endsWith: the last strlen(p) bytes of s are p's */
   "\t.p2align 2\n\t.globl\t_opo_str_ends\n_opo_str_ends:\n"
   "\tstp\tx29, x30, [sp, #-48]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
   "\tstp\tx21, x22, [sp, #32]\n"
-  "\tmov\tx19, x0\n\tmov\tx20, x1\n\tbl\t_strlen\n\tmov\tx21, x0\n"
-  "\tmov\tx0, x20\n\tbl\t_strlen\n\tmov\tx22, x0\n"
+  "\tmov\tx19, x0\n\tmov\tx20, x1\n\tbl\t_opo_str_blen\n\tmov\tx21, x0\n"
+  "\tmov\tx0, x20\n\tbl\t_opo_str_blen\n\tmov\tx22, x0\n"
   "\tmov\tx0, #0\n\tcmp\tx22, x21\n\tb.hi\tLopo_se_out\n"
   "\tsub\tx9, x21, x22\n\tadd\tx1, x19, x9\n\tmov\tx2, x20\n\tmov\tx3, x22\n"
   "Lopo_se_loop:\n\tmov\tx0, #1\n\tcbz\tx3, Lopo_se_out\n\tldrb\tw9, [x1], #1\n"
@@ -9553,13 +9583,13 @@ static const char *k_coll_rt =
   "\tsub\tx3, x3, #1\n\tb\tLopo_se_loop\n"
   "Lopo_se_out:\n\tldp\tx21, x22, [sp, #32]\n\tldp\tx19, x20, [sp, #16]\n"
   "\tldp\tx29, x30, [sp], #48\n\tret\n"
-  /* contains: strstr(s, p) != NULL */
+  /* contains: p occurs in s */
   "\t.p2align 2\n\t.globl\t_opo_str_contains\n_opo_str_contains:\n"
-  "\tstp\tx29, x30, [sp, #-16]!\n\tmov\tx29, sp\n\tbl\t_strstr\n"
+  "\tstp\tx29, x30, [sp, #-16]!\n\tmov\tx29, sp\n\tbl\t_opo_str_find\n"
   "\tcmp\tx0, #0\n\tcset\tx0, ne\n\tldp\tx29, x30, [sp], #16\n\tret\n"
   /* indexOf → {has, the byte offset of the first p in s} */
   "\t.p2align 2\n\t.globl\t_opo_str_index\n_opo_str_index:\n"
-  "\tstp\tx29, x30, [sp, #-32]!\n\tmov\tx29, sp\n\tstr\tx0, [sp, #16]\n\tbl\t_strstr\n"
+  "\tstp\tx29, x30, [sp, #-32]!\n\tmov\tx29, sp\n\tstr\tx0, [sp, #16]\n\tbl\t_opo_str_find\n"
   "\tmov\tx1, #0\n\tcbz\tx0, Lopo_si_out\n\tldr\tx9, [sp, #16]\n\tsub\tx1, x0, x9\n"
   "\tmov\tx0, #1\n"
   "Lopo_si_out:\n\tldp\tx29, x30, [sp], #32\n\tret\n"
@@ -9567,8 +9597,8 @@ static const char *k_coll_rt =
   "\t.p2align 2\n\t.globl\t_opo_str_last_index\n_opo_str_last_index:\n"
   "\tstp\tx29, x30, [sp, #-48]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
   "\tstp\tx21, x22, [sp, #32]\n"
-  "\tmov\tx19, x0\n\tmov\tx20, x1\n\tbl\t_strlen\n\tmov\tx21, x0\n"
-  "\tmov\tx0, x20\n\tbl\t_strlen\n\tmov\tx22, x0\n"
+  "\tmov\tx19, x0\n\tmov\tx20, x1\n\tbl\t_opo_str_blen\n\tmov\tx21, x0\n"
+  "\tmov\tx0, x20\n\tbl\t_opo_str_blen\n\tmov\tx22, x0\n"
   "\tmov\tx0, #0\n\tmov\tx1, #0\n\tcmp\tx22, x21\n\tb.hi\tLopo_sl_out\n"
   "\tsub\tx4, x21, x22\n"                        /* i = n - m, down to 0 */
   "Lopo_sl_at:\n\tadd\tx1, x19, x4\n\tmov\tx2, x20\n\tmov\tx3, x22\n"
@@ -9584,48 +9614,55 @@ static const char *k_coll_rt =
   "\t.p2align 2\n\t.globl\t_opo_str_replace\n_opo_str_replace:\n"
   "\tstp\tx29, x30, [sp, #-96]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
   "\tstp\tx21, x22, [sp, #32]\n\tstp\tx23, x24, [sp, #48]\n\tstp\tx25, x26, [sp, #64]\n"
-  "\tstr\tx27, [sp, #80]\n"
+  "\tstp\tx27, x28, [sp, #80]\n"
   "\tmov\tx19, x0\n\tmov\tx20, x1\n\tmov\tx21, x2\n"
-  "\tmov\tx0, x20\n\tbl\t_strlen\n\tmov\tx22, x0\n"      /* fl */
-  "\tmov\tx0, x21\n\tbl\t_strlen\n\tmov\tx23, x0\n"      /* tl */
-  "\tmov\tx0, x19\n\tbl\t_strlen\n\tmov\tx24, x0\n"      /* n */
+  "\tmov\tx0, x20\n\tbl\t_opo_str_blen\n\tmov\tx22, x0\n"      /* fl */
+  "\tmov\tx0, x21\n\tbl\t_opo_str_blen\n\tmov\tx23, x0\n"      /* tl */
+  "\tmov\tx0, x19\n\tbl\t_opo_str_blen\n\tmov\tx24, x0\n"      /* n */
+  "\tadd\tx28, x19, x24\n"                                    /* end */
   "\tcbnz\tx22, Lopo_rp_count\n\tmov\tx0, x19\n\tmov\tx1, x24\n\tbl\t_opo_str_dup_n\n"
   "\tb\tLopo_rp_out\n"
   "Lopo_rp_count:\n\tmov\tx25, #0\n\tmov\tx26, x19\n"  /* cnt, p */
-  "Lopo_rp_cl:\n\tmov\tx0, x26\n\tmov\tx1, x20\n\tbl\t_strstr\n\tcbz\tx0, Lopo_rp_alloc\n"
+  "Lopo_rp_cl:\n\tmov\tx0, x26\n\tsub\tx1, x28, x26\n\tmov\tx2, x20\n\tmov\tx3, x22\n"
+  "\tbl\t_opo_memfind\n\tcbz\tx0, Lopo_rp_alloc\n"
   "\tadd\tx25, x25, #1\n\tadd\tx26, x0, x22\n\tb\tLopo_rp_cl\n"
   "Lopo_rp_alloc:\n\tmul\tx9, x25, x22\n\tsub\tx0, x24, x9\n\tmul\tx9, x25, x23\n"
   "\tadd\tx0, x0, x9\n\tbl\t_opo_str_alloc\n\tmov\tx26, x0\n\tmov\tx27, x0\n" /* r, w */
   "\tmov\tx25, x19\n"                                     /* p */
-  "Lopo_rp_wl:\n\tmov\tx0, x25\n\tmov\tx1, x20\n\tbl\t_strstr\n\tcbz\tx0, Lopo_rp_rest\n"
+  "Lopo_rp_wl:\n\tmov\tx0, x25\n\tsub\tx1, x28, x25\n\tmov\tx2, x20\n\tmov\tx3, x22\n"
+  "\tbl\t_opo_memfind\n\tcbz\tx0, Lopo_rp_rest\n"
   "\tmov\tx24, x0\n\tsub\tx2, x0, x25\n\tmov\tx0, x27\n\tmov\tx1, x25\n\tbl\t_memcpy\n"
   "\tsub\tx9, x24, x25\n\tadd\tx27, x27, x9\n"
   "\tmov\tx0, x27\n\tmov\tx1, x21\n\tmov\tx2, x23\n\tbl\t_memcpy\n\tadd\tx27, x27, x23\n"
   "\tadd\tx25, x24, x22\n\tb\tLopo_rp_wl\n"
-  "Lopo_rp_rest:\n\tmov\tx0, x25\n\tbl\t_strlen\n\tmov\tx24, x0\n"
-  "\tmov\tx2, x0\n\tmov\tx0, x27\n\tmov\tx1, x25\n\tbl\t_memcpy\n"
+  "Lopo_rp_rest:\n\tsub\tx24, x28, x25\n"
+  "\tmov\tx2, x24\n\tmov\tx0, x27\n\tmov\tx1, x25\n\tbl\t_memcpy\n"
   "\tadd\tx9, x27, x24\n\tstrb\twzr, [x9]\n\tmov\tx0, x26\n"
-  "Lopo_rp_out:\n\tldr\tx27, [sp, #80]\n\tldp\tx25, x26, [sp, #64]\n\tldp\tx23, x24, [sp, #48]\n"
+  "Lopo_rp_out:\n\tldp\tx27, x28, [sp, #80]\n\tldp\tx25, x26, [sp, #64]\n\tldp\tx23, x24, [sp, #48]\n"
   "\tldp\tx21, x22, [sp, #32]\n\tldp\tx19, x20, [sp, #16]\n\tldp\tx29, x30, [sp], #96\n\tret\n"
   /* toUpper / toLower: a copy, ASCII letters mapped */
   "\t.p2align 2\n\t.globl\t_opo_str_upper\n_opo_str_upper:\n\tmov\tx3, #97\n\tb\tLopo_case\n"
   "\t.p2align 2\n\t.globl\t_opo_str_lower\n_opo_str_lower:\n\tmov\tx3, #65\n"
-  "Lopo_case:\n\tstp\tx29, x30, [sp, #-32]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
-  "\tmov\tx19, x0\n\tmov\tx20, x3\n\tbl\t_strlen\n\tmov\tx1, x0\n\tmov\tx0, x19\n"
-  "\tbl\t_opo_str_dup_n\n\tmov\tx9, x0\n"
-  "Lopo_case_l:\n\tldrb\tw10, [x9]\n\tcbz\tw10, Lopo_case_out\n\tsub\tw11, w10, w20\n"
+  "Lopo_case:\n\tstp\tx29, x30, [sp, #-48]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
+  "\tstr\tx21, [sp, #32]\n"
+  "\tmov\tx19, x0\n\tmov\tx20, x3\n\tbl\t_opo_str_blen\n\tmov\tx21, x0\n"
+  "\tmov\tx1, x0\n\tmov\tx0, x19\n"
+  "\tbl\t_opo_str_dup_n\n\tmov\tx9, x0\n\tadd\tx21, x0, x21\n"   /* end */
+  "Lopo_case_l:\n\tcmp\tx9, x21\n\tb.hs\tLopo_case_out\n"
+  "\tldrb\tw10, [x9]\n\tsub\tw11, w10, w20\n"
   "\tcmp\tw11, #25\n\tb.hi\tLopo_case_n\n"
   "\tcmp\tx20, #97\n\tb.ne\tLopo_case_up\n\tsub\tw10, w10, #32\n\tb\tLopo_case_st\n"
   "Lopo_case_up:\n\tadd\tw10, w10, #32\n"
   "Lopo_case_st:\n\tstrb\tw10, [x9]\n"
   "Lopo_case_n:\n\tadd\tx9, x9, #1\n\tb\tLopo_case_l\n"
-  "Lopo_case_out:\n\tldp\tx19, x20, [sp, #16]\n\tldp\tx29, x30, [sp], #32\n\tret\n"
+  "Lopo_case_out:\n\tldr\tx21, [sp, #32]\n\tldp\tx19, x20, [sp, #16]\n"
+  "\tldp\tx29, x30, [sp], #48\n\tret\n"
   /* repeat(s, k, at): k copies; a negative k, or one whose total would not
    * fit, traps naming the .opo place `at` */
   "\t.p2align 2\n\t.globl\t_opo_str_repeat\n_opo_str_repeat:\n"
   "\tstp\tx29, x30, [sp, #-64]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
   "\tstp\tx21, x22, [sp, #32]\n\tstr\tx23, [sp, #48]\n"
-  "\tmov\tx19, x0\n\tmov\tx20, x1\n\tmov\tx21, x2\n\tbl\t_strlen\n\tmov\tx22, x0\n"
+  "\tmov\tx19, x0\n\tmov\tx20, x1\n\tmov\tx21, x2\n\tbl\t_opo_str_blen\n\tmov\tx22, x0\n"
   "\tcmp\tx20, #0\n\tb.lt\tLopo_rep_trap\n\tcbz\tx22, Lopo_rep_ok\n"
   "\tmov\tx9, #0\n\tsub\tx9, x9, #2\n\tudiv\tx9, x9, x22\n"  /* (SIZE_MAX - 1) / n */
   "\tcmp\tx20, x9\n\tb.hi\tLopo_rep_trap\n"
@@ -9641,41 +9678,47 @@ static const char *k_coll_rt =
   "\tbl\t_abort\n"
   /* dropPrefix(s, p): s without p in front, if it starts with p */
   "\t.p2align 2\n\t.globl\t_opo_str_drop_prefix\n_opo_str_drop_prefix:\n"
-  "\tstp\tx29, x30, [sp, #-32]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
-  "\tmov\tx19, x0\n\tmov\tx20, x1\n\tbl\t_opo_str_starts\n\tcbz\tx0, Lopo_dp_copy\n"
-  "\tmov\tx0, x20\n\tbl\t_strlen\n\tadd\tx19, x19, x0\n"
-  "Lopo_dp_copy:\n\tmov\tx0, x19\n\tbl\t_strlen\n\tmov\tx1, x0\n\tmov\tx0, x19\n"
+  "\tstp\tx29, x30, [sp, #-48]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
+  "\tstr\tx21, [sp, #32]\n"
+  "\tmov\tx19, x0\n\tmov\tx20, x1\n\tbl\t_opo_str_blen\n\tmov\tx21, x0\n"   /* sn */
+  "\tmov\tx0, x19\n\tmov\tx1, x20\n\tbl\t_opo_str_starts\n\tcbz\tx0, Lopo_dp_copy\n"
+  "\tmov\tx0, x20\n\tbl\t_opo_str_blen\n\tadd\tx19, x19, x0\n\tsub\tx21, x21, x0\n"
+  "Lopo_dp_copy:\n\tmov\tx0, x19\n\tmov\tx1, x21\n"
   "\tbl\t_opo_str_dup_n\n"
-  "\tldp\tx19, x20, [sp, #16]\n\tldp\tx29, x30, [sp], #32\n\tret\n"
+  "\tldr\tx21, [sp, #32]\n\tldp\tx19, x20, [sp, #16]\n\tldp\tx29, x30, [sp], #48\n\tret\n"
   /* split(s, sep) → a slice {ptr, len} of fresh strings, every piece kept
    * (an empty sep gives no pieces); the backing and the pieces are not freed,
    * as in the C backend */
   "\t.p2align 2\n\t.globl\t_opo_str_split\n_opo_str_split:\n"
-  "\tstp\tx29, x30, [sp, #-80]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
+  "\tstp\tx29, x30, [sp, #-96]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
   "\tstp\tx21, x22, [sp, #32]\n\tstp\tx23, x24, [sp, #48]\n\tstp\tx25, x26, [sp, #64]\n"
-  "\tmov\tx19, x0\n\tmov\tx20, x1\n\tmov\tx0, x20\n\tbl\t_strlen\n\tmov\tx21, x0\n"
+  "\tstr\tx27, [sp, #80]\n"
+  "\tmov\tx19, x0\n\tmov\tx20, x1\n\tbl\t_opo_str_blen\n\tadd\tx27, x19, x0\n"   /* end */
+  "\tmov\tx0, x20\n\tbl\t_opo_str_blen\n\tmov\tx21, x0\n"
   "\tmov\tx0, #0\n\tmov\tx1, #0\n\tcbz\tx21, Lopo_sp_out\n"
   "\tmov\tx22, #8\n\tmov\tx23, #0\n\tmov\tx0, #64\n\tbl\t_malloc\n\tmov\tx24, x0\n"
-  "Lopo_sp_l:\n\tmov\tx0, x19\n\tmov\tx1, x20\n\tbl\t_strstr\n\tmov\tx25, x0\n"
+  "Lopo_sp_l:\n\tmov\tx0, x19\n\tsub\tx1, x27, x19\n\tmov\tx2, x20\n\tmov\tx3, x21\n"
+  "\tbl\t_opo_memfind\n\tmov\tx25, x0\n"
   "\tcbz\tx25, Lopo_sp_last\n\tsub\tx26, x25, x19\n\tb\tLopo_sp_put\n"
-  "Lopo_sp_last:\n\tmov\tx0, x19\n\tbl\t_strlen\n\tmov\tx26, x0\n"
+  "Lopo_sp_last:\n\tsub\tx26, x27, x19\n"
   "Lopo_sp_put:\n\tcmp\tx23, x22\n\tb.ne\tLopo_sp_room\n\tadd\tx22, x22, x22\n"
   "\tmov\tx0, x24\n\tmov\tx9, #8\n\tmul\tx1, x22, x9\n\tbl\t_realloc\n\tmov\tx24, x0\n"
   "Lopo_sp_room:\n\tmov\tx0, x19\n\tmov\tx1, x26\n\tbl\t_opo_str_dup_n\n"
   "\tstr\tx0, [x24, x23, lsl #3]\n\tadd\tx23, x23, #1\n"
   "\tcbz\tx25, Lopo_sp_done\n\tadd\tx19, x25, x21\n\tb\tLopo_sp_l\n"
   "Lopo_sp_done:\n\tmov\tx0, x24\n\tmov\tx1, x23\n"
-  "Lopo_sp_out:\n\tldp\tx25, x26, [sp, #64]\n\tldp\tx23, x24, [sp, #48]\n"
-  "\tldp\tx21, x22, [sp, #32]\n\tldp\tx19, x20, [sp, #16]\n\tldp\tx29, x30, [sp], #80\n\tret\n"
+  "Lopo_sp_out:\n\tldr\tx27, [sp, #80]\n\tldp\tx25, x26, [sp, #64]\n\tldp\tx23, x24, [sp, #48]\n"
+  "\tldp\tx21, x22, [sp, #32]\n\tldp\tx19, x20, [sp, #16]\n\tldp\tx29, x30, [sp], #96\n\tret\n"
   /* splitLines(s) → a slice of the lines, a trailing \r dropped from each;
    * a final newline ends the last line rather than starting an empty one */
   "\t.p2align 2\n\t.globl\t_opo_str_split_lines\n_opo_str_split_lines:\n"
-  "\tstp\tx29, x30, [sp, #-64]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
-  "\tstp\tx21, x22, [sp, #32]\n\tstp\tx23, x24, [sp, #48]\n"
-  "\tmov\tx19, x0\n\tmov\tx22, #8\n\tmov\tx23, #0\n\tmov\tx0, #64\n\tbl\t_malloc\n"
+  "\tstp\tx29, x30, [sp, #-80]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
+  "\tstp\tx21, x22, [sp, #32]\n\tstp\tx23, x24, [sp, #48]\n\tstr\tx25, [sp, #64]\n"
+  "\tmov\tx19, x0\n\tbl\t_opo_str_blen\n\tadd\tx25, x19, x0\n"   /* end */
+  "\tmov\tx22, #8\n\tmov\tx23, #0\n\tmov\tx0, #64\n\tbl\t_malloc\n"
   "\tmov\tx24, x0\n"
-  "Lopo_sn_l:\n\tldrb\tw9, [x19]\n\tcbz\tw9, Lopo_sn_done\n\tmov\tx9, x19\n"
-  "Lopo_sn_scan:\n\tldrb\tw10, [x9]\n\tcbz\tw10, Lopo_sn_eos\n\tcmp\tw10, #10\n"
+  "Lopo_sn_l:\n\tcmp\tx19, x25\n\tb.hs\tLopo_sn_done\n\tmov\tx9, x19\n"
+  "Lopo_sn_scan:\n\tcmp\tx9, x25\n\tb.hs\tLopo_sn_eos\n\tldrb\tw10, [x9]\n\tcmp\tw10, #10\n"
   "\tb.eq\tLopo_sn_nl\n\tadd\tx9, x9, #1\n\tb\tLopo_sn_scan\n"
   "Lopo_sn_eos:\n\tmov\tx20, #0\n\tb\tLopo_sn_seg\n"   /* no newline: nl = NULL */
   "Lopo_sn_nl:\n\tmov\tx20, x9\n"
@@ -9686,24 +9729,24 @@ static const char *k_coll_rt =
   "Lopo_sn_room:\n\tmov\tx0, x19\n\tmov\tx1, x21\n\tbl\t_opo_str_dup_n\n"
   "\tstr\tx0, [x24, x23, lsl #3]\n\tadd\tx23, x23, #1\n"
   "\tcbz\tx20, Lopo_sn_done\n\tadd\tx19, x20, #1\n\tb\tLopo_sn_l\n"
-  "Lopo_sn_done:\n\tmov\tx0, x24\n\tmov\tx1, x23\n"
+  "Lopo_sn_done:\n\tmov\tx0, x24\n\tmov\tx1, x23\n\tldr\tx25, [sp, #64]\n"
   "\tldp\tx23, x24, [sp, #48]\n\tldp\tx21, x22, [sp, #32]\n\tldp\tx19, x20, [sp, #16]\n"
-  "\tldp\tx29, x30, [sp], #64\n\tret\n"
+  "\tldp\tx29, x30, [sp], #80\n\tret\n"
   /* join(v, cnt, sep): the cnt strings at v with sep between them */
   "\t.p2align 2\n\t.globl\t_opo_str_join_n\n_opo_str_join_n:\n"
   "\tstp\tx29, x30, [sp, #-80]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
   "\tstp\tx21, x22, [sp, #32]\n\tstp\tx23, x24, [sp, #48]\n\tstp\tx25, x26, [sp, #64]\n"
-  "\tmov\tx19, x0\n\tmov\tx20, x1\n\tmov\tx21, x2\n\tmov\tx0, x21\n\tbl\t_strlen\n"
+  "\tmov\tx19, x0\n\tmov\tx20, x1\n\tmov\tx21, x2\n\tmov\tx0, x21\n\tbl\t_opo_str_blen\n"
   "\tmov\tx22, x0\n\tmov\tx23, #0\n\tmov\tx24, #0\n"   /* sl, tot, i */
   "Lopo_jn_m:\n\tcmp\tx24, x20\n\tb.hs\tLopo_jn_a\n\tldr\tx0, [x19, x24, lsl #3]\n"
-  "\tbl\t_strlen\n\tadd\tx23, x23, x0\n\tadd\tx24, x24, #1\n\tb\tLopo_jn_m\n"
+  "\tbl\t_opo_str_blen\n\tadd\tx23, x23, x0\n\tadd\tx24, x24, #1\n\tb\tLopo_jn_m\n"
   "Lopo_jn_a:\n\tcbz\tx20, Lopo_jn_al\n\tsub\tx9, x20, #1\n\tmul\tx9, x9, x22\n"
   "\tadd\tx23, x23, x9\n"
   "Lopo_jn_al:\n\tmov\tx0, x23\n\tbl\t_opo_str_alloc\n\tmov\tx25, x0\n\tmov\tx26, x0\n"
   "\tmov\tx24, #0\n"                                      /* r, w, i */
   "Lopo_jn_w:\n\tcmp\tx24, x20\n\tb.hs\tLopo_jn_end\n\tcbz\tx24, Lopo_jn_item\n"
   "\tmov\tx0, x26\n\tmov\tx1, x21\n\tmov\tx2, x22\n\tbl\t_memcpy\n\tadd\tx26, x26, x22\n"
-  "Lopo_jn_item:\n\tldr\tx0, [x19, x24, lsl #3]\n\tbl\t_strlen\n\tmov\tx23, x0\n"
+  "Lopo_jn_item:\n\tldr\tx0, [x19, x24, lsl #3]\n\tbl\t_opo_str_blen\n\tmov\tx23, x0\n"
   "\tmov\tx2, x0\n\tmov\tx0, x26\n\tldr\tx1, [x19, x24, lsl #3]\n\tbl\t_memcpy\n"
   "\tadd\tx26, x26, x23\n\tadd\tx24, x24, #1\n\tb\tLopo_jn_w\n"
   "Lopo_jn_end:\n\tstrb\twzr, [x26]\n\tmov\tx0, x25\n"
@@ -9712,16 +9755,20 @@ static const char *k_coll_rt =
   /* toInt(s) → {err, value}: strtoll in base 10 over the whole string; an
    * empty string or anything after the number is error 1 */
   "\t.p2align 2\n\t.globl\t_opo_str_toInt\n_opo_str_toInt:\n"
-  "\tstp\tx29, x30, [sp, #-32]!\n\tmov\tx29, sp\n"
-  "\tldrb\tw9, [x0]\n\tcbz\tw9, Lopo_ti_err\n"
-  "\tadd\tx1, sp, #16\n\tmov\tx2, #10\n\tbl\t_strtoll\n"
-  "\tldr\tx9, [sp, #16]\n\tldrb\tw9, [x9]\n\tcbnz\tw9, Lopo_ti_err\n"
-  "\tmov\tx1, x0\n\tmov\tx0, #0\n\tldp\tx29, x30, [sp], #32\n\tret\n"
-  "Lopo_ti_err:\n\tmov\tx0, #1\n\tmov\tx1, #0\n\tldp\tx29, x30, [sp], #32\n\tret\n"
+  "\tstp\tx29, x30, [sp, #-48]!\n\tmov\tx29, sp\n\tstr\tx19, [sp, #32]\n"
+  "\tmov\tx19, x0\n\tbl\t_opo_str_blen\n\tcbz\tx0, Lopo_ti_err\n"
+  "\tadd\tx9, x19, x0\n\tstr\tx9, [sp, #24]\n"            /* end: the whole string */
+  "\tmov\tx0, x19\n\tadd\tx1, sp, #16\n\tmov\tx2, #10\n\tbl\t_strtoll\n"
+  "\tldr\tx9, [sp, #16]\n\tldr\tx10, [sp, #24]\n\tcmp\tx9, x10\n\tb.ne\tLopo_ti_err\n"
+  "\tmov\tx1, x0\n\tmov\tx0, #0\n\tldr\tx19, [sp, #32]\n\tldp\tx29, x30, [sp], #48\n\tret\n"
+  "Lopo_ti_err:\n\tmov\tx0, #1\n\tmov\tx1, #0\n\tldr\tx19, [sp, #32]\n"
+  "\tldp\tx29, x30, [sp], #48\n\tret\n"
   /* toFloat(s) → {err, value in d0}: [+-]digits[.digits][(e|E)[+-]digits],
    * at least one digit, nothing after, and finite; else error 1 */
   "\t.p2align 2\n\t.globl\t_opo_str_toFloat\n_opo_str_toFloat:\n"
-  "\tstp\tx29, x30, [sp, #-16]!\n\tmov\tx29, sp\n"
+  "\tstp\tx29, x30, [sp, #-32]!\n\tmov\tx29, sp\n\tstr\tx0, [sp, #16]\n"
+  "\tbl\t_opo_str_blen\n\tldr\tx9, [sp, #16]\n\tadd\tx10, x9, x0\n\tstr\tx10, [sp, #24]\n"
+  "\tmov\tx0, x9\n"                                      /* end: the whole string */
   "\tmov\tx9, x0\n\tmov\tx11, #0\n"                     /* p, digits */
   "\tldrb\tw10, [x9]\n\tcmp\tw10, #43\n\tb.eq\tLopo_tf_sg\n\tcmp\tw10, #45\n"
   "\tb.ne\tLopo_tf_int\n"
@@ -9739,13 +9786,13 @@ static const char *k_coll_rt =
   "Lopo_tf_e1:\n\tldrb\tw10, [x9]\n\tsub\tw10, w10, #48\n\tcmp\tw10, #9\n\tb.hi\tLopo_tf_err\n"
   "Lopo_tf_ed:\n\tldrb\tw10, [x9]\n\tsub\tw10, w10, #48\n\tcmp\tw10, #9\n\tb.hi\tLopo_tf_end\n"
   "\tadd\tx9, x9, #1\n\tb\tLopo_tf_ed\n"
-  "Lopo_tf_end:\n\tldrb\tw10, [x9]\n\tcbnz\tw10, Lopo_tf_err\n"
+  "Lopo_tf_end:\n\tldr\tx10, [sp, #24]\n\tcmp\tx9, x10\n\tb.ne\tLopo_tf_err\n"
   "\tmov\tx1, #0\n\tbl\t_strtod\n"
   "\tmovz\tx9, #65535\n\tmovk\tx9, #65535, lsl #16\n\tmovk\tx9, #65535, lsl #32\n"
   "\tmovk\tx9, #32751, lsl #48\n\tfmov\td1, x9\n"     /* DBL_MAX */
   "\tfcmp\td0, d1\n\tb.gt\tLopo_tf_err\n\tfneg\td1, d1\n\tfcmp\td0, d1\n\tb.mi\tLopo_tf_err\n"
-  "\tmov\tx0, #0\n\tldp\tx29, x30, [sp], #16\n\tret\n"
-  "Lopo_tf_err:\n\tmov\tx0, #1\n\tfmov\td0, xzr\n\tldp\tx29, x30, [sp], #16\n\tret\n";
+  "\tmov\tx0, #0\n\tldp\tx29, x30, [sp], #32\n\tret\n"
+  "Lopo_tf_err:\n\tmov\tx0, #1\n\tfmov\td0, xzr\n\tldp\tx29, x30, [sp], #32\n\tret\n";
 
 /* Lists and Maps: a header {p, len, cap} the caller holds; storage grows as
  * opo_list_slot grows it (8 elements, then doubling, with realloc) and its
@@ -9792,7 +9839,7 @@ static const char *k_list_rt =
   "\tmov\tx19, x0\n\tmov\tx20, x1\n\tmov\tx21, x2\n\tmov\tx22, #0\n"
   "Lopo_mp_l:\n\tldr\tx9, [x19, #8]\n\tcmp\tx22, x9\n\tb.hs\tLopo_mp_add\n"
   "\tldr\tx10, [x19]\n\tadd\tx10, x10, x22, lsl #4\n\tldr\tx0, [x10]\n\tmov\tx1, x20\n"
-  "\tbl\t_strcmp\n\tcbz\tw0, Lopo_mp_set\n\tadd\tx22, x22, #1\n\tb\tLopo_mp_l\n"
+  "\tbl\t_opo_str_cmp\n\tcbz\tx0, Lopo_mp_set\n\tadd\tx22, x22, #1\n\tb\tLopo_mp_l\n"
   "Lopo_mp_set:\n\tldr\tx10, [x19]\n\tadd\tx10, x10, x22, lsl #4\n\tldr\tx0, [x10, #8]\n"
   "\tstr\tx21, [x10, #8]\n\tbl\t_opo_str_release\n\tmov\tx0, x20\n\tbl\t_opo_str_release\n"
   "\tb\tLopo_mp_out\n"
@@ -9808,7 +9855,7 @@ static const char *k_list_rt =
   "Lopo_mg_l:\n\tldr\tx9, [x19, #8]\n\tmov\tx0, #0\n\tmov\tx1, #0\n\tcmp\tx21, x9\n"
   "\tb.hs\tLopo_mg_out\n"
   "\tldr\tx10, [x19]\n\tadd\tx10, x10, x21, lsl #4\n\tldr\tx0, [x10]\n\tmov\tx1, x20\n"
-  "\tbl\t_strcmp\n\tcbz\tw0, Lopo_mg_hit\n\tadd\tx21, x21, #1\n\tb\tLopo_mg_l\n"
+  "\tbl\t_opo_str_cmp\n\tcbz\tx0, Lopo_mg_hit\n\tadd\tx21, x21, #1\n\tb\tLopo_mg_l\n"
   "Lopo_mg_hit:\n\tldr\tx10, [x19]\n\tadd\tx10, x10, x21, lsl #4\n\tldr\tx1, [x10, #8]\n"
   "\tmov\tx0, #1\n"
   "Lopo_mg_out:\n\tldr\tx21, [sp, #32]\n\tldp\tx19, x20, [sp, #16]\n"
@@ -10292,6 +10339,117 @@ static void emit_str_runtime(Asm *a) {
                  "\tstp\tx29, x30, [sp, #-16]!\n\tmov\tx29, sp\n"
                  "\tbl\t_strlen\n"
                  "\tldp\tx29, x30, [sp], #16\n\tret\n");
+  /* A string is as long as its length says, a 0 byte inside it included
+   * (§5): the library searched with strstr and compared with strcmp, which
+   * stop at one. x0 = h, x1 = its length, x2 = needle, x3 = its length →
+   * x0 = the first needle in h, or 0 */
+  bput(&a->text, "\t.p2align 2\n\t.globl\t_opo_memfind\n_opo_memfind:\n"
+                 "\tstp\tx29, x30, [sp, #-64]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
+                 "\tstp\tx21, x22, [sp, #32]\n\tstr\tx23, [sp, #48]\n"
+                 "\tmov\tx19, x0\n\tmov\tx21, x2\n\tmov\tx22, x3\n"
+                 "\tmov\tx0, #0\n\tcmp\tx22, x1\n\tb.hi\tLopo_mfd_out\n"
+                 "\tsub\tx23, x1, x22\n\tmov\tx20, #0\n"          /* the last start; i */
+                 "Lopo_mfd_l:\n\tcmp\tx20, x23\n\tb.hi\tLopo_mfd_none\n"
+                 "\tadd\tx0, x19, x20\n\tmov\tx1, x21\n\tmov\tx2, x22\n\tbl\t_memcmp\n"
+                 "\tcbz\tw0, Lopo_mfd_hit\n\tadd\tx20, x20, #1\n\tb\tLopo_mfd_l\n"
+                 "Lopo_mfd_hit:\n\tadd\tx0, x19, x20\n\tb\tLopo_mfd_out\n"
+                 "Lopo_mfd_none:\n\tmov\tx0, #0\n"
+                 "Lopo_mfd_out:\n\tldr\tx23, [sp, #48]\n\tldp\tx21, x22, [sp, #32]\n"
+                 "\tldp\tx19, x20, [sp, #16]\n\tldp\tx29, x30, [sp], #64\n\tret\n");
+  /* x0 = s, x1 = p → x0 = the first p in s, or 0 */
+  bput(&a->text, "\t.p2align 2\n\t.globl\t_opo_str_find\n_opo_str_find:\n"
+                 "\tstp\tx29, x30, [sp, #-48]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
+                 "\tstr\tx21, [sp, #32]\n"
+                 "\tmov\tx19, x0\n\tmov\tx20, x1\n\tbl\t_opo_str_blen\n\tmov\tx21, x0\n"
+                 "\tmov\tx0, x20\n\tbl\t_opo_str_blen\n\tmov\tx3, x0\n"
+                 "\tmov\tx0, x19\n\tmov\tx1, x21\n\tmov\tx2, x20\n\tbl\t_opo_memfind\n"
+                 "\tldr\tx21, [sp, #32]\n\tldp\tx19, x20, [sp, #16]\n"
+                 "\tldp\tx29, x30, [sp], #48\n\tret\n");
+  /* x0 = a, x1 = b → x0 < 0, 0 or > 0 as a orders before, with or after b:
+   * bytewise over the shorter length (memcmp: unsigned bytes, so UTF-8
+   * orders by code point), then the shorter first */
+  bput(&a->text, "\t.p2align 2\n\t.globl\t_opo_str_cmp\n_opo_str_cmp:\n"
+                 "\tstp\tx29, x30, [sp, #-48]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
+                 "\tstp\tx21, x22, [sp, #32]\n"
+                 "\tmov\tx19, x0\n\tmov\tx20, x1\n\tbl\t_opo_str_blen\n\tmov\tx21, x0\n"
+                 "\tmov\tx0, x20\n\tbl\t_opo_str_blen\n\tmov\tx22, x0\n"
+                 "\tcmp\tx21, x22\n\tcsel\tx2, x21, x22, lo\n"
+                 "\tmov\tx0, x19\n\tmov\tx1, x20\n\tbl\t_memcmp\n\tsxtw\tx0, w0\n"
+                 "\tcbnz\tx0, Lopo_scmp_out\n"
+                 "\tcmp\tx21, x22\n\tcset\tx0, hi\n\tcset\tx9, lo\n\tsub\tx0, x0, x9\n"
+                 "Lopo_scmp_out:\n\tldp\tx21, x22, [sp, #32]\n\tldp\tx19, x20, [sp, #16]\n"
+                 "\tldp\tx29, x30, [sp], #48\n\tret\n");
+  /* format(): x0 = its format (the conversions emit_format_string writes:
+   * %lld, %llu, %s a C string, %S a string of ours, %%), x1 = the arguments,
+   * 8 bytes each → x0 = a fresh string. Two passes: measure, then write. */
+  bput(&a->text, "\t.p2align 2\n\t.globl\t_opo_fmt\n_opo_fmt:\n"
+                 "\tstp\tx29, x30, [sp, #-112]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
+                 "\tstp\tx21, x22, [sp, #32]\n\tstp\tx23, x24, [sp, #48]\n\tstp\tx25, x26, [sp, #64]\n"
+                 "\tmov\tx19, x0\n\tmov\tx20, x1\n\tmov\tx24, #0\n"   /* out: none while measuring */
+                 "Lopo_fmt_pass:\n\tmov\tx21, x19\n\tmov\tx22, #0\n\tmov\tx23, #0\n" /* p, n, arg */
+                 "Lopo_fmt_l:\n\tldrb\tw9, [x21]\n\tcbz\tw9, Lopo_fmt_end\n"
+                 "\tcmp\tw9, #37\n\tb.eq\tLopo_fmt_pct\n"
+                 "\tmov\tx25, x21\n\tmov\tx26, #1\n\tadd\tx21, x21, #1\n\tb\tLopo_fmt_put\n"
+                 "Lopo_fmt_pct:\n\tldrb\tw9, [x21, #1]\n"
+                 "\tcmp\tw9, #115\n\tb.eq\tLopo_fmt_cs\n"   /* %s */
+                 "\tcmp\tw9, #83\n\tb.eq\tLopo_fmt_os\n"    /* %S */
+                 "\tcmp\tw9, #108\n\tb.eq\tLopo_fmt_num\n"  /* %lld, %llu */
+                 "\tadd\tx25, x21, #1\n\tmov\tx26, #1\n\tadd\tx21, x21, #2\n\tb\tLopo_fmt_put\n"
+                 "Lopo_fmt_cs:\n\tldr\tx25, [x20, x23, lsl #3]\n\tadd\tx23, x23, #1\n"
+                 "\tadd\tx21, x21, #2\n\tmov\tx0, x25\n\tbl\t_strlen\n\tmov\tx26, x0\n"
+                 "\tb\tLopo_fmt_put\n"
+                 "Lopo_fmt_os:\n\tldr\tx25, [x20, x23, lsl #3]\n\tadd\tx23, x23, #1\n"
+                 "\tadd\tx21, x21, #2\n\tmov\tx0, x25\n\tbl\t_opo_str_blen\n\tmov\tx26, x0\n"
+                 "\tb\tLopo_fmt_put\n"
+                 "Lopo_fmt_num:\n\tldr\tx9, [x20, x23, lsl #3]\n\tadd\tx23, x23, #1\n"
+                 "\tldrb\tw10, [x21, #3]\n\tadd\tx21, x21, #4\n"
+                 "\tsub\tsp, sp, #16\n\tstr\tx9, [sp]\n\tadd\tx0, x29, #80\n\tmov\tx1, #32\n"
+                 "\tcmp\tw10, #117\n\tb.eq\tLopo_fmt_nu\n"
+                 "\tadrp\tx2, Lopo_fmt_d@PAGE\n\tadd\tx2, x2, Lopo_fmt_d@PAGEOFF\n\tb\tLopo_fmt_nc\n"
+                 "Lopo_fmt_nu:\n\tadrp\tx2, Lopo_fmt_u@PAGE\n\tadd\tx2, x2, Lopo_fmt_u@PAGEOFF\n"
+                 "Lopo_fmt_nc:\n\tbl\t_snprintf\n\tadd\tsp, sp, #16\n"
+                 "\tsxtw\tx26, w0\n\tadd\tx25, x29, #80\n"
+                 "Lopo_fmt_put:\n\tcbz\tx24, Lopo_fmt_skip\n\tcbz\tx26, Lopo_fmt_skip\n"
+                 "\tadd\tx0, x24, x22\n\tmov\tx1, x25\n\tmov\tx2, x26\n\tbl\t_memcpy\n"
+                 "Lopo_fmt_skip:\n\tadd\tx22, x22, x26\n\tb\tLopo_fmt_l\n"
+                 "Lopo_fmt_end:\n\tcbnz\tx24, Lopo_fmt_done\n\tmov\tx0, x22\n");
+  /* the result: a heap string with a header (count 1) under ARC, else malloc'd */
+  bput(&a->text, a->arc ? "\tbl\t_opo_str_alloc\n" : "\tadd\tx0, x0, #1\n\tbl\t_malloc\n");
+  bput(&a->text, "\tmov\tx24, x0\n\tb\tLopo_fmt_pass\n"
+                 "Lopo_fmt_done:\n\tadd\tx9, x24, x22\n\tstrb\twzr, [x9]\n\tmov\tx0, x24\n"
+                 "\tldp\tx25, x26, [sp, #64]\n\tldp\tx23, x24, [sp, #48]\n"
+                 "\tldp\tx21, x22, [sp, #32]\n\tldp\tx19, x20, [sp, #16]\n"
+                 "\tldp\tx29, x30, [sp], #112\n\tret\n");
+  bput(&a->cstr, "Lopo_fmt_d:\n\t.asciz \"%lld\"\nLopo_fmt_u:\n\t.asciz \"%llu\"\n");
+  /* print: x0 = a string, x1 = 1 to end the line, x2 = 2 for stderr (else
+   * stdout) → its every byte, through printf (or dprintf) so the output stays
+   * in order with the rest: each run of bytes up to a 0 as %s, each 0 as %c */
+  bput(&a->text, "\t.p2align 2\n\t.globl\t_opo_puts\n_opo_puts:\n"
+                 "\tstp\tx29, x30, [sp, #-48]!\n\tmov\tx29, sp\n\tstp\tx19, x20, [sp, #16]\n"
+                 "\tstp\tx21, x22, [sp, #32]\n"
+                 "\tmov\tx19, x0\n\tmov\tx20, x1\n\tmov\tx21, x2\n"
+                 "\tbl\t_opo_str_blen\n\tadd\tx22, x19, x0\n"          /* end */
+                 "Lopo_pu_l:\n\tmov\tx9, x19\n"
+                 "\tadrp\tx10, Lopo_pu_s@PAGE\n\tadd\tx10, x10, Lopo_pu_s@PAGEOFF\n"
+                 "\tbl\t_opo_puts_out\n"
+                 "\tmov\tx0, x19\n\tbl\t_strlen\n\tadd\tx19, x19, x0\n"
+                 "\tcmp\tx19, x22\n\tb.hs\tLopo_pu_nl\n"
+                 "\tmov\tx9, #0\n"                                      /* a 0 byte */
+                 "\tadrp\tx10, Lopo_pu_c@PAGE\n\tadd\tx10, x10, Lopo_pu_c@PAGEOFF\n"
+                 "\tbl\t_opo_puts_out\n\tadd\tx19, x19, #1\n\tb\tLopo_pu_l\n"
+                 "Lopo_pu_nl:\n\tcbz\tx20, Lopo_pu_done\n\tmov\tx9, #10\n"
+                 "\tadrp\tx10, Lopo_pu_c@PAGE\n\tadd\tx10, x10, Lopo_pu_c@PAGEOFF\n"
+                 "\tbl\t_opo_puts_out\n"
+                 "Lopo_pu_done:\n\tldp\tx21, x22, [sp, #32]\n\tldp\tx19, x20, [sp, #16]\n"
+                 "\tldp\tx29, x30, [sp], #48\n\tret\n"
+                 /* x9 = the value, x10 = its format, x21 = the stream */
+                 "\t.p2align 2\n\t.globl\t_opo_puts_out\n_opo_puts_out:\n\tstp\tx29, x30, [sp, #-16]!\n\tmov\tx29, sp\n"
+                 "\tsub\tsp, sp, #16\n\tstr\tx9, [sp]\n"
+                 "\tcmp\tx21, #2\n\tb.eq\tLopo_pu_err\n"
+                 "\tmov\tx0, x10\n\tbl\t_printf\n\tb\tLopo_pu_ret\n"
+                 "Lopo_pu_err:\n\tmov\tx0, #2\n\tmov\tx1, x10\n\tbl\t_dprintf\n"
+                 "Lopo_pu_ret:\n\tadd\tsp, sp, #16\n\tldp\tx29, x30, [sp], #16\n\tret\n");
+  bput(&a->cstr, "Lopo_pu_s:\n\t.asciz \"%s\"\nLopo_pu_c:\n\t.asciz \"%c\"\n");
   /* x0 = a C string (or NULL) → a fresh copy of it */
   bput(&a->text, "\t.p2align 2\n\t.globl\t_opo_str_from_c\n_opo_str_from_c:\n"
                  "\tcbz\tx0, Lopo_sfc_out\n"

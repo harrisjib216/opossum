@@ -2208,7 +2208,9 @@ static void gen_format(Gen *g, Node *n) {
     if (reject_unprintable(g, args[i]) || reject_untyped_switch(g, args[i])) return;
   int flen;
   char *fb = lex_string_bytes(args[0]->tok, &flen); /* escapes decoded */
-  bemit(&g->out, "opo_format(\"");
+  /* opo_fmt, not printf: a string argument (%S) is written whole, a 0 byte
+   * inside it included */
+  bemit(&g->out, "opo_fmt(\"");
   int ai = 1; /* next value arg */
   Ty used[64];
   int nused = 0;
@@ -2221,7 +2223,9 @@ static void gen_format(Gen *g, Node *n) {
       ai++;
       i++; /* consume '}' */
       bemit(&g->out, t == TY_INT ? (ai - 1 < na && is_unsigned_arg(g, args[ai - 1]) ? "%llu" : "%lld")
-                     : "%s"); /* a float is rendered by opo_g */
+                     : (t == TY_FLOAT || t == TY_BOOL || (ai - 1 < na && is_err_arg(g, args[ai - 1])))
+                         ? "%s"  /* a float is rendered by opo_g; a bool, an error: C text */
+                         : "%S"); /* a string of ours, by its length */
     } else if (c == '%') {
       bemit(&g->out, "%%");
     } else {
@@ -4157,7 +4161,7 @@ static void gen_expr_node(Gen *g, Node *n) {
       if ((n->tok.kind == TOK_LT || n->tok.kind == TOK_LE || n->tok.kind == TOK_GT ||
            n->tok.kind == TOK_GE) &&
           is_string(g, n->kids[0]) && is_string(g, n->kids[1])) {
-        bemit(&g->out, "(strcmp(");
+        bemit(&g->out, "(opo_str_cmp(");
         gen_borrow(g, n->kids[0]);
         bemit(&g->out, ", ");
         gen_borrow(g, n->kids[1]);
@@ -8434,6 +8438,33 @@ static const char *RUNTIME =
     /* a string prints as all of its bytes, as many as its length (§5): a 0
        byte inside one (read from a file) cut the line short */
     "static long long opo_str_blen(const char *s);\n"
+    /* format("{}", s) writes all of s, as many bytes as its length: printf's
+       %s stopped at a 0 byte inside it. The conversions are the ones
+       gen_format emits: %lld, %llu, %s (a C string: a float's or a bool's
+       text, an error's name), %S (a string of ours) and %%. */
+    "static size_t opo_fmt_run(char *out, const char *fmt, va_list ap){\n"
+    "  size_t n = 0; char nb[32];\n"
+    "  for (const char *p = fmt; *p; p++){\n"
+    "    const char *piece = p; size_t len = 1;\n"
+    "    if (*p == '%'){\n"
+    "      p++;\n"
+    "      if (*p == 's'){ piece = va_arg(ap, const char *); len = strlen(piece); }\n"
+    "      else if (*p == 'S'){ piece = va_arg(ap, const char *); len = (size_t)opo_str_blen(piece); }\n"
+    "      else if (p[0] == 'l' && p[1] == 'l' && p[2] == 'd'){\n"
+    "        len = (size_t)snprintf(nb, sizeof nb, \"%lld\", va_arg(ap, long long)); piece = nb; p += 2; }\n"
+    "      else if (p[0] == 'l' && p[1] == 'l' && p[2] == 'u'){\n"
+    "        len = (size_t)snprintf(nb, sizeof nb, \"%llu\", va_arg(ap, unsigned long long)); piece = nb; p += 2; }\n"
+    "      else piece = p; /* %% */\n"
+    "    }\n"
+    "    if (out && len) memcpy(out + n, piece, len);\n"
+    "    n += len;\n"
+    "  }\n"
+    "  return n; }\n"
+    "static const char *opo_fmt(const char *fmt, ...){\n"
+    "  va_list ap; va_start(ap, fmt); size_t n = opo_fmt_run(NULL, fmt, ap); va_end(ap);\n"
+    "  char *buf = opo_str_alloc(n);\n"
+    "  va_start(ap, fmt); opo_fmt_run(buf, fmt, ap); va_end(ap);\n"
+    "  return buf;\n}\n"
     /* not inlined: a C string with no header (one from outside) must be read
        as memory, not as a literal clang can see the bounds of */
     "static __attribute__((noinline)) void opo_put(const char *s, FILE *f){\n"
@@ -8616,20 +8647,37 @@ static const char *RUNTIME =
     "    fprintf(stderr, \"opossum: slice [%lld..%lld] out of bounds for length %lld at %s\\n\",\n"
     "            lo, hi, len, at);\n"
     "    abort(); }\n}\n"
-    /* --- strings (NUL-terminated; methods return fresh heap copies) --- */
-    "static bool opo_streq(const char *a, const char *b){ return strcmp(a,b)==0; }\n"
+    /* --- strings (methods return fresh heap copies). A string is as long
+       as its header says, a 0 byte inside it included (§5): each of these
+       measured with strlen and compared with strcmp, so "a\\0b" == "a\\0c"
+       was true and "a\\0b\\0c".contains("c") false --- */
+    "#define OPO_SLEN(s) ((size_t)opo_str_blen(s))\n"
+    "static bool opo_streq(const char *a, const char *b){\n"
+    "  size_t an = OPO_SLEN(a); return an == OPO_SLEN(b) && memcmp(a, b, an) == 0; }\n"
+    /* bytewise, as strcmp (unsigned bytes: UTF-8 orders as code points) */
+    "static int opo_str_cmp(const char *a, const char *b){\n"
+    "  size_t an = OPO_SLEN(a), bn = OPO_SLEN(b);\n"
+    "  int c = memcmp(a, b, an < bn ? an : bn);\n"
+    "  return c ? c : (an < bn ? -1 : an > bn); }\n"
+    /* the first `nd` (nn bytes) in `h` (hn bytes), or NULL */
+    "static const char *opo_memfind(const char *h, size_t hn, const char *nd, size_t nn){\n"
+    "  if (nn > hn) return NULL;\n"
+    "  for (size_t i = 0; i + nn <= hn; i++) if (memcmp(h + i, nd, nn) == 0) return h + i;\n"
+    "  return NULL; }\n"
     "static char *opo_str_dup_n(const char *s, size_t n){\n"
     "  char *r = opo_str_alloc(n); memcpy(r,s,n); return r; }\n"
     "static const char *opo_str_trim(const char *s){\n"
-    "  while (*s==' '||*s=='\\t'||*s=='\\n'||*s=='\\r') s++;\n"
-    "  size_t n = strlen(s);\n"
-    "  while (n && (s[n-1]==' '||s[n-1]=='\\t'||s[n-1]=='\\n'||s[n-1]=='\\r')) n--;\n"
-    "  return opo_str_dup_n(s, n); }\n"
+    "  size_t n = OPO_SLEN(s), i = 0;\n"
+    "  while (i < n && (s[i]==' '||s[i]=='\\t'||s[i]=='\\n'||s[i]=='\\r')) i++;\n"
+    "  while (n > i && (s[n-1]==' '||s[n-1]=='\\t'||s[n-1]=='\\n'||s[n-1]=='\\r')) n--;\n"
+    "  return opo_str_dup_n(s + i, n - i); }\n"
     "static bool opo_str_starts(const char *s, const char *p){\n"
-    "  size_t n = strlen(p); return strncmp(s,p,n)==0; }\n"
-    "static bool opo_str_contains(const char *s, const char *p){ return strstr(s,p)!=NULL; }\n"
+    "  size_t n = OPO_SLEN(p); return OPO_SLEN(s) >= n && memcmp(s,p,n)==0; }\n"
+    "static bool opo_str_contains(const char *s, const char *p){\n"
+    "  return opo_memfind(s, OPO_SLEN(s), p, OPO_SLEN(p)) != NULL; }\n"
     "static const char *opo_str_drop_prefix(const char *s, const char *p){\n"
-    "  size_t n = strlen(p); if (opo_str_starts(s,p)) s += n; return opo_str_dup_n(s, strlen(s)); }\n"
+    "  size_t n = OPO_SLEN(p), sn = OPO_SLEN(s);\n"
+    "  if (opo_str_starts(s,p)) { s += n; sn -= n; } return opo_str_dup_n(s, sn); }\n"
     /* a string's byte count, for `.len`, a bounds check and a `for` over its
        bytes: its header's, which every literal and every runtime-made string
        carries, so none costs a strlen and a 0 byte inside the string counts;
@@ -8662,14 +8710,14 @@ static const char *RUNTIME =
     /* the map owns its keys and values: a put hands it one reference to
        each, and replacing a value releases the old one (and the spare key) */
     "static void opo_map_put(OpoMap *m, const char *k, const char *v){\n"
-    "  for (size_t i=0;i<m->len;i++) if (strcmp(m->k[i],k)==0){\n"
+    "  for (size_t i=0;i<m->len;i++) if (opo_streq(m->k[i],k)){\n"
     "    const char *old=m->v[i]; m->v[i]=v; opo_str_release(old); opo_str_release(k); return; }\n"
     "  if (m->len==m->cap){ if(!m->k) opo_coll_born(); m->cap=m->cap?m->cap*2:8;\n"
     "    m->k=(const char**)realloc(m->k,m->cap*sizeof(char*));\n"
     "    m->v=(const char**)realloc(m->v,m->cap*sizeof(char*)); }\n"
     "  m->k[m->len]=k; m->v[m->len]=v; m->len++; }\n"
     "static Opt_string opo_map_get(OpoMap m, const char *k){ Opt_string r={false,0};\n"
-    "  for (size_t i=0;i<m.len;i++) if (strcmp(m.k[i],k)==0){ r.has=true; r.val=m.v[i]; return r; } return r; }\n"
+    "  for (size_t i=0;i<m.len;i++) if (opo_streq(m.k[i],k)){ r.has=true; r.val=m.v[i]; return r; } return r; }\n"
     /* --- generic growable list (type-erased elements of fixed size) --- */
     "typedef struct { void *p; size_t len, cap, esz; } OpoList;\n"
     "static OpoList opo_list_new(size_t esz){ OpoList l={0,0,0,esz}; return l; }\n"
@@ -8785,7 +8833,7 @@ static const char *RUNTIME =
     "typedef struct { int err; OpoResp value; } Res_resp;\n"
     "static OpoNet opo_net_real(void){ OpoNet n={0}; return n; }\n"
     "static Res_resp opo_net_fetch(OpoNet n, const char *url){ (void)n; Res_resp r; r.err=0;\n"
-    "  r.value.status=200; r.value.body.ptr=(void*)url; r.value.body.len=strlen(url); return r; }\n"
+    "  r.value.status=200; r.value.body.ptr=(void*)url; r.value.body.len=OPO_SLEN(url); return r; }\n"
     "static void *opo_list_slot(OpoList *l){\n"
     "  if (l->len==l->cap){ if(!l->p) opo_coll_born(); l->cap=l->cap?l->cap*2:8; l->p=realloc(l->p,l->cap*l->esz); }\n"
     "  return (char*)l->p + (l->len++)*l->esz; }\n"
@@ -8804,15 +8852,15 @@ static const char *RUNTIME =
     "  for (size_t i=0;i<l->len;i++) opo_str_release(((const char **)l->p)[i]);\n"
     "  l->len=0; opo_list_free(l); }\n"
     "static Opt_i64 opo_str_index(const char *s, const char *p){\n"
-    "  const char *at = strstr(s,p); Opt_i64 r;\n"
+    "  const char *at = opo_memfind(s, OPO_SLEN(s), p, OPO_SLEN(p)); Opt_i64 r;\n"
     "  r.has = at!=NULL; r.val = at? (int64_t)(at-s):0; return r; }\n"
     "static OpoSlice opo_str_split(const char *s, const char *sep){\n"
-    "  size_t sl = strlen(sep); if (!sl) { OpoSlice z={0,0}; return z; }\n"
+    "  size_t sl = OPO_SLEN(sep); if (!sl) { OpoSlice z={0,0}; return z; }\n"
     "  size_t cap = 8, n = 0; const char **v = (const char**)malloc(cap*sizeof(*v));\n"
-    "  const char *p = s;\n"
+    "  const char *p = s, *end = s + OPO_SLEN(s);\n"
     "  for (;;) {\n"
-    "    const char *at = strstr(p, sep);\n"
-    "    size_t seg = at ? (size_t)(at-p) : strlen(p);\n"
+    "    const char *at = opo_memfind(p, (size_t)(end-p), sep, sl);\n"
+    "    size_t seg = at ? (size_t)(at-p) : (size_t)(end-p);\n"
     "    if (n==cap) { cap*=2; v=(const char**)realloc(v,cap*sizeof(*v)); }\n"
     "    v[n++] = opo_str_dup_n(p, seg);\n"
     "    if (!at) break; p = at + sl;\n"
@@ -8820,37 +8868,38 @@ static const char *RUNTIME =
     "  OpoSlice r; r.ptr = v; r.len = n; return r; }\n"
     "typedef struct { int err; long long value; } Res_toInt;\n"
     "static Res_toInt opo_str_toInt(const char *s){\n"
-    "  Res_toInt r = {0,0}; if (!*s) { r.err=1; return r; }\n"
+    "  Res_toInt r = {0,0}; if (!OPO_SLEN(s)) { r.err=1; return r; }\n"
     "  char *end; long long v = strtoll(s,&end,10);\n"
-    "  if (*end) { r.err=1; return r; } r.value=v; return r; }\n"
+    "  if (end != s + OPO_SLEN(s)) { r.err=1; return r; } r.value=v; return r; }\n"
     /* --- string library (byte-oriented; case mapping is ASCII only) --- */
     "static bool opo_str_ends(const char *s, const char *p){\n"
-    "  size_t n=strlen(s), m=strlen(p); return m<=n && memcmp(s+n-m,p,m)==0; }\n"
+    "  size_t n=OPO_SLEN(s), m=OPO_SLEN(p); return m<=n && memcmp(s+n-m,p,m)==0; }\n"
     "static Opt_i64 opo_str_last_index(const char *s, const char *p){\n"
-    "  Opt_i64 r={false,0}; size_t n=strlen(s), m=strlen(p);\n"
+    "  Opt_i64 r={false,0}; size_t n=OPO_SLEN(s), m=OPO_SLEN(p);\n"
     "  if (m>n) return r;\n"
     "  for (size_t i=n-m+1; i-- > 0;) if (memcmp(s+i,p,m)==0){ r.has=true; r.val=(int64_t)i; return r; }\n"
     "  return r; }\n"
     "static bool opo_is_ws(char c){ return c==' '||c=='\\t'||c=='\\n'||c=='\\r'; }\n"
     "static const char *opo_str_trim_start(const char *s){\n"
-    "  while (opo_is_ws(*s)) s++; return opo_str_dup_n(s, strlen(s)); }\n"
+    "  size_t n=OPO_SLEN(s), i=0; while (i<n && opo_is_ws(s[i])) i++; return opo_str_dup_n(s+i, n-i); }\n"
     "static const char *opo_str_trim_end(const char *s){\n"
-    "  size_t n=strlen(s); while (n && opo_is_ws(s[n-1])) n--; return opo_str_dup_n(s, n); }\n"
+    "  size_t n=OPO_SLEN(s); while (n && opo_is_ws(s[n-1])) n--; return opo_str_dup_n(s, n); }\n"
     "static const char *opo_str_replace(const char *s, const char *from, const char *to){\n"
-    "  size_t fl=strlen(from), tl=strlen(to), n=strlen(s), cnt=0;\n"
+    "  size_t fl=OPO_SLEN(from), tl=OPO_SLEN(to), n=OPO_SLEN(s), cnt=0;\n"
+    "  const char *end=s+n;\n"
     "  if (!fl) return opo_str_dup_n(s, n);\n"
-    "  for (const char *p=s; (p=strstr(p,from)); p+=fl) cnt++;\n"
+    "  for (const char *p=s; (p=opo_memfind(p,(size_t)(end-p),from,fl)); p+=fl) cnt++;\n"
     "  char *r=opo_str_alloc(n - cnt*fl + cnt*tl), *w=r; const char *p=s, *at;\n"
-    "  while ((at=strstr(p,from))){ memcpy(w,p,(size_t)(at-p)); w+=at-p; memcpy(w,to,tl); w+=tl; p=at+fl; }\n"
-    "  size_t rest=strlen(p); memcpy(w,p,rest); w[rest]=0; return r; }\n"
+    "  while ((at=opo_memfind(p,(size_t)(end-p),from,fl))){ memcpy(w,p,(size_t)(at-p)); w+=at-p; memcpy(w,to,tl); w+=tl; p=at+fl; }\n"
+    "  size_t rest=(size_t)(end-p); memcpy(w,p,rest); w[rest]=0; return r; }\n"
     "static const char *opo_str_upper(const char *s){\n"
-    "  size_t n=strlen(s); char *r=opo_str_dup_n(s,n);\n"
+    "  size_t n=OPO_SLEN(s); char *r=opo_str_dup_n(s,n);\n"
     "  for (size_t i=0;i<n;i++) if (r[i]>='a'&&r[i]<='z') r[i]=(char)(r[i]-'a'+'A'); return r; }\n"
     "static const char *opo_str_lower(const char *s){\n"
-    "  size_t n=strlen(s); char *r=opo_str_dup_n(s,n);\n"
+    "  size_t n=OPO_SLEN(s); char *r=opo_str_dup_n(s,n);\n"
     "  for (size_t i=0;i<n;i++) if (r[i]>='A'&&r[i]<='Z') r[i]=(char)(r[i]-'A'+'a'); return r; }\n"
     "static const char *opo_str_repeat(const char *s, long long k, const char *at){\n"
-    "  size_t n=strlen(s);\n"
+    "  size_t n=OPO_SLEN(s);\n"
     "  if (k<0 || (n && (unsigned long long)k > (SIZE_MAX-1)/n)){\n"
     "    fprintf(stderr, \"opossum: repeat count %lld is out of range at %s\\n\", k, at);\n"
     "    abort(); }\n"
@@ -8858,12 +8907,12 @@ static const char *RUNTIME =
     "  for (size_t i=0;i<tot;i+=n) memcpy(r+i,s,n);\n"
     "  r[tot]=0; return r; }\n"
     "static const char *opo_str_join_n(const char **v, size_t cnt, const char *sep){\n"
-    "  size_t sl=strlen(sep), tot=0;\n"
-    "  for (size_t i=0;i<cnt;i++) tot+=strlen(v[i]);\n"
+    "  size_t sl=OPO_SLEN(sep), tot=0;\n"
+    "  for (size_t i=0;i<cnt;i++) tot+=OPO_SLEN(v[i]);\n"
     "  if (cnt) tot+=sl*(cnt-1);\n"
     "  char *r=opo_str_alloc(tot), *w=r;\n"
     "  for (size_t i=0;i<cnt;i++){ if (i){ memcpy(w,sep,sl); w+=sl; }\n"
-    "    size_t l=strlen(v[i]); memcpy(w,v[i],l); w+=l; }\n"
+    "    size_t l=OPO_SLEN(v[i]); memcpy(w,v[i],l); w+=l; }\n"
     "  *w=0; return r; }\n"
     "static const char *opo_str_join_slice(OpoSlice xs, const char *sep){\n"
     "  return opo_str_join_n((const char**)xs.ptr, xs.len, sep); }\n"
@@ -8871,10 +8920,10 @@ static const char *RUNTIME =
     "  return opo_str_join_n((const char**)xs.p, xs.len, sep); }\n"
     "static OpoSlice opo_str_split_lines(const char *s){\n"
     "  size_t cap=8, n=0; const char **v=(const char**)malloc(cap*sizeof(*v));\n"
-    "  const char *p=s;\n"
-    "  while (*p){\n"
-    "    const char *nl=strchr(p,'\\n');\n"
-    "    size_t seg = nl ? (size_t)(nl-p) : strlen(p);\n"
+    "  const char *p=s, *end=s+OPO_SLEN(s);\n"
+    "  while (p < end){\n"
+    "    const char *nl=(const char *)memchr(p,'\\n',(size_t)(end-p));\n"
+    "    size_t seg = nl ? (size_t)(nl-p) : (size_t)(end-p);\n"
     "    size_t keep = (seg && p[seg-1]=='\\r') ? seg-1 : seg;\n"
     "    if (n==cap){ cap*=2; v=(const char**)realloc(v,cap*sizeof(*v)); }\n"
     "    v[n++]=opo_str_dup_n(p,keep);\n"
@@ -8890,7 +8939,7 @@ static const char *RUNTIME =
     "  if (!digits) return r;\n"
     "  if (*p=='e'||*p=='E'){ p++; if (*p=='+'||*p=='-') p++;\n"
     "    if (!(*p>='0'&&*p<='9')) return r; while (*p>='0'&&*p<='9') p++; }\n"
-    "  if (*p) return r;\n"
+    "  if (p != s + OPO_SLEN(s)) return r;\n"
     "  double v=strtod(s,NULL);\n"
     "  if (v>1.7976931348623157e308 || v< -1.7976931348623157e308) return r;\n"
     "  r.err=0; r.value=v; return r; }\n"

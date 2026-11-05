@@ -1217,12 +1217,13 @@ if [ "$nse" = "$cse" ] && [ "$nse" = "eq true false false false ne false true tr
 else
   printf "  FAIL  native struct equality: got '%s' want '%s'\n" "$nse" "$cse"; status=1
 fi
-# the string field must go through strcmp, not a pointer comparison
-nsecmp=$(grep -c "bl	_strcmp" $GEN.s 2>/dev/null || true)
+# the string field must be compared by content, not by pointer (by its whole
+# length: _opo_str_cmp, since strcmp stopped at a 0 byte inside a string)
+nsecmp=$(grep -c "bl	_opo_str_cmp" $GEN.s 2>/dev/null || true)
 if [ "$nsecmp" -ge 1 ]; then
-  printf "  ok    native struct equality compares string fields by content (strcmp)\n"
+  printf "  ok    native struct equality compares string fields by content (_opo_str_cmp)\n"
 else
-  printf "  FAIL  native struct equality did not emit a strcmp for its string field\n"; status=1
+  printf "  FAIL  native struct equality did not emit a string comparison for its string field\n"; status=1
 fi
 # nested structs: equality recurses into a struct-typed field
 cat > $SCRATCH/opo_structeq_nested.opo <<'SNEOF'
@@ -18793,6 +18794,128 @@ for f in opo_eprn opo_eprnc; do
         "$(head -c 300 $SCRATCH/$f.$b.err | tr '\n' '|')"; status=1
     fi
   done
+done
+
+echo
+echo "== a string with a 0 byte: format, ==, <, the methods, Map keys, switch (run, native, obj) =="
+# `.len`, indexing and C's printing read a string's length from its header
+# (F51), but format("{}", s) went through printf's %s, `==`, `<`, a Map key
+# and a string switch through strcmp, and every string method through strlen
+# and strstr: each stopped at a 0 byte inside the string (one read from a
+# file). So "a\0b" == "a\0c" was true, "a\0b\0c".contains("c") false, its
+# trim() one byte long, and "1\02".toInt() was 1. Natively the same, and
+# println printed up to the 0 byte. Each now measures and compares by length.
+printf 'a\000b\000c' > $SCRATCH/nul_s.bin
+printf 'a\000c' > $SCRATCH/nul_t.bin
+printf 'a\000b' > $SCRATCH/nul_u.bin
+printf '\000' > $SCRATCH/nul_z.bin
+printf '\000c' > $SCRATCH/nul_zc.bin
+printf 'x\000y\nz' > $SCRATCH/nul_xy.bin
+printf '1\0002' > $SCRATCH/nul_num.bin
+cat > $SCRATCH/opo_nulall.opo <<PROG
+profile app
+struct P { name: string  n: i64 }
+func rd(ctx: Context, p: string) -> string {
+  let t = ctx.fs.readAll(p) catch { return "" }
+  return t
+}
+func ti(s: string) throws -> i64 {
+  let v = try s.toInt()
+  return v
+}
+func tf(s: string) throws -> f64 {
+  let v = try s.toFloat()
+  return v
+}
+func main(ctx: Context) {
+  let s = rd(ctx, "$SCRATCH/nul_s.bin")
+  let t = rd(ctx, "$SCRATCH/nul_t.bin")
+  let u = rd(ctx, "$SCRATCH/nul_u.bin")
+  let z = rd(ctx, "$SCRATCH/nul_z.bin")
+  let zc = rd(ctx, "$SCRATCH/nul_zc.bin")
+  let xy = rd(ctx, "$SCRATCH/nul_xy.bin")
+  let num = rd(ctx, "$SCRATCH/nul_num.bin")
+  println(format("{} {} {}", s.len, format("{}|", s).len, format("<{}>", u).len))
+  println(format("{} {} {} {} {}", u == t, u != t, u < t, t > u, u == "a"))
+  println(format("{} {} {}", s.contains("c"), s.indexOf("c") orelse -1, s.lastIndexOf(z) orelse -1))
+  println(format("{} {} {}", s.startsWith(u), s.endsWith(zc), u.startsWith("ab")))
+  println(format("{} {} {}", s.trim().len, s.trimStart().len, s.trimEnd().len))
+  println(format("{} {} {}", s.toUpper().len, s.toLower().len, s.repeat(2).len))
+  println(format("{} {}", s.replace("b", "XY").len, s.dropPrefix("a").len))
+  let parts = s.split(z)
+  let ls = xy.splitLines()
+  var xs: [2]string = [s, t]
+  println(format("{} {} {} {}", parts.len, ls.len, ls[0].len, xs[0..<2].join("-").len))
+  let a = ti(num) catch -7
+  let b = tf(num) catch -7.5
+  println(format("{} {}", a, b))
+  var m = Map<string, string>{}
+  m.put(u, "U")
+  m.put(t, "T")
+  println(format("{} {}", m.len, m.get(u) orelse "none"))
+  let k = switch u {
+    "a" => 1
+    else => 2
+  }
+  let p1 = P{ name: u, n: 1 }
+  let p2 = P{ name: t, n: 1 }
+  println(format("{} {}", k, p1 == p2))
+  println(u)
+}
+PROG
+cat > $SCRATCH/opo_nulall.exp <<'PROG'
+5 6 5
+false true true true false
+true 4 3
+true true false
+5 5 5
+5 5 10
+6 4
+3 2 3 9
+-7 -7.5
+2 U
+2 false
+a@b
+PROG
+for b in run native obj; do
+  ./build/opo $b $SCRATCH/opo_nulall.opo 2>&1 | tr '\000' '@' > $SCRATCH/nulall_$b.out || true
+  if diff $SCRATCH/opo_nulall.exp $SCRATCH/nulall_$b.out >/dev/null; then
+    printf "  ok    %s: a string with 0 bytes formats, compares, searches, splits, parses and keys a Map whole\n" "$b"
+  else
+    printf "  FAIL  %s, a string with 0 bytes: %s\n" "$b" "$(tr '\n' '|' < $SCRATCH/nulall_$b.out | head -c 400)"; status=1
+  fi
+done
+# …and natively prints whole and is walked whole by `for b in s`, as in C
+# since F51 (natively the loop stopped at the first 0 byte)
+cat > $SCRATCH/opo_nulpr.opo <<PROG
+profile app
+func main(ctx: Context) {
+  let f = ctx.fs.readAll("$SCRATCH/nul_s.bin") catch { return }
+  var n = 0
+  var sum: i64 = 0
+  for b in f {
+    n += 1
+    sum += i64(b)
+  }
+  println(format("{} {}", n, sum))
+  println(f)
+  print(f)
+  println("|")
+  eprintln(f)
+  eprint(f)
+  eprintln("|")
+  ctx.io.println(f)
+}
+PROG
+for b in run native obj; do
+  ./build/opo $b $SCRATCH/opo_nulpr.opo > $SCRATCH/nulpr_$b.out 2> $SCRATCH/nulpr_$b.err || true
+  if [ "$(tr '\000' '@' < $SCRATCH/nulpr_$b.out | tr '\n' '|')" = "5 294|a@b@c|a@b@c||a@b@c|" ] &&
+     [ "$(tr '\000' '@' < $SCRATCH/nulpr_$b.err | tr '\n' '|')" = "a@b@c|a@b@c||" ]; then
+    printf "  ok    %s: for-in walks, and println, print, eprintln, eprint and a Console print, a string's 0 bytes too\n" "$b"
+  else
+    printf "  FAIL  %s printed a string with 0 bytes as: %s / %s\n" "$b" \
+      "$(tr '\000' '@' < $SCRATCH/nulpr_$b.out | tr '\n' '|')" "$(tr '\000' '@' < $SCRATCH/nulpr_$b.err | tr '\n' '|')"; status=1
+  fi
 done
 
 echo
