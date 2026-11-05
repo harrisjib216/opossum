@@ -6436,6 +6436,34 @@ static void gen_vardecl(Asm *a, Node *n, int li) {
   return;
 }
 
+/* `_ = v` (§3): v runs for what it does, and its value goes nowhere — the
+ * way each kind of value is evaluated, a fresh string parked for the
+ * statement to release. `_ = f() catch { … }` runs the handler block, as
+ * statements, on an error: there is no value either way. */
+static void gen_discard(Asm *a, Node *v) {
+  if (v->kind == ND_CATCH && v->kids[v->nkids - 1]->kind == ND_BLOCK && v->kids[0]->kind == ND_CALL) {
+    Node *cap = v->nkids == 3 ? v->kids[1] : NULL;
+    int ok = a->label++;
+    gen_throwing_call(a, v->kids[0]); /* x0 = err (a struct result in its slots) */
+    bfmt(&a->text, "\tcbz\tx0, Ldis%d\n", ok);
+    int sv = a->nvis;
+    if (cap) {
+      int li = decl_find(a, v, cap->tok);
+      bfmt(&a->text, "\tstr\tx0, [x29, #%d]\n", loff(a, li));
+      vis_push(a, li);
+    }
+    gen_block(a, v->kids[v->nkids - 1]);
+    a->nvis = sv;
+    bfmt(&a->text, "Ldis%d:\n", ok);
+    return;
+  }
+  if (is_struct_value(a, v)) load_struct_addr(a, v);
+  else if (list_elem(a, v) || is_map_expr(a, v)) gen_list(a, v);
+  else if (is_opt_expr(a, v)) gen_optional(a, v);
+  else if (!is_str_expr(a, v) && is_slice_expr(a, v, NULL, NULL)) gen_slice(a, v);
+  else gen_borrow(a, v);
+}
+
 static void gen_stmt_node(Asm *a, Node *n);
 /* A statement gives up the strings it parked when it ends, as each C
  * statement releases its temporaries (`ctx.io.println(format(…))` then
@@ -6647,6 +6675,11 @@ static void gen_stmt_node(Asm *a, Node *n) {
         return;
       }
       if (n->kids[0]->kind != ND_IDENT) { unsupported(a, n->tok, "this assignment target"); return; }
+      if (name_is(n->kids[0]->tok, "_") && n->tok.kind == TOK_EQ &&
+          local_idx(a, n->kids[0]->tok) < 0) {
+        gen_discard(a, n->kids[1]);
+        return;
+      }
       /* a local, or a top-level `var` (its storage at its label) */
       int li = local_idx(a, n->kids[0]->tok);
       if (li < 0) { unsupported(a, n->kids[0]->tok, "assignment to unknown variable"); return; }

@@ -19332,6 +19332,52 @@ else
 fi
 
 echo
+echo "== native: \`_ = v\` discards a value (run, native, obj) =="
+# `_ = v` (§3) was "assignment to unknown variable" natively. The value runs
+# for its effects and goes nowhere; `_ = f() catch { … }` runs the handler on
+# an error, a struct result's included.
+cat > $SCRATCH/opo_ndis.opo <<'PROG'
+profile app
+error E { Bad }
+struct P { name: string  n: i64 }
+func mk(n: i64) throws -> P {
+  if n < 0 { throw error.Bad }
+  return P{ name: format("p{}", n), n: n }
+}
+func noisy(n: i64) -> i64 {
+  println(format("noisy {}", n))
+  return n
+}
+func word(n: i64) -> string { return format("w{}", n) }
+func xs() -> List<i64> {
+  var l = List<i64>{}
+  l.append(noisy(1))
+  return l
+}
+func opt(n: i64) -> P? {
+  println("opt")
+  if n < 0 { return null }
+  return P{ name: "o", n: n }
+}
+func main(ctx: Context) {
+  _ = 1 + 2
+  _ = noisy(3)
+  _ = word(4)
+  _ = mk(5) catch {}
+  _ = mk(-1) catch { println("caught") }
+  _ = mk(-2) catch (e) { println(format("caught {}", e)) }
+  _ = xs()
+  _ = opt(1)
+  let p = P{ name: "x", n: 1 }
+  _ = p
+  _ = "lit".trim()
+  println(format("live {}", strLive()))
+}
+PROG
+nd_runs "_ = a value, a call, a string, a List, an S?, a struct, a throwing struct call caught" \
+  "noisy 3|caught|caught Bad|noisy 1|opt|live 1|" $SCRATCH/opo_ndis.opo run native obj
+
+echo
 echo "== F28: the self-hosted backend answers right or refuses, never wrong =="
 # Each probe below used to compile under selfhost/codegen_arm.opo into a
 # program that exited 0 with the wrong answer. It must now print the right
