@@ -21301,6 +21301,22 @@ func main(ctx: Context) {
 PROG
 sh_runs intflt '2|3|9|3.5|2|8|2|5|3.5|6|8|3|3|2|'
 sh_same intflt
+# format(): a `%` in the text is itself. It was copied into snprintf's format
+# as is, so `format("{}% done", n)` printed 7-2138062416one and "%d %s" read
+# arguments that were never passed (the compiler's own "shift count %lld"
+# message, made with format(), crashed a self-compiled compiler)
+cat > $SCRATCH/f28_pct.opo <<'PROG'
+profile app
+func main(ctx: Context) {
+  let n = 7
+  println(format("{}% done, 100%", n))
+  println(format("%d %s %lld {}", n))
+  let s = "x"
+  println(format("50% of {}", s))
+}
+PROG
+sh_runs pct '7% done, 100%|%d %s %lld 7|50% of x|'
+sh_same pct
 
 echo
 echo "== §10: a defer or errdefer in a loop is E0074 (run, native, obj, check, self-hosted) =="

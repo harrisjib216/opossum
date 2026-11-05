@@ -3009,6 +3009,12 @@ struct Arm {
         else { io.print("%lld") }
         ai = ai + 1
         j = j + 2
+      } else if lit[j] == '%' {
+        // a `%` of the text is itself: the line is snprintf's format, where
+        // `format("{}% done", n)` printed 7-2138062416one (and the compiler's
+        // own "shift count %lld …" message, made with format(), crashed it)
+        io.print("%%")
+        j = j + 1
       } else {
         io.print(lit[j..<j + 1])
         j = j + 1
@@ -8357,4 +8363,7 @@ test "emits format() with %lld/%s substitution via snprintf" {
   assert(io.out.contains("bl\t_snprintf"))
   assert(io.out.contains("bl\t_malloc"))              // a fresh string per call
   assert(!io.out.contains("_opo_fmt_buf"))            // no shared ring buffer
+  var io2 = FakeConsole{}
+  emitAsm("func main(ctx: Context) { let n = 42\n ctx.io.println(format(\"{}% of %d\", n)) }", io2)
+  assert(io2.out.contains(".asciz \"%lld%% of %%d\""))  // a `%` of the text is itself
 }
