@@ -5432,6 +5432,31 @@ static void gen_expr_node(Asm *a, Node *n) {
           is_opt_expr(a, n->kids[0]) != is_opt_expr(a, n->kids[1])) {
         int left = is_opt_expr(a, n->kids[0]);
         Node *o = n->kids[left ? 0 : 1], *v = n->kids[left ? 1 : 0];
+        if (is_str_expr(a, v) && type_is_string(opt_payload_type(a, o))) {
+          /* a `string?` against a string: present and the same bytes. The
+           * optional first, as C evaluates it; a result one of our functions
+           * handed over is released once compared (C keeps it) */
+          int eq = n->tok.kind == TOK_EQEQ, abs = a->label++, done = a->label++;
+          int fresh = a->arc && o->kind == ND_CALL && !is_map_get(a, o) && !is_args_get(a, o);
+          gen_optional(a, o); /* x0 = has, x1 = the string */
+          bput(&a->text, "\tstp\tx0, x1, [sp, #-16]!\n");
+          gen_borrow(a, v);
+          a->used_strcmp = 1;
+          bfmt(&a->text, "\tmov\tx2, x0\n\tldp\tx0, x1, [sp]\n\tcbz\tx0, Loq%d\n"
+                         "\tmov\tx0, x1\n\tmov\tx1, x2\n\tbl\t_strcmp\n"
+                         "\tcmp\tw0, #0\n\tcset\tx0, %s\n\tb\tLoq%d\n"
+                         "Loq%d:\n\tmov\tx0, #%d\nLoq%d:\n",
+               abs, eq ? "eq" : "ne", done, abs, eq ? 0 : 1, done);
+          if (fresh) {
+            int keep = a->label++;
+            a->used_strrt = 1;
+            bfmt(&a->text, "\tstr\tx0, [sp, #-16]!\n\tldr\tx9, [sp, #16]\n\tcbz\tx9, Loq%d\n"
+                           "\tldr\tx0, [sp, #24]\n\tbl\t_opo_str_release\nLoq%d:\n"
+                           "\tldr\tx0, [sp], #16\n", keep, keep);
+          }
+          bput(&a->text, "\tadd\tsp, sp, #16\n");
+          return;
+        }
         if (expr_type(a, v) == T_FLOAT || is_str_expr(a, v) || struct_value_type(a, v).len) {
           unsupported(a, n->tok, "comparing this optional with a value");
           return;

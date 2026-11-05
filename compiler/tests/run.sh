@@ -19437,6 +19437,39 @@ nd_runs "catch null bound by let, if let and orelse; a bool payload" \
   "4 -1|5|42 -1 true|true true|250|" $SCRATCH/opo_ncn2.opo native obj
 
 echo
+echo "== native: a string? compared with a string (run, native, obj) =="
+# `cfg.get("name") == "opossum"` (lib/ini.opo's test) was E9001 natively:
+# equal when present and the same bytes, `!=` when absent or different. A
+# string? one of our functions hands over is released once compared; C keeps
+# it (four live strings), so the last line differs there.
+cat > $SCRATCH/opo_noseq.opo <<'PROG'
+profile app
+func name(n: i64) -> string? {
+  if n == 0 { return null }
+  return format("n{}", n)
+}
+func main(ctx: Context) {
+  let s0 = strLive()
+  ctx.io.println(format("{} {} {}", name(1) == "n1", name(2) == "n1", name(0) == "n1"))
+  ctx.io.println(format("{} {} {}", name(1) != "n1", name(2) != "n1", name(0) != "n1"))
+  let o = name(3)
+  ctx.io.println(format("{} {}", o == "n3", "n3" == o))
+  var m = Map<string, string>{}
+  m.put("k", "v")
+  ctx.io.println(format("{} {}", m.get("k") == "v", m.get("z") == "v"))
+  ctx.io.println(strLive() - s0)
+}
+PROG
+noseq="true false false|false true true|true true|true false|"
+nd_runs "string? == and != a string, a Map's get, either side" "${noseq}1|" $SCRATCH/opo_noseq.opo native obj
+noseqc=$(./build/opo run $SCRATCH/opo_noseq.opo 2>&1 | sed '$d' | tr '\n' '|') || true
+if [ "$noseqc" = "$noseq" ]; then
+  printf "  ok    run: string? == and != a string\n"
+else
+  printf "  FAIL  run: string? compared printed %s (want %s)\n" "$noseqc" "$noseq"; status=1
+fi
+
+echo
 echo "== F28: the self-hosted backend answers right or refuses, never wrong =="
 # Each probe below used to compile under selfhost/codegen_arm.opo into a
 # program that exited 0 with the wrong answer. It must now print the right
