@@ -1,12 +1,12 @@
-# Possum
+# Opossum
 
 **Build anything on ARM/AArch64, from operating systems to apps.**
 
-Possum is a programming language for the whole machine. The code that talks to the hardware and the app a person opens
+Opossum is a programming language for the whole machine. The code that talks to the hardware and the app a person opens
 are written in the same language, with the same syntax. It reads like Swift, Go and JavaScript, and compiles to native
 ARM64 code.
 
-The docs use its full name, opossum. The command is `opo`, and files end in `.opo`.
+The command is `opo`, and files end in `.opo`.
 
 ## Talk to the hardware
 
@@ -186,8 +186,8 @@ You need a Mac with Apple silicon and Xcode's command line tools. Booting withou
 (`brew install qemu`).
 
 ```sh
-git clone https://github.com/harrisjib216/possum
-cd possum
+git clone https://github.com/harrisjib216/opossum
+cd opossum
 sh compiler/build.sh
 alias opo="$PWD/compiler/build/opo"
 
@@ -205,15 +205,15 @@ opo run examples/hello.opo
 
 ## How it's built
 
-The compiler is written in C, with no dependencies. There are two ways through it: one turns Possum into C and hands it
+The compiler is written in C, with no dependencies. There are two ways through it: one turns Opossum into C and hands it
 to clang, and the other generates ARM64 instructions directly.
 
-There's also a compiler [written in Possum](compiler/selfhost). It covers a smaller part of the language, which is
+There's also a compiler [written in Opossum](compiler/selfhost). It covers a smaller part of the language, which is
 enough to compile itself: the copy it builds of itself produces exactly the same code it does.
 
 ## Where it stands
 
-Possum is young and changing.
+Opossum is young and changing.
 
 - **Working:** everything on this page, plus structs and methods, lambdas, protocols, modules, arenas and code that
   runs at compile time.
