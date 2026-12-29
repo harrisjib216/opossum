@@ -225,3 +225,7 @@ Possum is young and changing.
 
 [The examples](examples) list what each compiler supports. [The language spec](docs/SYNTAX.md) covers the full design,
 and [the roadmap](docs/ROADMAP.md) tracks what's left.
+
+## License
+
+[MIT](LICENSE)
