@@ -5315,7 +5315,7 @@ else
   printf "  FAIL  C pointer field equality: %s\n" "$f2pe"; status=1
 fi
 # natively the pointer builtins were not recognised and went out as calls to
-# _ptrFromInt etc., failing at link time with no location; then E9001 (22b7e2f).
+# _ptrFromInt etc., failing at link time with no location; then E9001 (d8c9445).
 # Now they lower: ptrFromInt and intFromPtr are the address itself, a
 # volatile access is one load or store at the pointee's width (64 bits for an
 # untyped address, as C's `void *`), and fence() is `dmb ish`
@@ -13212,7 +13212,7 @@ fi
 echo
 echo "== native: a function or method returns a struct into the caller's storage =="
 # Returning a struct was E9001 natively, and so was reading a field of one
-# returned (`mk(4).name`). It now goes the way a `[N]T` result does (4ecc0af):
+# returned (`mk(4).name`). It now goes the way a `[N]T` result does (2ad13db):
 # the call site reserves the struct's words in its own frame and passes their
 # address in x8; the callee builds or copies the value there (strings with
 # references of their own) and returns the address in x0. The slots own those
@@ -18229,7 +18229,7 @@ echo "== §17: a refinement type is built only by its own module =="
 # Each is E0047 now. (A private field with a default is the module's own choice,
 # so leaving that one out is fine.) The `if let` hole F12 also lists, reading
 # and writing `value` through `if let z = NonZero.from(5)`, is E0047 already:
-# the binding has the payload's type since 76c5134; checked here too.
+# the binding has the payload's type since 0bf0414; checked here too.
 cat > $SCRATCH/opo_zp_mod.opo <<'PROG'
 profile app
 pub struct NonZero {
@@ -20875,7 +20875,7 @@ sh_same sok
 
 # bare metal (--free): a %g whose scaled value lies within 2^-20 of a
 # rounding tie is decided exactly, as the bootstrap's Lopo_gx decides it
-# (84ed857): the self-hosted copy of the old routine printed these three
+# (fa7e82a): the self-hosted copy of the old routine printed these three
 # computed values with their sixth digit one off
 cat > $SCRATCH/f28_gx.opo <<'PROG'
 profile core

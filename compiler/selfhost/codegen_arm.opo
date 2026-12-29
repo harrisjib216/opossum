@@ -7058,7 +7058,7 @@ struct Arm {
     io.println("\tfmov\td5, x4")                   // 0.5
     // past 1e22 the scale took inexact steps, so y may be off in its last
     // bits: a y within 2^-20 of n + 1/2 is decided exactly by Lopo_gx (the
-    // bootstrap's fix, 84ed857: 9.999995e299 printed 1e+300)
+    // bootstrap's fix, fa7e82a: 9.999995e299 printed 1e+300)
     io.println("\tmov\tx4, #5")
     io.println("\tsub\tx4, x4, x5")              // s = 5 - X: did the scale take steps?
     io.println("\tcmp\tx4, #22")
