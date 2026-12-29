@@ -271,7 +271,10 @@ let h = g == 0.1                // ✅ true: the 0.1 is `f32(0.1)`, like `g`
 type, signed or unsigned. A count that is negative, or at least the width of that type,
 traps; a constant count must be 0 or more. `>>` is arithmetic for a signed type and logical
 for an unsigned one. When `a` is an untyped constant and `n` is not, `a` takes the type the
-shift is used as, or `i64`: `let m: u8 = 1 << n` shifts a `u8`.
+shift is used as, or `i64`: `let m: u8 = 1 << n` shifts a `u8`. `<<` does not trap when it
+shifts set bits out of the type: they are dropped and the low bits kept, so with
+`let x: u8 = 200`, `x << 1` is `144`, as in Go and Rust. A shift is a bit operation, not
+arithmetic; to have overflow caught, multiply (`x * 2` traps).
 
 **No implicit numeric coercion.** Mixing types is always an explicit conversion — there is no
 silent widening, narrowing, or signedness change (the classic source of subtle bugs).
@@ -299,9 +302,9 @@ adapts to `t`, and `op=` has `op`'s rules: `s += "b"` on a string is an error be
 `s + "b"` is, and so is `b |= false` on a bool. The count of `<<=` and `>>=` is a shift count,
 which may have any integer type (above). A conversion `T(x)` and unary `-` take a number, and
 an index takes an integer (§11d): a bool, a string, an optional, a struct or an enum value
-there is a compile error. `%`, the bitwise `&` `|` `^` `~`, the shifts and the wrapping
-`+%` `-%` `*%` work on an integer's bits or width, so they take integers only: on a float they
-are a compile error too.
+there is a compile error, apart from §9's one enum conversion. `%`, the bitwise `&` `|` `^`
+`~`, the shifts and the wrapping `+%` `-%` `*%` work on an integer's bits or width, so they
+take integers only: on a float they are a compile error too.
 ```opossum
 var t: i32 = 0
 t += b                 // ❌ compile error: i32 += i64
@@ -477,6 +480,13 @@ let a = r.area()
 // A mutating method (receiver `self: *T`) can only be called on a `var` binding;
 // calling it on a `let` is a compile error. No explicit `&` needed for the receiver.
 ```
+Two values of the same struct compare with `==` and `!=`, field by field, when every field can
+be compared: numbers, bools, strings, plain enums, structs that can be compared themselves, and
+an optional or a fixed array `[N]T` of any of those. Two optionals are equal when both are
+`null` or both hold equal values; two arrays when their elements are equal in order. A struct
+with a slice, pointer, collection or function field has no `==`, and comparing one is a
+compile error. Structs are not ordered: `<` on them is a compile error.
+**Bootstrap status:** optional and fixed-array fields are still refused with E0014 (ROADMAP F9).
 
 ### enum (plain)
 ```opossum
@@ -490,16 +500,22 @@ enum Reg: u32 {
 }
 let c = Color.red
 ```
-An enum value is its enum's type, not a number: no arithmetic, no comparing with numbers, no
-`T(x)`, and it cannot be handed where a number is declared. Values of one enum compare with
-each other, and `format("{}", c)` prints the backing integer.
+An enum value is its enum's type, not a number: no arithmetic, no comparing with numbers, and
+it cannot be handed where a number is declared. Values of one enum compare with each other,
+and `format("{}", c)` prints the backing integer. The one conversion: an enum declared with an
+integer type converts to that type, and only that type, with `T(x)`, so `Reg`'s values can be
+used as register offsets. A plain enum has no conversion.
 ```opossum
 c == Color.blue        // ✅
 Color.red < c          // ✅
 c == 0                 // ❌ compile error: an enum value is not a number
 c + 1                  // ❌ compile error
-i64(c)                 // ❌ compile error: there is no enum → integer conversion
+i64(c)                 // ❌ compile error: `Color` has no integer type
+u32(Reg.status)        // ✅ 0x04: `Reg` is declared `: u32`
+i64(Reg.status)        // ❌ compile error: `Reg`'s type is u32 — write i64(u32(Reg.status))
 ```
+**Bootstrap status:** the conversion is not implemented yet; `u32(Reg.status)` is still E0012
+(ROADMAP).
 
 ### enum with payloads (tagged union — Swift-style associated values)
 ```opossum
@@ -621,10 +637,21 @@ error; write `throw error.NotFound`.
 `defer { x = 5 }` does not change what `return x` returns. An error that leaves through `try`
 or `throw` runs the `defer`s and `errdefer`s alike.
 
-A `defer` or `errdefer` inside a loop is a compile error, for now, at any depth of the loop's
-body: it is registered once and would run once, at function exit, not once per turn. Move the
-loop body into a function and `defer` there. A lambda written in the loop has a body of its
-own.
+A `defer` or `errdefer` inside a loop, at any depth of the loop's body, belongs to the turn of
+the loop that reaches it, as in Zig: it runs when that turn ends, whether the body finishes or
+a `continue`, `break`, `return` or error leaves it, last-registered first with the turn's other
+`defer`s and before the function's own. A `defer` the turn did not reach does not run. An
+`errdefer` in a loop runs only when an error leaves the function during that turn. A lambda
+written in the loop has a body of its own.
+```opossum
+for i in 0..<3 {
+  defer { println(format("end of turn {}", i)) }
+  println(format("turn {}", i))
+}
+// turn 0, end of turn 0, turn 1, end of turn 1, turn 2, end of turn 2
+```
+**Bootstrap status:** not implemented yet; a `defer` or `errdefer` inside a loop is still a
+compile error (E0074) in every backend (ROADMAP).
 
 ---
 
@@ -878,7 +905,9 @@ import std.collections as col
 // re-export
 pub import { Allocator } from std.mem
 ```
-- One file = one module. A folder with a `mod.opo` is a package.
+- One file = one module. A folder with a JSON manifest at its root, in the style of npm's
+  `package.json`, is a package (decided 2026-11-17; the file's name and fields are settled with
+  the package manager).
 - `pub` makes a declaration visible outside its module; default is module-private. This is the
   API boundary the rest of the codebase (and the security model) depends on.
 - **Bootstrap status:** all four forms above work in both bootstrap backends (`opo run` and
@@ -889,7 +918,7 @@ pub import { Allocator } from std.mem
   `std/math.opo` so far). `pub` is enforced: importing a private declaration is E0046, and a
   struct literal or private-field access from another module is E0047. The self-hosted
   compiler resolves only selective `{ … }` imports, and enforces `pub` the same way. Packages
-  (`mod.opo`) are not implemented.
+  are not implemented.
 - Modules expose **pure code and types**; doing I/O still requires a capability (§12), so a
   plain `import` can never grant ambient authority.
 - Entry point: `func main(ctx: Context) throws` (app), or an `@export`-ed symbol (kernel, §15).
@@ -1221,8 +1250,17 @@ test "counts TODO lines" {
 - File/package extension → **`.opo`**.
 - A float constant that meets an `f32` → **is an `f32`**, rounded to nearest, so
   `f == 0.1` holds for `let f: f32 = 0.1` (§6, as in Go; decided 2026-11-01).
-- A `defer` or `errdefer` inside a loop → **a compile error, for now** (§10; decided
-  2026-11-01).
+- A `defer` or `errdefer` inside a loop → **runs at the end of each turn of the loop**, as in
+  Zig (§10; decided 2026-11-17, replacing 2026-11-01's "a compile error, for now", which the
+  compiler still enforces until it is implemented).
+- `<<` that shifts set bits out of the type → **drops them, no trap**, as in Go and Rust (§6;
+  decided 2026-11-17).
+- An enum declared with an integer type → **converts to that type**, `u32(Reg.status)`; a
+  plain enum still has no conversion (§9; decided 2026-11-17).
+- Structs with optional or fixed-array fields → **get structural `==`** (§9; decided
+  2026-11-17).
+- Packages → **a folder with a JSON manifest**, in the style of npm's `package.json`, not a
+  `mod.opo` (§14; decided 2026-11-17).
 
 **Still open:**
 - Channel direction types (`<-chan` / `chan<-`?) and full `select` semantics.
@@ -1230,13 +1268,8 @@ test "counts TODO lines" {
 - How far to push compile-time contract *proving* (full SPARK/Dafny-style vs. best-effort).
 - The `format` mini-language (`{}` positional, named args, width/precision specifiers).
 - Capability granularity & the exact `Context`/`std` API surface.
-- Module/package layout (`mod.opo` vs. a manifest file).
+- The package manifest's file name and fields (§14).
 - Whether/how to allow narrow operator overloading for numeric/vector/matrix types.
-- Whether `<<` that shifts set bits out of the type traps, like other integer overflow. §6 does
-  not say; the compiler traps only on a shift count that is negative or ≥ the width.
-- Whether structs with optional or fixed-array fields get structural `==`.
-- Whether an enum declared with an integer type (`enum Reg: u32`) converts to that type,
-  `u32(Reg.status)`. Today there is no enum → integer conversion (§9), so it is a compile error.
 
 ---
 

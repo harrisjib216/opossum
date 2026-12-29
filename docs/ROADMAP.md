@@ -140,9 +140,9 @@ negative or ≥ the width trap, and the count may have any integer type; `T(x)` 
 (`value does not fit in T at file:line:col`) for integer and float sources, NaN and inf
 included; `wrapTruncate(T, x)` keeps the low bits; `i128`, `u128` and `f16` are refused rather
 than guessed.
-Still open: F52 (arbitrary widths `u3`/`u10`/`u52`: refused in C, unchecked natively),
-`<<` shifting set bits out (`u8` `200 << 1` → `144`), which §6 does not decide, and an `f32`
-compared with a float literal, which is compared as an `f64` (§20).
+Still open: F52 (arbitrary widths `u3`/`u10`/`u52`: refused in C, unchecked natively).
+`<<` shifting set bits out drops them (`u8` `200 << 1` → `144`), as §6 now says (decided
+2026-11-17), and an `f32` compared with a float literal compares as an `f32` (9560a1c).
 
 ### F4. Attributes & `packed struct` — open, but loud
 An attribute is one of §15's eight; any other (`@bogus`) is E0069 on a top-level item, a
@@ -207,10 +207,11 @@ generic map.
 ### F9. Struct equality — C done, native partial
 C compares field by field, recursing into nested structs, for local, literal and call-result
 operands. Native handles flat structs and refuses nested fields and non-local operands with
-E9001. Both refuse (E0014) a struct with an optional or fixed-array field, though those are
-comparable in principle (§20). `==` on an array, a slice, a collection or a value of an enum
-with payloads is E0014, and ordering any of those or a struct is E0011 (e73cf98): the payload
-enum's `==` emitted invalid C, and natively `xs < ys` printed `true` and `p < p` `false`.
+E9001. Both refuse (E0014) a struct with an optional or fixed-array field, which §9 now says
+are comparable (decided 2026-11-17): that is open work in every backend. `==` on an array, a
+slice, a collection or a value of an enum with payloads is E0014, and ordering any of those or
+a struct is E0011 (e73cf98): the payload enum's `==` emitted invalid C, and natively
+`xs < ys` printed `true` and `p < p` `false`.
 Self-hosted: follows nested structs and compares float fields as floats (6c530e5); `==` on a
 payload enum, which compared addresses, is E9001 (53fdbcd).
 
@@ -736,48 +737,46 @@ F39–F45, the Tier 0 entries the first run left, are fixed.
 ## Open spec decisions (§20)
 
 Blocking real work:
-- **Channel direction types + `select` semantics** → F15.
-- **Module/package layout** (`mod.opo` vs a manifest) → a package manager. Imports themselves
-  are settled and implemented.
+- **Channel direction types + `select` semantics** → F15. Left open until F15 starts.
 
-Raised by the 2026-10-28 audits:
-- Whether `<<` that shifts set bits out traps, like other integer overflow (F3).
-- Whether structs with optional or fixed-array fields get structural `==` (F9).
-- Whether an enum declared with an integer type (`enum Reg: u32`) converts to that type with
-  `u32(Reg.status)`. §9 defines no enum → integer conversion, so today `i64(Color.blue)` is
-  E0012 and §9's own `Reg` values cannot be used as register offsets.
+Decided on 2026-11-17 (written into SYNTAX.md); each but the first is now work to do:
+- **`<<` drops the bits it shifts out, no trap** (§6). Both backends already do this
+  (`u8` `200 << 1` → `144`); what is missing is a check in `run.sh` that asserts it in every
+  backend, so it cannot change unnoticed.
+- **A `defer`/`errdefer` inside a loop runs at the end of each turn**, as in Zig (§10): on the
+  body's end, `continue`, `break`, `return` or an error, last-registered first, before the
+  function's own; an `errdefer` only when an error leaves the function during that turn. Today
+  it is E0074 everywhere (6f6f719); implementing it retires E0074. C, native and self-hosted.
+- **An enum declared with an integer type converts to that type, and only that type**:
+  `u32(Reg.status)` is `0x04`, `i64(Reg.status)` stays an error (§9). Today E0012. Needed for
+  §9's own `Reg` and for MMIO register offsets (F2, F4, the kernel).
+- **Structs with optional or fixed-array fields get structural `==`** (§9): optionals equal
+  when both are `null` or both hold equal values, arrays element by element. Today E0014
+  (`field_eq_ok` in `src/sema.c`). See F9.
+- **A package is a folder with a JSON manifest**, in the style of npm's `package.json`, not
+  a `mod.opo` (§14). Its file name and fields are settled when a package manager is built.
 
-Raised by the round-3 lanes (2026-10-31), not yet answered:
-- How a float constant compares with an `f32`. With `let f: f32 = 0.1`, `f == 0.1` is `false`
-  and `f > 0.1` is `true` in both backends: the literal is compared as an `f64`, as C does,
-  though §6 says an untyped constant takes the type of the typed operand (and would then be
-  `f32(0.1)`, equal to `f`). clang warns "floating-point comparison is always false".
-- When a `defer` inside a loop runs. Today a `defer` is registered once per function and runs
-  at its exit: in `while i < 3 { defer { println("deferred") } … }` the body runs three times
-  and `deferred` prints once, after the loop, in both backends. Zig runs a `defer` at the end of
-  its block, each iteration; Go registers one each time the statement runs, all at function
-  exit.
-
-An open project decision, the user's to make: whether to delete `selfhost/codegen.opo`, the
-self-hosted C backend, which is silently wrong and outside the pipeline (the selfhost3 lane's
-recommendation), or to grow it into a real backend (F23/F28).
+Settled since the 2026-10-31 audit, before the list above: a float constant that meets an
+`f32` is an `f32`, so `f == 0.1` holds (§6, 9560a1c), and `selfhost/codegen.opo`, the
+silently wrong self-hosted C backend, is deleted (a7f506d).
 
 Not blocking: the grapheme API, how far to push contract proving, the `format`
-mini-language, capability granularity, operator overloading.
+mini-language, capability granularity, operator overloading, the manifest's name and fields.
 
 ---
 
 ## Working rules for any agent picking this up
 
 1. One feature per change. Land it green before starting the next.
-2. `sh compiler/build.sh` then `sh compiler/tests/run.sh`: **1455 checks** as of
-   `b2e0198`. Never commit red. Measure the baseline yourself before starting; this number
+2. `sh compiler/build.sh` then `sh compiler/tests/run.sh`: **1970 checks** as of
+   `14d8c14`. Never commit red. Measure the baseline yourself before starting; this number
    moves every session and a stale one wastes a whole run. Count passes with
    `grep -c '^  ok'`; a bare `FAIL` also matches check names that mention one.
-   The full suite takes about **8.5 minutes** (8:20 at `b2e0198`). Run it in the FOREGROUND
+   The full suite takes about **14.5 minutes** (14:30 at `14d8c14`). Run it in the FOREGROUND
    and wait; if the tool moves it to the background, wait for its notification. Keep the
-   machine awake (`caffeinate -i sh tests/run.sh`): an idle sleep mid-run once stretched a
-   timing to 2 h 50 min.
+   machine awake (`caffeinate -dims sh tests/run.sh`): an idle sleep mid-run once stretched a
+   timing to 2 h 50 min, and on 2026-11-17 `caffeinate -i` alone did not stop a system sleep
+   that held a run to 357 checks in 40 minutes.
    Do not background it and poll its output file: two agents have been killed for "no
    progress" doing exactly that, and neither failure was a real defect.
 3. Add a unit test *and* a native compile-and-run check per capability.
@@ -790,9 +789,9 @@ mini-language, capability granularity, operator overloading.
 6. Concurrent compiles and suite runs are safe (F24), but never build or test a working tree
    another agent is editing: use your own `git worktree`. The stash stack is shared between
    worktrees, so never use a bare `git stash` / `git stash pop` in one.
-7. New error codes: take a free number in `src/sema.h` on current `main`. At `b2e0198` sema
-   uses E0001–E0017, E0040–E0048, E0050–E0057, E0060–E0064, E0066–E0073 and E0080;
-   E0018–E0039, E0049, E0058, E0059, E0065, E0074–E0079 and E0081–E0100 are free. E0101–E0104
+7. New error codes: take a free number in `src/sema.h` on current `main`. At `14d8c14` sema
+   uses E0001–E0017, E0040–E0048, E0050–E0057, E0060–E0064, E0066–E0076 and E0080;
+   E0018–E0039, E0049, E0058, E0059, E0065, E0077–E0079 and E0081–E0100 are free. E0101–E0104
    are the lexer's (`src/lexer.h`). On 2026-09-23 a lane and `main` both claimed E0046, and in
    round 3 the contracts and sema5 lanes collided in `sema.h`.
 8. Commit messages: no `Co-Authored-By` line.
